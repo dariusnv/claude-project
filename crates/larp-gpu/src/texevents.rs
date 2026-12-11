@@ -296,22 +296,6 @@ fn union(mut all: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     out
 }
 
-/// Whether the host takes block-compressed textures whose top level is no
-/// multiple of the block.
-fn unaligned_blocks() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let Some(host) = crate::host::host() else { return false };
-        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS8::default();
-        // SAFETY: a plain query into a struct of its size.
-        let asked = unsafe {
-            host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, (&raw mut o).cast(), size_of_val(&o) as u32)
-        };
-        let on = asked.is_ok() && o.UnalignedBlockTexturesSupported.as_bool();
-        on
-    })
-}
-
 /// Shapes by description key, first level shown and whether the texture is
 /// a mip handle's (`crate::mips`); `None`: the layout library does not know
 /// the description.
@@ -339,10 +323,7 @@ fn make_shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Shape> {
     }
     let shown = first > 0 && first < mips;
     let held = if shown && (layout.bytes_from(first) < layout.size || handle) { first } else { 0 };
-    let block = layout.desc.block.max(1);
-    let top = |n: u32| (n >> held).max(1);
-    let unaligned = block > 1 && (top(layout.desc.width) % block != 0 || top(layout.desc.height) % block != 0);
-    let base = if held > 0 && unaligned && !unaligned_blocks() { 0 } else { held };
+    let base = held;
     let size = layout.bytes_from(held);
     let (size, runs) = (size as usize, vec![(0, size)]);
     let len = crate::resource::placed_bytes_from(key, first).unwrap_or(size as u64);
@@ -1572,12 +1553,6 @@ pub(crate) fn placed(view: &View) {
     // (A handle's views are `crate::mips::view`'s.)
     if crate::mips::is_handle(address) {
         return;
-    }
-    // A loaded texture of a resource's chunks is at a handle: a view in a
-    // resource's chunk is noted (`crate::mips::arena_texture`), and served
-    // as before.
-    if crate::pager::in_arena(address as usize, 1) {
-        crate::mips::arena_texture(address, true, resource);
     }
     let key = crate::resource::placed_desc_key(resource);
     let first = crate::resource::first_mip(desc);

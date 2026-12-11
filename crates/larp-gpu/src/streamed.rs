@@ -108,8 +108,7 @@ pub(crate) fn alias(at: usize) -> Option<usize> {
 /// (`crate::mips::placed_pages`) have their content given up to the system
 /// with the range left committed ([`give_up`]). Nothing reads such a page
 /// after the place: its bytes are textures', whose views and objects are
-/// the handles' (a view or an object in a resource's chunk is counted,
-/// `crate::mips`); the write watch counts only writes; a final range is
+/// the handles'; the write watch counts only writes; a final range is
 /// read only by a host copy that passes over it; a piece's system copy
 /// (`crate::pieces`) is a buffer's, and the page holds no buffer's byte. A
 /// later hand-out of the range writes it as ever.
@@ -118,7 +117,6 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     let chunks: Vec<(usize, usize)> = chunks.iter().copied().filter(|&(title, size)| title != 0 && size != 0).collect();
     // In window A, where the title's memory is.
     let given = crate::mips::placed_pages(&chunks);
-    crate::mips::placed_arena_textures(&chunks);
     for &(title, size) in &chunks {
         let start = windows.bound(title);
         let Some(end) = start.checked_add(size) else { continue };
@@ -130,14 +128,12 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
 /// The content of `pages` (title memory, committed; sorted, apart) goes back
 /// to the system, the range left committed: `DiscardVirtualMemory`, which
 /// on Windows takes the pages out of the process's working set at once;
-/// where it refuses, `VirtualAlloc` with `MEM_RESET`. What neither took is
-/// said (`crate::mips::given_up`).
+/// where it refuses, `VirtualAlloc` with `MEM_RESET`.
 fn give_up(pages: &[(usize, usize)]) {
     use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
     if pages.is_empty() {
         return;
     }
-    let mut refused = 0u64;
     for &(a, b) in pages {
         let len = b - a;
         // SAFETY: committed pages of a chunk the title just placed that
@@ -148,12 +144,8 @@ fn give_up(pages: &[(usize, usize)]) {
             continue;
         }
         // SAFETY: as above; the protection is ignored for a reset.
-        let done = !unsafe { VirtualAlloc(a as *const _, len, MEM_RESET, PAGE_NOACCESS) }.is_null();
-        if !done {
-            refused += len as u64;
-        }
+        unsafe { VirtualAlloc(a as *const _, len, MEM_RESET, PAGE_NOACCESS) };
     }
-    crate::mips::given_up(refused);
 }
 
 /// The title finished writing the vertices of a vertex-buffer editor copy

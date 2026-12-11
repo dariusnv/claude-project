@@ -27,7 +27,7 @@
 //! record carries the 40 below them where a placed view has its address
 //! (`crate::descriptor` `MIP`). An index goes back to the end of a queue at
 //! its handle's release and its generation moves on (never to 0), so a
-//! handle used after its release names no record (counted), and generation
+//! handle used after its release names no record, and generation
 //! 0 names none ever: a value of another shape is recorded so.
 //!
 //! **Changes.** A handle's level set changes only through a change: the
@@ -61,7 +61,7 @@
 //! that names memory in a buffer says so when it ends ([`landed`], with the
 //! bytes of its destination), and the buffer is complete when every byte of
 //! it has landed. A byte two requests bring (requests that overlap, or one
-//! said twice) counts once, and is said: the sizes said adding up to the
+//! said twice) counts once: the sizes said adding up to the
 //! buffer's is no completion, as bytes no request has written yet would be
 //! detiled. The storage queue writes a request's status entry after that
 //! call, so a change is complete, and its copies queued, before the title's
@@ -181,7 +181,7 @@
 //! detiled there, on the placing thread, by the full layout of the
 //! description, its upload queued with the handle's exchange, and the handle
 //! is complete at once and never changes its level set (the mip handles'
-//! calls refuse it, counted). Its views are the handle's as for the other
+//! calls refuse it). Its views are the handle's as for the other
 //! kinds. Its texture rests in the shader-read and copy-source states
 //! (`crate::texevents::Hosted::for_loaded`): a view and a copy out of it
 //! both read it there with no move.
@@ -200,30 +200,12 @@
 //! asks, since which textures are read is known only then: from the
 //! upload memory while the upload has not gone to the queue, else by a copy
 //! on the card into a read-back buffer that the asking thread waits for. A
-//! texture with an object is refused there (said): its state between lists
+//! texture with an object is refused there: its state between lists
 //! is the title's lists' to change.
 //!
 //! The arena pages that hold nothing but loaded textures' bytes are given
 //! up at the end of the place ([`placed_pages`], `crate::streamed::placed`):
 //! the ranges handed out on the placing thread are noted until then.
-//!
-//! **Premises.** What the design takes from the title and could be wrong is
-//! counted and said once per kind in every build, with the counts in the
-//! periodic line ([`line`]): a handle not known, or used after its release;
-//! a view or object of another description than the handle's; bytes
-//! landing past a buffer, at a handle, or twice in a buffer (requests that
-//! overlap); a buffer never completed (a view naming levels whose
-//! reads have not landed, a release with reads still to land, a read that
-//! failed); a level's place in the layout disagreeing with a read's or a
-//! loaded texture's bytes or size; a read with no change open; a handle of
-//! one kind used as the other; an object at a loaded handle in a layout
-//! that writes, or mapped; a texture view or object in a resource's chunk
-//! of the streaming arena;
-//! a CPU reader's texture with an object; a level not read back; pages the
-//! system would not take back; of the kept textures: a mip texture with no
-//! name; a name found with another description than the change's (the name
-//! does not name one texture); a read made for a change answered from the
-//! store; no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -239,8 +221,7 @@ use crate::texevents::{Hosted, Shape};
 pub const HANDLE: u64 = 1 << 62;
 
 /// Whether `value`, read where the title keeps a texture's memory, is a
-/// handle (of this module's making or not: [`view`] and the others count one
-/// they do not know).
+/// handle (of this module's making or not).
 pub const fn is_handle(value: u64) -> bool {
     value & HANDLE != 0
 }
@@ -439,7 +420,7 @@ impl Memory {
     ///
     /// # Safety
     /// Every byte has landed: no request writes them but one that brings
-    /// bytes already landed again (said, [`OUTSIDE`]).
+    /// bytes already landed again.
     unsafe fn bytes(&self) -> &[u8] {
         // SAFETY: `zeroed`'s allocation, live while `self` is; the caller's.
         unsafe { std::slice::from_raw_parts(self.at, self.len) }
@@ -528,23 +509,20 @@ pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *g)
 }
 
-/// The record of `handle`, or the premise its use breaks: not of a
-/// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
-fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
+/// The record of `handle`; none for a value not of a handle's shape, a
+/// handle never handed out, or one released.
+fn record(m: &mut Mips, handle: u64) -> Option<&mut Record> {
     record_in(&mut m.slots, handle)
 }
 
 /// [`record`], in the handles' slots alone (beside the store).
-fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
-    let (index, generation) = parts(handle).ok_or(UNKNOWN)?;
-    let slot = slots.get_mut(index as usize).ok_or(UNKNOWN)?;
-    if generation == 0 {
-        return Err(UNKNOWN);
+fn record_in(slots: &mut [Slot], handle: u64) -> Option<&mut Record> {
+    let (index, generation) = parts(handle)?;
+    let slot = slots.get_mut(index as usize)?;
+    if generation == 0 || slot.generation != generation {
+        return None;
     }
-    if slot.generation != generation {
-        return Err(STALE);
-    }
-    slot.record.as_mut().ok_or(STALE)
+    slot.record.as_mut()
 }
 
 /// Opens a change of `r` to the levels from `first` on, bringing `new`:
@@ -554,22 +532,13 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     let shape = crate::texevents::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
-        (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo),
+        (Some(_), Some(name)) => store.find(name, &r.key),
         _ => None,
     };
     let (hosted, found) = match found {
         Some(hosted) => (Some(hosted), true),
         None => (shape.as_deref().and_then(Hosted::for_handle), false),
     };
-    if shape.is_none() {
-        premise(PLACE, || {
-            format!(
-                "the layout library knows no console layout of texinfo {:#x}'s description (class {:#x}): its levels \
-                 are not uploaded",
-                r.range.texinfo, r.range.class
-            )
-        });
-    }
     let id = r.next_change;
     r.next_change += 1;
     r.target = first;
@@ -596,10 +565,6 @@ fn levels_of(r: &Record) -> u32 {
 /// change is open until [`issued`]. Never 0.
 pub fn hand_out(range: &Range) -> u64 {
     let key = crate::resource::placed_desc_key(&range.desc);
-    if range.content.is_none() && !range.cpu_read {
-        let texinfo = range.texinfo;
-        premise(KEPT_UNNAMED, || format!("texinfo {texinfo:#x} handed out with no name: its textures are not kept"));
-    }
     let mut record = Record {
         range: *range,
         key,
@@ -630,7 +595,6 @@ fn insert(m: &mut Mips, record: Record) -> u64 {
             m.slots.len() as u32 - 1
         }
         None => {
-            premise(UNKNOWN, || "every handle index is in use: a handle of no record is handed out".into());
             let_go(&mut m.store, &record);
             return HANDLE;
         }
@@ -640,10 +604,9 @@ fn insert(m: &mut Mips, record: Record) -> u64 {
     handle_of(index, slot.generation)
 }
 
-/// The record of a mip handle, or the premise its use breaks ([`record`]'s,
-/// or [`OTHER_KIND`] for a loaded handle).
-fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
-    record(m, handle).and_then(|r| if r.loaded.is_some() { Err(OTHER_KIND) } else { Ok(r) })
+/// The record of a mip handle ([`record`]'s; none for a loaded handle).
+fn mip_record(m: &mut Mips, handle: u64) -> Option<&mut Record> {
+    record(m, handle).filter(|r| r.loaded.is_none())
 }
 
 /// `handle`'s record goes and its index is free: a handle used from now on
@@ -668,10 +631,10 @@ fn free(m: &mut Mips, handle: u64) {
 /// complete in the order they were opened.
 pub fn set_levels(handle: u64, first: u32) {
     with_mips(|m| {
-        if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("set_levels({handle:#x}, {first})"));
+        if mip_record(m, handle).is_none() {
+            return;
         }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let Some(r) = record_in(&mut m.slots, handle) else { return };
         let before = r.target;
         open_change(&mut m.store, r, first, (first, before.max(first)));
     });
@@ -679,11 +642,11 @@ pub fn set_levels(handle: u64, first: u32) {
 
 /// Whether the front end makes the storage reads of the handle's open
 /// change: not for one whose texture was found in the store. A handle not
-/// known reads, as before ([`read_into`] counts it).
+/// known reads, as before.
 pub fn wants_reads(handle: u64) -> bool {
     with_mips(|m| match mip_record(m, handle) {
-        Ok(r) => !r.changes.back().is_some_and(|c| !c.issued && c.found),
-        Err(_) => true,
+        Some(r) => !r.changes.back().is_some_and(|c| !c.issued && c.found),
+        None => true,
     })
 }
 
@@ -692,7 +655,7 @@ pub fn wants_reads(handle: u64) -> bool {
 /// the value of the memory field) on. The title's read is issued with this
 /// address; the bytes that land in it are this module's. Never null: for a
 /// handle not known, or with no open change, the bytes are dropped when they
-/// have landed (counted, said once).
+/// have landed.
 pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     if len == 0 {
         return std::ptr::NonNull::<u8>::dangling().as_ptr();
@@ -701,36 +664,14 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     // and zeroing megabytes under `MIPS` held up the other threads.
     let memory = Memory::zeroed(len as usize);
     with_mips(move |m| {
-        let change = match mip_record(m, handle) {
-            Err(kind) => {
-                premise(kind, || format!("read_into({handle:#x}, {offset:#x}, {len:#x})"));
-                None
+        let change = match mip_record(m, handle).and_then(|r| r.changes.back_mut()).filter(|c| !c.issued) {
+            // A change answered from the store reads nothing.
+            Some(c) if c.found => None,
+            Some(c) => {
+                c.open += 1;
+                Some(c.id)
             }
-            Ok(r) => {
-                if offset.saturating_add(len) > r.range.size {
-                    let size = r.range.size;
-                    premise(PLACE, || {
-                        format!("a read {offset:#x}+{len:#x} of handle {handle:#x} runs past its range of {size:#x} bytes")
-                    });
-                }
-                match r.changes.back_mut().filter(|c| !c.issued) {
-                    // A change answered from the store reads nothing.
-                    Some(c) if c.found => {
-                        premise(KEPT_READ, || {
-                            format!("read_into({handle:#x}, {offset:#x}, {len:#x}) of a change answered from the store")
-                        });
-                        None
-                    }
-                    Some(c) => {
-                        c.open += 1;
-                        Some(c.id)
-                    }
-                    None => {
-                        premise(NO_CHANGE, || format!("read_into({handle:#x}, {offset:#x}, {len:#x}) with no change open"));
-                        None
-                    }
-                }
-            }
+            None => None,
         };
         let at = memory.at;
         m.buffers.insert(
@@ -753,10 +694,10 @@ pub fn issued(handle: u64) {
     // `try_precreate` does not cache transient allocation failures, so the
     // submit/drain path can still retry authoritatively if VRAM is tight.
     let precreate = with_mips(|m| {
-        if mip_record(m, handle).is_err() {
+        if mip_record(m, handle).is_none() {
             return None;
         }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
+        let Some(r) = record_in(&mut m.slots, handle) else { return None };
         let c = r.changes.iter().rev().find(|c| !c.issued)?;
         if c.open == 0 && !c.found {
             c.hosted.as_ref().filter(|h| h.made().is_none()).cloned()
@@ -768,13 +709,13 @@ pub fn issued(handle: u64) {
         hosted.try_precreate();
     }
     with_mips(|m| {
-        if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("issued({handle:#x})"));
+        if mip_record(m, handle).is_none() {
+            return;
         }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let Some(r) = record_in(&mut m.slots, handle) else { return };
         match r.changes.iter_mut().rev().find(|c| !c.issued) {
             Some(c) => c.issued = true,
-            None => return premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open")),
+            None => return,
         }
         advance(&mut m.store, handle, r);
     });
@@ -785,11 +726,8 @@ pub fn issued(handle: u64) {
 /// `tex_mip_drop_ready_q` are true when this is false).
 pub fn reads_pending(handle: u64) -> bool {
     with_mips(|m| match mip_record(m, handle) {
-        Ok(r) => r.changes.iter().any(|c| c.open > 0),
-        Err(kind) => {
-            premise(kind, || format!("reads_pending({handle:#x})"));
-            false
-        }
+        Some(r) => r.changes.iter().any(|c| c.open > 0),
+        None => false,
     })
 }
 
@@ -797,14 +735,10 @@ pub fn reads_pending(handle: u64) -> bool {
 /// submission in flight can read it and no slot shows it.
 pub fn release(handle: u64) {
     with_mips(|m| {
-        let pending = match mip_record(m, handle) {
-            Ok(r) => r.changes.iter().any(|c| c.open > 0),
-            Err(kind) => return premise(kind, || format!("release({handle:#x})")),
-        };
-        if pending {
-            premise(UNLANDED, || format!("handle {handle:#x} released with reads still to land (dropped as they land)"));
+        if mip_record(m, handle).is_none() {
+            return;
         }
-        if let Ok(r) = record_in(&mut m.slots, handle) {
+        if let Some(r) = record_in(&mut m.slots, handle) {
             let_go(&mut m.store, r);
         }
         free(m, handle);
@@ -836,7 +770,6 @@ fn let_go(store: &mut Store, r: &Record) {
 /// slot the title owns, or 0.
 pub unsafe extern "system" fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64) {
     if resource.is_null() || desc.is_null() {
-        premise(UNKNOWN, || "a view of a handle with no description".into());
         return;
     }
     // SAFETY: the caller's descriptions.
@@ -847,33 +780,6 @@ pub unsafe extern "system" fn view(resource: *const [u32; 14], desc: *const [u32
 /// [`view`], also for device method 0x230 called with a handle (a view
 /// writer the front end does not replace).
 pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64) {
-    let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-    let first = crate::resource::first_mip(desc);
-    with_mips(|m| match record(m, handle) {
-        Err(kind) => premise(kind, || format!("a view of {handle:#x} at slot {slot:#x}")),
-        Ok(r) => {
-            if crate::resource::placed_desc_key(resource) != r.key {
-                let (texinfo, class) = (r.range.texinfo, r.range.class);
-                premise(OTHER_DESC, || {
-                    format!(
-                        "a view of handle {handle:#x} (texinfo {texinfo:#x}, class {class:#x}) with description \
-                         {resource:x?}, not the handle's {:x?}",
-                        r.key
-                    )
-                });
-            }
-            // Levels below those shown that a change still on its way
-            // brings: the title swapped them in before their reads landed.
-            if let Some((shown, ..)) = r.shown
-                && first < shown
-                && r.changes.iter().any(|c| c.first <= first)
-            {
-                premise(UNLANDED, || {
-                    format!("a view of handle {handle:#x} from level {first}, whose reads have not all landed (shown from {shown})")
-                });
-            }
-        }
-    });
     if slot != 0 {
         crate::descriptor::write_mip_view(slot, View::Placed(false, *resource, *desc));
     }
@@ -887,8 +793,7 @@ pub enum Destination {
     /// Inside a transient buffer ([`read_into`]): written there, in the
     /// memory the hold keeps until the request has ended ([`landed`]).
     Buffer(Hold),
-    /// At a handle, or partly inside a buffer: no memory to write (counted,
-    /// said once).
+    /// At a handle, or partly inside a buffer: no memory to write.
     Refused,
 }
 
@@ -898,7 +803,6 @@ pub enum Destination {
 /// request names the memory, so a buffer's memory is held from then on.
 pub fn destination(at: usize, len: usize) -> Destination {
     if is_handle(at as u64) {
-        premise(OUTSIDE, || format!("a read names {at:#x}+{len:#x}: a handle, as its destination"));
         return Destination::Refused;
     }
     if BUFFERS.load(Relaxed) == 0 {
@@ -916,28 +820,24 @@ pub fn destination(at: usize, len: usize) -> Destination {
             _ => None,
         }
     });
-    found.unwrap_or_else(|| {
-        premise(OUTSIDE, || format!("a read into {at:#x}+{len:#x} runs past a mip handle's buffer"));
-        Destination::Refused
-    })
+    found.unwrap_or(Destination::Refused)
 }
 
 /// Adds `[from, to)` to `landed` (a buffer's pieces landed: disjoint ranges,
 /// start to end), joined with those it meets or touches: the bytes it adds
-/// to those covered, and whether it meets bytes already landed.
-fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
+/// to those covered.
+fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> usize {
     let joined: Vec<(usize, usize)> =
         landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
-    let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
+    let (mut start, mut end, mut before) = (from, to, 0);
     for (s, e) in joined {
         landed.remove(&s);
-        twice |= s < to && e > from;
         before += e - s;
         start = start.min(s);
         end = end.max(e);
     }
     landed.insert(start, end);
-    (end - start - before, twice)
+    end - start - before
 }
 
 /// A storage request into `into` ended, `ok` or failed (`larp_hle`
@@ -969,43 +869,23 @@ pub fn landed(into: Destination, ok: bool) {
         let start = hold.memory.at as usize;
         let (from, len) = (hold.from, hold.len);
         let Some(b) = m.buffers.get_mut(&start) else {
-            premise(OUTSIDE, || {
-                format!("a request of {len:#x} bytes at {from:#x} of a buffer at {start:#x} landed after all its bytes had")
-            });
             return None;
         };
         let size = b.memory.len;
         if from + len > size {
             // (Not by `destination`, which refuses it: its bytes are not
             // counted.)
-            let handle = b.handle;
-            premise(OUTSIDE, || {
-                format!("a request of {len:#x} bytes at {from:#x} of handle {handle:#x}'s buffer of {size:#x} runs past it")
-            });
             return None;
         }
-        let (added, twice) = cover(&mut b.landed, from, from + len);
-        b.covered += added;
+        b.covered += cover(&mut b.landed, from, from + len);
         b.failed |= !ok;
-        if twice {
-            let handle = b.handle;
-            premise(OUTSIDE, || {
-                format!(
-                    "a request of {len:#x} bytes at {from:#x} of handle {handle:#x}'s buffer of {size:#x} brings bytes \
-                     that had landed (requests that overlap): counted once"
-                )
-            });
-        }
         if b.covered < size {
             return None;
         }
         let b = m.buffers.remove(&start)?;
         BUFFERS.fetch_sub(1, Relaxed);
         let handle = b.handle;
-        if b.failed {
-            premise(UNLANDED, || format!("a read into handle {handle:#x}'s buffer failed: its levels are not uploaded"));
-        }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
+        let Some(r) = record_in(&mut m.slots, handle) else { return None };
         let id = b.change?;
         let cpu = r.range.cpu_read;
         let c = r.changes.iter_mut().find(|c| c.id == id)?;
@@ -1022,16 +902,7 @@ pub fn landed(into: Destination, ok: bool) {
     let handle = b.handle;
     let shifted_image = |image: Image| match image {
         Some((Some(layout), first)) => Some((layout, first)),
-        Some((None, first)) => {
-            premise(PLACE, || {
-                format!(
-                    "the layout library knows no console layout of handle {handle:#x}'s description shifted to level \
-                     {first}: its read is detiled by the full one"
-                )
-            });
-            None
-        }
-        None => None,
+        _ => None,
     };
     // SAFETY: every byte of it has landed.
     let bytes = unsafe { b.memory.bytes() };
@@ -1048,30 +919,12 @@ pub fn landed(into: Destination, ok: bool) {
     if d.upload.is_some() {
         made_ahead(&hosted);
     }
-    if d.misplaced {
-        let (offset, size) = (b.offset, b.memory.len);
-        premise(PLACE, || {
-            format!(
-                "a read {offset:#x}+{size:#x} of handle {handle:#x} does not hold whole the levels {}..{} it brings where \
-                 the layout puts them (size {:#x}, slice size {:#x}, {} slices, {:?}, thick {}, {} samples): what it \
-                 does not hold whole is not uploaded",
-                new.0,
-                new.1,
-                shape.layout().size,
-                shape.layout().slice_size,
-                shape.layout().slices,
-                shape.layout().desc.dimension,
-                shape.layout().thick,
-                shape.layout().desc.samples,
-            )
-        });
-    }
     // The buffer goes here, its bytes in upload memory: the map's reference
     // to its memory with it, which the memory outlives while a request still
     // holds it.
     drop(b);
     with_mips(|m| {
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let Some(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
         if let Some(upload) = d.upload {
             queue([upload]);
@@ -1224,8 +1077,6 @@ struct Detiled {
     base: *const u8,
     /// The pieces detiled, (level, slice).
     done: Vec<(u32, u32)>,
-    /// A level the change brings lies partly in the buffer, or none whole.
-    misplaced: bool,
     /// Level 0's slices as plain images, for [`cpu_image`].
     cpu: Vec<(u32, Vec<u8>)>,
 }
@@ -1338,7 +1189,6 @@ fn detile(
         upload: None,
         base: std::ptr::null(),
         done: Vec::new(),
-        misplaced: false,
         cpu: Vec::new(),
     };
     let (layout, shift) = match image {
@@ -1350,7 +1200,6 @@ fn detile(
     let end = offset + len;
     let whole = offset == 0 && len >= layout.size;
     if !whole && (layout.thick || three_d || layout.desc.samples != 1) {
-        d.misplaced = true;
         return d;
     }
     let slices = if three_d { 1 } else { layout.slices };
@@ -1364,13 +1213,10 @@ fn detile(
             let (a, b) = place(layout, level - shift, slice);
             if a >= offset && b <= end {
                 pieces.push((level, slice));
-            } else if a < end && b > offset {
-                d.misplaced = true;
             }
         }
     }
     if pieces.is_empty() {
-        d.misplaced = true;
         return d;
     }
     // Each piece's footprint in the upload memory, from its start.
@@ -1378,11 +1224,9 @@ fn detile(
     let mut total = 0u64;
     for &(level, slice) in &pieces {
         let Some(sub) = subresource(shape, hosted, level, slice) else {
-            d.misplaced = true;
             continue;
         };
         let Some((mut f, rows, _, n)) = footprint(hosted.desc(), sub) else {
-            d.misplaced = true;
             continue;
         };
         total = total.next_multiple_of(PLACEMENT);
@@ -1502,15 +1346,6 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
         .filter(|p| !c.done.contains(p))
         .count();
-    if missing > 0 {
-        premise(PLACE, || {
-            format!(
-                "handle {handle:#x}: {missing} of the (level, slice) pieces of levels {}..{} it brings were in no read \
-                 whole: not uploaded",
-                c.new.0, c.new.1
-            )
-        });
-    }
     // The levels it holds already, with nothing brought: no change.
     if c.new.0 == c.new.1 && r.shown.as_ref().is_some_and(|(first, ..)| *first == c.first) {
         return;
@@ -1535,7 +1370,6 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 }
                 if lacking > 0 {
                     whole = false;
-                    premise(PLACE, || format!("handle {handle:#x}: {lacking} pieces of the levels it keeps are not in its texture"));
                 }
                 if !subresources.is_empty() {
                     ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
@@ -1543,9 +1377,6 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             }
             None => {
                 whole = false;
-                premise(PLACE, || {
-                    format!("handle {handle:#x} keeps levels {kept:?} it never held (its first change brought none): not uploaded")
-                });
             }
         }
     }
@@ -1594,13 +1425,7 @@ pub struct CpuImage {
 /// The plain image of level 0 kept for a handle handed out with
 /// [`Range::cpu_read`]; none while level 0 has not been detiled for it.
 pub fn cpu_image(handle: u64) -> Option<CpuImage> {
-    with_mips(|m| match mip_record(m, handle) {
-        Ok(r) => r.cpu_image.clone(),
-        Err(kind) => {
-            premise(kind, || format!("cpu_image({handle:#x})"));
-            None
-        }
-    })
+    with_mips(|m| mip_record(m, handle).and_then(|r| r.cpu_image.clone()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1751,18 +1576,13 @@ impl<T: StoreTexture> Store<T> {
             }
         }
     }
-    /// The texture of `name` for a change of a handle of description `key`
-    /// (texinfo `texinfo`, for the premise), now one of its users; none:
-    /// not on the card.
-    fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<T> {
+    /// The texture of `name` for a change of a handle of description `key`,
+    /// now one of its users; none: not on the card.
+    fn find(&mut self, name: Name, key: &[u32; 14]) -> Option<T> {
         let Some(s) = self.by_name.get_mut(&name) else {
             return None;
         };
         if s.key != *key {
-            let other = s.key;
-            premise(KEPT_OTHER_DESC, || {
-                format!("{name:?} (texinfo {texinfo:#x}) asked for with description {key:x?}; the store's is of {other:x?}")
-            });
             return None;
         }
         if s.hosted.unmade() {
@@ -1868,10 +1688,6 @@ impl<T: StoreTexture> Store<T> {
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let Some(f) = figures() else {
-            premise(KEPT_NO_BUDGET, || {
-                "the system reports no budget for the card's memory: nothing is kept"
-                    .into()
-            });
             self.limit = 0;
             self.trim_to_limit(frame);
             return;
@@ -2126,7 +1942,7 @@ mod store_tests {
         let mut levels = store.by_content.0.get(&(7, 11)).cloned().unwrap();
         levels.sort_unstable();
         assert_eq!(levels, vec![0, 6]);
-        assert!(store.find(coarse_kept, &key, 0).is_none());
+        assert!(store.find(coarse_kept, &key).is_none());
     }
 
     #[test]
@@ -2150,7 +1966,7 @@ mod store_tests {
         assert_eq!(store.by_content.0.get(&(9, 3)).map(Vec::as_slice), Some(&[0][..]));
         assert_eq!(store.going.len(), 1);
         assert_eq!(store.going[0].2, 2 << 20);
-        assert!(store.find(fine, &key, 0).is_some(), "finer mip remains live and findable");
+        assert!(store.find(fine, &key).is_some(), "finer mip remains live and findable");
     }
 
     #[test]
@@ -2322,7 +2138,6 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
-    let texture = l.texture;
     let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
         &[]
     } else {
@@ -2384,7 +2199,6 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         let hosted = hosted.as_ref().expect("a deferred detile's texture");
         Job {
             handle: 0,
-            named: texture,
             shape: shape.clone(),
             hosted: hosted.clone(),
             bytes: Arc::from(bytes),
@@ -2404,18 +2218,6 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 let d = detile(shape, hosted, (0, mips), 0, bytes, false, None);
                 if d.upload.is_some() {
                     made_ahead(hosted);
-                }
-                let layout = shape.layout();
-                let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-                let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
-                if d.misplaced || missing > 0 {
-                    premise(PLACE, || {
-                        format!(
-                            "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
-                             where the layout puts them (size {:#x}): not uploaded",
-                            l.size, layout.size
-                        )
-                    });
                 }
                 if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
                     && let Some(loading) = record.loaded.as_mut()
@@ -2437,12 +2239,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
             }
         }
-        _ => premise(PLACE, || {
-            format!(
-                "the layout library knows no console layout of loaded texture {texture:#x}'s description, or it has \
-                 no bytes: it is not uploaded"
-            )
-        }),
+        _ => {}
     }
     let handle = with_mips(|m| {
         let handle = insert(m, record);
@@ -2570,8 +2367,6 @@ struct Job {
     /// The handle, as [`insert`] made it; the job is made with 0 and the
     /// handle is written after the record is in.
     handle: u64,
-    /// The texture's address, as the hand-out's premises name it.
-    named: usize,
     shape: Arc<Shape>,
     hosted: Arc<Hosted>,
     bytes: Arc<[u8]>,
@@ -2640,25 +2435,13 @@ fn run_detile(job: &Job) {
     // `field_names` false, or `object_gone`): then nothing is owed it —
     // not the detile, not its ops. (A hand-out's ops were queued at once
     // and could land after a free; a job runs later and knows.)
-    let live = with_mips(|m| record(m, job.handle).is_ok());
+    let live = with_mips(|m| record(m, job.handle).is_some());
     if !live {
         return;
     }
     let d = detile(&job.shape, &job.hosted, (0, job.mips), 0, &job.bytes, false, None);
     if d.upload.is_some() {
         made_ahead(&job.hosted);
-    }
-    let layout = job.shape.layout();
-    let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = (job.mips * slices) as usize - d.done.len().min((job.mips * slices) as usize);
-    if d.misplaced || missing > 0 {
-        premise(PLACE, || {
-            format!(
-                "loaded texture {:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
-                 where the layout puts them (size {:#x}): not uploaded",
-                job.named, job.bytes.len(), layout.size
-            )
-        });
     }
     let base = d.base;
     let (ops, unsent) = loaded_ops(job.handle, d.upload, base, &job.hosted);
@@ -2678,7 +2461,7 @@ fn run_detile(job: &Job) {
 /// caller's end of the job, as at any other. True when published.
 fn publish_detiled(handle: u64, ops: Vec<Op>, unsent: Option<Unsent>) -> bool {
     with_mips(|m| match record(m, handle) {
-        Ok(r) => match r.loaded.as_mut() {
+        Some(r) => match r.loaded.as_mut() {
             Some(l) => {
                 let no_upload = unsent.is_none();
                 if let Some(u) = unsent {
@@ -2720,7 +2503,7 @@ fn publish_detiled(handle: u64, ops: Vec<Op>, unsent: Option<Unsent>) -> bool {
             None => false,
         },
         // The handle is gone: nothing is owed it.
-        Err(_) => false,
+        None => false,
     })
 }
 
@@ -2736,7 +2519,7 @@ fn publish_detiled(handle: u64, ops: Vec<Op>, unsent: Option<Unsent>) -> bool {
 /// a wait.
 fn detile_failed(handle: u64) {
     with_mips(|m| {
-        if let Ok(r) = record(m, handle)
+        if let Some(r) = record(m, handle)
             && let Some(l) = r.loaded.as_mut()
         {
             l.landing = None;
@@ -3017,7 +2800,7 @@ mod loaded_detile_tests {
 
 /// Whether `handle` is a loaded handle that lives.
 pub fn is_loaded(handle: u64) -> bool {
-    with_mips(|m| record(m, handle).is_ok_and(|r| r.loaded.is_some()))
+    with_mips(|m| record(m, handle).is_some_and(|r| r.loaded.is_some()))
 }
 
 /// Whether the texture's memory field names loaded handle `handle`: true
@@ -3028,7 +2811,7 @@ pub fn is_loaded(handle: u64) -> bool {
 /// the other kind, or one not known, is left alone.
 pub fn field_names(handle: u64, names: bool) {
     with_mips(|m| {
-        let Ok(r) = record(m, handle) else { return };
+        let Some(r) = record(m, handle) else { return };
         let Some(l) = r.loaded.as_mut() else { return };
         l.told = true;
         l.field = names;
@@ -3047,27 +2830,19 @@ pub(crate) enum AtHandle {
     /// A loaded handle: an object whose texture is this one, in this
     /// resting state (a host resource state).
     Loaded(ID3D12Resource, u32),
-    /// Refused (said).
+    /// Refused.
     Refused,
 }
 
-/// An object of description `words` in initial layout `layout` (the title's
-/// barrier layout) asked for at `handle`. At a loaded handle the object
+/// An object of description `words` asked for at `handle`. At a loaded handle the object
 /// names the handle from here until [`object_gone`] (also when its texture
 /// cannot be made: then it is gone here).
-pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHandle {
+pub(crate) fn object_asked(handle: u64, words: &[u32; 14]) -> AtHandle {
     let hosted = with_mips(|m| {
-        let r = match record(m, handle) {
-            Ok(r) => r,
-            Err(kind) => {
-                premise(kind, || format!("a resource object asked for at {handle:#x}"));
-                return Err(AtHandle::Mip);
-            }
-        };
+        let Some(r) = record(m, handle) else { return Err(AtHandle::Mip) };
         if r.loaded.is_none() {
             return Err(AtHandle::Mip);
         }
-        let texinfo = r.range.texinfo;
         // The description's layout word (11) names how the memory at the
         // address is tiled. The title leaves it 0 where the place named
         // one, in the place's own tracked path (`tex_create_d3d_resource`,
@@ -3081,29 +2856,9 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
             asked[11] = r.key[11];
         }
         if asked != r.key {
-            premise(OTHER_DESC, || {
-                format!(
-                    "a resource object asked for at loaded handle {handle:#x} (texture {texinfo:#x}) with description \
-                     {words:x?}, not the handle's {:x?}: refused",
-                    r.key
-                )
-            });
             return Err(AtHandle::Refused);
         }
-        // The layouts that write: render target, unordered access, depth
-        // write, copy and resolve destination, and the queue-specific
-        // unordered access and copy destination ones.
-        const WRITES: [u32; 9] = [2, 3, 4, 8, 10, 20, 23, 26, 29];
-        if WRITES.contains(&layout) {
-            premise(LAYOUT, || {
-                format!(
-                    "a resource object asked for at loaded handle {handle:#x} (texture {texinfo:#x}) in layout {layout}, \
-                     which writes"
-                )
-            });
-        }
         let Some((_, _, hosted)) = r.shown.clone() else {
-            premise(PLACE, || format!("a resource object asked for at loaded handle {handle:#x}, which has no texture: refused"));
             return Err(AtHandle::Refused);
         };
         if let Some(l) = r.loaded.as_mut() {
@@ -3122,7 +2877,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
             // The reference acquired above pins the record. Invalidate before
             // publishing the object, even if it starts in a read-only layout.
             with_mips(|m| {
-                if let Ok(r) = record(m, handle)
+                if let Some(r) = record(m, handle)
                     && let Some(l) = r.loaded.as_mut()
                 {
                     l.row_prefix = None;
@@ -3131,7 +2886,6 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
             AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
         }
         None => {
-            premise(PLACE, || format!("a resource object asked for at loaded handle {handle:#x}, whose texture the host did not make: refused"));
             object_gone(handle);
             AtHandle::Refused
         }
@@ -3143,7 +2897,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
 /// more.
 pub(crate) fn object_gone(handle: u64) {
     with_mips(|m| {
-        let Ok(r) = record(m, handle) else { return };
+        let Some(r) = record(m, handle) else { return };
         let Some(l) = r.loaded.as_mut() else { return };
         l.objects = l.objects.saturating_sub(1);
         if !l.told || l.field || l.objects > 0 {
@@ -3153,76 +2907,13 @@ pub(crate) fn object_gone(handle: u64) {
     });
 }
 
-/// The title mapped the layer's object at loaded handle `handle`: it is
-/// given the handle, which faults where it is used as an address.
-pub(crate) fn object_mapped(handle: u64) {
-    premise(MAPPED, || format!("the resource object at loaded handle {handle:#x} was mapped: given the handle"));
-}
-
-/// A texture view (`view`) or object of the title's, of description `desc`,
-/// at `address` in the streaming arena. A resource's texture there is a
-/// loaded texture, at its handle; the title's kind-3 external allocations
-/// are in the arena too and hold textures of their own at their address
-/// (the video planes, the composed sets, the render targets made in them),
-/// which no place
-/// covers. So the premise is broken by a texture in a resource's physical
-/// chunk: one already placed (a streamed final range,
-/// `crate::streamed::placed`), or one this thread's place is making, which
-/// is known only at its end ([`placed_arena_textures`]): the texture is
-/// noted for this thread until then.
-pub(crate) fn arena_texture(address: u64, view: bool, desc: &[u32; 14]) {
-    if crate::finals::in_class(crate::finals::Class::Streamed, address as usize) {
-        in_chunk(address, view, desc);
-        return;
-    }
-    ARENA_NOTES.with(|n| {
-        let mut n = n.borrow_mut();
-        if n.len() == ARENA_NOTED {
-            n.pop_front();
-        }
-        n.push_back((address, view, *desc));
-    });
-}
-
-/// At the end of a place on this thread (`crate::streamed::placed`, with
-/// the place's physical chunks): the arena textures noted on this thread
-/// since its last place that lie in one of them break the premise; the
-/// notes go, whatever they were.
-pub(crate) fn placed_arena_textures(chunks: &[(usize, usize)]) {
-    let notes = ARENA_NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()));
-    for (address, view, desc) in notes {
-        let at = address as usize;
-        if chunks.iter().any(|&(c, n)| at >= c && at - c < n) {
-            in_chunk(address, view, &desc);
-        }
-    }
-}
-
-/// A texture of the title's in a resource's chunk ([`arena_texture`]).
-fn in_chunk(address: u64, view: bool, desc: &[u32; 14]) {
-    let kind = if view { "view" } else { "object" };
-    premise(ARENA, || format!("a texture {kind} at {address:#x}, in a resource's chunk, of description {desc:x?}"));
-}
-
-/// The arena textures a thread notes at most until its next place ends:
-/// the oldest go first (a thread that never places, a view writer, holds
-/// no more).
-const ARENA_NOTED: usize = 256;
-
-thread_local! {
-    /// The arena textures not in a placed chunk made on this thread since
-    /// its last place ended ([`arena_texture`]): address, view, description.
-    static ARENA_NOTES: std::cell::RefCell<VecDeque<(u64, bool, [u32; 14])>> =
-        const { std::cell::RefCell::new(VecDeque::new()) };
-}
-
 /// The drain sent the uploads queued ahead of `handle`'s exchange
 /// (`Host::mips_send`, after its list is on the graphics queue): a loaded
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
 pub(crate) fn sent(handle: u64) {
     with_mips(|m| {
-        if let Ok(r) = record(m, handle)
+        if let Some(r) = record(m, handle)
             && let Some(l) = r.loaded.as_mut()
         {
             l.unsent = None;
@@ -3238,7 +2929,7 @@ pub(crate) fn sent(handle: u64) {
 /// graphics queue, behind the upload, with a fence of its own, which this
 /// thread waits for (`Host::read_now`). The texture is in its resting
 /// state, which a copy reads, as no list moves a texture with no object.
-/// None, with the premise said: not a live loaded handle, a texture with a
+/// None: not a live loaded handle, a texture with a
 /// resource object (its state is the title's lists'), a level not held.
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     enum Got {
@@ -3247,30 +2938,17 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     }
     let got = loop {
         let looked = with_mips(|m| -> Result<Option<Got>, Arc<Land>> {
-            let r = match record(m, handle) {
-                Ok(r) => r,
-                Err(kind) => {
-                    premise(kind, || format!("level_image({handle:#x}, {level})"));
-                    return Ok(None);
-                }
-            };
-            let texinfo = r.range.texinfo;
+            let Some(r) = record(m, handle) else { return Ok(None) };
             let Some(l) = r.loaded.as_ref() else {
-                premise(OTHER_KIND, || format!("level_image({handle:#x}, {level}) of a mip handle"));
                 return Ok(None);
             };
             if l.objects > 0 {
-                premise(READ_OBJECT, || {
-                    format!("level {level} of loaded texture {texinfo:#x} (handle {handle:#x}) asked for: it has a resource object")
-                });
                 return Ok(None);
             }
             let Some((_, shape, hosted)) = r.shown.clone() else {
-                premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture"));
                 return Ok(None);
             };
             let Some(plan) = plan(&shape, &hosted, level) else {
-                premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
                 return Ok(None);
             };
             // A deferred detile ([`hand_out_loaded`]) may still be running:
@@ -3285,9 +2963,6 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                     let mut at = Vec::with_capacity(plan.parts.len());
                     for &(sub, _) in &plan.parts {
                         let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
-                            premise(NOT_READ, || {
-                                format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
-                            });
                             return Ok(None);
                         };
                         at.push((sub, f));
@@ -3298,10 +2973,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                     Ok(Some(Got::Image(plan.image(bytes))))
                 }
                 None if l.sent => Ok(Some(Got::Card(hosted, plan))),
-                None => {
-                    premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it had no upload memory"));
-                    Ok(None)
-                }
+                None => Ok(None),
             }
         });
         match looked {
@@ -3320,7 +2992,6 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         .zip(hosted.made())
         .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
     let Some(bytes) = read else {
-        premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} could not be read back from the card"));
         return None;
     };
     // SAFETY: the read-back buffer's bytes hold each footprint.
@@ -3333,7 +3004,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
 /// this snapshot even after its last Release. Readers keep their own reference.
 pub fn placed_row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {
     with_mips(|m| {
-        let r = record(m, handle).ok()?;
+        let r = record(m, handle)?;
         let bytes = r.loaded.as_ref()?.row_prefix.as_ref()?;
         (bytes.len() >= len.min(r.range.size as usize)).then(|| bytes.clone())
     })
@@ -3345,16 +3016,15 @@ pub fn placed_row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {
 /// `mips.rs` `rows_from_memory`): the plain images ([`level_image`]) of the
 /// levels that begin there, each put back by the layout the bytes came in
 /// (`larp_formats::texture::Layout::tile`). What the layout leaves
-/// between levels is zero. None, with the premise said: not a live loaded
+/// between levels is zero. None: not a live loaded
 /// handle, a level's image not to be had, a layout with no address for an
 /// element.
 pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
     let layout = with_mips(|m| match record(m, handle) {
-        Ok(r) if r.loaded.is_some() => r.shown.as_ref().map(|(_, shape, _)| shape.layout().clone()),
+        Some(r) if r.loaded.is_some() => r.shown.as_ref().map(|(_, shape, _)| shape.layout().clone()),
         _ => None,
     });
     let Some(layout) = layout else {
-        premise(NOT_READ, || format!("the memory of loaded handle {handle:#x} asked for: it has no texture"));
         return None;
     };
     let len = len.min(layout.size as usize);
@@ -3375,9 +3045,6 @@ pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
             let rows = if three_d { i.bytes.get(..) } else { i.bytes.get(slice as usize * slice_bytes..) };
             let put = rows.map(|rows| layout.tile(&mut tiled, level, slice, rows, i.row_bytes as usize, slice_bytes));
             if !matches!(put, Some(Ok(()))) {
-                premise(NOT_READ, || {
-                    format!("the memory of loaded handle {handle:#x} asked for: level {level} of slice {slice} is not put back by its layout ({put:?})")
-                });
                 return None;
             }
         }
@@ -3481,7 +3148,7 @@ pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
     if notes.is_empty() {
         return Vec::new();
     }
-    let live: Vec<bool> = with_mips(|m| notes.iter().map(|&(h, ..)| record(m, h).is_ok_and(|r| r.loaded.is_some())).collect());
+    let live: Vec<bool> = with_mips(|m| notes.iter().map(|&(h, ..)| record(m, h).is_some_and(|r| r.loaded.is_some())).collect());
     let mut ranges = Vec::with_capacity(notes.len());
     for (&(_, at, len), live) in notes.iter().zip(live) {
         if !crate::pager::in_arena(at, len.max(1)) {
@@ -3509,81 +3176,3 @@ pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
         .collect();
     pages
 }
-
-/// The pages [`placed_pages`] gave were given up to the system; `refused`
-/// bytes of them neither `DiscardVirtualMemory` nor `MEM_RESET` took (said
-/// once).
-pub(crate) fn given_up(refused: u64) {
-    if refused > 0 {
-        premise(NOT_GIVEN, || format!("{refused:#x} bytes of loaded textures' pages the system would not take back"));
-    }
-}
-
-/// The premises ([`premise`]): a handle not known (not of a handle's
-/// shape, or never handed out); used after its release; a view or object
-/// of another description than the handle's; bytes landing past a
-/// buffer, at a handle, or twice in a buffer (requests that overlap); a
-/// buffer never completed; a level's place in the layout disagreeing with a read
-/// or a loaded texture's bytes; a read or issue with no change open; a
-/// handle of one kind used as the other; an object at a loaded handle in a
-/// layout that writes; a loaded handle's object mapped; a texture view or
-/// object in the streaming arena; a CPU reader's texture with an object; a
-/// level not read back; pages the system would not take back; of the kept
-/// textures (module comment): a mip texture with no name; a name found
-/// with another description; a read of a change answered from the store; a
-/// piece detiled again that differs from what filled the found texture; no
-/// budget reported for the card.
-const UNKNOWN: usize = 0;
-const STALE: usize = 1;
-const OTHER_DESC: usize = 2;
-const OUTSIDE: usize = 3;
-const UNLANDED: usize = 4;
-const PLACE: usize = 5;
-const NO_CHANGE: usize = 6;
-const OTHER_KIND: usize = 7;
-const LAYOUT: usize = 8;
-const MAPPED: usize = 9;
-const ARENA: usize = 10;
-const READ_OBJECT: usize = 11;
-const NOT_READ: usize = 12;
-const NOT_GIVEN: usize = 13;
-const KEPT_UNNAMED: usize = 14;
-const KEPT_OTHER_DESC: usize = 15;
-const KEPT_READ: usize = 16;
-const KEPT_NO_BUDGET: usize = 17;
-const PREMISES: usize = 18;
-const PREMISE_NAMES: [&str; PREMISES] = [
-    "a handle not known",
-    "a handle used after its release",
-    "a view or an object of another description than the handle's",
-    "bytes landing past a transient buffer, at a handle, or twice in a buffer",
-    "a buffer never completed (a view of levels whose reads have not landed, a release with reads to land, a failed read)",
-    "a level's place in the layout disagreeing with a read's or a loaded texture's bytes or size",
-    "a read or an issue with no change open",
-    "a handle of one kind used as the other (a mip handle's call with a loaded handle, or the reverse)",
-    "a resource object at a loaded handle asked for in a layout that writes",
-    "a loaded handle's resource object mapped",
-    "a texture view or object in a resource's chunk of the streaming arena (must be none: loaded textures are at their handles)",
-    "a CPU reader's loaded texture with a resource object (its state is the title's lists')",
-    "a loaded texture's level not read back",
-    "loaded textures' pages the system would not take back",
-    "a mip texture with no name (no file record for its texinfo, or the texinfo before its file's table): never kept",
-    "a name found in the store with another description than the change's (the name does not name one texture)",
-    "a read made for a change answered from the store",
-    "no budget reported for the card's memory (nothing is kept)",
-];
-/// Since the start, in every build.
-static WRONG: [AtomicU64; PREMISES] = [const { AtomicU64::new(0) }; PREMISES];
-
-/// A premise of the design found wrong: counted, said once per kind (with
-/// `what`), in every build.
-fn premise(kind: usize, what: impl FnOnce() -> String) {
-    if WRONG[kind].fetch_add(1, Relaxed) == 0 {
-        tracing::warn!(
-            "mip handles: a premise is wrong: {}: {} (said once; counted in the line \"mip handles: premises\")",
-            PREMISE_NAMES[kind],
-            what()
-        );
-    }
-}
-

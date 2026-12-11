@@ -1150,10 +1150,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         || crate::pieces::holds(src);
     if len == 0 || !(owned_side || crate::bufobj::in_one(src as usize, n)) {
         // Partly over a taken buffer (`crate::wcheap`): made in title
-        // memory, whose bytes there are not the GPU's (counted).
-        if len > 0 && (crate::regions::touches_taken(dst as usize, n) || crate::regions::touches_taken(src as usize, n)) {
-            crate::regions::refused(crate::regions::Refused::CopyPart, dst as usize, n);
-        }
+        // memory, whose bytes there are not the GPU's.
         return false;
     }
     let (Some(from), Some(to), Some(host)) =
@@ -1164,14 +1161,12 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         if !owned_side {
             return false;
         }
-        crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
         return true;
     };
     if from.left(src) < len || to.left(dst) < len {
         if !owned_side {
             return false;
         }
-        crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
         return true;
     }
     from.refresh(list, src, len);
@@ -1186,7 +1181,6 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             // One buffer: through one of the list's own.
             use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
             let Some(through) = host.uav_buffer(len) else {
-                crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
                 return true;
             };
             list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
@@ -1377,7 +1371,7 @@ extern "system" fn copy_texture_region(
 /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
 /// memory at `data` from, memory the GPU owns: its host copy, where the
 /// offset suits a placed footprint (512 bytes); else a buffer of the list's
-/// own the bytes are first copied into on the card. `None` (said once) if
+/// own the bytes are first copied into on the card. `None` if
 /// there is no host copy.
 fn owned_footprint_source(
     list: &crate::host::HostList,
@@ -1389,7 +1383,6 @@ fn owned_footprint_source(
         D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
     };
     let Some(shadow) = crate::shadow::find(data, bytes).filter(|s| s.left(data) >= bytes) else {
-        crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
     };
     shadow.refresh(list, data, bytes);
@@ -1399,7 +1392,6 @@ fn owned_footprint_source(
         return Some((shadow.buffer.clone(), at));
     }
     let Some(through) = host.uav_buffer(bytes) else {
-        crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
     };
     // SAFETY: an open list; the range lies in the live copy (checked
@@ -1448,7 +1440,7 @@ fn read_back(
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
     // Memory the GPU owns: straight into its host copy, on the card, where
     // the title's rows are pitched as the host's and the offset suits a
-    // placed footprint; else not made (said once).
+    // placed footprint; else not made.
     let owned = if crate::regions::owned(data as usize, bytes as usize) {
         use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
         let mut title = dst.footprint;
@@ -1457,7 +1449,6 @@ fn read_back(
         let Some(copy) = copy.filter(|c| {
             title == footprint && c.offset(data as u64).is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))
         }) else {
-            crate::regions::refused(crate::regions::Refused::ReadBack, data as usize, bytes as usize);
             return Err("into memory the GPU owns, with rows or an offset the host cannot copy to");
         };
         copy.refresh(list, data as u64, bytes);
@@ -2611,7 +2602,7 @@ impl ValueWait {
         }
         // The low `bytes` bytes; the rest stays zero.
         let mut raw = [0u8; 8];
-        if !crate::host::read_into(address as *const u8, &mut raw[..bytes]) {
+        if !crate::host::read_title(address as *const u8, &mut raw[..bytes]) {
             return true;
         }
         self.holds_for(u64::from_le_bytes(raw))
@@ -2748,19 +2739,14 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 
 /// [`defer_write`] into host list `list`.
 fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, bytes: usize) {
-    // At a piece's address (`crate::pieces`): not memory; refused (counted).
+    // At a piece's address (`crate::pieces`): not memory; refused.
     if crate::pieces::holds(address) {
-        crate::pieces::refused(crate::pieces::Refused::ListWrite, address, bytes as u64);
         return;
     }
     // Into a buffer object of `crate::bufobj`'s class: it leaves the
     // class (the write lands in title memory).
     crate::bufobj::destination(address as usize, bytes);
-    // Into memory the GPU owns: its host copy does not see it (said
-    // once, counted).
-    if crate::regions::touches_owned(address as usize, bytes) {
-        crate::regions::refused(crate::regions::Refused::Write, address as usize, bytes);
-    }
+    // Into memory the GPU owns: its host copy does not see it.
     list.defer_write(address as *mut u8, what, bytes);
 }
 

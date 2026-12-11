@@ -352,40 +352,6 @@ impl OwnedIndex {
 /// ([`reserved`]). Taken buffers come and
 /// go with the title's creation and release ([`take`], [`untake`]).
 static OWNED: OwnedIndex = OwnedIndex::new();
-/// Whether [`OWNED`] holds a taken buffer (mirrors `OWNED`'s taken count;
-/// tests inspect it directly).
-static ANY_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Taken buffers now, and their bytes.
-static TAKEN_NOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-/// The frame each taken buffer was taken in, by start: said with what met
-/// the buffer ([`taken_met`]). Locked after [`OWNED`], never before it.
-static TAKEN_FRAME: std::sync::Mutex<BTreeMap<usize, u64>> = std::sync::Mutex::new(BTreeMap::new());
-
-/// The taken buffers sharing a byte with `[at, at + len)`, for a log line:
-/// of each its start, its length and the frame it was taken in.
-fn taken_met(at: usize, len: usize) -> String {
-    let end = at.saturating_add(len.max(1));
-    let owned = owned_map();
-    let frames = TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner());
-    let mut met: Vec<String> = meeting(&owned.map, at, end)
-        .filter(|r| r.2 == Owner::Taken)
-        .map(|r| match frames.get(&r.0) {
-            Some(frame) => format!("{:#x}+{:#x} taken in frame {frame}", r.0, r.1 - r.0),
-            None => format!("{:#x}+{:#x}", r.0, r.1 - r.0),
-        })
-        .collect();
-    met.reverse();
-    met.join(", ")
-}
-
-/// How many of a kind of read of bytes the GPU does not keep in title
-/// memory are said one by one ([`stale_read`]);
-/// after them, each one that doubles the count.
-const SAID_EACH: u64 = 16;
-
-fn owned_map() -> std::sync::RwLockReadGuard<'static, OwnedTable> {
-    OWNED.read()
-}
 
 /// The ranges of `map` sharing a byte with `[at, end)`, highest first.
 fn meeting(map: &BTreeMap<usize, (usize, Owner)>, at: usize, end: usize) -> impl Iterator<Item = (usize, usize, Owner)> + '_ {
@@ -754,11 +720,7 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
     if !owned.insert_taken(start, end) {
         return false;
     }
-    TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::frame::current());
-    TAKEN_NOW[0].fetch_add(1, Relaxed);
-    TAKEN_NOW[1].fetch_add(len as u64, Relaxed);
     OWNED.fast.publish(&owned);
-    ANY_TAKEN.store(true, Release);
     true
 }
 
@@ -766,14 +728,10 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
 /// creation that failed). False if none was taken there.
 pub(crate) fn untake(start: usize) -> bool {
     let mut owned = OWNED.write();
-    let Some(end) = owned.remove_taken(start) else { return false };
-    TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&start);
-    let left = TAKEN_NOW[0].fetch_sub(1, Relaxed) - 1;
-    TAKEN_NOW[1].fetch_sub((end - start) as u64, Relaxed);
-    OWNED.fast.publish(&owned);
-    if left == 0 {
-        ANY_TAKEN.store(false, Release);
+    if owned.remove_taken(start).is_none() {
+        return false;
     }
+    OWNED.fast.publish(&owned);
     true
 }
 
@@ -1016,120 +974,6 @@ pub(crate) fn graphics_heap() -> Vec<(u64, u64)> {
     runs
 }
 
-/// What still went through title memory where the GPU
-/// owns it, by kind ([`REFUSED_WORDS`]): left undone, or done as before
-/// where nothing else can be. Counted in every build, said once each.
-pub(crate) static REFUSED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-
-const REFUSED_WORDS: [&str; 8] = [
-    "rectangle lists whose vertices lie in it not drawn",
-    "read backs into it not made (a pitch or offset the host cannot copy to)",
-    "bottom-of-pipe writes into it made in title memory only",
-    "constants in it read from title memory (no room on the card for the list)",
-    "title copies over it not made (no host copy)",
-    "windows of title memory outside buffers made in it",
-    "windows of title memory already over a buffer when it was taken (mirrored as before)",
-    "title copies partly over it made in title memory (a side neither wholly the GPU's nor wholly not)",
-];
-
-/// Kinds of [`REFUSED`].
-#[derive(Clone, Copy)]
-pub(crate) enum Refused {
-    Rects,
-    ReadBack,
-    Write,
-    Constants,
-    Copy,
-    Window,
-    /// A window outside buffers that lay over a buffer when it was taken.
-    WindowBefore,
-    /// A title copy with a side partly in memory the GPU owns.
-    CopyPart,
-}
-
-/// Something of kind `kind` at `[at, at + len)` went through title memory
-/// that the GPU owns ([`REFUSED`]); said once per kind.
-pub(crate) fn refused(kind: Refused, at: usize, len: usize) {
-    if REFUSED[kind as usize].fetch_add(1, Relaxed) == 0 {
-        tracing::warn!(
-            at = format_args!("{at:#x}"),
-            len,
-            "memory the GPU owns: {} (said once; diagnostics builds count them with the reservations)",
-            REFUSED_WORDS[kind as usize]
-        );
-    }
-}
-
-/// Asks through windows of title memory that read part of a taken buffer,
-/// since the start.
-pub(crate) static WINDOW_READS_TAKEN: AtomicU64 = AtomicU64::new(0);
-
-/// An ask of `[at, at + len)` made at `asker`, through the window
-/// `[start, start + bytes)` of title memory outside buffers, reads part of
-/// a taken buffer: on the card it gets title memory's bytes there, not
-/// what the GPU wrote into the buffer. Counted, and said as an error, the
-/// first [`SAID_EACH`] one by one with the buffers met and the frame.
-#[cold]
-pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usize, asker: &'static std::panic::Location<'static>) {
-    let nth = WINDOW_READS_TAKEN.fetch_add(1, Relaxed) + 1;
-    if nth <= SAID_EACH || nth.is_power_of_two() {
-        tracing::error!(
-            at = format_args!("{at:#x}"),
-            len,
-            window = format_args!("{start:#x}+{bytes:#x}"),
-            asker = %asker,
-            nth,
-            frame = crate::frame::current(),
-            buffers = %taken_met(at, len),
-            "memory the GPU owns: an ask through a window of title memory outside buffers reads part of a \
-             buffer the GPU owns: it gets title memory's bytes there, not what the GPU holds (the first 16 \
-             said, then each that doubles the count)"
-        );
-    }
-}
-
-
-/// [`STALE`] by where in the layer the read was made.
-static STALE_AT: std::sync::Mutex<Vec<(&'static std::panic::Location<'static>, u64, u64)>> =
-    std::sync::Mutex::new(Vec::new());
-
-/// A read of title memory `[at, at + len)` made at `from` met a taken
-/// buffer ([`touches_taken`]): counted, and said as an error, a reader's
-/// first [`SAID_EACH`] one by one with the buffers met and the frame: what
-/// was read is not what the GPU holds, and whatever is made of it (a
-/// buffer's copy on the card, a compare) is wrong from there on. (Said
-/// once per reader as a warning, it stood unread at the second of the
-/// upscaler's level change.)
-#[cold]
-pub(crate) fn stale_read(at: usize, len: usize, from: &'static std::panic::Location<'static>) {
-    let nth = {
-        let mut by = STALE_AT.lock().unwrap_or_else(|e| e.into_inner());
-        match by.iter_mut().find(|e| std::ptr::eq(e.0, from)) {
-            Some(e) => {
-                e.1 += 1;
-                e.2 += len as u64;
-                e.1
-            }
-            None => {
-                by.push((from, 1, len as u64));
-                1
-            }
-        }
-    };
-    if nth <= SAID_EACH || nth.is_power_of_two() {
-        tracing::error!(
-            at = format_args!("{at:#x}"),
-            len,
-            reader = %from,
-            nth,
-            frame = crate::frame::current(),
-            buffers = %taken_met(at, len),
-            "title memory read inside a buffer the GPU owns: the bytes there are not what the GPU holds \
-             (a reader's first 16 said, then each that doubles its count)"
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1271,17 +1115,14 @@ mod tests {
     }
 
     #[test]
-    fn untake_clears_any_taken_when_last_buffer_released() {
+    fn untake_releases_the_taken_buffer() {
         let base = 0x5555_0000_0000usize;
         assert!(take(base, 0x1000));
-        assert!(ANY_TAKEN.load(Acquire));
         assert!(in_taken(base, 0x1000));
         assert!(touches_taken(base + 0x800, 0x1000));
         assert!(untake(base));
         assert!(!in_taken(base, 0x1000));
         assert!(!touches_taken(base, 0x1000));
-        // (Not that `ANY_TAKEN` is clear: other tests of this binary take and
-        // untake buffers of their own meanwhile.)
     }
 
     #[test]

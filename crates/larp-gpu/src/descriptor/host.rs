@@ -168,17 +168,6 @@ pub(crate) fn is_texture_view(view: &View) -> bool {
     }
 }
 
-/// Whether the host device is gone, and why (the first time it is asked
-/// after that): for passes that make many views, to name the one that did
-/// it.
-pub(crate) fn device_removed() -> Option<String> {
-    let host = host()?;
-    // SAFETY: a plain query.
-    let reason = unsafe { host.device.GetDeviceRemovedReason() };
-    reason.err().map(|e| e.to_string())
-}
-
-
 /// Bytes per element of a buffer view, as the console's descriptor holds
 /// them for indexed reads (structured: the stride; raw: 1, the index is the
 /// byte; typed: the format's); `None` if `view` is not a buffer view.
@@ -233,10 +222,6 @@ fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
         }
     })
 }
-
-/// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
-/// device-removed reports: a shader indexing a heap past its end faults.
-static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
 
 /// The dynamic slots of a view heap: single slots a list takes for a constant view or a view that is not
 /// staged, the views of the scratch chunks that hold lists, the root
@@ -347,12 +332,6 @@ impl HostHeap {
         };
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
-        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
-            gpu,
-            u64::from(size) * u64::from(step),
-            u64::from(step),
-            sampler,
-        ));
         let table = || {
             (!sampler)
                 .then(|| {
@@ -884,7 +863,7 @@ impl HostHeap {
     pub(crate) fn make_held(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
         // A sampler's record in a view heap is never made (`sampler_in_views`):
         // the null-view path below covers it.
-        let kept = if !self.sampler && sampler_in_views(view, "a slot made for a list") {
+        let kept = if !self.sampler && sampler_in_views(view) {
             None
         } else {
             make(view, self.cpu(index))
@@ -1272,7 +1251,7 @@ impl HostHeap {
                             (Some(_), None) => {}
                         }
                         event.map(|(kept, _)| (kept, 0))
-                    } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
+                    } else if !self.sampler && sampler_in_views(&view) {
                         None
                     } else {
                         make(&view, self.cpu(index))
@@ -1310,14 +1289,6 @@ macro_rules! once {
     ($($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!($($arg)*));
-    }};
-}
-
-/// [`once!`] at debug level: what is expected and harmless.
-macro_rules! once_debug {
-    ($($arg:tt)*) => {{
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::debug!($($arg)*));
     }};
 }
 
@@ -1853,13 +1824,6 @@ fn buffer_srv_on(
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     if count == 0 {
-        once_debug!(
-            format = desc.Format.0,
-            first,
-            raw,
-            width,
-            "buffer view: the title's view has no elements, left null"
-        );
         return None;
     }
     if !buffer_srv_view_ok(desc.Format, buffer, width) {
@@ -1956,13 +1920,6 @@ fn buffer_uav(
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
     if count == 0 {
-        once_debug!(
-            format = desc.Format.0,
-            first,
-            raw,
-            width,
-            "unordered buffer view: the title's view has no elements, left null"
-        );
         return None;
     }
     if !buffer_uav_view_ok(desc.Format, buffer, width) {
@@ -2237,16 +2194,8 @@ fn constant_bytes(size: u32) -> u32 {
 /// through a view-heap slot, so give a null view there instead.
 /// Ported from ReVIctory c8e29fa (staticman256, 2026-12-03,
 /// victory-gpu/src/descriptor/host.rs).
-fn sampler_in_views(view: &View, place: &'static str) -> bool {
-    if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
-        return false;
-    }
-    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    if seen <= 16 || seen.is_power_of_two() {
-        tracing::warn!(seen, place, "a sampler's record in a heap of views: a null view there instead");
-    }
-    true
+fn sampler_in_views(view: &View) -> bool {
+    matches!(view, View::Sampler(_) | View::ConsoleSampler(_))
 }
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
@@ -3847,11 +3796,11 @@ mod tests {
     /// Only a sampler's records are taken for one in a heap of views.
     #[test]
     fn only_sampler_records_are_samplers_in_a_heap_of_views() {
-        assert!(sampler_in_views(&View::Sampler([0; 13]), "test"));
-        assert!(sampler_in_views(&View::ConsoleSampler([0; 27]), "test"));
-        assert!(!sampler_in_views(&View::Constant(0, 256), "test"));
-        assert!(!sampler_in_views(&View::Shader(0, None), "test"));
-        assert!(!sampler_in_views(&View::Unordered(0, 0, None), "test"));
+        assert!(sampler_in_views(&View::Sampler([0; 13])));
+        assert!(sampler_in_views(&View::ConsoleSampler([0; 27])));
+        assert!(!sampler_in_views(&View::Constant(0, 256)));
+        assert!(!sampler_in_views(&View::Shader(0, None)));
+        assert!(!sampler_in_views(&View::Unordered(0, 0, None)));
     }
 
     /// A sampler record (a title's or a console one) where a heap of views'

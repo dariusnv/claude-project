@@ -2153,7 +2153,7 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
             });
         }
         let Some(image) = layer::level_image(handle, level) else {
-            unreached(function, "a CPU sampler view's texture has no plain image (the layer's premise line says why)");
+            unreached(function, "a CPU sampler view's texture has no plain image");
         };
         let mut plain = vec![0u8; l.size as usize].into_boxed_slice();
         lay_out(&image, l.measures(), plain.as_mut_ptr(), plain.len(), "a CPU sampler view");
@@ -2482,7 +2482,7 @@ unsafe fn give_image(t: &At, item: usize, handle: u64, site: u64) {
         // image of the level.
         let level = get::<u32>(item + 0x40);
         let Some(image) = layer::level_image(handle, level) else {
-            unreached(site, "a wind readback's texture has no plain image (the layer's premise line says why)");
+            unreached(site, "a wind readback's texture has no plain image");
         };
         let measures = Measures {
             row: get::<u32>(layout + 32),

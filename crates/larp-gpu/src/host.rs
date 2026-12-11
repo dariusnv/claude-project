@@ -2328,7 +2328,6 @@ const SPARE_MOST: u64 = 128 << 20;
 
 /// A buffer of `size` bytes for scratch memory: in the card's memory
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
-#[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
     if let Some((buffer, data)) = host.card_mapped_buffer(size) {
         return Some((buffer, data, true));
@@ -4952,19 +4951,16 @@ impl Host {
     }
 
     /// A new list, open for recording on one of this thread's allocators.
-    #[track_caller]
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
         self.counted_list(true)
     }
 
     /// A new list, closed and on no allocator, as one given back is
     /// ([`HostList::release`]): [`HostList::reset`] opens it.
-    #[track_caller]
     pub(crate) fn new_closed_list(&self) -> windows::core::Result<HostList> {
         self.counted_list(false)
     }
 
-    #[track_caller]
     fn counted_list(&self, open: bool) -> windows::core::Result<HostList> {
         let list = self.make_list(open);
         list
@@ -4973,7 +4969,6 @@ impl Host {
     /// An allocator and a closed list of their own, for the card copies'
     /// lists ([`CardWork`], [`RelayFetch`]): sent and waited for on threads
     /// of their own, they keep their allocators.
-    #[track_caller]
     fn own_pair(&self) -> Option<Prelude> {
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
@@ -4999,7 +4994,6 @@ impl Host {
     /// A closed list of `kind` (`crate::allocators`) on no allocator, for a
     /// list of ours opened on the allocators of the thread that records it
     /// (preludes, lists behind, the sends ahead of a submission).
-    #[track_caller]
     fn closed_list(&self, kind: usize) -> Option<ID3D12GraphicsCommandList> {
         match crate::allocators::closed_list(kind, &self.device) {
             Ok(list) => Some(list),
@@ -5011,7 +5005,6 @@ impl Host {
     }
 
     /// [`Host::closed_list`] for a host list's prelude or list behind.
-    #[track_caller]
     fn prelude_list(&self) -> Option<ID3D12GraphicsCommandList> {
         self.closed_list(crate::allocators::DIRECT)
     }
@@ -9504,18 +9497,11 @@ impl Batch {
 /// reports an unmapped page instead of faulting. Asking `VirtualQuery` first
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
-#[track_caller]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     // A title copy to or from a piece's address (`crate::pieces`) is made
     // on the card (`crate::list` `copy_owned`); here it is refused.
     if title_dst && (crate::pieces::holds(dst as u64) || crate::pieces::holds(src as u64)) {
-        crate::pieces::refused(crate::pieces::Refused::TitleCopy, dst as u64, len as u64);
         return;
-    }
-    // A source in a buffer the GPU owns (`crate::wcheap`): its bytes there
-    // are not the GPU's; counted by reader.
-    if crate::regions::touches_taken(src as usize, len) {
-        crate::regions::stale_read(src as usize, len, std::panic::Location::caller());
     }
     if len == 0 {
         return;
@@ -9735,18 +9721,6 @@ mod card_wait_tests {
 
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
-#[track_caller]
-pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
-    // In a buffer the GPU owns (`crate::wcheap`): counted by reader.
-    if crate::regions::touches_taken(src as usize, dst.len()) {
-        crate::regions::stale_read(src as usize, dst.len(), std::panic::Location::caller());
-    }
-    read_title(src, dst)
-}
-
-/// [`read_into`] with no count of reads inside buffers the GPU owns: for
-/// the one reader that is meant to read them, the upload of a taken
-/// buffer's bytes to its copy on the card (`crate::shadow`).
 pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
 }
@@ -9834,7 +9808,6 @@ fn for_pieces(start: usize, len: usize, step: usize, mut f: impl FnMut(usize, us
 impl Host {
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
-    #[track_caller]
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         // A piece of a heap of ours (`crate::heaps`): a copy fills what is
         // read from it.
@@ -9856,7 +9829,6 @@ impl Host {
     /// (`crate::heaps::buffer_existing`): no heap is made for it and nothing
     /// is committed; a mapping the host refuses is `Failed`. For memory made
     /// ahead (`crate::texevents`).
-    #[track_caller]
     pub(crate) fn upload_buffer_existing(&self, size: u64) -> crate::heaps::Existing<(ID3D12Resource, *mut u8)> {
         use crate::heaps::Existing;
         let buffer = match crate::heaps::buffer_existing(
@@ -9879,7 +9851,6 @@ impl Host {
     }
 
     /// A buffer in the upload heap, mapped for writing.
-    #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // A piece of a heap of ours (`crate::heaps`): the CPU fills what it
         // sends, so what the piece held before does not matter.
@@ -11587,7 +11558,6 @@ impl Host {
     /// [`Host::shared_buffer`] for a taker that writes every byte it later
     /// reads: a piece of a heap of ours (`crate::heaps`), not zeroed; a
     /// committed one where none can be placed.
-    #[track_caller]
     pub(crate) fn shared_scratch(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         if let Some(buffer) = crate::heaps::buffer(
             &self.device,
@@ -11607,7 +11577,6 @@ impl Host {
 
     /// A buffer in system memory the CPU maps and shaders read and write,
     /// committed, so zeroed.
-    #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
@@ -11642,7 +11611,6 @@ impl Host {
 
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
-    #[track_caller]
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -11710,7 +11678,6 @@ impl Host {
     /// placed in the heap shows the same bytes from another first byte
     /// ([`Host::uav_buffer_from`]), also one from below the buffer's.
     /// Zeroed, as a committed buffer is: the heap is new and made zeroed.
-    #[track_caller]
     pub(crate) fn uav_buffer_in_heap(&self, size: u64, lead: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: lead.saturating_add(size).max(1),

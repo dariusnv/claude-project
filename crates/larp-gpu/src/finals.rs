@@ -316,37 +316,12 @@ impl FinalsIndex {
     }
 
     #[inline]
-    fn may_meet_class(&self, class: Class, from: usize, to: usize) -> bool {
-        if from >= to {
-            return false;
-        }
-        let Some(classes) = self.fast.snapshot() else {
-            return true;
-        };
-        let c = classes[class as usize];
-        c.count > 0 && from < c.max && to > c.min
-    }
-
-    #[inline]
     fn may_have_origin_at_or_after(&self, class: Class, origin: usize) -> bool {
         let Some(classes) = self.fast.snapshot() else {
             return true;
         };
         let c = classes[class as usize];
         c.count > 0 && origin <= c.max
-    }
-
-    #[inline]
-    fn in_class(&self, class: Class, at: usize) -> bool {
-        let to = at.saturating_add(1);
-        if !self.may_meet_class(class, at, to) {
-            return false;
-        }
-        self.read()
-            .map
-            .range(..=at)
-            .next_back()
-            .is_some_and(|(_, f)| at < f.end && f.class == class)
     }
 
     fn insert_replacing(&self, entry: Arc<Final>) -> Vec<Arc<Final>> {
@@ -429,12 +404,6 @@ fn overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Vec
         map.range(..to).rev().take_while(|(_, f)| f.end > from).map(|(_, f)| f.clone()).collect();
     v.reverse();
     v
-}
-
-/// Whether the byte at `at` lies in a final range of `class`.
-#[inline]
-pub(crate) fn in_class(class: Class, at: usize) -> bool {
-    FINALS.in_class(class, at)
 }
 
 /// Ends the final ranges sharing a byte with `[from, to)`; the write lock
@@ -629,6 +598,31 @@ pub(crate) fn refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl FinalsIndex {
+        fn may_meet_class(&self, class: Class, from: usize, to: usize) -> bool {
+            if from >= to {
+                return false;
+            }
+            let Some(classes) = self.fast.snapshot() else {
+                return true;
+            };
+            let c = classes[class as usize];
+            c.count > 0 && from < c.max && to > c.min
+        }
+
+        fn in_class(&self, class: Class, at: usize) -> bool {
+            let to = at.saturating_add(1);
+            if !self.may_meet_class(class, at, to) {
+                return false;
+            }
+            self.read()
+                .map
+                .range(..=at)
+                .next_back()
+                .is_some_and(|(_, f)| at < f.end && f.class == class)
+        }
+    }
 
     fn make_final(class: Class, start: usize, end: usize, origin: usize, generation: u64) -> Arc<Final> {
         Arc::new(Final {

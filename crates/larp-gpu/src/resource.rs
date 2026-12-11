@@ -2299,13 +2299,7 @@ pub(crate) extern "system" fn create_at_address(
         return E_INVALIDARG;
     }
     if crate::mips::is_handle(address) {
-        return at_handle(address, desc, &words, layout, clear, iid, out);
-    }
-    // A texture object of the title's in the streaming arena: in a
-    // resource's chunk, where a loaded texture's object is at its handle,
-    // it is noted (`crate::mips::arena_texture`).
-    if !this.is_null() && desc.dimension != BUFFER && crate::pager::in_arena(address as usize, 1) {
-        crate::mips::arena_texture(address, false, &words);
+        return at_handle(address, desc, &words, clear, iid, out);
     }
     const DEFAULT: HeapProperties = HeapProperties {
         kind: 1,
@@ -2355,17 +2349,16 @@ pub(crate) extern "system" fn create_at_address(
 /// ([`HostTexture::rest`]): the title's barriers of the object are not
 /// passed to it, and it is in its resting state when any list that names
 /// it runs (its upload's drain goes ahead of every list of the submission
-/// that first could; `crate::mips` counts a layout that writes).
+/// that first could).
 fn at_handle(
     handle: u64,
     desc: ResourceDesc,
     words: &[u32; 14],
-    layout: u32,
     clear: *const c_void,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    let (texture, rest) = match crate::mips::object_asked(handle, words, layout) {
+    let (texture, rest) = match crate::mips::object_asked(handle, words) {
         crate::mips::AtHandle::Mip => {
             if !out.is_null() {
                 // SAFETY: the title's out pointer.
@@ -2776,10 +2769,8 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
     // An object at a loaded handle has no memory: the title's use of the
-    // pointer faults at the instruction that names the reader (said here
-    // first, counted).
+    // pointer faults at the instruction that names the reader.
     if let Backing::Handle(handle) = resource(this).backing {
-        crate::mips::object_mapped(handle);
         if !out.is_null() {
             // SAFETY: checked non-null; the title passes room for a pointer.
             unsafe { out.write(handle as *mut u8) };

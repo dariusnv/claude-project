@@ -415,7 +415,6 @@ impl Memo {
 
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
     /// found and kept.
-    #[track_caller]
     fn find(&mut self, address: u64, len: u64) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
         // Bytes of the fed heap: its one copy, which every title buffer in
         // the heap answers with and no change replaces
@@ -1257,9 +1256,6 @@ fn table_constants(
     {
         return Some(at);
     }
-    if crate::regions::touches_owned(address as usize, size as usize) {
-        crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
-    }
     let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
     list.defer_fill(to, address as *const u8, size as usize, true);
     Some(Constants::At(buffer.to_owned(), offset))
@@ -1808,7 +1804,6 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64) -> Option<u64> {
         if let Some(gpu) = list.card_constants(&shadow, address, len) {
             return Some(gpu);
         }
-        crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
     }
     let (gpu, to) = list.scratch(len)?;
     list.defer_fill(to, address as *const u8, len as usize, false);
@@ -3805,10 +3800,6 @@ impl State {
         for (count, n) in HEAP_PASS_WHY.iter().zip(why) {
             count.fetch_add(n, Ordering::Relaxed);
         }
-        // Whether the device was there before the pass: a view that removes
-        // it is named below.
-        static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         let named = usize::MAX;
         #[allow(clippy::type_complexity)]
         let look_one = |heap_ref: &crate::descriptor::Heap,
@@ -3888,16 +3879,6 @@ impl State {
                 })
                 .collect();
             crate::shadow::wide_run(jobs);
-            if alive && let Some(why) = crate::descriptor::host::device_removed() {
-                GONE.store(true, Ordering::Relaxed);
-                let last: Vec<String> = slots
-                    .iter()
-                    .take(64)
-                    .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
-                    .map(|s| s.chars().take(200).collect())
-                    .collect();
-                tracing::error!(why, "host device: removed while buffer views of the heap were made; perhaps one of: {last:#?}");
-            }
             let mut merged = Vec::with_capacity(slots.len());
             for cell in results.iter() {
                 merged.append(&mut *cell.lock().unwrap_or_else(|e| e.into_inner()));
@@ -3908,19 +3889,6 @@ impl State {
                 .iter()
                 .enumerate()
                 .map(|(n, &index)| {
-                    if alive
-                        && n % 64 == 63
-                        && let Some(why) = crate::descriptor::host::device_removed()
-                    {
-                        alive = false;
-                        GONE.store(true, Ordering::Relaxed);
-                        let last: Vec<String> = slots[n - 63..=n]
-                            .iter()
-                            .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
-                            .map(|s| s.chars().take(200).collect())
-                            .collect();
-                        tracing::error!(why, slot = index, "host device: removed while buffer views of the heap were made; one of: {last:#?}");
-                    }
                     look_one(heap, host, index, n >= named, stale_taken.contains(&index))
                 })
                 .collect()
@@ -5196,9 +5164,8 @@ impl State {
                 return false;
             }
             // Vertices in memory the GPU owns: title memory there holds
-            // nothing (said once, counted).
+            // nothing.
             if crate::regions::touches_owned(from as usize, vertex_len as usize) {
-                crate::regions::refused(crate::regions::Refused::Rects, from as usize, vertex_len as usize);
                 return false;
             }
             let Some((gpu, to)) = list.scratch(scratch_len) else {

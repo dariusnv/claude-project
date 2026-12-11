@@ -1619,7 +1619,7 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
-    crate::host::read_into(at as *const u8, bytes).then_some(v)
+    crate::host::read_title(at as *const u8, bytes).then_some(v)
 }
 
 /// One structure of a call, as the host builds it.
@@ -2869,7 +2869,6 @@ fn give_sizes(
         for &dest in &job.posts {
             // At a piece's address (`crate::pieces`): not memory; refused.
             if crate::pieces::holds(dest) {
-                crate::pieces::refused(crate::pieces::Refused::PostBuild, dest, 8);
                 continue;
             }
             crate::bufobj::destination(dest as usize, 8);

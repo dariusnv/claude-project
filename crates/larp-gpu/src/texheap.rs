@@ -122,7 +122,6 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
 /// it.
-#[track_caller]
 pub(crate) fn texture(
     host: &crate::host::Host,
     desc: *const D3D12_RESOURCE_DESC,

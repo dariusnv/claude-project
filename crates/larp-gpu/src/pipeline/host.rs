@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -879,7 +879,7 @@ impl HostPipeline {
                 return None;
             }
             let root = make_root()?;
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
@@ -971,7 +971,7 @@ impl HostPipeline {
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
-                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
+                return graphics_depth_bounds_pipeline(&root, desc, g.depth1(), name);
             }
             super::blobs::pipeline(
                 name,
@@ -1058,12 +1058,10 @@ fn with_cached<D>(
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
 fn stream_pipeline<S>(
-    device: &ID3D12Device,
     stream: &mut S,
     name: &str,
     kind: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    use windows::core::Interface;
     /// The stream with a cached pipeline after its subobjects
     /// (`pipeline::blobs`).
     #[repr(C)]
@@ -1075,14 +1073,9 @@ fn stream_pipeline<S>(
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
-    let cast;
-    let device = match device2(device) {
-        Some(device) => device,
-        None => {
-            cast = device.cast::<ID3D12Device2>()?;
-            &cast
-        }
-    };
+    let device = host()
+        .and_then(|h| h.device10())
+        .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_NOINTERFACE))?;
     super::blobs::pipeline(
         name,
         kind,
@@ -1107,29 +1100,10 @@ fn stream_pipeline<S>(
     )
 }
 
-/// The host device's `ID3D12Device2`, asked of it once rather than at each
-/// stream pipeline (mesh pipelines and those with the depth bounds test).
-/// Shared between threads: D3D12 devices are free-threaded (as `make`'s
-/// `Pending` relies on), and the binding marks the interface `Send + Sync`.
-struct Device2(ID3D12Device2);
-
-/// The `ID3D12Device2` of `device` if it is the device the first stream
-/// pipeline was made on and has one; `None` for any other (a test's second
-/// device), whose caller asks it afresh. The kept interface holds a
-/// reference on that device, so its address is never reused by another.
-fn device2(device: &ID3D12Device) -> Option<&'static ID3D12Device2> {
-    use windows::core::Interface;
-    static DEVICE2: OnceLock<(usize, Option<Device2>)> = OnceLock::new();
-    let raw = device.as_raw() as usize;
-    let (saved, device2) = DEVICE2.get_or_init(|| (raw, device.cast::<ID3D12Device2>().ok().map(Device2)));
-    if *saved == raw { device2.as_ref().map(|d| &d.0) } else { None }
-}
-
 /// A graphics pipeline enabling the depth bounds test: `D3D12_GRAPHICS_PIPELINE_STATE_DESC`
 /// has no field for `DepthBoundsTestEnable`, so it is created and loaded as a
 /// pipeline-state stream with `DEPTH_STENCIL1`.
 fn graphics_depth_bounds_pipeline(
-    device: &ID3D12Device,
     root: &ID3D12RootSignature,
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     depth: D3D12_DEPTH_STENCIL_DESC1,
@@ -1178,13 +1152,13 @@ fn graphics_depth_bounds_pipeline(
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(&mut stream, name, "graphics")
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(&mut stream, name, "graphics")
     }
 }
 
@@ -1196,7 +1170,6 @@ fn graphics_depth_bounds_pipeline(
 /// The translation makes triangle mesh shaders only (`mesh_prologue`
 /// refuses others).
 fn mesh_pipeline(
-    device: &ID3D12Device,
     root: &ID3D12RootSignature,
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
@@ -1237,7 +1210,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(&mut stream, name, "mesh")
     };
     if depth_bounds {
         let mut stream = Stream {
@@ -1256,7 +1229,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(&mut stream, name, "mesh")
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
@@ -1460,7 +1433,7 @@ mod cache_tests {
 
     #[test]
     #[ignore = "requires a D3D12 hardware adapter and WARP"]
-    fn root_signatures_and_device2_are_kept_per_device() {
+    fn root_signatures_are_kept_per_device() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
         use windows::core::Interface;
@@ -1497,11 +1470,5 @@ mod cache_tests {
         }
         assert!(cached_root(&hardware, b"not a root signature").is_err());
         assert!(cached_root(&hardware, b"not a root signature").is_err(), "a failure is not kept");
-
-        let first = device2(&hardware).expect("ID3D12Device2");
-        assert!(std::ptr::eq(first, device2(&hardware).expect("kept")));
-        if two_devices {
-            assert!(device2(&warp).is_none(), "another device asks afresh");
-        }
     }
 }

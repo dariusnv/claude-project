@@ -219,7 +219,6 @@ fn refuse(pool: &mut Pool, kind: Kind, latch: bool) {
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
 /// releases it before. Two takes short of room at once make a heap each; one
 /// that empties goes by the rule for empty heaps, as any other.
-#[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64, may_make: bool) -> Option<(ID3D12Heap, usize, u64)> {
     {
         let mut pools = pools();
@@ -677,7 +676,6 @@ impl Piece {
 /// starting in `state` with `flags`; `None` where it is too large for one
 /// or no heap can be made (the caller makes a committed one, as before).
 /// Its bytes are not zeroed.
-#[track_caller]
 pub(crate) fn buffer(
     device: &ID3D12Device,
     kind: Kind,
@@ -703,7 +701,6 @@ pub(crate) enum Existing<T> {
 
 /// [`buffer`], in the heaps there are only: no heap is made for it, and the caller commits
 /// nothing (memory made ahead, `crate::texevents`).
-#[track_caller]
 pub(crate) fn buffer_existing(
     device: &ID3D12Device,
     kind: Kind,
@@ -714,7 +711,6 @@ pub(crate) fn buffer_existing(
     place(device, kind, size, state, flags, false)
 }
 
-#[track_caller]
 fn place(
     device: &ID3D12Device,
     kind: Kind,

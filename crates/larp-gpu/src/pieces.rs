@@ -100,7 +100,7 @@
 //!
 //! **Where the layer itself reads or writes memory at an address it was
 //! given**, a piece's address is not memory. A read goes to the piece's
-//! system copy ([`readable`]); a write is refused ([`refused`]); none is
+//! system copy ([`readable`]); a write is refused; none is
 //! expected. A copy to or from a piece is made on the card (`crate::list`
 //! `copy_owned`).
 
@@ -522,7 +522,7 @@ impl State {
             self.taken = vec![false; (RANGE[1].load(Relaxed) / LARGE) as usize];
         }
         let Some(slot) = self.free_slots(slots) else {
-            said_once(&SAID_SLOTS, "pieces: their address range is full; buffers made from now on are served from title memory (said once; counted)");
+            said_once(&SAID_SLOTS, "pieces: their address range is full; buffers made from now on are served from title memory (said once)");
             return None;
         };
         let host = crate::host::host()?;
@@ -543,7 +543,7 @@ impl State {
             None => host.uav_buffer(size),
         };
         let Some(resource) = resource else {
-            said_once(&SAID_BUFFER, "pieces: no buffer on the card for more pieces; buffers made from now on are served from title memory (said once; counted)");
+            said_once(&SAID_BUFFER, "pieces: no buffer on the card for more pieces; buffers made from now on are served from title memory (said once)");
             return None;
         };
         let start = slot_address(slot);
@@ -881,7 +881,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     wait_for_room(len as u64);
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
-        said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
+        said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once)");
         release_room(len as u64);
         return;
     };
@@ -999,7 +999,6 @@ pub(crate) fn released(system: usize, len: usize) {
 /// The host copy object of the buffer that holds `address`, a piece's
 /// address (`crate::shadow` `found`, before anything else); None outside the
 /// range or in a slot with no buffer.
-#[track_caller]
 pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address) {
         return None;
@@ -1075,7 +1074,6 @@ pub(crate) fn readable_unwritten(at: u64) -> Option<u64> {
 
 /// Shaders were declared to write `[address, address + len)`, piece
 /// addresses (`Shadow::gpu_writes`): the piece is the GPU's from now on.
-#[track_caller]
 pub(crate) fn gpu_written(address: u64) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
@@ -1084,33 +1082,6 @@ pub(crate) fn gpu_written(address: u64) {
     };
     let Some(p) = s.pieces.get_mut(&a) else { return };
     p.written = true;
-}
-
-/// A write the layer would make itself at a piece's address.
-#[derive(Clone, Copy)]
-pub(crate) enum Refused {
-    /// The ray-tracing post-build size (`crate::rt`).
-    PostBuild = 0,
-    /// A list's write of a value (`crate::list` `defer_write_on`).
-    ListWrite = 1,
-    /// A title copy made in memory, to or from a piece (`crate::host`
-    /// `copy_mapped`).
-    TitleCopy = 2,
-}
-
-const REFUSALS: [&str; 3] = ["post-build sizes", "list writes", "title copies in memory"];
-
-/// A write at a piece's address is refused: the first of each kind said.
-pub(crate) fn refused(what: Refused, at: u64, len: u64) {
-    static SAID: [std::sync::Once; 3] = [const { std::sync::Once::new() }; 3];
-    SAID[what as usize].call_once(|| {
-        tracing::warn!(
-            at = format_args!("{at:#x}"),
-            len,
-            "pieces: a write of the layer's own at a piece's address is refused ({}; said once per kind, counted)",
-            REFUSALS[what as usize]
-        )
-    });
 }
 
 /// The compute graph's source object `object` (`gbuf_uav_alias_slot_create_q`,
