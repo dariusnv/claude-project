@@ -599,76 +599,23 @@ fn known_view(g: &Guards, block: usize) -> bool {
 }
 
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
-    locked(&GUARDS, 0)
+    locked(&GUARDS)
 }
 
 /// The write-watch journal, shared read lock taken.
 fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
-    let g = match JOURNAL.try_read() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let _noted = crate::stall::doing(crate::stall::Doing::JournalLock, 0);
-            let g = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
-            g
-        }
-    };
-    crate::stall::took(1);
-    g
+    JOURNAL.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The write-watch journal, exclusive write lock taken.
 fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
-    let g = match JOURNAL.try_write() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let _noted = crate::stall::doing(crate::stall::Doing::JournalLock, 0);
-            let g = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
-            g
-        }
-    };
-    crate::stall::took(1);
-    g
+    JOURNAL.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// `lock`'s guard, the wait noted for the stall observer (`which`: 0 the
 /// guards, 1 the journal) when it is not free at once.
-fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'static, T> {
-    let g = match lock.try_lock() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let what = if which == 0 { crate::stall::Doing::GuardsLock } else { crate::stall::Doing::JournalLock };
-            let _noted = crate::stall::doing(what, 0);
-            let g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            g
-        }
-    };
-    crate::stall::took(which);
-    g
-}
-
-/// For [`crate::stall`]: whether the guards' lock and the journal's are
-/// held now, and what can be seen without waiting (reads in place and
-/// changes of mapping).
-pub(crate) fn locks_state() -> (bool, bool, String) {
-    let mut text = String::new();
-    let guards_held = matches!(GUARDS.try_lock(), Err(std::sync::TryLockError::WouldBlock));
-    let journal_held = matches!(JOURNAL.try_write(), Err(std::sync::TryLockError::WouldBlock));
-    match SPANS.try_lock() {
-        Ok(s) => {
-            text += &format!(
-                "reads in place {} (first {:x?}), changes of mapping {:x?}, threads waiting {}",
-                s.reads.len(),
-                s.reads.iter().take(6).collect::<Vec<_>>(),
-                s.changes.iter().take(6).collect::<Vec<_>>(),
-                s.waiting
-            );
-        }
-        Err(_) => text += "the spans' lock held",
-    }
-    (guards_held, journal_held, text)
+fn locked<T>(lock: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
+    lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// First block in `[first, last)` absent from `set`, or `last` if every block
@@ -1323,14 +1270,8 @@ fn spans() -> std::sync::MutexGuard<'static, Spans> {
     SPANS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Waits until a read or a change ends (`what`: a read waiting, or a
-/// change, at `at`, for [`crate::stall`]).
-fn spans_wait(
-    mut s: std::sync::MutexGuard<'static, Spans>,
-    what: crate::stall::Doing,
-    at: usize,
-) -> std::sync::MutexGuard<'static, Spans> {
-    let _noted = crate::stall::doing(what, at as u64);
+/// Waits until a read or a change ends.
+fn spans_wait(mut s: std::sync::MutexGuard<'static, Spans>) -> std::sync::MutexGuard<'static, Spans> {
     s.waiting += 1;
     let mut s = SPANS_LEFT.wait(s).unwrap_or_else(|e| e.into_inner());
     s.waiting -= 1;
@@ -1415,7 +1356,7 @@ fn install_gap() {
         let mut s = spans();
         if held(&s) {
             while held(&s) {
-                s = spans_wait(s, crate::stall::Doing::Handler, at);
+                s = spans_wait(s);
             }
             drop(s);
             return EXCEPTION_CONTINUE_EXECUTION;
@@ -1472,7 +1413,7 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         while s.reads.iter().any(|r| meet(r.1, r.2, at, end))
             || s.changes.iter().any(|c| c.3 && meet(c.1, c.2, at, end))
         {
-            s = spans_wait(s, crate::stall::Doing::ChangeWait, at);
+            s = spans_wait(s);
         }
         if let Some(c) = s.changes.iter_mut().find(|c| c.0 == id) {
             c.3 = true;
@@ -1495,7 +1436,7 @@ pub fn title_memory_reading(at: usize, len: usize) -> Reading {
     let end = at.saturating_add(len);
     let mut s = spans();
     while s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
-        s = spans_wait(s, crate::stall::Doing::ReadingWait, at);
+        s = spans_wait(s);
     }
     Reading(s.read(at, end))
 }
@@ -1624,7 +1565,6 @@ fn install() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let at = r.ExceptionInformation[1];
-        let _noted = crate::stall::doing(crate::stall::Doing::Handler, at as u64);
         // Held across both checks: another thread may have opened the block
         // since this one faulted, and a copy may have guarded it again since
         // (then it is ours again, not read-only for some other reason).

@@ -156,7 +156,6 @@ pub(crate) extern "system" fn wait(
             crate::pipeline::note_frame_duration_us(now.saturating_duration_since(prev).as_micros() as u64);
         }
         crate::host::tick();
-        crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.

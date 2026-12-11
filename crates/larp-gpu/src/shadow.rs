@@ -840,7 +840,6 @@ fn workers() -> &'static Workers {
                 loop {
                     let job = {
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                        let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                         loop {
                             if let Some(job) = next_job(&mut jobs) {
                                 break job;
@@ -900,7 +899,6 @@ fn wide(jobs: Vec<Job>) {
         }
     }
     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
     while *n > 0 {
         n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
     }

@@ -777,10 +777,6 @@ pub(crate) fn untake(start: usize) -> bool {
     true
 }
 
-/// The alias pool's reservations the title has made ([`own`]): one for each
-/// time it places the pool, the first and at every frame reset.
-static POOL_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
-
 /// What `larp_hle`, which maps the title's physical pages
 /// (`XMemMapPhysicalPages`), says is mapped in `[from, to)` now: for each
 /// 64 KiB page of title memory there that shows a physical page, its
@@ -812,7 +808,6 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     let end = base.saturating_add(len);
     let mut changed = false;
     if (kind, flags, protect) == POOL {
-        POOL_PLACEMENTS.fetch_add(1, Relaxed);
         let held = owned.map.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
         if !held {
             // One pool at a time: the title releases the whole pool before

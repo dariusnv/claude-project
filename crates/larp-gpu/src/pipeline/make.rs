@@ -884,10 +884,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     let started = Instant::now();
     let here = claim(p);
     if here {
-        let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else {
-        let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         // A worker took it ([`claim`] saw it taken, and [`Queue::pop`] set
         // its maker under the same lock): it runs below normal, this thread
         // does not, so it is raised for as long as it makes it.

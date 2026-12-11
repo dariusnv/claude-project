@@ -140,7 +140,6 @@ fn watch_values() {
         {
             let mut stands = lock(&STANDS_AT_VALUE.0);
             while !*stands {
-                let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
             }
         }
@@ -476,60 +475,6 @@ fn release_held_at_present(late: bool) {
     if RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
     }
-}
-
-/// What each waiting queue holds, for the stall report (`crate::stall`):
-/// its kind, what it stands at with the value there now, and what is
-/// behind that. A title thread that waits for a fence a queue holds a
-/// signal of, before the present that would run the queue on, waits for
-/// good (the title's synchronous texture read-back does).
-/// Looks without waiting: a lock found held is said.
-pub(crate) fn held_report() -> Vec<String> {
-    let Ok(waiting) = waiting_queues().try_lock() else {
-        return vec!["queues: the list of waiting queues is locked".into()];
-    };
-    let mut lines = Vec::new();
-    for &q in waiting.iter() {
-        // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
-        let queue = unsafe { &*(q as *const Queue) };
-        let Ok(held) = queue.held.try_lock() else {
-            lines.push(format!("queue {q:#x} kind {}: what it holds is locked", queue.kind));
-            continue;
-        };
-        let stands = match held.first() {
-            None => "nothing".to_string(),
-            Some(Held::Wait(fence, value)) => {
-                format!(
-                    "a wait for the fence {:#x} to reach {value} (now {})",
-                    fence.addr(),
-                    crate::fence::value(fence.as_this())
-                )
-            }
-            Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
-            Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
-            Some(Held::Signal(fence, value)) => format!("a signal of the fence {:#x} to {value}", fence.addr()),
-        };
-        let count = |f: fn(&Held) -> bool| held.iter().filter(|h| f(h)).count();
-        let signals: Vec<String> = held
-            .iter()
-            .filter_map(|h| match h {
-                Held::Signal(fence, value) => {
-                    Some(format!("{:#x} to {value} (now {})", fence.addr(), crate::fence::value(fence.as_this())))
-                }
-                _ => None,
-            })
-            .take(4)
-            .collect();
-        lines.push(format!(
-            "queue {q:#x} kind {} stands at {stands}; behind it {} fence waits, {} value waits, {} submissions, {} signals {signals:?}",
-            queue.kind,
-            count(|h| matches!(h, Held::Wait(..))),
-            count(|h| matches!(h, Held::Value(_))),
-            count(|h| matches!(h, Held::Run(..))),
-            count(|h| matches!(h, Held::Signal(..))),
-        ));
-    }
-    lines
 }
 
 /// Whether a queue may pass `wait`: memory holds the value, or, with

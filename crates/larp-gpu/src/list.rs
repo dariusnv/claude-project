@@ -2617,15 +2617,6 @@ impl ValueWait {
         self.holds_for(u64::from_le_bytes(raw))
     }
 
-    /// The raw value at the address now, if the memory is there: for the
-    /// stall report.
-    pub(crate) fn now(&self) -> Option<u64> {
-        let (address, bytes) = self.place();
-        let mut raw = [0u8; 8];
-        (address != 0 && crate::host::read_into(address as *const u8, &mut raw[..bytes]))
-            .then(|| u64::from_le_bytes(raw))
-    }
-
     /// Where the value waited for is: address and bytes.
     pub(crate) fn place(&self) -> (usize, usize) {
         (self.address as usize, if self.mask.is_some() { 4 } else { 8 })

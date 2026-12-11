@@ -1453,22 +1453,6 @@ fn submitting(phase: u64, lists: usize) {
     SUBMITTING[0].store(phase, Ordering::Relaxed);
 }
 
-/// What the submitting thread is doing now and for how long (the stall
-/// observer's report, `crate::stall::say`).
-pub(crate) fn submitting_now() -> String {
-    let phase = match SUBMITTING[0].load(Ordering::Relaxed) {
-        0 => "between submissions",
-        1 => "preparing a submission",
-        2 => "waiting for the card to run a submission",
-        _ => "copying back what a submission wrote",
-    };
-    format!(
-        "the submitting thread is {phase} (of {} lists) for {:.1} ms",
-        SUBMITTING[1].load(Ordering::Relaxed),
-        now_us().saturating_sub(SUBMITTING[2].load(Ordering::Relaxed)) as f64 / 1000.0
-    )
-}
-
 /// What was going on when the host device went: whether a submission was
 /// on the card, the pipeline creations running,
 /// and the trail.
@@ -4250,14 +4234,8 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Why flights were settled.
-const WHY_SYNC: usize = 2;
-const WHY_VALUE: usize = 4;
-const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
 const WHY_RUN: usize = 7;
-const WHY_MOST: usize = 8;
-const WHY_FENCE: usize = 10;
 
 /// With the present sent ahead ([`Host::execute_late`]): at least this many
 /// milliseconds between the settles made so that the sweep finds nothing
@@ -5030,30 +5008,30 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
             return None;
         }
     }
-    settle_now(WHY_VALUE);
+    settle_now();
     wait.met().then_some([0; 2])
 }
 
 /// Settles the flights in the air, if any ([`Host::settle`]), for reason
 /// `why` (one of the `WHY_` places). Not from inside a submission.
-pub(crate) fn settle_now(why: usize) {
+pub(crate) fn settle_now() {
     let Some(host) = host() else {
         return;
     };
     // Held while settling: no submission starts meanwhile.
     let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
-    host.settle(why);
+    host.settle();
 }
 
 /// [`settle_now`] for a fence the title blocks on.
 pub(crate) fn settle_for_fence() {
-    settle_now(WHY_FENCE);
+    settle_now();
 }
 
 /// [`settle_now`] for a queue the title suspends (`crate::queue`): what it
 /// was given has run when the call returns.
 pub(crate) fn settle_for_suspend() {
-    settle_now(WHY_SYNC);
+    settle_now();
 }
 
 /// For tests: marks the line as being landed (a settle then waits), or
@@ -5084,7 +5062,6 @@ fn lander() {
         let landed = {
             let mut line = line();
             while line.landed.is_empty() {
-                let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
             }
             std::mem::take(&mut line.landed)
@@ -5103,7 +5080,6 @@ fn late_helper() {
         {
             let mut line = line();
             while !line.poke {
-                let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 line = LINE_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
             }
             line.poke = false;
@@ -5135,16 +5111,14 @@ fn late_threads() {
 /// time flights have landed, noted for the stall observer with `why`. The
 /// caller may hold the submission lock: the thread that lands flights
 /// never takes it.
-fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+fn relay_wait(done: impl Fn(&Line) -> bool) {
     let mut line = line();
     if done(&line) {
         return;
     }
-    let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
-    drop(noted);
     drop(line);
 }
 
@@ -5182,7 +5156,6 @@ fn relay_worker() {
             let mut line = line();
             loop {
                 if line.line.is_empty() {
-                    let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
@@ -7851,7 +7824,7 @@ impl Host {
         RELAY_MOVED.notify_one();
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(|line| line.lists < LATE_MOST);
         } else {
             LINE_MOVED.notify_one();
         }
@@ -7946,8 +7919,8 @@ impl Host {
     /// `submitted` is the submission lock's value (held by the caller; the
     /// landing thread never takes it); `why` one of the `WHY_` places.
     /// Nothing happens if nothing flies.
-    fn settle(&self, why: usize) {
-        relay_wait(why, |line| line.line.is_empty() && !line.settling);
+    fn settle(&self) {
+        relay_wait(|line| line.line.is_empty() && !line.settling);
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -7979,14 +7952,14 @@ impl Host {
             PLANNED.with(|p| p.borrow_mut().clear());
         }
         if !late {
-            self.settle(WHY_SYNC);
+            self.settle();
         } else if let Some(why) = late_blocked(runs) {
             if why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, runs).is_none());
+                relay_wait(|line| blocked_by(&line.written, &line.by_copy, runs).is_none());
             } else {
-                self.settle(why);
+                self.settle();
             }
         }
         let behind = late && flying();
@@ -8094,7 +8067,7 @@ impl Host {
                 // (only for the flights that write what it reads), and the
                 // asking again (the landing wrote title memory).
                 if late && recheck_plan() && late_blocked(runs) == Some(WHY_READ) {
-                    relay_wait(WHY_READ, |line| blocked_by(&line.written, &line.by_copy, runs).is_none());
+                    relay_wait(|line| blocked_by(&line.written, &line.by_copy, runs).is_none());
                     crate::watch::ask_once(ranges);
                 }
                 // Behind flights: the title wrote memory that a flight's shaders
@@ -8102,7 +8075,7 @@ impl Host {
                 // are settled, and the asking made again: the copy-back wrote
                 // title memory, which other copies of it must see.
                 if behind && stale_under_flights(runs) {
-                    self.settle(WHY_STALE);
+                    self.settle();
                     crate::watch::ask_once(ranges);
                 }
             });
@@ -8132,7 +8105,7 @@ impl Host {
                 if !waits.is_empty() {
                     let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
                     if met(&line()) {
-                        relay_wait(WHY_READ, |line| !met(line));
+                        relay_wait(|line| !met(line));
                     }
                 }
             }
@@ -8222,7 +8195,7 @@ impl Host {
         // write follows them in the same submission.
         let flown = late;
         if flown && self.card_results_low() {
-            self.settle(WHY_MOST);
+            self.settle();
         }
         self.texture_send(this_submission);
         // An object a list used under an open write lock: the title wrote
@@ -10213,7 +10186,6 @@ fn wait_card_bounded(
 /// `INFINITE`. A wait longer than 10 s is logged once when reached and again
 /// if it eventually completes.
 fn wait_card(event: HANDLE, what: &'static str) {
-    let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     let started = std::time::Instant::now();
     let mut warned = false;
     let outcome = wait_card_bounded(
@@ -11952,7 +11924,7 @@ impl Host {
                 "swap chain: its window was destroyed; making it again for the title's current window"
             );
             // As before a resize: nothing of ours still holds a back buffer.
-            settle_now(WHY_SYNC);
+            settle_now();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
@@ -11970,7 +11942,7 @@ impl Host {
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
-            settle_now(WHY_SYNC);
+            settle_now();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -12434,8 +12406,8 @@ impl Host {
 
     /// A buffer in the card's memory that the CPU maps (write-combined, over
     /// the bus: the CPU should write it and not read it) and shaders read,
-    /// if the host has such heaps (`GPUUploadHeapSupported`; a large BAR).
-    /// Starts in the common state.
+    /// (a GPU upload heap: the owner's card has Resizable BAR). Starts in the
+    /// common state.
     pub(crate) fn card_mapped_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         self.card_mapped_buffer_as(size, false)
     }
@@ -12447,24 +12419,6 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
-        static SUPPORTED: OnceLock<bool> = OnceLock::new();
-        let supported = *SUPPORTED.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: a plain query into a struct of its size.
-            let asked = unsafe {
-                self.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS16,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            let supported = asked.is_ok() && options.GPUUploadHeapSupported.as_bool();
-            tracing::info!(supported, way = "GPU_UPLOAD", "card memory the CPU maps");
-            supported
-        });
-        if !supported {
-            return None;
-        }
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
         let flags = if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE };
         let what = "buffer in the card's memory that the CPU maps";

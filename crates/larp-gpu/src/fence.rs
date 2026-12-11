@@ -206,10 +206,6 @@ impl FenceRef {
     pub(crate) fn as_this(&self) -> This {
         self.0 as This
     }
-
-    pub(crate) fn addr(&self) -> usize {
-        self.0
-    }
 }
 
 impl Drop for FenceRef {
