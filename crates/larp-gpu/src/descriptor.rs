@@ -780,18 +780,6 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
 /// the oldest of a million are long out of use.
 const OWNERLESS_CAP: usize = 1 << 20;
 
-/// Whether the shapes have been full, and the entries without a resource at
-/// their cap, yet: each is told once.
-static FILL_TOLD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-
-/// Tells once that `FILL_TOLD[which]` has happened.
-fn tell_once(which: usize, text: impl FnOnce() -> String) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if !FILL_TOLD[which].load(Relaxed) && !FILL_TOLD[which].swap(true, Relaxed) {
-        tracing::warn!("{}", text());
-    }
-}
-
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -802,7 +790,6 @@ impl Views {
             Err(place) => place,
         };
         if self.shapes >= SHAPES {
-            tell_once(0, || format!("views' table: placed views' shapes are full ({SHAPES}); new ones become entries"));
             return None;
         }
         let at = self.shapes;
@@ -828,7 +815,6 @@ impl Views {
         if ownerless && fresh {
             self.ownerless.push_back((words[0], words[1]));
             while cap != 0 && self.ownerless.len() > cap {
-                tell_once(1, || format!("views' table: entries without a resource reached their cap ({cap})"));
                 let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
                 self.free_ownerless(i, generation);
             }

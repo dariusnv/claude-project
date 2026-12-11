@@ -1063,17 +1063,6 @@ impl HostHeap {
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
         let for_draw = by == By::Draw;
         if index >= self.count {
-            // Diagnostic (NVIDIA heap cap): the highest title slot past the
-            // host heap seen so far.
-            static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
-                tracing::warn!(
-                    index,
-                    count = self.count,
-                    for_draw,
-                    "host view heap: a title slot past its end, not made"
-                );
-            }
             return None;
         }
         let stripe = &self.made_locks[stripe(index)].0;
@@ -1142,7 +1131,6 @@ impl HostHeap {
             // showing the same texture at its old levels until it has
             // (`crate::texevents::hold`; made then by the drain).
             let event = crate::texevents::takes(&view);
-            let mut making = None;
             // (What the registry had for the record when that was decided:
             // the slot is made of it.)
             let mut judged = None;
@@ -1158,7 +1146,7 @@ impl HostHeap {
                         }
                         return Some(view);
                     }
-                    crate::texevents::Hold::Make(m, found) => (making, judged) = (m, Some(found)),
+                    crate::texevents::Hold::Make(found) => judged = Some(found),
                 }
             } else {
                 // A record that is not the registry's (a buffer view, a
@@ -1238,17 +1226,13 @@ impl HostHeap {
                         // judgement finds the slot and acts on it once this making
                         // lets the lock go.
                         let event = make_event_found(self.cpu(index), found.take());
-                        match (&event, making) {
-                            // No entry for it yet: the slot reads null and is not
-                            // counted made, so the record's event, which writes
-                            // the same words, makes it. (Or the texture could not
-                            // be shown.) It shows nothing of the registry.
-                            (None, _) => {
-                                self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
-                                crate::texevents::unshown(handle);
-                            }
-                            (Some(_), Some(m)) => crate::texevents::slot_made(m),
-                            (Some(_), None) => {}
+                        // No entry for it yet: the slot reads null and is not
+                        // counted made, so the record's event, which writes
+                        // the same words, makes it. (Or the texture could not
+                        // be shown.) It shows nothing of the registry.
+                        if event.is_none() {
+                            self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                            crate::texevents::unshown(handle);
                         }
                         event.map(|(kept, _)| (kept, 0))
                     } else if !self.sampler && sampler_in_views(&view) {
@@ -1958,7 +1942,7 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
     let depth = u32::from(d.DepthOrArraySize).max(1);
     let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
     let dimension = words[1];
-    let ok = if unordered {
+    if unordered {
         let mip = words[at];
         match dimension {
             // Texture1D, Texture2D.
@@ -1977,23 +1961,7 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
             3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
             _ => true,
         }
-    };
-    if !ok {
-        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
-            tracing::warn!(
-                unordered,
-                view = ?words,
-                width = d.Width,
-                height = d.Height,
-                depth_or_array = d.DepthOrArraySize,
-                mips = d.MipLevels,
-                format = d.Format.0,
-                "texture view: of a mip or slice its host texture does not have, left null"
-            );
-        }
     }
-    ok
 }
 
 /// A view's description as dwords.
@@ -2279,9 +2247,6 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
                     _ => None,
                 };
             };
-            // The first such views of depth textures are logged as the
-            // title describes them (format, dimension, then mip, slices and
-            // plane): they say which planes shaders write, and as what.
             let mut desc = desc.as_ref().map(uav_desc);
             // A depth texture's unordered access is its colour twin's: the
             // host gives a depth texture none.

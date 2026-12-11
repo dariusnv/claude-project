@@ -98,11 +98,3 @@ fn once(format: u32) {
     });
 }
 
-/// A translation that moves halves through table places: said once per
-/// program, and counted.
-pub(crate) fn translated(host: &larp_shader::emit::HostShader) {
-    if host.half_views.is_empty() {
-        return;
-    }
-}
-

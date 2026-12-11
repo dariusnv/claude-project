@@ -5,9 +5,7 @@
 //! set, else the first that exists of `shader-replace` in the executable's
 //! folder (a distribution's layout), then the build tree's
 //! `target\shader-replace`, where the build compiles the replacements
-//! ([`candidates`] lists them). The folder taken is logged, with any other set
-//! that exists beside it, so a package's older shaders shadowing a local build
-//! are visible instead of inferred (#2918).
+//! ([`candidates`] lists them).
 //! `larp run` and `translate` stop at their start, with the folders
 //! they looked for, when none is found or it cannot be read ([`open`]):
 //! the programs the layer runs are those with their replacements.
@@ -140,9 +138,6 @@ struct File {
     path: PathBuf,
     /// The container, its digest set if the file's did not match.
     bytes: Vec<u8>,
-    /// Whether the file's digest was wrong (zero: compiled without
-    /// validation) and was set.
-    digest_set: bool,
     bindings: Vec<Binding>,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
@@ -249,9 +244,6 @@ pub fn open() -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
             if switched_off() {
-                tracing::info!(
-                    "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
-                );
                 return Ok(HashMap::new());
             }
             folder().and_then(|dir| {
@@ -315,17 +307,6 @@ fn folder() -> Result<PathBuf, String> {
             looked.join(", ")
         )
     })?;
-    // #2918: a set that lost, or that the search path never reached, was invisible.
-    tracing::info!(folder = %taken.display(), "shader replacements: the folder taken");
-    let cwd = std::env::current_dir().ok();
-    let others = other_sets(&taken, &looked, cwd.as_deref());
-    if !others.is_empty() {
-        let others: Vec<String> = others.iter().map(|d| d.display().to_string()).collect();
-        tracing::info!(
-            folders = %others.join(", "),
-            "shader replacements: these other sets exist and are not the one taken"
-        );
-    }
     Ok(taken)
 }
 
@@ -352,34 +333,8 @@ fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
     looked.iter().find(|d| d.is_dir()).cloned()
 }
 
-/// The sets that exist and are not `taken`: the candidates after it, and the
-/// checkout's own build output when the working directory `cwd` is a
-/// repository root -- a set a package's layout never searches, which is the
-/// one #2918's report was shadowed by. Named in the log only: the folder
-/// taken stays [`first_folder`]'s, so a distribution's install is never
-/// overridden by whichever checkout the shell happens to be in.
-fn other_sets(taken: &Path, looked: &[PathBuf], cwd: Option<&Path>) -> Vec<PathBuf> {
-    let mut others: Vec<PathBuf> =
-        looked.iter().filter(|dir| dir.as_path() != taken && dir.is_dir()).cloned().collect();
-    let built = cwd
-        .and_then(checkout_build_output)
-        .filter(|built| built != taken && !others.contains(built));
-    if let Some(built) = built {
-        others.push(built);
-    }
-    others
-}
-
-/// A checkout's own `target\shader-replace`, when `cwd` is the repository root
-/// (`Cargo.toml` beside it). `build.rs` writes that folder.
-fn checkout_build_output(cwd: &Path) -> Option<PathBuf> {
-    let built = cwd.join("target").join("shader-replace");
-    (cwd.join("Cargo.toml").is_file() && built.is_dir()).then_some(built)
-}
-
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
-    let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
@@ -396,7 +351,6 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
                 files.insert(key, file);
             }
             Err(why) => {
-                refused += 1;
                 tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
             }
         }
@@ -430,7 +384,6 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             }
         });
         if let Err(why) = declared {
-            refused += 1;
             tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
         }
     }
@@ -448,18 +401,9 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
                 Ok(())
             });
         if let Err(why) = declared {
-            refused += 1;
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
-    tracing::info!(
-        folder = %dir.display(),
-        usable = files.len(),
-        with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
-        with_interface = files.values().filter(|f| f.interface.is_some()).count(),
-        refused,
-        "shader replacements: folder read"
-    );
     if let Some(why) = nothing_usable(files.len(), &names) {
         tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
     }
@@ -675,14 +619,13 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     }
     let bindings = bindings(&c)?;
     let digest = larp_shader::emit::container_digest(&bytes);
-    let digest_set = bytes[4..20] != digest;
-    if digest_set {
+    // A wrong digest (zero: compiled without validation) is set.
+    if bytes[4..20] != digest {
         bytes[4..20].copy_from_slice(&digest);
     }
     let file = File {
         path: path.to_owned(),
         bytes,
-        digest_set,
         bindings,
         views: Vec::new(),
         heap: false,
@@ -765,33 +708,6 @@ fn interface(host: &HostShader) -> String {
         slots(&host.root_uavs),
         host.static_samplers.len() as i64 - 1,
     )
-}
-
-/// The declared structure views, for the log: `t<slot>=<root parameter>/<dword>`, and
-/// `+positions` for one declared with them.
-fn views_text(views: &[View]) -> String {
-    if views.is_empty() {
-        return "none declared".to_owned();
-    }
-    let positions = |v: &View| {
-        if v.positions {
-            format!("+positions(u{},u{})", crate::rt::SLOT_INSTANCES + v.k, crate::rt::SLOT_POOL)
-        } else {
-            String::new()
-        }
-    };
-    views
-        .iter()
-        .map(|v| format!("t{}={}/{}{}", SLOT_RTAS + v.k, v.slot, v.dword, positions(v)))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Whether a container binds the positions' pool (`u<SLOT_POOL> space1`).
-fn reads_positions(file: &File) -> bool {
-    file.bindings.iter().any(|b| {
-        b.kind == 7 && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&u32::from(crate::rt::SLOT_POOL))
-    })
 }
 
 /// `host` with the structure views `views` declared as the translation of a
@@ -887,19 +803,6 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         let hash = ReplacementHash::parse(hash).expect("entry validated the replacement hash");
         record_heap_in(&HEAP_NONEMPTY, &HEAP, hash);
     }
-    tracing::info!(
-        hash,
-        stage,
-        file = %file.path.display(),
-        size = file.bytes.len(),
-        blake3 = %&blake3::hash(&file.bytes).to_hex()[..16],
-        digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
-        structure_views = %views_text(&file.views),
-        heap_structures = file.heap,
-        positions = if reads_positions(file) { "read" } else { "not read" },
-        interface = %interface(host),
-        "shader replaced"
-    );
     Some(&file.path)
 }
 
@@ -1104,48 +1007,14 @@ mod tests {
     }
 
     #[test]
-    fn the_sets_that_lose_or_are_never_searched_are_named_and_the_taken_one_is_not() {
-        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("larp-shader-replace-others-{}-{unique}", std::process::id()));
-        let repo = root.join("repo");
-        let package_bin = root.join("Larp").join("bin");
-        let packaged = package_bin.join("shader-replace");
-        let sibling = root.join("Larp").join("shader-replace");
-        let built = repo.join("target").join("shader-replace");
-        std::fs::create_dir_all(&packaged).unwrap();
-        std::fs::create_dir_all(&sibling).unwrap();
-        std::fs::create_dir_all(&built).unwrap();
-        std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
-        let looked = vec![packaged.clone(), sibling.clone()];
-        // Started from the checkout: its build output is named although the
-        // search path never reached it, and the candidates after `taken` too.
-        let from_checkout = super::other_sets(&packaged, &looked, Some(&repo));
-        // Started from a package: nothing of the checkout is named.
-        let from_package = super::other_sets(&packaged, &looked, Some(&package_bin));
-        // A build output that is already a candidate is not named twice.
-        let candidate_copy = super::other_sets(&packaged, &looked, Some(&repo));
-        let deduplicated = super::other_sets(&built, &[packaged.clone(), built.clone()], Some(&repo));
-        // Every set is the taken one: nothing to say.
-        let alone = super::other_sets(&packaged, std::slice::from_ref(&packaged), None);
-        std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(from_checkout, vec![sibling.clone(), built.clone()]);
-        assert_eq!(from_package, vec![sibling.clone()]);
-        assert_eq!(candidate_copy, from_checkout);
-        assert_eq!(deduplicated, vec![packaged]);
-        assert!(alone.is_empty());
-    }
-
-    #[test]
     fn no_set_that_exists_is_reported_as_none() {
         let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("larp-shader-replace-none-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let looked = vec![root.join("bin").join("shader-replace"), root.join("target").join("shader-replace")];
         let taken = super::first_folder(&looked);
-        let others = super::other_sets(&root, &looked, Some(&root));
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(taken, None);
-        assert!(others.is_empty());
     }
 
     #[test]

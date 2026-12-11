@@ -209,7 +209,7 @@ pub(crate) fn use_region(
     slots: u32,
     shifts: Option<Arc<super::host::Shifts>>,
 ) {
-    let made = REGION.set(Heap {
+    let _ = REGION.set(Heap {
         _heap: heap.clone(),
         cpu: cpu + base as usize * step as usize,
         step: step as usize,
@@ -221,9 +221,6 @@ pub(crate) fn use_region(
         owner: (0..slots).map(|_| AtomicU64::new(0)).collect(),
         framed: (0..slots).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
     });
-    if made.is_err() {
-        tracing::warn!("staged views: a second shader-visible view heap, the lists of its tables name single slots, not staged views");
-    }
 }
 
 /// Whether `heap` is the view heap that holds the staged views.
@@ -471,22 +468,7 @@ fn retire(ended: Ended) {
 fn retire_all(ended: impl IntoIterator<Item = Ended>) {
     let ready = {
         let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-        let ready = order.retire_batch(ended);
-        // (A list that stays live holds back everything that ends after
-        // it: said once.)
-        if order.ended.len() > WAITING_MOST {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            let age = order.serial - order.live.first().copied().unwrap_or(order.serial);
-            ONCE.call_once(|| {
-                tracing::warn!(
-                    waiting = order.ended.len(),
-                    lists = age,
-                    "staged views: ended views and sets wait for a list made live that many lists ago, their slots \
-                     are not given back while it is live"
-                )
-            });
-        }
-        ready
+        order.retire_batch(ended)
     };
     let_go(ready);
 }
@@ -504,9 +486,6 @@ fn let_go(ready: Vec<Ended>) {
 
 /// From this many at once the ended are released by the reaper ([`let_go`]).
 const REAPED_FROM: usize = 32;
-
-/// Ended views and sets waiting past which [`retire`] says so once.
-const WAITING_MOST: usize = 1 << 16;
 
 /// A draw state's place in the order of lists (the module notes, "The
 /// order of lists"): its serial while it is live, 0 otherwise. Made live
@@ -1871,13 +1850,6 @@ impl Mine {
             let first = heap.next.fetch_add(BLOCK, Relaxed);
             if first.checked_add(BLOCK).is_none_or(|end| end > heap.slots) {
                 heap.next.fetch_sub(BLOCK, Relaxed);
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| {
-                    tracing::warn!(
-                        slots = heap.slots,
-                        "staged views: the staged region is full; views are made at single slots of their lists"
-                    )
-                });
                 return None;
             }
             self.slots.extend(first..first + BLOCK);

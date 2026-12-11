@@ -70,24 +70,8 @@ thread_local! {
 ///
 /// The transient fill reads the shader resource views' words by the count
 /// at +11 and the unordered access views' by +13; the persistent tables'
-/// writer adds +10 and +12 to those runs. A transient layout with either
-/// set would be read in the wrong words by the title's own fill: the first
-/// is said.
+/// writer adds +10 and +12 to those runs.
 pub fn filled(table: u64, layout: u64) {
-    if layout != 0 {
-        // SAFETY: the layout the title's fill has just read, title data.
-        let [a, b] = unsafe { [((layout + 10) as *const u8).read(), ((layout + 12) as *const u8).read()] };
-        if a | b != 0 {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                tracing::warn!(
-                    layout = format_args!("{layout:#x}"),
-                    "descriptor tables: a transient table's layout has bytes +10 or +12 set, which its fill does not read \
-                     (said once; counted)"
-                )
-            });
-        }
-    }
     NOTE.set((table, layout));
 }
 

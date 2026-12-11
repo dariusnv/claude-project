@@ -162,8 +162,6 @@ pub fn open(base: usize, len: usize) {
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages));
-    // A structure buffer made before the range was known may meet it (counted).
-    crate::rt::window_opened(base as u64, len as u64);
 }
 
 /// The arena of `len` bytes could not be reserved: the pager's windows

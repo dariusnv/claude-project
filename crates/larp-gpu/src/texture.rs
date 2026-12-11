@@ -250,8 +250,7 @@ pub(crate) fn committed(at: *const u8, len: usize) -> bool {
     if len == 0 {
         return true;
     }
-    let (there, of) = readable(at as usize, len, true);
-    there == of
+    readable(at as usize, len)
 }
 
 // The two questions above and below are not put to `VirtualQuery`, which
@@ -261,21 +260,19 @@ pub(crate) fn committed(at: *const u8, len: usize) -> bool {
 // textures a frame, the walks took hundreds of ms a frame, and the
 // submitting thread's write-watch askings waited behind them.
 
-/// Of the kernel's pages that hold `[at, at + len)` (`len > 0`): how many
-/// can be read, and how many there are; with `all`, it stops at the first
-/// that cannot. One question to the kernel for up to 256 pages at once
+/// Whether every one of the kernel's pages that hold `[at, at + len)`
+/// (`len > 0`) can be read: false at the first that cannot. One question
+/// to the kernel for up to 256 pages at once
 /// (`QueryWorkingSetEx`: the state of each page asked about, no walk); a
 /// page not in the working set may still be there (never touched, or
 /// trimmed), and a one-byte read through the kernel says.
 /// A page that is committed and may not be read counts as not there, which
 /// is what the callers ask for: they read or write the memory next.
-fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
+fn readable(at: usize, len: usize) -> bool {
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const KERNEL_PAGE: usize = 4096;
     let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
-    let of = last - first + 1;
-    let mut there = 0;
     // SAFETY: plain data.
     let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
     let mut page = first;
@@ -297,14 +294,12 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
             // SAFETY: plain data the query filled in.
             let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
             let mut byte = [0u8];
-            if valid || crate::host::read_title(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
-                there += 1;
-            } else if all {
-                return (there, of);
+            if !valid && !crate::host::read_title(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
+                return false;
             }
         }
         page += n;
     }
-    (there, of)
+    true
 }
 

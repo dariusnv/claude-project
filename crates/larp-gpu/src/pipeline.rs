@@ -163,9 +163,6 @@ impl Shader {
                     }
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
                 }
-                if let Ok(t) = &done {
-                    crate::halves::translated(&t.host);
-                }
                 match &done {
                     Ok(_) => (),
                     Err(e) => tracing::warn!(

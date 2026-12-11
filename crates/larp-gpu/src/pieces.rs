@@ -255,8 +255,6 @@ struct State {
     bytes: u64,
     upload: Option<Upload>,
     next_id: u64,
-    large_made: u64,
-    own_made: u64,
 }
 // SAFETY: D3D12 objects are free-threaded; the upload mapping is written
 // only by the thread that cut its range.
@@ -564,11 +562,6 @@ impl State {
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
         let max_free = if large { UNITS } else { 0 };
         self.buffers.insert(slot, Buffer { resource, slots, free, max_free, sparse });
-        if large {
-            self.large_made += 1;
-        } else {
-            self.own_made += 1;
-        }
         Some(slot)
     }
 

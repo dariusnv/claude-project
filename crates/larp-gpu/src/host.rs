@@ -2834,7 +2834,7 @@ struct Deferred {
     /// state, by resource, with their host copies.
     wrote: FastMap<usize, std::sync::Arc<crate::resource::HostTexture>>,
     /// For `crate::copyback`: the copies into textures' readback buffers
-    /// recorded behind the list's submission, counted once it has run.
+    /// recorded behind the list's submission, held until it has run.
     texture_backs: Vec<crate::copyback::Back>,
     /// For `crate::copyback`: the ranges of readback objects the list
     /// declared written, grouped by the copy for each generation.
@@ -4764,10 +4764,8 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
-    let texture_backs = std::mem::take(&mut list.deferred().texture_backs);
-    if !texture_backs.is_empty() {
-        crate::copyback::ran(texture_backs);
-    }
+    // The copies into textures' readback buffers have run: their buffers go.
+    list.deferred().texture_backs.clear();
     let readback_backs = std::mem::take(&mut list.deferred().readback_backs);
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
@@ -8631,7 +8629,7 @@ impl HostList {
     }
 
     /// For `crate::copyback`: copies into textures' readback buffers
-    /// recorded behind this submission of the list, counted once it has run
+    /// recorded behind this submission of the list, held until it has run
     /// (`read_backs`).
     pub(crate) fn defer_texture_backs(&self, backs: Vec<crate::copyback::Back>) {
         self.deferred().texture_backs.extend(backs);

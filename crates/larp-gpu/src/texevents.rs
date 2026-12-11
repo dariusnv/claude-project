@@ -340,14 +340,6 @@ fn make_shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Shape> {
     })
 }
 
-/// How an event found the registry: no entry at its address, the same
-/// description with another first level, another description, the same
-/// description and first level.
-const NEW: usize = 0;
-const LEVELS: usize = 1;
-const OTHER: usize = 2;
-const AGAIN: usize = 3;
-
 /// A host texture of the registry.
 ///
 /// The event that makes it only describes it. The texture itself is made
@@ -464,43 +456,34 @@ pub(crate) enum MadeEarly {
     Already,
 }
 
-/// Things made early and not drained yet: now, and the most since the
-/// start.
+/// Things made early and not drained yet, and their bytes.
 #[derive(Default)]
 pub(crate) struct Undrained {
     now: AtomicU64,
-    most: AtomicU64,
     bytes: AtomicU64,
-    bytes_most: AtomicU64,
 }
 
 /// [`Undrained`]'s counts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct UndrainedNow {
-    /// Things now, and the most since the start.
+    /// Things now.
     pub(crate) count: u64,
-    pub(crate) count_most: u64,
-    /// Their bytes now, and the most since the start.
+    /// Their bytes now.
     pub(crate) bytes: u64,
-    pub(crate) bytes_most: u64,
 }
 
 impl Undrained {
     pub(crate) const fn new() -> Self {
         Undrained {
             now: AtomicU64::new(0),
-            most: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
-            bytes_most: AtomicU64::new(0),
         }
     }
 
     pub(crate) fn get(&self) -> UndrainedNow {
         UndrainedNow {
             count: self.now.load(Relaxed),
-            count_most: self.most.load(Relaxed),
             bytes: self.bytes.load(Relaxed),
-            bytes_most: self.bytes_most.load(Relaxed),
         }
     }
 
@@ -514,10 +497,8 @@ impl Undrained {
     }
 
     fn add(&self, bytes: u64) {
-        let now = self.now.fetch_add(1, Relaxed) + 1;
-        self.most.fetch_max(now, Relaxed);
-        let bytes = self.bytes.fetch_add(bytes, Relaxed) + bytes;
-        self.bytes_most.fetch_max(bytes, Relaxed);
+        self.now.fetch_add(1, Relaxed);
+        self.bytes.fetch_add(bytes, Relaxed);
     }
 
     fn take(&self, bytes: u64) {
@@ -609,7 +590,6 @@ pub(crate) fn make_early_counted<T>(
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
-static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
 /// Populates `cell` with `Some(v)` under `lock` if `make()` succeeds, without
 /// caching a transient `None` failure.
@@ -718,7 +698,7 @@ impl Hosted {
     /// Serialized via `self.make_lock` with [`Hosted::texture`] so at most one
     /// allocation runs per `Hosted` and a successful pre-create is never
     /// discarded. If allocation fails transiently (e.g. VRAM pressure before a
-    /// trim), `self.made` stays uninitialized and `NOT_MADE` is not incremented,
+    /// trim), `self.made` stays uninitialized,
     /// so the authoritative [`Hosted::texture`] call on the submit/drain path
     /// can still retry once memory frees up.
     pub(crate) fn try_precreate(&self) {
@@ -781,23 +761,7 @@ impl Hosted {
         let host = crate::host::host()?;
         let texture = crate::resource::placed_host_texture(&self.title)?;
         // SAFETY: plain queries on a live resource and device.
-        let (made, bytes) = unsafe {
-            let made = texture.GetDesc();
-            (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-        };
-        // What the footprints go by ([`footprints`]).
-        let d = &self.desc;
-        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-            tracing::error!(
-                ?made,
-                described = ?d,
-                "texture events: a host texture was made with another description than the one its levels' \
-                 footprints were worked out from (said once; counted)"
-            );
-        }
+        let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[texture.GetDesc()]).SizeInBytes };
         Some((texture, bytes))
     }
 
@@ -866,25 +830,13 @@ impl Drop for Hosted {
     }
 }
 
-/// Events numbered in their order: an entry carries its last event's
-/// number, so a doubt about an entry is settled by a later event at its
-/// address (a new number there), whatever texture that event made.
-static SERIAL: AtomicU64 = AtomicU64::new(1);
-
 /// A texture the title placed, by its start address.
 struct Entry {
     key: [u32; 14],
     /// The first level its last event showed.
     first: u32,
-    /// Its last event's number ([`SERIAL`]) and kind ([`NEW`] and the others).
-    serial: u64,
-    kind: usize,
     shape: Arc<Shape>,
     hosted: Arc<Hosted>,
-    /// For the check: the hash of the bytes read for its last upload, and
-    /// the frame of its last event.
-    hash: Option<blake3::Hash>,
-    frame: u64,
 }
 
 #[derive(Default)]
@@ -1107,46 +1059,18 @@ fn read_late(late: &Late, by_drain: bool) {
         settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
         return;
     };
-    let hash = None;
-    let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, |tiled| {
+    let detiled = with_runs(late.address, late.shape.size, &late.shape.runs, |tiled| {
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
     let counted = if by_drain { 0 } else { f.total };
-    if !settle_reading(
+    settle_reading(
         &late.state,
         &late.settled,
         Bytes::Read(detiled.then_some((buffer, offset)), counted),
         f.total,
         by_drain,
         |n| with_queue(|q| q.bytes = q.bytes.saturating_sub(n)),
-    ) {
-        return;
-    }
-    if !detiled {
-        return;
-    }
-    if hash.is_some() || _missing > 0 {
-        with_registry(|r| {
-            if let Some(e) = r.entries.get_mut(&late.address)
-                && Arc::ptr_eq(&e.hosted, &late.hosted)
-            {
-                if hash.is_some() {
-                    e.hash = hash;
-                }
-            }
-        });
-    }
-}
-
-/// Worker count for background texture detiling: scales conservatively with
-/// host logical CPUs (`(logical / 8 + 1).min(4)`):
-/// - `1..=7` logical CPUs (4C/4T, 6C/6T — aligned with `#4173`): `1` worker
-/// - `8..=15` logical CPUs (4C/8T, 6C/12T): `2` workers
-/// - `16..=23` logical CPUs (8C/16T): `3` workers
-/// - `24+` logical CPUs (12C/24T, 16C/32T): `4` workers
-const fn texture_worker_count(logical_cpus: usize) -> usize {
-    let scaled = logical_cpus / 8 + 1;
-    if scaled > 4 { 4 } else { scaled }
+    );
 }
 
 /// Hands `late` to the background texture worker pool, started at the first
@@ -1155,8 +1079,8 @@ fn send_late(late: &Arc<Late>) {
     static POOL: OnceLock<Option<Arc<(Mutex<std::collections::VecDeque<Arc<Late>>>, std::sync::Condvar)>>> =
         OnceLock::new();
     let pool = POOL.get_or_init(|| {
-        let count = std::thread::available_parallelism()
-            .map_or(2, |n| texture_worker_count(n.get()));
+        // Three workers: the machine's 16 logical CPUs (8 cores).
+        let count = 3;
         let shared = Arc::new((
             Mutex::new(std::collections::VecDeque::<Arc<Late>>::new()),
             std::sync::Condvar::new(),
@@ -1508,15 +1432,14 @@ fn shrink_read_scratch() {
 /// `f` with `size` bytes from `address` of which only the pieces `runs`
 /// (offset, length) are read from title memory (pages not there read as
 /// zeros); the bytes between them are whatever this thread's buffer held,
-/// and nothing may look at them. The second value returned is always 0.
-fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], f: impl FnOnce(&[u8]) -> R) -> (R, u64) {
+/// and nothing may look at them.
+fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], f: impl FnOnce(&[u8]) -> R) -> R {
     READ.with(|read| {
         let mut read = read.borrow_mut();
         if read.len() < size {
             read.resize(size, 0);
         }
         let bytes = &mut read[..size];
-        let missing = 0;
         for &(at, len) in runs {
             let (at, len) = (at as usize, len as usize);
             let Some(piece) = bytes.get_mut(at..at + len) else { continue };
@@ -1528,7 +1451,7 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], f: impl FnOnce(&
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
         }
-        (f(bytes), missing)
+        f(bytes)
     })
 }
 
@@ -1556,18 +1479,15 @@ pub(crate) fn placed(view: &View) {
     }
     let key = crate::resource::placed_desc_key(resource);
     let first = crate::resource::first_mip(desc);
-    let serial = SERIAL.fetch_add(1, Relaxed);
     let Some(shape) = shape(&key, first, false) else {
         with_registry(|r| r.unplace(address));
         told(address);
         return;
     };
-    let (kind, refill) = with_registry(|r| {
+    let refill = with_registry(|r| {
         match r.entries.get(&address) {
-            Some(e) if e.key == key && e.first == first => (AGAIN, Some(e.hosted.clone())),
-            Some(e) if e.key == key => (LEVELS, None),
-            Some(_) => (OTHER, None),
-            None => (NEW, None),
+            Some(e) if e.key == key && e.first == first => Some(e.hosted.clone()),
+            _ => None,
         }
     });
     let refilled = refill.is_some();
@@ -1589,8 +1509,6 @@ pub(crate) fn placed(view: &View) {
         return;
     }
     // (Its bytes are read after this call: `Late`.)
-    let hash = None;
-    let frame = crate::frame::current();
     with_registry(|r| {
         if !refilled {
             hosted.enter();
@@ -1599,22 +1517,14 @@ pub(crate) fn placed(view: &View) {
                 Entry {
                     key,
                     first,
-                    serial,
-                    kind,
                     shape: shape.clone(),
                     hosted: hosted.clone(),
-                    hash,
-                    frame,
                 },
             );
             if let Some(old) = replaced {
                 old.hosted.leave();
             }
             told(address);
-        } else if let Some(e) = r.entries.get_mut(&address)
-            && Arc::ptr_eq(&e.hosted, &hosted)
-        {
-            (e.hash, e.frame, e.serial, e.kind) = (hash, frame, serial, kind);
         }
         // Under the registry's lock: the queue's order is the registry's.
         hosted.queued.fetch_add(1, Relaxed);
@@ -1833,41 +1743,13 @@ pub(crate) enum Hold {
     Keep,
     /// The slot is made from the record now, of what the registry had for
     /// it when that was decided ([`Found`]).
-    Make(Option<Making>, Found),
-}
-
-/// A making [`hold`] let through: what the slot showed (`SHOWED_SAME` and
-/// the others), and whether a list that may run before the new texture's
-/// copy was unfinished then (`early`; `Some(true)`: the copy was not sent
-/// and nothing was running on the card, so no list could read the slot
-/// before it).
-#[derive(Clone, Copy)]
-pub(crate) struct Making {
-    early: Option<bool>,
+    Make(Found),
 }
 
 /// Whether a write that shows `new` in a slot now comes before every list
-/// that can read the slot is ordered after its copy: `None` if not; else
-/// whether nothing runs on the card (the copy not sent yet, every
-/// submission started has finished).
-fn exposure(new: &Hosted) -> Option<bool> {
-    (!new.copied_before_any_reader()).then(|| crate::host::finished() >= crate::host::started())
-}
-
-/// Counts a write that came while a list could run before the copy (a
-/// making or a hold begun), apart when nothing ran.
-fn exposed(early: Option<bool>) {
-    match early {
-        Some(false) => {},
-        Some(true) => {},
-        None => {}
-    }
-}
-
-/// A making [`hold`] let through made the slot from a texture of the
-/// registry (`crate::descriptor::host` `HostHeap::mirror`).
-pub(crate) fn slot_made(m: Making) {
-    exposed(m.early);
+/// that can read the slot is ordered after its copy.
+fn exposure(new: &Hosted) -> bool {
+    !new.copied_before_any_reader()
 }
 
 /// Whether a slot's view `old` (its resource description key and view
@@ -1963,7 +1845,7 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// written. A making that finds the texture cannot be shown takes the note
 /// back ([`unshown`]).
 pub(crate) fn hold(handle: u64, key: u64, view: &View) -> Hold {
-    let View::Placed(false, resource, desc) = view else { return Hold::Make(None, Found::none(Miss::Other)) };
+    let View::Placed(false, resource, desc) = view else { return Hold::Make(Found::none(Miss::Other)) };
     if HOLDING.load(Relaxed) > 0
         && let Some(h) = held().get(&handle)
         && h.key == key
@@ -2015,8 +1897,8 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View) -> Hold {
         };
         // The same texture at two residencies, a volume's ([`same_texture`]).
         // Held on what it shows (below), or made of `texture` and noted so.
-        let early = if class == SHOWED_SAME { None } else { exposure(&new) };
-        let keep = early.is_some()
+        let early = class != SHOWED_SAME && exposure(&new);
+        let keep = early
             && should_keep_swap(
                 class,
                 showing.map(|(s, _)| (&s.key, &s.view)),
@@ -2026,10 +1908,10 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View) -> Hold {
         if !keep {
             r.show(handle, view, &texture);
         }
-        (texture, Ok((new, early, keep)))
+        (texture, Ok((new, keep)))
     });
     let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
-    let (new, early, keep) = match found {
+    let (new, keep) = match found {
         Ok(found) => found,
         Err(released) => {
             // No texture to show: the making reads null (and counts why),
@@ -2043,7 +1925,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View) -> Hold {
             if released {
                 return Hold::Keep;
             }
-            return Hold::Make(None, texture);
+            return Hold::Make(texture);
         }
     };
     if keep {
@@ -2058,7 +1940,6 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View) -> Hold {
                     Held { key, hosted: new, due: false },
                 );
                 HOLDING.fetch_add(1, Relaxed);
-                exposed(early);
             }
         }
         return Hold::Keep;
@@ -2066,7 +1947,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View) -> Hold {
     if held.as_mut().and_then(|h| h.remove(&handle)).is_some() {
         HOLDING.fetch_sub(1, Relaxed);
     }
-    Hold::Make(Some(Making { early }), texture)
+    Hold::Make(texture)
 }
 
 /// Whether a slot's view `old` (its resource description key and view
@@ -2447,20 +2328,14 @@ pub(crate) fn handle_released(handle: u64) {
 /// show; the records written before it are its creation view, null).
 /// Either way a staged view of the handle is made again at its next use.
 pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) {
-    let serial = SERIAL.fetch_add(1, Relaxed);
-    let frame = crate::frame::current();
     let replaced = with_registry(|r| {
         let waits = hosted.sent.load(Relaxed) == 0 && r.entries.contains_key(&handle);
         hosted.enter();
         let entry = Entry {
             key,
             first,
-            serial,
-            kind: LEVELS,
             shape,
             hosted,
-            hash: None,
-            frame,
         };
         if waits {
             r.waiting.entry(handle).or_default().push(entry);
@@ -2965,7 +2840,7 @@ fn feed_made(
     let size = jobs.iter().map(|(_, layout, _, _)| layout.size as usize).max().unwrap_or(0);
     let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
     let mut uploaded = false;
-    let ((), _missing) = with_runs(address, size, &runs, |tiled| {
+    with_runs(address, size, &runs, |tiled| {
         for (host, layout, f, _) in jobs {
             // A host copy fed already that misses an event keeps the last
             // one's contents.
@@ -3200,24 +3075,8 @@ pub(crate) fn shader_read() -> D3D12_RESOURCE_STATES {
 mod tests {
     use super::{
         MAX_RETAINED_READ, READ, drain_unread_with, shrink_read_scratch,
-        texture_worker_count, with_runs,
+        with_runs,
     };
-
-    #[test]
-    fn texture_worker_count_scales_and_clamps_between_one_and_four() {
-        assert_eq!(texture_worker_count(1), 1);
-        assert_eq!(texture_worker_count(4), 1);
-        assert_eq!(texture_worker_count(6), 1);
-        assert_eq!(texture_worker_count(7), 1);
-        assert_eq!(texture_worker_count(8), 2);
-        assert_eq!(texture_worker_count(12), 2);
-        assert_eq!(texture_worker_count(15), 2);
-        assert_eq!(texture_worker_count(16), 3);
-        assert_eq!(texture_worker_count(23), 3);
-        assert_eq!(texture_worker_count(24), 4);
-        assert_eq!(texture_worker_count(32), 4);
-        assert_eq!(texture_worker_count(64), 4);
-    }
 
     #[test]
     fn drain_unread_steals_waiting_from_tail_without_revisiting_tail_items() {
@@ -3248,7 +3107,7 @@ mod tests {
     #[test]
     fn read_scratch_retains_during_burst_and_shrinks_when_idle() {
         let big = MAX_RETAINED_READ + (1 << 20);
-        let (len, _) = with_runs(0, big, &[], |buf| buf.len());
+        let len = with_runs(0, big, &[], |buf| buf.len());
         assert_eq!(len, big);
         // Retained across consecutive large reads in a burst (no mid-burst churn).
         READ.with(|read| assert!(read.borrow().capacity() >= big));
@@ -3257,7 +3116,7 @@ mod tests {
         shrink_read_scratch();
         READ.with(|read| assert!(read.borrow().capacity() <= MAX_RETAINED_READ));
 
-        let (small_len, _) = with_runs(0, 1024, &[], |buf| buf.len());
+        let small_len = with_runs(0, 1024, &[], |buf| buf.len());
         assert_eq!(small_len, 1024);
         shrink_read_scratch();
         READ.with(|read| {
@@ -3391,10 +3250,9 @@ mod queue_flags_tests {
 mod early_tests {
     use super::{Early, EarlyTrack, MadeEarly, Undrained, make_early_counted};
 
-    /// Things now and at most.
-    fn counts(u: &Undrained) -> (u64, u64) {
-        let now = u.get();
-        (now.count, now.count_most)
+    /// Things now.
+    fn counts(u: &Undrained) -> u64 {
+        u.get().count
     }
     use std::sync::{Arc, OnceLock, mpsc};
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -3447,16 +3305,16 @@ mod early_tests {
             })
         };
         assert_eq!(has_returned.recv().unwrap(), MadeEarly::Made);
-        assert_eq!(counts(&undrained), (1, 1), "counted at its making");
+        assert_eq!(counts(&undrained), 1, "counted at its making");
         assert_eq!(undrained.get().bytes, 10);
         // The drain takes it and is done, before the maker says so.
         assert_eq!(early.close(), Some(5));
         track.drained(&undrained);
-        assert_eq!(counts(&undrained).0, 0);
+        assert_eq!(counts(&undrained), 0);
         assert_eq!(undrained.get().bytes, 0);
         go.send(()).unwrap();
         maker.join().unwrap();
-        assert_eq!(counts(&undrained), (0, 1), "not counted again after its drain");
+        assert_eq!(counts(&undrained), 0, "not counted again after its drain");
         assert_eq!(undrained.get().bytes, 0);
         assert!(!track.give(), "not given again");
         // The limit stays usable: another is counted and counted off.
@@ -3464,12 +3322,12 @@ mod early_tests {
         assert!(track.give());
         assert_eq!(make_early_counted(&early, &track, &undrained, || Some(6u32), |_| 20), MadeEarly::Made);
         track.dealt_with();
-        assert_eq!(counts(&undrained).0, 1);
+        assert_eq!(counts(&undrained), 1);
         assert_eq!(undrained.get().bytes, 20);
         assert_eq!(early.close(), Some(6));
         track.drained(&undrained);
-        assert_eq!(counts(&undrained), (0, 1));
-        assert_eq!((undrained.get().bytes, undrained.get().bytes_most), (0, 20));
+        assert_eq!(counts(&undrained), 0);
+        assert_eq!(undrained.get().bytes, 0);
     }
 
     /// One whose making early fails, or that was made already, is not
@@ -3484,8 +3342,8 @@ mod early_tests {
         assert_eq!(early.close(), None);
         assert_eq!(make_early_counted(&early, &track, &undrained, || Some(1), |_| 1), MadeEarly::Already);
         track.drained(&undrained);
-        assert_eq!(counts(&undrained), (0, 0));
-        assert_eq!(undrained.get().bytes_most, 0);
+        assert_eq!(counts(&undrained), 0);
+        assert_eq!(undrained.get().bytes, 0);
     }
 
 
@@ -3527,8 +3385,6 @@ mod early_tests {
             }
         }
         assert!(let_in > 0 && held > 0, "{let_in} let in, {held} held");
-        let most = undrained.get().bytes_most;
-        assert!(most <= BUDGET && most > BUDGET / 2, "{most}");
         // One alone larger than the budget is never let in.
         assert!(!Undrained::new().has_room(BUDGET + 1, MOST, BUDGET));
         for (early, track) in waiting.drain(..) {

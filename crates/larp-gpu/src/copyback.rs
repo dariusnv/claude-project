@@ -59,9 +59,11 @@ pub(crate) fn writes(state: u32) -> bool {
     state & WRITE_STATES != 0
 }
 
-/// A copy into a texture's readback buffer recorded behind a submission,
-/// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>);
+/// A copy into a texture's readback buffer recorded behind a submission:
+/// its buffer is held until the submission has run ([`ran`]).
+pub(crate) struct Back {
+    _kept: Arc<buffers::Kept>,
+}
 
 /// Whether an `Arc` in `items[index]` is the first occurrence of that allocation.
 fn first_pointer<T>(items: &[T], index: usize, pointer: impl Fn(&T) -> usize) -> bool {
@@ -189,7 +191,6 @@ pub(crate) fn behind(
     if kept.is_empty() && buffer_copies.is_empty() {
         return None;
     }
-    let frame = crate::frame::current();
     // Every host texture copied, once; deduplicate in-place without a second Vec.
     // Behind the runs' lists each is in the layouts they leave it in
     // (`crate::host` applied them as it took the lists): taken to where a
@@ -218,20 +219,11 @@ pub(crate) fn behind(
         buffers::not_recorded(&kept);
         return None;
     };
-    readbacks::recorded(last, buffer_copies, frame);
-    buffers::sent(&kept, frame);
+    readbacks::recorded(last, buffer_copies);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k)).collect());
+        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back { _kept: k }).collect());
     }
     Some(list)
-}
-
-/// The copies into textures' readback buffers of a submission that has
-/// run (`buffers::ran`); nothing else is done with them.
-pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k) in backs {
-        buffers::ran(&k);
-    }
 }
 
 #[cfg(test)]

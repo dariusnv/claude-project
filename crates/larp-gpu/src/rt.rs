@@ -67,7 +67,7 @@
 //! information (emitted into a layer buffer at the build, copied into the title's destination
 //! on the same list, which the layer puts back into title memory after the submission), and a
 //! compaction copy compacts the host structure to the size in that layer buffer. Without host
-//! ray tracing ([`ready`]: no hooks, or a device below tier 1.1) the calls make nothing, the
+//! ray tracing ([`ready`]: no hooks, or its host side not made) the calls make nothing, the
 //! prebuild is the console library's own and the title's memory functions run as they were
 //! ([`crate::bvh`]).
 //!
@@ -150,7 +150,7 @@ struct Ready {
     empty: ID3D12Resource,
     empty_gpu: u64,
     /// The sites' counters (`larp_shader::emit::sites::RT_COUNTS` dwords), then the
-    /// instance misses: written by shaders, read here, plus its cached GPU address.
+    /// instance misses: written by shaders, plus its cached GPU address.
     counts: ID3D12Resource,
     counts_gpu: u64,
     copies: Copies,
@@ -170,7 +170,7 @@ struct Copies {
     instances: Pass,
 }
 
-// SAFETY: D3D12 objects are free-threaded; `counts_data` is a persistent mapping only read.
+// SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Ready {}
 // SAFETY: as above.
 unsafe impl Sync for Ready {}
@@ -179,7 +179,7 @@ static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
-/// `None` without the builder's hooks or below ray-tracing tier 1.1.
+/// `None` without the builder's hooks, or where it could not be made.
 fn ready() -> Option<&'static Ready> {
     if !crate::bvh::hooked() {
         return None;
@@ -216,7 +216,6 @@ fn make_ready() -> Option<Ready> {
         );
         return None;
     };
-    tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
     let dwords = COUNTS_DWORDS;
     let (counts, data) = host.shared_buffer(u64::from(dwords) * 4)?;
     // SAFETY: the mapping of a buffer of that many bytes.
@@ -298,9 +297,6 @@ const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
 pub(crate) struct Range {
     at: u64,
     len: u64,
-    /// A copy's triangles; 0 for an array.
-    triangles: u64,
-    array: bool,
     /// Its bytes' memory in a reserved pool ([`allocate`]); `None` in a whole one.
     span: Option<Span>,
 }
@@ -350,18 +346,11 @@ impl Runs {
     }
 }
 
-/// The pool's ranges: free ones by offset, and what is in use.
+/// The pool's free ranges by offset.
 struct Pool {
     /// The pool's buffer where it is reserved.
     sparse: Option<Arc<Sparse>>,
     free: Runs,
-    used: u64,
-    most: u64,
-    copies: u64,
-    copy_bytes: u64,
-    triangles: u64,
-    arrays: u64,
-    array_bytes: u64,
 }
 
 impl Pool {
@@ -369,44 +358,18 @@ impl Pool {
         Pool {
             sparse,
             free: Runs::new(size),
-            used: 0,
-            most: 0,
-            copies: 0,
-            copy_bytes: 0,
-            triangles: 0,
-            arrays: 0,
-            array_bytes: 0,
         }
     }
 
     /// The first free range of `len` bytes (a multiple of 16).
-    fn take(&mut self, len: u64, triangles: u64, array: bool) -> Option<Range> {
+    fn take(&mut self, len: u64) -> Option<Range> {
         let at = self.free.take(len)?;
-        self.used += len;
-        self.most = self.most.max(self.used);
-        if array {
-            self.arrays += 1;
-            self.array_bytes += len;
-        } else {
-            self.copies += 1;
-            self.copy_bytes += len;
-            self.triangles += triangles;
-        }
-        Some(Range { at, len, triangles, array, span: None })
+        Some(Range { at, len, span: None })
     }
 
     /// `r`'s bytes free again, joined with the free ranges beside them.
     fn give(&mut self, r: &Range) {
         self.free.give(r.at, r.len);
-        self.used -= r.len;
-        if r.array {
-            self.arrays -= 1;
-            self.array_bytes -= r.len;
-        } else {
-            self.copies -= 1;
-            self.copy_bytes -= r.len;
-            self.triangles -= r.triangles;
-        }
     }
 }
 
@@ -421,12 +384,12 @@ fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
 /// A range of `len` bytes (on 16), or `None` when the pool has no room. In a reserved pool the
 /// range takes the span of its bytes now (memory for its chunks that have none): where no heap
 /// memory can be had it is refused as with no room.
-fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
+fn allocate(len: u64) -> Option<Arc<Range>> {
     let len = len.max(16).next_multiple_of(16);
     let (taken, sparse) = {
         let mut p = ranges();
         let p = p.as_mut()?;
-        (p.take(len, triangles, array), p.sparse.clone())
+        (p.take(len), p.sparse.clone())
     };
     // (a range refused here drops, outside the pool's lock, and gives its bytes back)
     let r = taken.and_then(|mut r| {
@@ -522,28 +485,6 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
             None
         }
     }
-}
-
-/// Why a structure gets no host structure. Those [`header`] and [`describe`] find (a format, a
-/// stride, procedural, the layout, a description that cannot be read) are of the description
-/// alone, and the prebuild answers 0 for them; the others only a build's buffers show.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Refusal {
-    VertexFormat,
-    IndexFormat,
-    /// A stride that is not a multiple of the vertex format's component (the description), or
-    /// a buffer's host address that is not on its element's size (the build).
-    Alignment,
-    /// A vertex, index or instance buffer with no host copy.
-    NoCopy,
-    Procedural,
-    /// Descriptions through an array of pointers.
-    Layout,
-    /// A description that cannot be read.
-    Unreadable,
-    /// Vertex format 16 whose header (the 32 bytes before the vertex buffer) is not readable
-    /// title memory.
-    Header,
 }
 
 // ---- the map ----
@@ -923,7 +864,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>) -> Option<(u64, u64
         ONCE.call_once(|| {
             tracing::warn!(
                 "host ray tracing: a program translated with ray queries is dispatched before the host side is ready \
-                 (no builder call yet, the builder not hooked, or the tier refused): its dispatches are dropped until it is"
+                 (no builder call yet, or the builder not hooked): its dispatches are dropped until it is"
             );
         });
         return None;
@@ -971,7 +912,6 @@ const SLAB_OWN: u64 = SLAB / 2;
 struct Slab {
     resource: ID3D12Resource,
     gpu: u64,
-    len: u64,
     free: Runs,
     /// Bytes leased.
     used: u64,
@@ -982,15 +922,12 @@ struct Slab {
 struct Slabs {
     by_id: BTreeMap<u64, Slab>,
     next: u64,
-    /// Leases alive and their bytes.
-    leases: u64,
-    leased: u64,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Slabs {}
 
-static SLABS: Mutex<Slabs> = Mutex::new(Slabs { by_id: BTreeMap::new(), next: 0, leases: 0, leased: 0 });
+static SLABS: Mutex<Slabs> = Mutex::new(Slabs { by_id: BTreeMap::new(), next: 0 });
 
 fn slabs() -> std::sync::MutexGuard<'static, Slabs> {
     SLABS.lock().unwrap_or_else(|e| e.into_inner())
@@ -1040,15 +977,13 @@ impl Lease {
                 let at = free.take(len)?;
                 let id = s.next;
                 s.next += 1;
-                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0 });
+                s.by_id.insert(id, Slab { resource, gpu, free, used: 0 });
                 (id, at)
             }
         };
         let b = s.by_id.get_mut(&id)?;
         b.used += len;
         let (resource, gpu) = (b.resource.clone(), b.gpu + at);
-        s.leases += 1;
-        s.leased += len;
         Some(Lease { slab: id, at, len, resource, gpu })
     }
 }
@@ -1057,8 +992,6 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let emptied = {
             let mut s = slabs();
-            s.leases -= 1;
-            s.leased -= self.len;
             match s.by_id.get_mut(&self.slab) {
                 Some(b) => {
                     b.free.give(self.at, self.len);
@@ -1099,11 +1032,6 @@ struct Block {
     sparse: Option<Arc<Sparse>>,
     /// The size the title asked for.
     len: u64,
-    /// The buffer's bytes (the size on D3D12's or a heap piece's step, or on a reserved
-    /// buffer's chunk).
-    width: u64,
-    /// The title's arena lies over it (seen when a build or copy was given a range of it).
-    arena: bool,
 }
 
 /// The blocks alive by card address, and the addresses of blocks the title's own function made
@@ -1167,21 +1095,13 @@ fn structure_buffer(size: u64, reserved: bool) -> Option<(ID3D12Resource, Option
 /// structures' state ([`structure_buffer`]), and its card address, the name the title uses for
 /// the block from now on. The title's own function (`title`) makes it without host ray tracing
 /// ([`ready`]), and where no buffer could be made: rather than a null the title breaks on,
-/// title memory, in which every build is then refused as in no block of ours (said
-/// once), and whose free is the title's.
+/// title memory, in which every build is then refused as in no block of ours, and whose free
+/// is the title's.
 pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
     if ready().is_none() {
         return title(size);
     }
     let Some((resource, sparse)) = structure_buffer(size, true) else {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                size,
-                "host ray tracing: no buffer for a block of the title's structure memory; the title's function makes it \
-                 in title memory, and no structure is built in it"
-            );
-        });
         let at = title(size);
         if at != 0 {
             blocks().title.insert(at);
@@ -1189,8 +1109,8 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
         return at;
     };
     // SAFETY: a live buffer.
-    let (gpu, width) = unsafe { (resource.GetGPUVirtualAddress(), resource.GetDesc().Width) };
-    blocks().by_gpu.insert(gpu, Block { resource, sparse, len: size, width, arena: false });
+    let gpu = unsafe { resource.GetGPUVirtualAddress() };
+    blocks().by_gpu.insert(gpu, Block { resource, sparse, len: size });
     gpu
 }
 
@@ -1245,14 +1165,6 @@ pub(crate) fn freed(at: u64) -> bool {
         return false;
     }
     if !title {
-        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
-            tracing::warn!(
-                at = format_args!("{at:#x}"),
-                "host ray tracing: the title frees structure memory at an address that is neither a range its arena \
-                 handed out nor a block; the title's function frees it (the first 8 are said)"
-            );
-        }
         end_at(at);
         arrays_end(at, 1);
     }
@@ -1268,13 +1180,12 @@ pub(crate) fn freed(at: u64) -> bool {
 fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)>)> {
     let in_arena = crate::bvh::in_arena(dest);
     let handed = if in_arena { crate::bvh::handed_out(dest) } else { 0 };
-    let mut b = blocks();
-    let (&base, block) = b.by_gpu.range_mut(..=dest).next_back()?;
+    let b = blocks();
+    let (&base, block) = b.by_gpu.range(..=dest).next_back()?;
     if dest >= base + block.len {
         return None;
     }
     let range = if in_arena {
-        block.arena = true;
         handed
     } else if dest == base {
         block.len
@@ -1317,22 +1228,6 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
             Some(span) => Some((block, Some(Arc::new(span)))),
             None => refuse(),
         },
-    }
-}
-
-/// Streamed memory's range `[base, base + len)` was reserved (`crate::pager::open`): a
-/// structure buffer made before it, whose card range meets it, is said (none is
-/// expected: the title makes its structure memory after its pager's).
-pub(crate) fn window_opened(base: u64, len: u64) {
-    let meets = |gpu: u64, width: u64| gpu < base + len && base < gpu + width;
-    let blocks = blocks().by_gpu.iter().filter(|(g, b)| meets(**g, b.width)).count();
-    let slabs = slabs().by_id.values().filter(|b| meets(b.gpu, b.len)).count();
-    let n = (blocks + slabs) as u64;
-    if n > 0 {
-        tracing::warn!(
-            n,
-            "host ray tracing: structure buffers made before streamed memory's range was reserved meet it"
-        );
     }
 }
 
@@ -1811,17 +1706,6 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8) {
 pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let Some(ready) = ready() else { return };
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
-    if mode != COMPACT && mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32 {
-        static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if !said.contains(&mode) {
-            said.push(mode);
-            tracing::warn!(
-                mode,
-                "host ray tracing: a structure copy of a mode other than clone and compact; made as a clone"
-            );
-        }
-    }
     // The compacted size when this copy compacts, read once (the card writes it), and the
     // bytes the copy needs: the map is not held over the title's arena entries ([`placed`]).
     let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
@@ -1864,7 +1748,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
         let range = from_range.as_ref().and_then(|f| {
             let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
-            own.or_else(|| allocate(f.len, f.triangles, f.array))
+            own.or_else(|| allocate(f.len))
         });
         if top && from_range.is_some() && range.is_none() {
             // No room for the instance array: no host structure.
@@ -1939,9 +1823,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         map().as_mut().and_then(|m| gone(m, dest));
         None
     };
-    let Header { top, flags, count, descs: at } = match header(inputs) {
-        Ok(h) => h,
-        Err(_) => return refuse(),
+    let Some(Header { top, flags, count, descs: at }) = header(inputs) else {
+        return refuse();
     };
     let mut job = Job {
         dest,
@@ -1980,7 +1863,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     let mut copies = Vec::new();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
         match geometry(at + i * 56, &mut copies) {
-            Ok((g, decode, positions, transform, seen)) => {
+            Some((g, decode, positions, transform)) => {
                 if let Some((source, triangles, swap)) = decode {
                     job.decodes.push((job.geometries.len(), source, triangles, swap));
                 }
@@ -1993,9 +1876,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
                     job.transforms.push((job.geometries.len(), at, bytes));
                 }
                 job.geometries.push(g);
-                let () = seen;
             }
-            Err(_) => return refuse(),
+            None => return refuse(),
         }
     }
     COPIES.with(|c| c.borrow_mut().extend(copies));
@@ -2051,8 +1933,6 @@ fn vertex_bytes(format: u32) -> u64 {
     }
 }
 
-type Seen = ();
-
 /// Geometries of one bottom level the host builds and sizes at most (the rest of a longer
 /// list are not built).
 const MOST_GEOMETRIES: u32 = 1 << 16;
@@ -2068,16 +1948,16 @@ struct Header {
     descs: u64,
 }
 
-fn header(at: u64) -> Result<Header, Refusal> {
+fn header(at: u64) -> Option<Header> {
     let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
         (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
     else {
-        return Err(Refusal::Unreadable);
+        return None;
     };
     if count > 0 && layout != 0 {
-        return Err(Refusal::Layout);
+        return None;
     }
-    Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+    Some(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
 }
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
@@ -2108,11 +1988,11 @@ struct Described {
 /// null and at nothing behind it: each address the build will have (a transform where the
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
-fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
-    let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
-    let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
+fn describe(g: u64, stand_in: u64) -> Option<Described> {
+    let r = read::<u32>;
+    let r64 = read::<u64>;
     if r(g)? != 0 {
-        return Err(Refusal::Procedural);
+        return None;
     }
     let flags = r(g + 4)?;
     let transform = r64(g + 8)?;
@@ -2124,9 +2004,9 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     // index buffer's triangles.
     let stride = stride_word & 0x7FFF;
     let swap = stride_word & 0x8000 != 0;
-    let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
+    let comp = component(vertex_format)?;
     if vertices > 0 && stride % comp != 0 {
-        return Err(Refusal::Alignment);
+        return None;
     }
     // What the build reads: the decoded positions of format 16, else the title's vertices.
     let (vertex_host, stride_host) =
@@ -2135,7 +2015,7 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
         0 => (DXGI_FORMAT_UNKNOWN, indices),
         57 | 42 => (DXGI_FORMAT(index_format as i32), indices),
         53 => (DXGI_FORMAT_R16_UINT, indices / 3 * 3),
-        _ => return Err(Refusal::IndexFormat),
+        _ => return None,
     };
     let present = |yes: bool| if yes { stand_in } else { 0 };
     let desc = D3D12_RAYTRACING_GEOMETRY_DESC {
@@ -2156,7 +2036,7 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
             },
         },
     };
-    Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
+    Some(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
@@ -2192,21 +2072,11 @@ fn host_inputs(
 /// description, which the title takes as no structure. `None` without host
 /// ray tracing ([`ready`]): the console library answers ([`crate::bvh`]). The stream
 /// description (the console's, of a dehydrated structure) is null at every call the title
-/// makes; one that is not is said once and not read.
-pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
+/// makes, and is not read.
+pub(crate) fn prebuild(inputs: u64) -> Option<[u64; 3]> {
     let Some(ready) = ready() else {
         return None;
     };
-    if stream != 0 {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                stream = format_args!("{stream:#x}"),
-                "host ray tracing: a prebuild with a stream description; answered with the host's sizes of its \
-                 inputs, the description not read"
-            );
-        });
-    }
     let stand_in = ready.empty_gpu;
     let sized = header(inputs).and_then(|h| {
         let mut geometries = Vec::new();
@@ -2220,10 +2090,10 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-        Ok((h.top.then_some(h.count), info))
+        Some((h.top.then_some(h.count), info))
     });
     match sized {
-        Ok((top_count, info)) => {
+        Some((top_count, info)) => {
             if let Some(count) = top_count.filter(|_| info.ResultDataMaxSizeInBytes > 0) {
                 let mut asked = top_asks();
                 let most = asked.entry(info.ResultDataMaxSizeInBytes).or_insert(0);
@@ -2236,7 +2106,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             let scratch = if result > 0 { info.ScratchDataSizeInBytes.max(256) } else { info.ScratchDataSizeInBytes };
             Some([result, scratch, info.UpdateScratchDataSizeInBytes])
         }
-        Err(_) => Some([0; 3]),
+        None => Some([0; 3]),
     }
 }
 
@@ -2244,37 +2114,33 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
 /// addresses), the packed index buffer to decode for it: (host address and bias, triangles,
 /// corner swap), the quantised positions to decode for it: (host address and bias of the
 /// header, stride), its transform (title address, the 48 bytes there now; the description's
-/// `Transform3x4` is set by [`place_transforms`]), and its title side.
+/// `Transform3x4` is set by [`place_transforms`]).
 #[allow(clippy::type_complexity)]
 fn geometry(
     g: u64,
     copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
-) -> Result<
-    (
-        D3D12_RAYTRACING_GEOMETRY_DESC,
-        Option<((u64, u64), u32, bool)>,
-        Option<((u64, u64), u32)>,
-        Option<(u64, [u32; 12])>,
-        Seen,
-    ),
-    Refusal,
-> {
+) -> Option<(
+    D3D12_RAYTRACING_GEOMETRY_DESC,
+    Option<((u64, u64), u32, bool)>,
+    Option<((u64, u64), u32)>,
+    Option<(u64, [u32; 12])>,
+)> {
     let Described { mut desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap } =
         describe(g, 0)?;
-    let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
-    let mut copy_of = |at: u64, len: u64| -> Result<u64, Refusal> {
-        let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
+    let comp = component(vertex_format)?;
+    let mut copy_of = |at: u64, len: u64| -> Option<u64> {
+        let c = crate::shadow::find(at, len)?;
         if c.left(at) < len {
-            return Err(Refusal::NoCopy);
+            return None;
         }
         let gpu = c.gpu(at);
         copies.push((c, at, len));
-        Ok(gpu)
+        Some(gpu)
     };
     // The title's bytes now: it wrote them before the call and does not again while the
     // record is in use ([`Job::transforms`]).
     let transform_bytes = if transform != 0 {
-        Some((transform, read::<[u32; 12]>(transform).ok_or(Refusal::Unreadable)?))
+        Some((transform, read::<[u32; 12]>(transform)?))
     } else {
         None
     };
@@ -2285,17 +2151,17 @@ fn geometry(
     let vertex_gpu = if vertices > 0 {
         let len = u64::from(vertices - 1) * stride + vertex_bytes(vertex_format);
         let gpu = if quantised {
-            let header = vb.checked_sub(HEADER).ok_or(Refusal::Header)?;
+            let header = vb.checked_sub(HEADER)?;
             // Readable title memory: a page that is not reads as zeros in a
             // copy. A piece's address is not memory: its system copy is
             // read (`crate::pieces`).
-            read::<[u32; 8]>(crate::pieces::readable(header)).ok_or(Refusal::Header)?;
+            read::<[u32; 8]>(crate::pieces::readable(header))?;
             copy_of(header, HEADER + len)? + HEADER
         } else {
             copy_of(vb, len)?
         };
         if gpu % comp != 0 {
-            return Err(Refusal::Alignment);
+            return None;
         }
         if quantised {
             let header = gpu - HEADER;
@@ -2314,7 +2180,7 @@ fn geometry(
             let size = if index_format == 57 { 2 } else { 4 };
             let gpu = copy_of(ib, u64::from(indices) * size)?;
             if gpu % size != 0 {
-                return Err(Refusal::Alignment);
+                return None;
             }
             (gpu, None)
         }
@@ -2322,11 +2188,11 @@ fn geometry(
         _ => {
             let len = crate::bvh::packed_indices(ib);
             if len == 0 {
-                return Err(Refusal::Unreadable);
+                return None;
             }
             let gpu = copy_of(ib, len)?;
             if gpu % 4 != 0 {
-                return Err(Refusal::Alignment);
+                return None;
             }
             // (the decoded buffer's address is set when it is made)
             (0, Some(((gpu & !15, gpu & 15), indices / 3, swap)))
@@ -2339,8 +2205,7 @@ fn geometry(
         t.IndexBuffer = index_gpu;
         t.VertexBuffer.StartAddress = vertex_gpu;
     }
-    let seen = ();
-    Ok((desc, decode, positions, transform_bytes, seen))
+    Some((desc, decode, positions, transform_bytes))
 }
 
 /// Puts the jobs' transforms ([`Job::transforms`]) in `l`'s upload memory, 48 bytes each (on
@@ -2709,7 +2574,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                 } else if let Some(own) = own {
                     Some(own)
                 } else {
-                    allocate(len, triangles, false)
+                    allocate(len)
                 };
                 if let Some(r) = &range {
                     writes.push((k, r.clone()));
@@ -2827,9 +2692,7 @@ const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` when it cannot be
 /// made, and then the call's structures have no compacted size.
 fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
-    let (resource, data) = host()?.shared_scratch(qwords * 8).or_else(|| {
-        None
-    })?;
+    let (resource, data) = host()?.shared_scratch(qwords * 8)?;
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, qwords as usize * 8) };
     Some(Arc::new(PostBuild { resource, data }))
@@ -2949,7 +2812,7 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
     // (the title's arena entries take a lock of its own: with none of ours held)
     let given = range_at(job.dest).map_or(0, |r| r.1);
     let most = top_asks().range(..=given).map(|(_, &count)| count).max().unwrap_or(0);
-    let made = allocate(u64::from(most.max(job.count)) * 4, 0, true);
+    let made = allocate(u64::from(most.max(job.count)) * 4);
     match &made {
         Some(r) => {
             arrays().insert(job.dest, r.clone());

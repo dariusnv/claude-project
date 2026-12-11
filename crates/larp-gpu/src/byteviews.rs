@@ -16,10 +16,10 @@
 //! byte offset and size (Microsoft's `D3D12RevisedCreateViews.md`), is
 //! taken anywhere in the buffer, and answers a view it refuses with an
 //! error in place of the removal. It needs the Agility SDK's runtime
-//! (`apps/larp` names it to the loader) and a driver that reports
-//! `D3D12_OPTIONS22.CreateByteOffsetViewsSupported`. Where the device has
-//! it every buffer view is made that way; where it has not, by element as
-//! before.
+//! (`apps/larp` names it to the loader) and a driver that supports it
+//! (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`; the owner's does).
+//! Every buffer view is made that way; by element only if the device is
+//! not an `ID3D12Device15`.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -59,7 +59,7 @@ unsafe impl Send for ByOffset {}
 // SAFETY: as above.
 unsafe impl Sync for ByOffset {}
 
-/// Asked of the host device once, and said.
+/// Asked of the host device once.
 fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
     static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();
     BY_OFFSET

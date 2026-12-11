@@ -65,8 +65,8 @@
 //! code, and a reader of a released texture's address faults where it
 //! reads, which names it.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -88,7 +88,7 @@ macro_rules! once_by {
     }};
 }
 
-/// What the title reads a buffer for: counts only, the mechanism is one.
+/// What the title reads a buffer for: its warnings are said once each, the mechanism is one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Case {
@@ -152,7 +152,6 @@ impl Block {
             }
             std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize);
         }
-        // Count only resources that were successfully mapped for readback.
         Some(Block { buffer, data: data as usize, size })
     }
 }
@@ -172,8 +171,6 @@ pub(crate) struct Kept {
     size: u64,
     /// The host texture's subresource 0 in the buffer, at offset 0.
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    /// The frames the copies in the air were sent in, oldest first.
-    in_air: Mutex<VecDeque<u64>>,
 }
 
 /// An item's block.
@@ -205,10 +202,6 @@ fn kept_mut() -> std::sync::RwLockWriteGuard<'static, Kepts> {
     KEPT.write().unwrap_or_else(|e| e.into_inner())
 }
 
-// ----- Counts -----
-
-
-
 // ----- A texture's buffer -----
 
 /// The texture `resource` (its `ID3D12Resource`, ours) is read by the
@@ -220,8 +213,7 @@ pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str
     if let Some(k) = kept().by_resource.get(&resource) {
         return Ok(k.data);
     }
-    let made = make_kept(resource, case);
-    made
+    make_kept(resource, case)
 }
 
 fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
@@ -303,7 +295,6 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         data: block.data,
         size: block.size,
         footprint,
-        in_air: Mutex::default(),
     });
     let data = k.data;
     {
@@ -392,13 +383,6 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
     }
 }
 
-/// The copies of `work` were recorded behind a submission sent in `frame`.
-pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
-    for (k, _) in work {
-        k.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
-    }
-}
-
 /// The copies of `work` were not recorded (no list behind): each is owed
 /// behind the next submission, while its texture lives.
 pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
@@ -408,12 +392,6 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
             kepts.first.push((k.clone(), copy.clone()));
         }
     }
-}
-
-/// A copy sent in `frame` has run (its submission's lists have): nothing
-/// else to do.
-pub(super) fn ran(k: &Kept) {
-    k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
 }
 
 // ----- An item's block -----

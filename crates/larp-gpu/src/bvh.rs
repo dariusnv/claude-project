@@ -113,7 +113,7 @@ pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
 /// answer for the D3D12 inputs at `inputs` (`crate::rt`), or without host ray tracing the
 /// DLL's own.
 pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
-    match crate::rt::prebuild(inputs as u64, stream as u64) {
+    match crate::rt::prebuild(inputs as u64) {
         Some(sizes) if !info.is_null() => {
             // SAFETY: the title's out-parameter, 24 bytes it gave for the answer.
             unsafe { info.cast::<[u64; 3]>().write_unaligned(sizes) };
@@ -172,10 +172,6 @@ pub fn structure_freed(at: u64) -> bool {
 pub fn now_hooked(console_prebuild: usize) {
     CONSOLE_PREBUILD.store(console_prebuild, Ordering::Release);
     HOOKED.store(true, Ordering::Release);
-    tracing::info!(
-        "ray-tracing structure builder: the title's calls into it are hooked (prebuild, build, rehydrate, copy), \
-         and its structure memory's two functions (a block, a free); the host answers them while it has ray tracing"
-    );
 }
 
 /// The title's global that holds its ray-tracing structure arena (`g_mem_bvh_arena_q`, an

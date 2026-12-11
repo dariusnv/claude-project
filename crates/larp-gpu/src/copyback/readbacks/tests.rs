@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
+use std::sync::atomic::Ordering::Relaxed;
 
 const SIZE: usize = 64 * 1024;
 const TAIL: usize = SIZE - 4;
@@ -248,7 +249,6 @@ fn readback_write_ranges_on_hardware() {
         let seq = rb.seq.load(Relaxed);
         let number = 2 * i as u64 + 1;
         run_writes(host, &queue, &shadow, writes, number, || {
-            assert_eq!(rb.in_air.lock().unwrap().len(), 1);
             guest.fill(cpu_range, 0x7e)
         });
         check(
@@ -257,8 +257,6 @@ fn readback_write_ranges_on_hardware() {
             wanted,
             &mut errors,
         );
-        assert!(rb.in_air.lock().unwrap().is_empty());
-        assert_eq!(rb.sent.load(Relaxed), 1);
         assert_eq!(rb.seq.load(Relaxed), seq + 2);
         // SAFETY: delivery has ended and ptr still owns SIZE guest bytes.
         let landed = unsafe { std::slice::from_raw_parts(ptr, SIZE) };
@@ -266,7 +264,6 @@ fn readback_write_ranges_on_hardware() {
             *rb.hash.lock().unwrap(),
             Some(*blake3::hash(landed).as_bytes())
         );
-        assert_eq!(rb.landed_sent.load(Relaxed), crate::frame::current() + 1);
         guest.release();
     }
 
@@ -276,7 +273,6 @@ fn readback_write_ranges_on_hardware() {
     let seq = old_rb.seq.load(Relaxed);
     let mut new = None;
     run_writes(host, &queue, &old, same_list, 7, || {
-        assert_eq!(old_rb.in_air.lock().unwrap().len(), 1);
         guest.release();
         guest.fill(0..SIZE, 0xa5);
         new = Some(guest.create());
@@ -285,11 +281,6 @@ fn readback_write_ranges_on_hardware() {
     let new_rb = new.readback().unwrap();
     assert_eq!(new_rb.start, old_rb.start);
     assert!(!Arc::ptr_eq(new_rb, old_rb));
-    assert_eq!(new_rb.sent.load(Relaxed), 0);
-    assert_eq!(new_rb.landed_sent.load(Relaxed), 0);
-    assert!(old_rb.in_air.lock().unwrap().is_empty());
-    assert_eq!(old_rb.sent.load(Relaxed), 1);
-    assert_eq!(old_rb.landed_sent.load(Relaxed), 0);
     assert_eq!(old_rb.seq.load(Relaxed), seq);
     check(
         "delayed delivery after reuse of the same guest address",
@@ -306,9 +297,6 @@ fn test_readback(buf: &[u8]) -> Arc<Readback> {
         len: buf.len(),
         alive: Mutex::new(true),
         buffers: Mutex::default(),
-        in_air: Mutex::default(),
-        landed_sent: AtomicU64::new(0),
-        sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         hash: Mutex::new(Some(*blake3::hash(buf).as_bytes())),
     });

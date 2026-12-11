@@ -343,28 +343,17 @@ static MAPPED: AtomicU64 = AtomicU64::new(0);
 /// What can lose or spoil bytes shaders wrote between their submission
 /// and its landing, counted (each said in a warning the first few times):
 ///
-/// 0. a declared range released (no longer closed to refreshes, its
-///    snapshot free to be given back or taken again) by a landing flight
-///    while another flight still in the air declared it too
-///    (`crate::host`'s landing);
-/// 1. a range a landing flight would have released twice, once as a range
-///    its shaders write and once as a range its card copies write (it is
-///    released once);
 /// 2. a snapshot given back with parts still noted for
 ///    [`take_snapshots`] (they would be copied into memory handed to
 ///    another copy, and the range compared with nothing);
-/// 3. unused;
 /// 4. a landing's compare or merge of a declared range of a copy in the
 ///    PC's memory that found no snapshot: what shaders wrote there is not
 ///    put back;
 /// 5. pieces a landing's merge left because title memory was not there
 ///    (for a copy in the card's memory: its CPU side took the card's bytes
-///    and title memory did not);
-/// 6. unused;
-/// 7. 4 KiB pieces of our writes into title memory
-///    (`crate::host::write_mapped`) that failed: a page not there, or one
-///    guarded again between its opening and the write
-///    (`crate::watch::our_write`).
+///    and title memory did not).
+///
+/// The other numbers are unused.
 pub(crate) static RACE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Counts one of [`RACE`]'s kinds and, the first eight times of each,

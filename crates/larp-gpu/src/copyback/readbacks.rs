@@ -26,8 +26,8 @@
 //! upload) and, where it differs, the whole member goes up to the card
 //! ahead of the next submission ([`closing`]).
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -53,12 +53,6 @@ pub(crate) struct Readback {
     alive: Mutex<bool>,
     /// Read-back buffers with the submission that last used each.
     buffers: Mutex<Vec<(ID3D12Resource, u64)>>,
-    /// The frames the copies in the air were sent in, oldest first.
-    in_air: Mutex<VecDeque<u64>>,
-    /// The frame the last landed copy was sent in, plus one (0: none).
-    landed_sent: AtomicU64,
-    /// Copies sent.
-    sent: AtomicU64,
     /// Odd while the layer writes its title memory (a landing); moved by
     /// every landing and every upload.
     seq: AtomicU64,
@@ -164,10 +158,6 @@ fn objects_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Rea
     OBJECTS.write().unwrap_or_else(|e| e.into_inner())
 }
 
-// ----- Counts (since the start) -----
-
-
-
 // ----- Naming -----
 
 /// The title's creation of `[start, start + len)`, a readback object, was
@@ -179,9 +169,6 @@ pub(crate) fn created(start: usize, len: usize) {
         len,
         alive: Mutex::new(true),
         buffers: Mutex::default(),
-        in_air: Mutex::default(),
-        landed_sent: AtomicU64::new(0),
-        sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         hash: Mutex::new(None),
     });
@@ -264,8 +251,6 @@ pub(super) struct Copy {
 /// A copy recorded behind a submission, landed once it has run.
 pub(crate) struct Back {
     copy: Copy,
-    /// The frame it was sent in.
-    frame: u64,
 }
 
 /// The ranges of readback objects the lists of `runs` declared written
@@ -344,17 +329,15 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     }
 }
 
-/// `copies` are recorded behind the submission `last` ends, sent in
-/// `frame`: they land with it ([`land`]).
-pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
+/// `copies` are recorded behind the submission `last` ends: they land
+/// with it ([`land`]).
+pub(super) fn recorded(last: &HostList, copies: Vec<Copy>) {
     if copies.is_empty() {
         return;
     }
     let mut backs = Vec::with_capacity(copies.len());
     for c in copies {
-        c.rb.sent.fetch_add(1, Relaxed);
-        c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
-        backs.push(Back { copy: c, frame });
+        backs.push(Back { copy: c });
     }
     last.defer_readback_backs(backs);
 }
@@ -377,7 +360,6 @@ pub(crate) fn land(backs: Vec<Back>) {
     for back in backs {
         let c = &back.copy;
         let rb = &c.rb;
-        rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         let alive = rb.lock_alive();
         if !*alive {
             continue;
@@ -404,7 +386,6 @@ pub(crate) fn land(backs: Vec<Back>) {
         // The whole object as the layer leaves it: what a lock's close
         // compares title memory with.
         rb.finish_land(title_hash(rb));
-        rb.landed_sent.store(back.frame + 1, Relaxed);
     }
 }
 
