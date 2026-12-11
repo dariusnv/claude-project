@@ -176,9 +176,6 @@ pub extern "system" fn XGameRuntimeInitialize() -> HRESULT {
     S_OK
 }
 
-pub extern "system" fn XGameRuntimeUninitialize() {
-}
-
 /// The arguments identify the title's build of the stub; not checked.
 pub extern "system" fn InitializeApiImpl(_version: u64, _build: u64) -> HRESULT {
     S_OK
@@ -251,7 +248,6 @@ pub(crate) fn module() -> HleModule {
         dlls: &["xgameruntime.dll"],
         exports: vec![
             hle_export!(XGameRuntimeInitialize),
-            hle_export!(XGameRuntimeUninitialize),
             hle_export!(InitializeApiImpl),
             hle_export!(InitializeApiImplEx),
             hle_export!(InitializeApiImplEx2),

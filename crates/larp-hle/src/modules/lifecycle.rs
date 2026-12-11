@@ -19,7 +19,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
-use windows_sys::core::{PCSTR, PCWSTR};
+use windows_sys::core::PCSTR;
 
 use crate::{HleModule, hle_export};
 
@@ -151,32 +151,7 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub extern "system" fn CreateWindowExW(
-    ex_style: u32,
-    class: PCWSTR,
-    name: PCWSTR,
-    style: u32,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    parent: HWND,
-    menu: HMENU,
-    instance: HINSTANCE,
-    param: *const c_void,
-) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
-    let hwnd = unsafe {
-        wm::CreateWindowExW(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
-        )
-    };
-    hook(hwnd);
-    hwnd
-}
-
-/// See [`CreateWindowExW`].
+/// The title's window: fitted to the screen ([`fit`]) and subclassed ([`hook`]).
 pub extern "system" fn CreateWindowExA(
     ex_style: u32,
     class: PCSTR,
@@ -467,7 +442,6 @@ pub(crate) fn module() -> HleModule {
             hle_export!(UnregisterAppStateChangeNotification),
             hle_export!(RegisterAppConstrainedChangeNotification),
             hle_export!(UnregisterAppConstrainedChangeNotification),
-            hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
     }

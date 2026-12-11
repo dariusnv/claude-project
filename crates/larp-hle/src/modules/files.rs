@@ -343,17 +343,6 @@ pub extern "system" fn CreateFile2(
     )
 }
 
-pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
-    match narrow(path) {
-        Some(p) => {
-            host!("kernel32.dll", "DeleteFileW": extern "system" fn(*const u16) -> i32)(p.as_ptr())
-        }
-        None => {
-            host!("kernel32.dll", "DeleteFileA": extern "system" fn(*const c_char) -> i32)(path)
-        }
-    }
-}
-
 pub extern "system" fn DeleteFileW(path: *const u16) -> i32 {
     let p = wide(path);
     host!("kernel32.dll", "DeleteFileW": extern "system" fn(*const u16) -> i32)(p.ptr())
@@ -428,58 +417,11 @@ pub extern "system" fn GetDiskFreeSpaceExW(
     )
 }
 
-/// Wants a volume root: a virtual drive answers for the host volume its
-/// folder is on.
-pub extern "system" fn GetDiskFreeSpaceW(
-    root: *const u16,
-    sectors_per_cluster: *mut u32,
-    bytes_per_sector: *mut u32,
-    free_clusters: *mut u32,
-    clusters: *mut u32,
-) -> i32 {
-    let mut p = wide(root);
-    if let Some(host) = &mut p.1 {
-        let slice = host.strip_prefix(&VERBATIM[..]).unwrap_or(&host[..]);
-        if let [letter, colon, sep, ..] = *slice
-            && colon == u16::from(b':')
-            && SEPARATORS.contains(&sep)
-        {
-            *host = vec![letter, colon, sep, 0];
-        }
-    }
-    host!("kernel32.dll", "GetDiskFreeSpaceW": extern "system" fn(*const u16, *mut u32, *mut u32, *mut u32, *mut u32) -> i32)(
-        p.ptr(),
-        sectors_per_cluster,
-        bytes_per_sector,
-        free_clusters,
-        clusters,
-    )
-}
-
 pub extern "system" fn FindFirstFileW(path: *const u16, data: *mut c_void) -> Handle {
     let p = wide(path);
     host!("kernel32.dll", "FindFirstFileW": extern "system" fn(*const u16, *mut c_void) -> Handle)(
         p.ptr(),
         data,
-    )
-}
-
-pub extern "system" fn FindFirstFileExW(
-    path: *const u16,
-    level: i32,
-    data: *mut c_void,
-    search: i32,
-    filter: *mut c_void,
-    flags: u32,
-) -> Handle {
-    let p = wide(path);
-    host!("kernel32.dll", "FindFirstFileExW": extern "system" fn(*const u16, i32, *mut c_void, i32, *mut c_void, u32) -> Handle)(
-        p.ptr(),
-        level,
-        data,
-        search,
-        filter,
-        flags,
     )
 }
 
@@ -492,44 +434,11 @@ pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32)
     )
 }
 
-pub extern "system" fn SetCurrentDirectoryA(path: *const c_char) -> i32 {
-    match narrow(path) {
-        Some(p) => {
-            host!("kernel32.dll", "SetCurrentDirectoryW": extern "system" fn(*const u16) -> i32)(
-                p.as_ptr(),
-            )
-        }
-        None => {
-            host!("kernel32.dll", "SetCurrentDirectoryA": extern "system" fn(*const c_char) -> i32)(
-                path,
-            )
-        }
-    }
-}
-
 // The C runtime (ucrtbase, which the title's CRT imports bind to).
 
 pub extern "C" fn _wfopen(path: *const u16, mode: *const u16) -> File {
     let p = wide(path);
     host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(p.ptr(), mode)
-}
-
-pub extern "C" fn _wfopen_s(out: *mut File, path: *const u16, mode: *const u16) -> i32 {
-    let p = wide(path);
-    host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
-        out,
-        p.ptr(),
-        mode,
-    )
-}
-
-pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> File {
-    let p = wide(path);
-    host!("ucrtbase.dll", "_wfsopen": extern "C" fn(*const u16, *const u16, i32) -> File)(
-        p.ptr(),
-        mode,
-        share,
-    )
 }
 
 // Kernel reads into title memory. The GPU side leaves blocks of title GPU
@@ -674,23 +583,6 @@ pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
     }
 }
 
-pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_char) -> i32 {
-    match narrow(path) {
-        Some(p) => {
-            host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
-                out,
-                p.as_ptr(),
-                widen(mode).as_ptr(),
-            )
-        }
-        None => {
-            host!("ucrtbase.dll", "fopen_s": extern "C" fn(*mut File, *const c_char, *const c_char) -> i32)(
-                out, path, mode,
-            )
-        }
-    }
-}
-
 /// `_open(path, flags[, mode])` is variadic; on x64 the optional integer
 /// travels in the same register either way, so it is passed on as is.
 pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
@@ -721,40 +613,11 @@ pub extern "C" fn _wstat64(path: *const u16, stat: *mut c_void) -> i32 {
     host!("ucrtbase.dll", "_wstat64": extern "C" fn(*const u16, *mut c_void) -> i32)(p.ptr(), stat)
 }
 
-pub extern "C" fn _stat64i32(path: *const c_char, stat: *mut c_void) -> i32 {
-    match narrow(path) {
-        Some(p) => {
-            host!("ucrtbase.dll", "_wstat64i32": extern "C" fn(*const u16, *mut c_void) -> i32)(
-                p.as_ptr(),
-                stat,
-            )
-        }
-        None => {
-            host!("ucrtbase.dll", "_stat64i32": extern "C" fn(*const c_char, *mut c_void) -> i32)(
-                path, stat,
-            )
-        }
-    }
-}
-
 pub extern "C" fn remove(path: *const c_char) -> i32 {
     match narrow(path) {
         Some(p) => host!("ucrtbase.dll", "_wremove": extern "C" fn(*const u16) -> i32)(p.as_ptr()),
         None => host!("ucrtbase.dll", "remove": extern "C" fn(*const c_char) -> i32)(path),
     }
-}
-
-pub extern "C" fn _wchmod(path: *const u16, mode: i32) -> i32 {
-    let p = wide(path);
-    host!("ucrtbase.dll", "_wchmod": extern "C" fn(*const u16, i32) -> i32)(p.ptr(), mode)
-}
-
-pub extern "C" fn _wutime64(path: *const u16, times: *mut c_void) -> i32 {
-    let p = wide(path);
-    host!("ucrtbase.dll", "_wutime64": extern "C" fn(*const u16, *mut c_void) -> i32)(
-        p.ptr(),
-        times,
-    )
 }
 
 // The C++ library: `std::basic_filebuf::open` goes through `_Fiopen`.
@@ -810,7 +673,6 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateFileW),
             hle_export!(CreateFileA),
             hle_export!(CreateFile2),
-            hle_export!(DeleteFileA),
             hle_export!(DeleteFileW),
             hle_export!(RemoveDirectoryW),
             hle_export!(SetFileAttributesW),
@@ -819,23 +681,14 @@ pub(crate) fn module() -> HleModule {
             hle_export!(GetFileAttributesW),
             hle_export!(GetFileAttributesExW),
             hle_export!(GetDiskFreeSpaceExW),
-            hle_export!(GetDiskFreeSpaceW),
             hle_export!(FindFirstFileW),
-            hle_export!(FindFirstFileExW),
             hle_export!(MoveFileExW),
-            hle_export!(SetCurrentDirectoryA),
             hle_export!(_wfopen),
-            hle_export!(_wfopen_s),
-            hle_export!(_wfsopen),
             hle_export!(fopen),
-            hle_export!(fopen_s),
             hle_export!(_open),
             hle_export!(_wopen),
             hle_export!(_wstat64),
-            hle_export!(_stat64i32),
             hle_export!(remove),
-            hle_export!(_wchmod),
-            hle_export!(_wutime64),
             HleExport {
                 name: FIOPEN,
                 address: fiopen as *const () as usize,
