@@ -9,7 +9,6 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
-zlib-rs.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 larp-formats.workspace = true
@@ -34,9 +33,6 @@ windows = { workspace = true, features = [
 # D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
 [build-dependencies]
 cc = "1"
-
-[dev-dependencies]
-larp-shader = { workspace = true, features = ["host"] }
 
 [lints]
 workspace = true

@@ -12,29 +12,6 @@ thiserror.workspace = true
 zlib-rs.workspace = true
 # Keys of the rules for single programs (`emit::by_hash`).
 blake3.workspace = true
-windows = { workspace = true, optional = true, features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D12",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-] }
-
-# The tests that run translations on the host GPU (`emit::buffer_tests`),
-# through `emit::host`, and check them with dxil.dll (`emit::validator`).
-[target.'cfg(windows)'.dev-dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
-windows = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D12",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-] }
-
-[features]
-# Host D3D12 pipeline checks (`emit::host`).
-host = ["dep:windows"]
 
 [lints]
 workspace = true

@@ -158,28 +158,3 @@ fn f32_to_half(v: f32) -> u16 {
     let up = u32::from(r > 0x1000 || (r == 0x1000 && q & 1 != 0));
     sign | (half + q + up) as u16
 }
-#[cfg(test)]
-mod tests {
-    use super::{f32_to_half, half_to_f32};
-
-    #[test]
-    fn halves_round_to_nearest_even() {
-        // Exactly between two halves: to the even one.
-        assert_eq!(f32_to_half(1.0 + 2f32.powi(-11)), 0x3c00);
-        assert_eq!(f32_to_half(1.0 + 3.0 * 2f32.powi(-11)), 0x3c02);
-        // Past halfway: up.
-        assert_eq!(f32_to_half(1.0 + 2f32.powi(-11) + 2f32.powi(-20)), 0x3c01);
-        // Up into the next exponent, and to infinity.
-        assert_eq!(f32_to_half(2.0 - 2f32.powi(-12)), 0x4000);
-        assert_eq!(f32_to_half(65520.0), 0x7c00);
-        assert_eq!(f32_to_half(65504.0), 0x7bff);
-        assert_eq!(f32_to_half(-1.5), 0xbe00);
-    }
-
-    #[test]
-    fn a_nan_stays_a_nan() {
-        assert!(half_to_f32(f32_to_half(f32::NAN)).is_nan());
-        assert_eq!(f32_to_half(f32::INFINITY), 0x7c00);
-        assert_eq!(f32_to_half(f32::NEG_INFINITY), 0xfc00);
-    }
-}

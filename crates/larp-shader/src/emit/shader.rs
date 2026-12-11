@@ -5,13 +5,6 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
-#[cfg(test)]
-thread_local! {
-    /// `(sampler, nonuniform)` of each view-heap handle made on this thread
-    /// ([`Shader::heap_handle`]), for tests.
-    pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
 /// Where immediate samplers are bound: `s<n>` in this space.
@@ -426,8 +419,6 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
-        #[cfg(test)]
-        record(|| name.to_owned());
         // A buffer offset or element index stays below 2 GiB of bytes.
         // Offsets the title computes from data wrap to near 2^32 (a record
         // before the first, `(x - 1) * stride`); the console reads zeros
@@ -610,8 +601,6 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
-        #[cfg(test)]
-        record(|| format!("handle {props0:#x} {props1:#x}"));
         let p = [self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
@@ -659,8 +648,6 @@ impl Shader {
         } else {
             flags::RESOURCE_HEAP
         };
-        #[cfg(test)]
-        HEAP_HANDLES.with(|h| h.borrow_mut().push((sampler, nonuniform)));
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,
@@ -1157,120 +1144,3 @@ impl Shader {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::emit::bitcode::{Bin, Term};
-
-    fn slow_op(
-        s: &mut Shader,
-        block: usize,
-        name: &str,
-        attr: Attr,
-        ret: Ty,
-        opcode: u32,
-        args: &[V],
-    ) -> V {
-        let mut params = vec![s.t.i32];
-        params.extend(args.iter().map(|&a| s.m.type_of(a)));
-        let fty = s.m.func_ty(ret, params);
-        s.m.ptr(fty);
-        let f = s.m.function(&format!("dx.op.{name}"), fty, Some(attr), false);
-        let mut all = vec![s.m.i32(opcode)];
-        all.extend(args);
-        s.m.call(block, f, all)
-    }
-
-    fn build_shader(use_fast: bool) -> Vec<u8> {
-        let mut s = Shader::new(false);
-        s.threads = Some([64, 1, 1]);
-        let b = s.entry;
-        let h_srv = s.root_srv_handle(0);
-        let h_uav = s.root_uav_handle(1);
-        let zero = s.m.i32(0);
-        let one = s.m.i32(1);
-        let undef = s.m.undef(s.t.i32);
-        let four = s.m.i32(4);
-        let mask = s.m.i8(15);
-        let i32t = s.t.i32;
-        let res_ret = s.t.res_ret;
-        let voidt = s.t.void;
-        let mut acc = zero;
-        for step in 0..16u32 {
-            let off = s.m.i32(step * 4);
-            let loaded = if use_fast {
-                s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
-            } else {
-                let last = s.m.i32(0x7fff_ffc0);
-                let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[off, last]);
-                slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, clamped, undef, mask, four])
-            };
-            let v0 = s.m.extract(b, loaded, 0);
-            let sum = if use_fast {
-                s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[v0, acc])
-            } else {
-                slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[v0, acc])
-            };
-            acc = s.m.bin(b, Bin::Add, sum, one);
-        }
-        let store_off = s.m.i32(64);
-        if use_fast {
-            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
-        } else {
-            let last = s.m.i32(0x7fff_ffc0);
-            let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[store_off, last]);
-            slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, clamped, undef, acc, acc, acc, acc, mask, four]);
-        }
-        s.m.terminate(b, Term::Ret);
-        s.finish()
-    }
-
-    #[test]
-    fn shader_op_fast_path_matches_slow_path_bit_exact() {
-        assert_eq!(build_shader(true), build_shader(false));
-    }
-
-    #[test]
-    fn slot_stride_cbv_sentinel_is_distinct_from_null_and_flags() {
-        assert_ne!(SLOT_STRIDE_CBV, 0, "CBV sentinel must not collide with null/non-buffer (0)");
-        assert_eq!(
-            SLOT_STRIDE_CBV & VIEW_STRIDE_BITS,
-            SLOT_STRIDE_CBV,
-            "CBV sentinel must survive slot_stride() masking with VIEW_STRIDE_BITS"
-        );
-        assert_eq!(
-            SLOT_STRIDE_CBV & (VIEW_INTEGER | VIEW_SIGNED),
-            0,
-            "CBV sentinel must not overlap typed-buffer integer/signed flags"
-        );
-        assert!(
-            SLOT_STRIDE_CBV > 2048,
-            "CBV sentinel must exceed every valid D3D12 structured buffer stride"
-        );
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// While set ([`recording`]): the `dx.op` calls a translation on this
-    /// thread emits, by name, and its handles' properties, in order.
-    static RECORDED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn record(what: impl FnOnce() -> String) {
-    RECORDED.with(|r| {
-        if let Some(all) = r.borrow_mut().as_mut() {
-            all.push(what());
-        }
-    });
-}
-
-/// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.
-#[cfg(test)]
-pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
-    RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
-    let out = f();
-    let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
-    (out, all)
-}

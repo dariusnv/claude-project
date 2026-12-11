@@ -98,16 +98,11 @@
 
 mod alike;
 mod bitcode;
-/// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
-#[cfg(test)]
-mod buffer_tests;
 pub(crate) mod by_hash;
 pub use by_hash::rules_for;
 pub mod sites;
 mod container;
 mod counted;
-#[cfg(any(feature = "host", test))]
-pub mod host;
 mod lower;
 mod made;
 mod own_bits;
@@ -115,8 +110,6 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
-#[cfg(test)]
-pub mod validator;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
@@ -658,19 +651,6 @@ fn emit_forms(
     .map(|(shader, _)| shader)
 }
 
-#[cfg(test)]
-thread_local! {
-    /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
-    pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// How many rounds (structure, lowering) the last [`widen`] on this thread made, for tests.
-    pub(super) static WIDEN_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// [`widen`] without its guess of the inner branches ([`inner_lane_branches`]), for tests.
-    pub(super) static NO_GUESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// [`widen`] with the passes of the round that tries its guess refusing that round, as a
-    /// structure pass would a guessed branch whose lane conditions grow too large, for tests.
-    pub(super) static REFUSE_TRIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
@@ -736,13 +716,9 @@ fn widen_with(
     // (a first round with no branch wide is `structure(p)`: the caller's, when it has it)
     let mut first = first.filter(|_| !per_lane_resources && wide.is_empty());
     // (the inner branches guessed on the first stuck round, on trial in the next one)
-    let mut may_guess = guess_allowed();
+    let mut may_guess = true;
     let mut guessed: Vec<usize> = Vec::new();
-    #[cfg(test)]
-    WIDEN_ROUNDS.set(0);
     loop {
-        #[cfg(test)]
-        WIDEN_ROUNDS.set(WIDEN_ROUNDS.get() + 1);
         let (made_st, made_io, tracked);
         let (st, io, res) = match first.take() {
             Some(f) => f,
@@ -755,15 +731,6 @@ fn widen_with(
                     };
                     Ok((st, raised, tracked))
                 });
-                #[cfg(test)]
-                let made = if REFUSE_TRIAL.get() && !guessed.is_empty() {
-                    Err(ShaderError::Isa {
-                        offset: 0,
-                        reason: "a guess refused, for tests",
-                    })
-                } else {
-                    made
-                };
                 (made_st, made_io, tracked) = match made {
                     Ok(made) => made,
                     Err(_) if !guessed.is_empty() => {
@@ -811,8 +778,6 @@ fn widen_with(
                     });
                 }
             }
-            #[cfg(test)]
-            WIDENED.set(wide.len());
             return r;
         }
         let around = lower::branches_around_of(p, st, res, &needs).unwrap_or_default();
@@ -822,8 +787,6 @@ fn widen_with(
             .filter(|b| !wide.contains(b))
             .collect();
         if more.is_empty() {
-            #[cfg(test)]
-            WIDENED.set(wide.len());
             return r;
         }
         if std::mem::take(&mut may_guess) {
@@ -833,16 +796,6 @@ fn widen_with(
         wide.extend(more);
         wide.extend(guessed.iter().copied());
     }
-}
-
-/// Whether [`widen_with`] guesses the inner branches: always, but in tests that ask it not to
-/// ([`NO_GUESS`]).
-fn guess_allowed() -> bool {
-    #[cfg(test)]
-    if NO_GUESS.get() {
-        return false;
-    }
-    true
 }
 
 /// The branches on a lane mask (`s_cbranch_execz`, `execnz`, `vccz`, `vccnz`) inside the

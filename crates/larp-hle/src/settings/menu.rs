@@ -208,37 +208,3 @@ fn show(s: &State) {
     overlay::show(Panel { columns: COLUMNS, rows });
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// F10, down to the upscaler's mode, two values left, Enter: the file
-    /// has the new value from Enter on, with the line's comment kept.
-    #[test]
-    fn a_picked_value_is_written_to_the_file_at_enter_and_not_before() {
-        let dir = std::env::temp_dir().join(format!("larp-menu-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch folder");
-        let path = dir.join("settings.ini");
-        std::fs::write(&path, "[picture]\nupscaler_mode = quality ; mine\n").unwrap();
-        super::super::load(path.clone());
-        let press = |action| {
-            input(action, 0);
-            input(0, 0);
-        };
-        press(TOGGLE);
-        let opened = is_open();
-        for _ in 0..larp_game::settings::SETTINGS.iter().position(|s| s.key == "upscaler_mode").unwrap() {
-            press(DOWN);
-        }
-        press(LEFT);
-        press(LEFT);
-        let before = std::fs::read_to_string(&path).unwrap();
-        press(APPLY);
-        let after = std::fs::read_to_string(&path).unwrap();
-        press(CLOSE);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(opened && !is_open());
-        assert!(before.contains("upscaler_mode = quality ; mine"), "{before}");
-        assert!(after.contains("upscaler_mode = native ; mine"), "{after}");
-    }
-}

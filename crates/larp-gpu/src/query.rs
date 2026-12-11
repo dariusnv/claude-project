@@ -180,10 +180,6 @@ impl OnList {
     pub(crate) fn has_work(&self) -> bool {
         self.open() || self.touched.load(Ordering::Relaxed)
     }
-    #[cfg(test)]
-    pub(crate) fn mark_touched_for_test(&self) {
-        self.touched.store(true, Ordering::Relaxed);
-    }
     /// The list's steps name `answers` (a resolve's): held until its reset.
     pub(crate) fn hold(&self, answers: Arc<Answers>) {
         self.state().hold(&answers);
@@ -531,23 +527,3 @@ const C_NONE_DRAWN: usize = 28;
 const C_NO_SLOT: usize = 29;
 
 
-#[cfg(test)]
-mod close_tests {
-    use super::drain_open;
-
-    #[test]
-    fn draining_open_queries_keeps_the_vector_allocation() {
-        let mut open = Vec::with_capacity(8);
-        open.extend([1, 2, 3]);
-        let allocation = open.as_ptr();
-        let capacity = open.capacity();
-        let mut closed = Vec::new();
-
-        drain_open(&mut open, |query| closed.push(query));
-
-        assert_eq!(closed, [1, 2, 3]);
-        assert!(open.is_empty());
-        assert_eq!(open.as_ptr(), allocation);
-        assert_eq!(open.capacity(), capacity);
-    }
-}

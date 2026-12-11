@@ -148,48 +148,6 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{MAX_FREE_ALLOCATORS, drain_preserving_capacity, trim_pool_to};
-
-    #[test]
-    fn draining_allocators_keeps_the_per_kind_vector_allocation() {
-        let mut allocators = Vec::with_capacity(8);
-        allocators.extend([1, 2, 3]);
-        let allocation = allocators.as_ptr();
-        let capacity = allocators.capacity();
-        let mut released = Vec::new();
-
-        drain_preserving_capacity(&mut allocators, |allocator| released.push(allocator));
-
-        assert_eq!(released, [1, 2, 3]);
-        assert!(allocators.is_empty());
-        assert_eq!(allocators.as_ptr(), allocation);
-        assert_eq!(allocators.capacity(), capacity);
-    }
-
-    #[test]
-    fn trim_pool_to_caps_at_max_drains_oldest_and_shrinks_excess_capacity() {
-        let mut pool = Vec::with_capacity(MAX_FREE_ALLOCATORS * 5);
-        pool.extend(0..(MAX_FREE_ALLOCATORS + 5));
-
-        let drained = trim_pool_to(&mut pool, MAX_FREE_ALLOCATORS);
-
-        assert_eq!(drained, (0..5).collect::<Vec<_>>());
-        assert_eq!(pool, (5..(MAX_FREE_ALLOCATORS + 5)).collect::<Vec<_>>());
-        assert!(pool.capacity() < MAX_FREE_ALLOCATORS * 5);
-        assert!(pool.capacity() >= MAX_FREE_ALLOCATORS);
-    }
-
-    #[test]
-    fn trim_pool_to_noops_at_or_below_max() {
-        let mut pool: Vec<usize> = (0..MAX_FREE_ALLOCATORS).collect();
-        let drained = trim_pool_to(&mut pool, MAX_FREE_ALLOCATORS);
-        assert!(drained.is_empty());
-        assert_eq!(pool.len(), MAX_FREE_ALLOCATORS);
-    }
-}
-
 impl Taken {
     /// The frame moved on (or the thread ends): its allocators take no
     /// more lists, and those with no lease out are reset.

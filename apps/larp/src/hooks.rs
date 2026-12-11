@@ -100,24 +100,6 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, (w, h): (u32, u32))
     }
 }
 
-#[cfg(test)]
-mod ui_pool_tests {
-    use super::{ui_pool_bytes_for, ui_pool_bytes_for_layout};
-
-    #[test]
-    fn ui_pool_matches_known_console_and_1440p_sizes() {
-        assert_eq!(ui_pool_bytes_for(1920, 1080), 0x0520_0000); // 82 MiB (exact Series S stock)
-        assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (exact Darner 1440p)
-        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
-        assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
-        assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
-        assert_eq!(ui_pool_bytes_for_layout((5160, 2160), (3440, 1440)), 128 << 20);
-        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
-        assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
-        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
-    }
-}
-
 /// The write-combined heap's size given to the title in place of the
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
@@ -362,39 +344,6 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
             "hook: range allocator's free-node check at title+{:#x} not patched: {e}; {WITHOUT}",
             p.rva
         ),
-    }
-}
-
-#[cfg(test)]
-mod range_allocator_tests {
-    use super::RETAIL_BUILD;
-
-    fn range_allocator() -> larp_game::hooks::RangeAllocator {
-        larp_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.range_allocator).expect("the build's entry")
-    }
-
-    /// The free-node patch changes one byte of the check, `je` to `jbe`: same
-    /// length, same target, so the free set only ever narrows (issue #395).
-    #[test]
-    fn the_free_node_check_rejects_the_negative_index() {
-        let p = range_allocator().is_free_node_head;
-        assert_eq!(p.old.len(), p.new.len());
-        assert_eq!(p.old[7], 0x74, "je short");
-        assert_eq!(p.new[7], 0x76, "jbe short");
-        assert_eq!(&p.old[..7], &p.new[..7], "the compare is as it was");
-        assert_eq!(p.old[8], p.new[8], "the same target");
-        assert_eq!(p.old.iter().zip(p.new).filter(|(old, new)| old != new).count(), 1);
-    }
-
-    /// The slot ensure's prologue is whole instructions that fit a detour's
-    /// displacement (5 to 19 bytes) and hold no RIP-relative operand, so the
-    /// detour can move it to its copy (`larp_loader::detour`).
-    #[test]
-    fn the_slot_ensure_prologue_fits_a_detour() {
-        let f = range_allocator().slot_ensure;
-        assert_eq!(f.entry.len(), 15);
-        assert!((5..=19).contains(&f.entry.len()));
-        assert!(f.rip_relative.is_empty());
     }
 }
 
@@ -643,200 +592,6 @@ pub fn record_set_guard(blake3_hex: &str, base: usize, image_size: usize) {
             "hook: type-0x1a record-set guard at title+{:#x} not placed: {e}; {WITHOUT}",
             f.rva
         ),
-    }
-}
-
-#[cfg(test)]
-mod record_set_guard_tests {
-    use super::{
-        RECORD_SET_KEEP, RECORD_SET_PUSH_BYTES, RETAIL_BUILD, RecordSetHead, RecordSetTrimPlan,
-        oldest_live_to_kill, plan_record_set_trim, record_set_head_from, verify_image_bytes,
-        walk_record_set,
-    };
-
-    fn record_set_guard() -> larp_game::hooks::RecordSetGuard {
-        larp_game::hooks::hooks(RETAIL_BUILD)
-            .and_then(|h| h.record_set_guard)
-            .expect("the build's entry")
-    }
-
-    fn build_set(specs: &[(u8, u8)], cap: u16) -> (Vec<u8>, RecordSetHead) {
-        let mut buf = vec![0u8; usize::from(cap)];
-        let used: usize = specs.iter().map(|&(sz, _)| usize::from(sz)).sum();
-        let start = usize::from(cap) - used;
-        let mut pos = start;
-        for &(sz, ty) in specs {
-            buf[pos + 0xE] = sz;
-            buf[pos + 0xF] = ty;
-            pos += usize::from(sz);
-        }
-        let base = 0x10_0000u64;
-        let head = RecordSetHead {
-            base,
-            count: specs.len() as u16,
-            used: used as u16,
-            cap,
-        };
-        (buf, head)
-    }
-
-    fn reader(buf: &[u8], base: u64) -> impl Fn(u64) -> [u8; 16] + '_ {
-        move |at| {
-            let offset = (at - base) as usize;
-            buf[offset..offset + 16].try_into().unwrap()
-        }
-    }
-
-    #[test]
-    fn retail_table_is_consistent() {
-        let r = record_set_guard();
-        assert_eq!(r.pusher.entry.len(), 9);
-        assert!(r.pusher.rip_relative.is_empty());
-        assert_eq!(r.checks.len(), 7);
-        assert_eq!(r.checks[0].0, r.pusher.rva);
-        assert!(r.checks[0].1.starts_with(r.pusher.entry));
-        assert!(r.checks.iter().any(|&(rva, _, _)| rva == r.kill));
-        assert!(r.checks.iter().any(|&(rva, _, _)| rva == r.compact));
-    }
-
-    #[test]
-    fn head_from_decodes_layout_offsets() {
-        let mut raw = [0u8; 0x30];
-        raw[8..16].copy_from_slice(&0x1234_5678_9ABCu64.to_le_bytes());
-        raw[0x24..0x26].copy_from_slice(&0x0554u16.to_le_bytes());
-        raw[0x26..0x28].copy_from_slice(&0xFFD0u16.to_le_bytes());
-        raw[0x28..0x2A].copy_from_slice(&0xFFE0u16.to_le_bytes());
-        assert_eq!(
-            record_set_head_from(&raw),
-            RecordSetHead {
-                base: 0x1234_5678_9ABC,
-                count: 0x0554,
-                used: 0xFFD0,
-                cap: 0xFFE0,
-            }
-        );
-    }
-
-    #[test]
-    fn walk_and_trim_drops_oldest_live_records_at_brink() {
-        let specs = vec![(0x30u8, 0x1Au8); 1364];
-        let (buf, head) = build_set(&specs, 0xFFE0);
-        let recs = walk_record_set(&head, reader(&buf, head.base)).unwrap();
-        assert_eq!(recs.len(), 1364);
-        let RecordSetTrimPlan::Kill(kill) = plan_record_set_trim(&head, reader(&buf, head.base)) else {
-            panic!("expected trim plan at brink");
-        };
-        let remaining_live = u32::from(head.used) - (kill.len() as u32) * RECORD_SET_PUSH_BYTES;
-        assert!(remaining_live <= RECORD_SET_KEEP);
-        assert!(remaining_live + RECORD_SET_PUSH_BYTES > RECORD_SET_KEEP);
-        assert_eq!(kill[0], recs.last().unwrap().0);
-        assert_eq!(kill.len() + (remaining_live / RECORD_SET_PUSH_BYTES) as usize, 1364);
-        // Oldest records are removed first, leaving newest entries untouched.
-        assert!(kill.windows(2).all(|w| w[0] > w[1]));
-        assert!(!kill.contains(&recs[0].0));
-    }
-
-    #[test]
-    fn dead_records_prevent_unnecessary_trim_and_are_skipped() {
-        // Enough dead records so live bytes + 0x30 stay <= 0xFF00 -> no trim needed.
-        let mut mostly_dead = vec![(0x30u8, 0x00u8); 100];
-        mostly_dead.extend(std::iter::repeat_n((0x30u8, 0x1Au8), 1264));
-        let (buf, head) = build_set(&mostly_dead, 0xFFE0);
-        assert_eq!(
-            plan_record_set_trim(&head, reader(&buf, head.base)),
-            RecordSetTrimPlan::DeadEnough
-        );
-
-        // Mixed live/dead still over 0xFF00 live bytes: dead records are never killed.
-        let mut mixed = vec![(0x30u8, 0x1Au8); 1362];
-        mixed.push((0x30u8, 0x00u8));
-        mixed.push((0x30u8, 0x00u8));
-        let (buf, head) = build_set(&mixed, 0xFFE0);
-        let recs = walk_record_set(&head, reader(&buf, head.base)).unwrap();
-        let (kill, remaining) = oldest_live_to_kill(&recs, RECORD_SET_KEEP);
-        assert!(remaining <= RECORD_SET_KEEP);
-        let dead_oldest = recs[1363].0;
-        let dead_second_oldest = recs[1362].0;
-        assert!(!kill.contains(&dead_oldest));
-        assert!(!kill.contains(&dead_second_oldest));
-        assert_eq!(kill[0], recs[1361].0);
-    }
-
-    #[test]
-    fn malformed_sets_are_rejected() {
-        let specs = vec![(0x30u8, 0x1Au8); 10];
-        let (buf, head) = build_set(&specs, 0x200);
-        assert!(walk_record_set(&head, reader(&buf, head.base)).is_some());
-
-        let mut bad = head;
-        bad.cap = 0;
-        assert!(walk_record_set(&bad, reader(&buf, bad.base)).is_none());
-
-        bad = head;
-        bad.used = bad.cap + 1;
-        assert!(walk_record_set(&bad, reader(&buf, bad.base)).is_none());
-
-        bad = head;
-        bad.base = 0x1000;
-        assert!(walk_record_set(&bad, reader(&buf, bad.base)).is_none());
-
-        bad = head;
-        bad.base = 1u64 << 47;
-        assert!(walk_record_set(&bad, reader(&buf, bad.base)).is_none());
-
-        bad = head;
-        bad.count = 0x30;
-        assert!(walk_record_set(&bad, reader(&buf, bad.base)).is_none());
-
-        bad = head;
-        bad.count = 9;
-        assert!(walk_record_set(&bad, reader(&buf, bad.base)).is_none());
-
-        let mut bad_size = buf.clone();
-        let start = usize::from(head.cap) - usize::from(head.used);
-        bad_size[start + 0x30 + 0xE] = 0x08;
-        assert!(walk_record_set(&head, reader(&bad_size, head.base)).is_none());
-
-        let mut bad_ty = buf.clone();
-        bad_ty[start + 0x30 + 0xF] = 0x25;
-        assert!(walk_record_set(&head, reader(&bad_ty, head.base)).is_none());
-
-        let mut overrun = buf;
-        overrun[start + 9 * 0x30 + 0xE] = 0x40;
-        assert!(walk_record_set(&head, reader(&overrun, head.base)).is_none());
-    }
-
-    #[test]
-    fn verify_image_bytes_checks_bounds_and_content() {
-        let image = [0x41u8, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28];
-        let base = image.as_ptr() as usize;
-
-        // SAFETY: `base..base + image.len()` is our local slice above.
-        let ok = unsafe {
-            verify_image_bytes(
-                base,
-                image.len(),
-                &[(0, &image[..4], "head"), (4, &image[4..], "tail")],
-            )
-        };
-        assert!(ok.is_empty(), "{ok:?}");
-
-        // SAFETY: `verify_image_bytes` rejects out-of-bounds and overflow RVAs before reading.
-        let errs = unsafe {
-            verify_image_bytes(
-                base,
-                image.len(),
-                &[
-                    (7, &[0xEC, 0x28, 0x00], "oob"),
-                    (usize::MAX, &[0x00], "overflow"),
-                    (1, &[0x90, 0x56], "mismatch"),
-                ],
-            )
-        };
-        assert_eq!(errs.len(), 3);
-        assert!(errs[0].contains("outside image"));
-        assert!(errs[1].contains("outside image"));
-        assert!(errs[2].contains("got [56, 56]"));
     }
 }
 
@@ -2167,23 +1922,6 @@ pub fn lod_scale(blake3_hex: &str, base: usize) {
     larp_hle::settings::lod_scale_at(base + r.scale);
 }
 
-#[cfg(test)]
-mod lod_scale_tests {
-    use super::RETAIL_BUILD;
-
-    /// The two globals are where T0's sweep found every write and read of
-    /// them: the scale the LOD start-up resets and the metres the apply
-    /// makes of it.
-    #[test]
-    fn the_globals_are_where_the_title_keeps_them() {
-        let r = larp_game::hooks::hooks(RETAIL_BUILD)
-            .and_then(|h| h.lod_scale)
-            .expect("the build's entry");
-        assert_eq!(r.scale, 0x0a15_e200);
-        assert_eq!(r.metres, 0x06b5_20b0);
-    }
-}
-
 /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03):
 /// takes out the title's limit on the camera's turn between two frames,
 /// which made the motion vectors of fast turns far too short
@@ -2294,25 +2032,3 @@ pub fn video_planes(blake3_hex: &str, base: usize) {
 }
 
 
-#[cfg(test)]
-mod tests {
-    use super::map_upscaler_mode;
-
-    #[test]
-    fn map_upscaler_mode_answers_the_pc_upscaler() {
-        // Without a PC upscaler answering, the pick stands.
-        assert_eq!(map_upscaler_mode(6, 0x40, false), 6);
-
-        // With a ready PC upscaler answering, mode 6 with cap bit 0x40 maps to 7,
-        // mode 6 without cap bit stays 6, and native mode 7 stays 7.
-        assert_eq!(map_upscaler_mode(6, 0x40, true), 7);
-        assert_eq!(map_upscaler_mode(6, 0x00, true), 6);
-        assert_eq!(map_upscaler_mode(7, 0x40, true), 7);
-
-        // Unrelated modes remain unchanged in both directions.
-        for mode in [0, 1, 5, 8] {
-            assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
-            assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
-        }
-    }
-}

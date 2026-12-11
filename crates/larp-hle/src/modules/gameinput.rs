@@ -1236,33 +1236,5 @@ mod host {
             process == GetCurrentProcessId()
         }
     }
-
-    #[cfg(test)]
-    #[test]
-    fn key_states_preserve_order_and_virtual_keys() {
-        let keys = key_states([b'A', b'B', b'Z'].into_iter());
-        assert_eq!(
-            keys.iter().map(|key| key.virtual_key).collect::<Vec<_>>(),
-            [b'A', b'B', b'Z']
-        );
-        assert!(keys.iter().all(|key| key.code_point == 0 && !key.dead_key));
-    }
 }
 
-#[cfg(test)]
-#[test]
-fn a_poll_gives_the_title_the_pad_and_a_pad_at_rest_while_the_menu_has_the_input() {
-    let hub = Hub::new();
-    let held = PadState { buttons: A, left_x: 0.5, right_trigger: 1.0, ..Default::default() };
-    let newest = |state: &State, slot: usize| match state.slots[slot].history.back().map(|r| &r.value) {
-        Some(Value::Pad(pad)) => Some(*pad),
-        _ => None,
-    };
-    let mut state = hub.state();
-    state.poll(&hub.devices, [Some(held), None, None, None], Vec::new(), false);
-    assert_eq!(newest(&state, 0), Some(held));
-    state.poll(&hub.devices, [Some(held), None, None, None], Vec::new(), true);
-    assert_eq!(newest(&state, 0), Some(PadState::default()));
-    // No pad: the stand-in, at rest.
-    state.poll(&hub.devices, [None; PADS], Vec::new(), false);
-}

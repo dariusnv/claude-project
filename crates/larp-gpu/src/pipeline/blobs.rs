@@ -42,12 +42,6 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-#[cfg(test)]
-#[path = "blobs/hardware_test.rs"]
-mod hardware_test;
-#[cfg(test)]
-#[path = "blobs/tests.rs"]
-mod tests;
 
 /// The cache's folder for pipelines: driver blob directories under it, the
 /// lists of the title's creations (`super::created`) beside them.

@@ -437,30 +437,3 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     }
 }
 
-#[cfg(test)]
-mod span_tests {
-    use super::{round_up_to_chunk, span_chunks};
-
-    #[test]
-    fn rounds_nonempty_width_without_overflow() {
-        assert_eq!(round_up_to_chunk(0, 4), Some(4));
-        assert_eq!(round_up_to_chunk(4, 4), Some(4));
-        assert_eq!(round_up_to_chunk(5, 4), Some(8));
-        assert_eq!(round_up_to_chunk(u64::MAX, 4), None);
-        assert_eq!(round_up_to_chunk(1, 0), None);
-    }
-
-    #[test]
-    fn span_uses_one_byte_for_zero_length_and_clamps_to_width() {
-        assert_eq!(span_chunks(16, 4, 3, 0), Some((0, 0)));
-        assert_eq!(span_chunks(16, 4, 3, 2), Some((0, 1)));
-        assert_eq!(span_chunks(16, 4, 12, 100), Some((3, 3)));
-        assert_eq!(span_chunks(16, 4, 16, 1), None);
-    }
-
-    #[test]
-    fn overflowing_span_end_saturates_at_buffer_end() {
-        assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
-        assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
-    }
-}

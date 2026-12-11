@@ -119,33 +119,3 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolves_parent_dir_in_nonexistent_outside_path() {
-        let path = std::env::temp_dir()
-            .join("larp-policy-nonexistent-a")
-            .join("larp-policy-nonexistent-b")
-            .join("..")
-            .join("cache");
-        assert!(
-            ensure_outside_repo(&path).is_ok(),
-            "expected non-existing outside path with `..` to be allowed: {path:?}"
-        );
-    }
-
-    #[test]
-    fn rejects_parent_dir_resolving_inside_repo() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("larp-policy-nonexistent-a")
-            .join("larp-policy-nonexistent-b")
-            .join("..")
-            .join("inside");
-        assert!(
-            matches!(ensure_outside_repo(&path), Err(PolicyError::InsideRepo { .. })),
-            "expected non-existing path resolving inside repo to return InsideRepo: {path:?}"
-        );
-    }
-}

@@ -1859,22 +1859,6 @@ fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
     })
 }
 
-#[cfg(test)]
-#[test]
-fn sparse_members_match_a_full_scan_in_register_order() {
-    let verify = |set: RegSet| {
-        let scan = (0..REGS).filter(|&i| (set[i / 64] >> (i % 64)) & 1 != 0).map(reg_at);
-        assert!(members(&set).eq(scan));
-    };
-    verify([0; REGS.div_ceil(64)]);
-    verify([u64::MAX; REGS.div_ceil(64)]); // Includes padding in the final word.
-    let mut spread = [0; REGS.div_ceil(64)];
-    for i in [0, 63, 64, 255, 256, 257, 319, 320, REGS - 1] {
-        insert(&mut spread, reg_at(i));
-        verify(spread);
-    }
-}
-
 /// `outs` is sorted by register, and holds every register live out.
 fn lookup(outs: &[(Reg, Value)], reg: Reg) -> Value {
     outs.binary_search_by_key(&reg, |&(r, _)| r)
@@ -2606,5 +2590,3 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests;

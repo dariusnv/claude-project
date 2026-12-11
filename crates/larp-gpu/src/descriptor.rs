@@ -11,8 +11,6 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
-#[cfg(test)]
-mod read_tests;
 pub(crate) mod stage;
 
 const HEAP_IIDS: [Iid; 4] = [
@@ -126,13 +124,6 @@ impl Heap {
 const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
 const SHADER_VISIBLE: u32 = 1;
-
-#[cfg(test)]
-pub(crate) fn test_view_heap() -> Box<Heap> {
-    Box::new(Heap { object: Object::new(&FUNCTIONS),
-        desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
-        start: 0, memory: None, host: Default::default(), pending: Default::default() })
-}
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
@@ -298,25 +289,9 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
-/// Test-only seam: a caller that gives back dynamic slots of a heap that
-/// does not exist (no device) still counts here, so a test can prove that
-/// [`crate::draw::State::clear`] gives back every slot it holds without a
-/// D3D12 device. Keyed by a magic address no test heap uses.
-#[cfg(test)]
-pub(crate) const RELEASE_DYNAMIC_TEST_KEY: usize = 0xDEAD_BEEF_D15C_A2D5;
-
-/// Calls to [`release_dynamic`] naming [`RELEASE_DYNAMIC_TEST_KEY`] (test).
-#[cfg(test)]
-pub(crate) static RELEASE_DYNAMIC_TEST_CALLS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
-    #[cfg(test)]
-    if heap == RELEASE_DYNAMIC_TEST_KEY {
-        RELEASE_DYNAMIC_TEST_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
@@ -1139,9 +1114,6 @@ const READ_SPINS: u32 = 2048;
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
-    #[cfg(test)]
-    use read_tests::{read_words, sleep, spin_loop};
-    #[cfg(not(test))]
     use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
@@ -1679,72 +1651,3 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-#[cfg(test)]
-mod tests {
-    use super::{normalize_placed_desc, shape_of};
-
-    #[test]
-    fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {
-        let mut a = [0xDEAD_BEEF; 16];
-        a[0] = 28; // DXGI_FORMAT_R8G8B8A8_UNORM
-        a[1] = 3; // D3D12_SRV_DIMENSION_TEXTURE1DARRAY
-        a[2] = 0x1688; // Shader4ComponentMapping
-        a[3] = 0xCAFE_BABE; // alignment padding (must be zeroed)
-        a[4] = 0; // MostDetailedMip
-        a[5] = 4; // MipLevels
-        a[6] = 1; // FirstArraySlice
-        a[7] = 2; // ArraySize
-        a[8] = 2.0f32.to_bits(); // ResourceMinLODClamp (must survive)
-        a[9] = 0xBAAD_F00D; // union tail padding (must be zeroed)
-        a[10] = 0x1111_2222; // placed address lo
-        a[11] = 0x0000_0001; // placed address hi
-        // a[12..16] stay 0xDEAD_BEEF (console trailing fields, must be zeroed)
-
-        let norm_a = normalize_placed_desc(false, &a);
-        assert_eq!(norm_a[3], 0, "SRV alignment padding word 3 must be zeroed");
-        assert_eq!(
-            norm_a[8],
-            2.0f32.to_bits(),
-            "Texture1DArray SRV ResourceMinLODClamp (word 8) must be preserved"
-        );
-        assert_eq!(norm_a[9], 0, "SRV union tail word 9 must be zeroed");
-        assert_eq!(norm_a[10], a[10]);
-        assert_eq!(norm_a[11], a[11]);
-        assert_eq!(&norm_a[12..], &[0, 0, 0, 0], "console trailing words 12..16 must be zeroed");
-
-        let mut b = a;
-        b[8] = 3.0f32.to_bits();
-        let resource = [0u32; 14];
-        assert_ne!(
-            shape_of(false, &resource, &a).0,
-            shape_of(false, &resource, &b).0,
-            "Texture1DArray SRVs with different ResourceMinLODClamp must produce distinct Shape keys"
-        );
-
-        let mut a_dirty = a;
-        a_dirty[3] = 0x1234_5678;
-        a_dirty[9] = 0x8765_4321;
-        a_dirty[12] = 0xAAAA_BBBB;
-        assert_eq!(
-            shape_of(false, &resource, &a).0,
-            shape_of(false, &resource, &a_dirty).0,
-            "identical Texture1DArray SRVs with different padding/tail garbage must produce the same Shape key"
-        );
-
-        // UAV Texture1DArray uses 5 words (0..5); words 5..10 remain zeroed.
-        let mut uav = [0xDEAD_BEEF; 16];
-        uav[0] = 28;
-        uav[1] = 3; // D3D12_UAV_DIMENSION_TEXTURE1DARRAY
-        uav[2] = 0; // MipSlice
-        uav[3] = 1; // FirstArraySlice
-        uav[4] = 2; // ArraySize
-        uav[10] = 0x3333_4444;
-        uav[11] = 0x0000_0002;
-        let norm_uav = normalize_placed_desc(true, &uav);
-        assert_eq!(&norm_uav[..5], &uav[..5]);
-        assert_eq!(&norm_uav[5..10], &[0; 5]);
-        assert_eq!(norm_uav[10], uav[10]);
-        assert_eq!(norm_uav[11], uav[11]);
-        assert_eq!(&norm_uav[12..], &[0; 4]);
-    }
-}

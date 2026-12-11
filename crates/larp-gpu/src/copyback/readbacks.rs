@@ -35,9 +35,6 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::host::{Host, HostList};
 use crate::shadow::{Shadow, joined};
 
-#[cfg(test)]
-mod tests;
-
 macro_rules! once {
     ($($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();

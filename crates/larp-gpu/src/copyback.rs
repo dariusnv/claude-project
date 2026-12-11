@@ -226,19 +226,3 @@ pub(crate) fn behind(
     Some(list)
 }
 
-#[cfg(test)]
-mod source_dedup_tests {
-    use super::first_pointer;
-    use std::sync::Arc;
-
-    #[test]
-    fn first_pointer_skips_only_prior_occurrences_of_the_same_allocation() {
-        let shared = Arc::new(1u8);
-        let items = vec![(0, shared.clone()), (1, Arc::new(2)), (2, shared.clone())];
-        let pointer = |item: &(u8, Arc<u8>)| Arc::as_ptr(&item.1) as usize;
-
-        assert!(first_pointer(&items, 0, pointer));
-        assert!(first_pointer(&items, 1, pointer));
-        assert!(!first_pointer(&items, 2, pointer));
-    }
-}

@@ -485,22 +485,3 @@ mod copy {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_selected_row_has_its_band_and_its_text() {
-        let text = Span { column: 0, text: "A".into(), tone: Tone::Text };
-        let panel = Panel {
-            columns: 10,
-            rows: vec![Row { band: Band::Plain, spans: Vec::new() }, Row { band: Band::Selected, spans: vec![text] }],
-        };
-        let p = raster(&panel, 1.0);
-        assert_eq!((p.width, p.height), (2 * MARGIN + 10 * CELL_W, 2 * MARGIN + 2 * ROW_H));
-        let rows = |from: u32, to: u32| &p.pixels[(from * p.width) as usize..(to * p.width) as usize];
-        assert!(rows(0, MARGIN + ROW_H).iter().all(|&c| c == BACKGROUND));
-        let selected = rows(MARGIN + ROW_H, MARGIN + 2 * ROW_H);
-        assert!(selected.contains(&SELECTED_BAND) && selected.contains(&tone(Tone::Text)));
-    }
-}

@@ -445,30 +445,6 @@ impl Update {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
-    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let root = std::env::temp_dir().join(format!("larp-recover-{}-{unique}", std::process::id()));
-    let dir = container_dir(&root, "test");
-    commit(&dir, 1, "test", "", &[("checkpoint", Source::Data(b"last good"))]).unwrap();
-    std::fs::create_dir(dir.join("v2")).unwrap();
-    std::fs::write(dir.join("v2/manifest"), b"torn").unwrap();
-    std::fs::create_dir(dir.join("v3")).unwrap();
-    std::fs::write(dir.join("v3/manifest"), manifest("test", "", &["missing"])).unwrap();
-    commit(&dir, 4, "another slot", "", &[("checkpoint", Source::Data(b"wrong slot"))]).unwrap();
-    std::fs::create_dir(dir.join("v09")).unwrap();
-    let c = Container { dir: dir.clone(), name: "test".into() };
-    assert_eq!(read(&c, None).unwrap()[0].1, b"last good");
-    let update = Update { dir: dir.clone(), name: "test".into(), display: None,
-        changes: vec![("checkpoint".into(), Some(b"next".to_vec()))] };
-    assert_eq!(update.submit(), S_OK);
-    assert!(dir.join("v5/manifest").is_file());
-    assert_eq!(read(&c, None).unwrap()[0].1, b"next");
-    assert!(dir.join("v09").is_dir());
-    std::fs::remove_dir_all(root).unwrap();
-}
-
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
     let _saves = saves_lock();

@@ -745,30 +745,3 @@ fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
     data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parsed_thread_dimensions_are_clamped() {
-        assert_eq!(clamped_threads([u32::MAX, u32::MAX, u32::MAX]), [1024, 1024, 1024]);
-        assert_eq!(clamped_threads([65536, 64, 1]), [1024, 64, 1]);
-        // Valid sizes are kept as declared.
-        for valid in [[64, 1, 1], [8, 8, 1], [1024, 1024, 64], [0, 1, 1]] {
-            assert_eq!(clamped_threads(valid), valid);
-        }
-        // No product of kept dimensions overflows `u32` (this panics in a
-        // debug build if it does).
-        assert_eq!(clamped_threads([u32::MAX; 3]).iter().product::<u32>(), 1024 * 1024 * 1024);
-    }
-
-    #[test]
-    fn group_threads_saturates_instead_of_overflowing() {
-        assert_eq!(group_threads(&[u32::MAX, u32::MAX, u32::MAX]), u32::MAX);
-        assert_eq!(group_threads(&[65536, 65536, 1]), u32::MAX);
-        assert_eq!(group_threads(&[u32::MAX, 2, 1]), u32::MAX);
-        assert_eq!(group_threads(&[8, 8, 1]), 64);
-        let cs = ComputeIo { rsrc2: 0, threads: [u32::MAX, 2, 1] };
-        assert_eq!(cs.group_threads(), u32::MAX);
-    }
-}

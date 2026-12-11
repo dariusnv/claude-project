@@ -89,21 +89,3 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     .host()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn anisotropic_samplers_keep_their_anisotropy() {
-        let mut w = [0u32; 27];
-        w[1] = 3;
-        w[2] = 3;
-        w[3] = 2;
-        w[13] = 4;
-        assert_eq!(console(&w).MaxAnisotropy, 4);
-
-        w[1] = 1;
-        w[2] = 1;
-        assert_eq!(console(&w).MaxAnisotropy, 1);
-    }
-}

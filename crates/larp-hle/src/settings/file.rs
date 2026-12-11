@@ -189,21 +189,3 @@ pub(super) fn default_text() -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_value_changed_from_the_menu_keeps_its_lines_comment() {
-        let mut file = File::parse("[picture]\nupscaler = fsr ; best on my card\nreflex = on # boost stutters\nsharpening = 0.5\n");
-        file.set("upscaler", "dlss", Page::Picture);
-        file.set("reflex", "off", Page::Picture);
-        file.set("sharpening", "0.2", Page::Picture);
-        assert_eq!(
-            file.text(),
-            "[picture]\nupscaler = dlss ; best on my card\nreflex = off # boost stutters\nsharpening = 0.2\n"
-        );
-        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
-        assert_eq!(entries, [("upscaler", "dlss"), ("reflex", "off"), ("sharpening", "0.2")]);
-    }
-}

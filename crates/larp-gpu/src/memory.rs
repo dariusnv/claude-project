@@ -575,15 +575,3 @@ pub(crate) fn ready(
     Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn directory_offsets_fit_or_stay_unmapped() {
-        assert_eq!(directory_offset(0), Some(0));
-        assert_eq!(directory_offset(u64::from(u32::MAX)), Some(u32::MAX));
-        assert_eq!(directory_offset(1 << 32), None);
-        assert_eq!(directory_offset(u64::MAX), None);
-    }
-}

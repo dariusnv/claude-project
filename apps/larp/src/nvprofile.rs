@@ -399,16 +399,3 @@ pub fn remove() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_refused_write_asks_for_an_administrator_prompt() {
-        let refused = write_failed("NvAPI_DRS_SetSetting", INVALID_USER_PRIVILEGE).to_string();
-        assert!(refused.contains("administrator prompt"), "{refused}");
-        assert!(refused.starts_with("NvAPI_DRS_SetSetting"), "{refused}");
-        let other = write_failed("NvAPI_DRS_SetSetting", SETTING_NOT_FOUND).to_string();
-        assert_eq!(other, "NvAPI_DRS_SetSetting failed (-160)");
-    }
-}

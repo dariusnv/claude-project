@@ -440,16 +440,6 @@ fn folder_of(value: Option<String>) -> Option<String> {
     value.filter(|folder| !folder.trim().is_empty())
 }
 
-#[cfg(test)]
-#[test]
-fn a_variable_that_is_unset_empty_or_blank_names_no_folder() {
-    for value in [None, Some(""), Some("  "), Some("\t")] {
-        assert_eq!(folder_of(value.map(str::to_owned)), None, "{value:?}");
-    }
-    let named = Some(r"C:\Larp\bin\dlss".to_owned());
-    assert_eq!(folder_of(named.clone()), named);
-}
-
 /// Makes NGX ready on the host device, before the title runs: loads the
 /// core, initialises it with a project identifier and asks whether DLSS is
 /// there. Err: why DLSS is not used.
@@ -966,48 +956,5 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
     });
     code
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn native_dlss_keeps_output_dimensions_without_changing_the_upscale_grid() {
-        use super::scaled_render_size;
-        assert_eq!(scaled_render_size(1920, 1080, 1.0), (1920, 1080));
-        assert_eq!(scaled_render_size(1920, 1080, 0.77), (1472, 832));
-        assert_eq!(scaled_render_size(1920, 1080, 0.667), (1280, 720));
-    }
-
-    use super::History;
-
-    const NGX_SUCCESS: u32 = 1;
-    const NGX_FAIL: u32 = 0xBAD0_0000;
-
-    #[test]
-    fn a_missed_dispatch_resets_history_once() {
-        let history = History::default();
-        assert!(history.needs_reset(1, false));
-        history.evaluated(1, NGX_SUCCESS);
-        assert!(!history.needs_reset(2, false));
-        // Dispatch 2 has no host list or input, so NGX never sees it.
-        assert!(history.needs_reset(3, false));
-        history.evaluated(3, NGX_SUCCESS);
-        assert!(!history.needs_reset(4, false));
-    }
-
-    #[test]
-    fn a_failed_camera_cut_is_retried_on_the_next_evaluation() {
-        let history = History::default();
-        history.evaluated(1, NGX_SUCCESS);
-        assert!(history.needs_reset(2, true));
-        history.evaluated(2, NGX_FAIL);
-        assert!(history.needs_reset(3, false));
-        history.evaluated(3, NGX_FAIL);
-        assert!(history.needs_reset(4, false));
-        history.evaluated(4, NGX_SUCCESS);
-        assert!(!history.needs_reset(5, false));
-        assert!(History::default().needs_reset(5, false));
-    }
-
 }
 

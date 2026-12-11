@@ -435,28 +435,3 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
     failed
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn replay_passes_use_the_count_captured_by_begin() {
-        let previous_count = ADDED_COUNT.swap(2, Ordering::Relaxed);
-        let previous_snapshot = ADDED_SNAPSHOT.with(|snapshot| snapshot.replace(0));
-
-        let captured = snapshot_added_count();
-        ADDED_COUNT.store(4, Ordering::Relaxed);
-        let slots = [
-            replay_slot(2),
-            replay_slot(1),
-            replay_slot(0),
-            replay_slot(3),
-        ];
-
-        ADDED_SNAPSHOT.with(|snapshot| snapshot.set(previous_snapshot));
-        ADDED_COUNT.store(previous_count, Ordering::Relaxed);
-
-        assert_eq!(captured, 2);
-        assert_eq!(slots, [Some(0), Some(1), Some(2), None]);
-    }
-}

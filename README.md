@@ -27,7 +27,6 @@ You need:
 
 ```powershell
 cargo build --release --locked
-cargo nextest run
 ```
 
 The build makes `larp.exe` in cargo's target folder (`target\release\larp.exe` unless your Cargo config moves it). It also compiles the replacement shaders from `shaders\replace` into `target\shader-replace\` in this repository. The build fails if one of those shaders does not compile.

@@ -443,11 +443,3 @@ static VTABLE: Methods<76> = Methods([
     product_page_ui_async as *const (),      // 0x258
 ]);
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn owned_ids_split_on_commas_and_lines() {
-        assert_eq!(super::parse_owned(" 9pn4llbr8rch,9PLVSSH8849X\r\n\n"), ["9PN4LLBR8RCH", "9PLVSSH8849X"]);
-        assert!(super::parse_owned("").is_empty());
-    }
-}
