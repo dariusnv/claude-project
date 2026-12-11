@@ -99,11 +99,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::{Interface, PCSTR, s};
+use windows::core::Interface;
 
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
@@ -3096,48 +3094,11 @@ const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
 /// One of our passes, `source` compiled for a root signature of `shape`.
 fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
-    let compiled = unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            PCSTR::null(),
-            None,
-            None,
-            s!("main"),
-            s!("cs_5_1"),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if compiled.is_err() {
-        let text = errors.map(|e| {
-            // SAFETY: the blob's own bytes.
-            let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
-            String::from_utf8_lossy(b).into_owned()
-        });
-        tracing::warn!(what, errors = text.unwrap_or_default(), "host ray tracing: a pass of ours does not compile");
-        return None;
-    }
-    let code = code?;
     let mut params = vec![crate::host::root_param_constants(0, shape.constants)];
     params.extend((0..shape.srvs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, r)));
     params.extend((0..shape.uavs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, r)));
     let root = crate::host::root_signature_from_params(device, &params).ok()?;
-    // SAFETY: the blob's own bytes; the root signature outlives the call.
-    let pso = unsafe {
-        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
-            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
-            ..Default::default()
-        })
-    };
-    match pso {
+    match crate::host::compute_pipeline(device, source, &root) {
         Ok(pso) => Some(Pass { root, pso }),
         Err(e) => {
             tracing::warn!(what, error = %e, "host ray tracing: a pass of ours has no pipeline");
@@ -3456,7 +3417,8 @@ mod live_parts_tests {
 
     #[test]
     fn triangles_shader_hoists_transform_loads_and_compiles() {
-        use super::{D3DCompile, ID3DBlob, PCSTR, TRIANGLES, s};
+        use super::TRIANGLES;
+        use windows::core::s;
 
         let loop_pos = TRIANGLES.find("for (uint t = id.x;").expect("triangle loop present");
         let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
@@ -3464,61 +3426,22 @@ mod live_parts_tests {
         assert_eq!(before_loop.matches("tf.Load4(").count(), 3);
         assert_eq!(in_loop.matches("tf.Load4(").count(), 0);
 
-        // Compile the built-in cs_5_1 shader via D3DCompile to verify syntax and
-        // register bindings without needing a GPU device.
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: static source string and entry/target literals live for the call.
-        let res = unsafe {
-            D3DCompile(
-                TRIANGLES.as_ptr().cast(),
-                TRIANGLES.len(),
-                PCSTR::null(),
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
-        };
-        assert!(res.is_ok(), "TRIANGLES shader failed to compile: {res:?}");
-        let blob = code.expect("compiled DXBC blob");
-        // SAFETY: valid COM blob returned by D3DCompile.
-        assert!(unsafe { blob.GetBufferSize() } > 0);
+        // Compile the built-in cs_5_1 shader to verify syntax and register
+        // bindings without needing a GPU device.
+        let code = crate::host::compile(TRIANGLES, s!("main"), s!("cs_5_1"));
+        assert!(code.is_ok_and(|code| !code.is_empty()), "TRIANGLES shader failed to compile");
     }
 
     #[test]
     fn copy_shader_uses_structured_uav_and_compiles() {
-        use super::{COPY, D3DCompile, ID3DBlob, PCSTR, s};
+        use super::COPY;
+        use windows::core::s;
 
         assert!(COPY.contains("RWStructuredBuffer<uint>"));
         assert!(!COPY.contains("RWByteAddressBuffer"));
         assert!(!COPY.contains(".Load4("));
 
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: static source string and entry/target literals live for the call.
-        let res = unsafe {
-            D3DCompile(
-                COPY.as_ptr().cast(),
-                COPY.len(),
-                PCSTR::null(),
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
-        };
-        assert!(res.is_ok(), "COPY shader failed to compile: {res:?}");
-        let blob = code.expect("compiled DXBC blob");
-        // SAFETY: valid COM blob returned by D3DCompile.
-        assert!(unsafe { blob.GetBufferSize() } > 0);
+        let code = crate::host::compile(COPY, s!("main"), s!("cs_5_1"));
+        assert!(code.is_ok_and(|code| !code.is_empty()), "COPY shader failed to compile");
     }
 }

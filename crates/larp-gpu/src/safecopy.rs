@@ -9,7 +9,7 @@
 //! 75.9 ms with their bytes, and under Wine each one also takes the lock
 //! over the process's memory map.
 //!
-//! Here the bytes are copied by one `rep movsb`, only where the source is
+//! Here the bytes are copied by one AVX2 routine, only where the source is
 //! known readable from our own notes, decided before the copy
 //! (`crate::watch::read_only_why`): every 64 KiB block of the range is
 //! view memory we made read-only ourselves and the runtime has not remapped
@@ -35,40 +35,13 @@
 //!   every reader ([`read`] says why such a view is readable).
 //!
 //! A vectored handler stays as a backstop: an access violation or in-page
-//! error at the routine's one copy instruction sends the thread to the
+//! error in the routine's copy sends the thread to the
 //! failure return, and the kernel then reads the range. The reads above
 //! expect none; one reader relies on it ([`copy_known`] of memory that
 //! may be gone). Guard pages and stack overflows are not taken.
 
 std::arch::global_asm!(
     ".section .text,\"xr\"",
-    ".p2align 4",
-    ".globl larp_read_in_place",
-    ".def larp_read_in_place; .scl 2; .type 32; .endef",
-    ".seh_proc larp_read_in_place",
-    "larp_read_in_place:",
-    "push rdi",
-    ".seh_pushreg rdi",
-    "push rsi",
-    ".seh_pushreg rsi",
-    ".seh_endprologue",
-    "mov rdi, rcx",
-    "mov rsi, rdx",
-    "mov rcx, r8",
-    ".globl larp_read_in_place_at",
-    "larp_read_in_place_at:",
-    "rep movsb",
-    "xor eax, eax",
-    "pop rsi",
-    "pop rdi",
-    "ret",
-    ".globl larp_read_in_place_fault",
-    "larp_read_in_place_fault:",
-    "mov eax, 1",
-    "pop rsi",
-    "pop rdi",
-    "ret",
-    ".seh_endproc",
     // AVX2 128-byte-per-iteration streaming copy into write-combined (UPLOAD)
     // and write-back host memory. Avoids AMD Zen 4/5 `rep movsb` ~5 GB/s WC
     // degradation (reaches ~35-55 GB/s). Uses only volatile Windows x64 regs.
@@ -154,33 +127,17 @@ std::arch::global_asm!(
 unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
-    fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
     fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// The copy instruction, and where a fault in it goes on.
-    static larp_read_in_place_at: u8;
-    static larp_read_in_place_fault: u8;
+    /// The copy's instructions, and where a fault in them goes on.
     static larp_read_in_place_avx2_begin: u8;
     static larp_read_in_place_avx2_end: u8;
     static larp_read_in_place_avx2_fault: u8;
 }
 
+/// Every supported host has AVX2 (an RTX card's PC: x86-64-v3).
 #[inline]
 unsafe fn copy_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
-    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
-    static MODE: AtomicU8 = AtomicU8::new(0);
-    let mode = match MODE.load(Relaxed) {
-        0 => {
-            let m = if std::is_x86_feature_detected!("avx2") { 2 } else { 1 };
-            MODE.store(m, Relaxed);
-            m
-        }
-        m => m,
-    };
-    if mode == 2 {
-        unsafe { larp_read_in_place_avx2(dst, src, len) }
-    } else {
-        unsafe { larp_read_in_place(dst, src, len) }
-    }
+    unsafe { larp_read_in_place_avx2(dst, src, len) }
 }
 
 fn install() {
@@ -199,10 +156,6 @@ fn install() {
             }
             let context = &mut *(*info).ContextRecord;
             let rip = context.Rip as usize;
-            if rip == std::ptr::addr_of!(larp_read_in_place_at) as usize {
-                context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
-                return EXCEPTION_CONTINUE_EXECUTION;
-            }
             let avx2_begin = std::ptr::addr_of!(larp_read_in_place_avx2_begin) as usize;
             let avx2_end = std::ptr::addr_of!(larp_read_in_place_avx2_end) as usize;
             if rip >= avx2_begin && rip < avx2_end {
