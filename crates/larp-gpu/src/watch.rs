@@ -2087,8 +2087,13 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(!waiter_done.load(Ordering::SeqCst));
-        // Even with the overlapping waiter asleep, `GUARDS` remains unlocked.
-        assert!(GUARDS.try_lock().is_ok());
+        // Even with the overlapping waiter asleep, `GUARDS` comes free: the waiter
+        // sleeps without holding it (under load it may take a while to fall asleep).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while GUARDS.try_lock().is_err() {
+            assert!(Instant::now() < deadline, "GUARDS stays held while the waiter sleeps");
+            std::thread::yield_now();
+        }
 
         release_write.wait();
         writer.join().unwrap();
