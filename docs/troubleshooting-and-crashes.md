@@ -42,7 +42,7 @@ The game has its own hang watchdog. When the game's main loop has not moved on f
 
 ## No sound
 
-If the log says `audio: the title found no audio output it could use and runs without sound`, the game could not set up the default playback device. It keeps running without sound, possibly until the playback device changes or you restart the game. Check the default playback device in Windows' sound settings, then restart the game.
+If the game could not set up the default playback device, it keeps running without sound, possibly until the playback device changes or you restart the game. Check the default playback device in Windows' sound settings (setting its spatial sound once, then back to Off, has fixed it), then restart the game.
 
 
 ## Starting over
