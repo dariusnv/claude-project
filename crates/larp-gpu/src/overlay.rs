@@ -344,74 +344,6 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
     }
 }
 
-/// `picture` made `fx` as wide and `fy` as high, each pixel the mean of what it covers:
-/// the window stretches the swap chain's buffer to another shape (a monitor wider than
-/// 16:9), and the title's picture is drawn narrower to make up for it
-/// (`planes::aspect_viewport`); so is a panel, or the window would stretch it.
-fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
-    let (w, h) = (picture.width as usize, picture.height as usize);
-    let nw = ((w as f32 * fx).round() as usize).clamp(1, w.max(1));
-    let nh = ((h as f32 * fy).round() as usize).clamp(1, h.max(1));
-    if nw == w && nh == h {
-        return picture;
-    }
-    // Each of `to` taking the mean of the `from` it covers, along one axis.
-    fn weights(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
-        let step = from as f32 / to as f32;
-        (0..to)
-            .map(|i| {
-                let (a, b) = (i as f32 * step, (i + 1) as f32 * step);
-                (a.floor() as usize..(b.ceil() as usize).min(from))
-                    .map(|j| (j, ((j + 1) as f32).min(b) - (j as f32).max(a)))
-                    .filter(|&(_, wt)| wt > 0.0)
-                    .map(|(j, wt)| (j, wt / step))
-                    .collect()
-            })
-            .collect()
-    }
-    let (wx, wy) = (weights(w, nw), weights(h, nh));
-    let mut across = vec![[0f32; 3]; nw * h];
-    for y in 0..h {
-        for (x, taps) in wx.iter().enumerate() {
-            let mut sum = [0f32; 3];
-            for &(j, wt) in taps {
-                let p = picture.pixels[y * w + j];
-                for n in 0..3 {
-                    sum[n] += f32::from(p[n]) * wt;
-                }
-            }
-            across[y * nw + x] = sum;
-        }
-    }
-    let mut pixels = vec![[0u8; 3]; nw * nh];
-    for (y, taps) in wy.iter().enumerate() {
-        for x in 0..nw {
-            let mut sum = [0f32; 3];
-            for &(j, wt) in taps {
-                let p = across[j * nw + x];
-                for n in 0..3 {
-                    sum[n] += p[n] * wt;
-                }
-            }
-            pixels[y * nw + x] = sum.map(|v| v.round().clamp(0.0, 255.0) as u8);
-        }
-    }
-    Picture { width: nw as u32, height: nh as u32, pixels }
-}
-
-/// How much narrower (or lower) a panel is drawn on an output `width` x `height`, so that
-/// the window's stretch gives it back its shape, in 4096ths: `(4096, 4096)` when the
-/// window has the buffer's shape.
-fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
-    match crate::planes::aspect_viewport([width, height]) {
-        Some(vp) if width > 0 && height > 0 => (
-            ((vp.Width / width as f32) * 4096.0).round().clamp(256.0, 4096.0) as u32,
-            ((vp.Height / height as f32) * 4096.0).round().clamp(256.0, 4096.0) as u32,
-        ),
-        _ => (4096, 4096),
-    }
-}
-
 pub(crate) use copy::record;
 
 /// The copy of the drawn panel into the back buffer (D3D12).
@@ -421,14 +353,14 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{PLACES, Place, SLOTS, Texel, encode, raster, size, squeeze, squeeze_of};
+    use super::{PLACES, Place, SLOTS, Texel, encode, raster, size};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
     /// it. A changed panel is drawn into a new buffer; the one before lives
     /// on with the lists that copy from it.
     struct Drawn {
-        output: (u32, u32, i32, (u32, u32)),
+        output: (u32, u32, i32),
         buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         number: u64,
         /// How far the picture stands in from the output's edges.
@@ -496,8 +428,7 @@ mod copy {
         place: Place,
     ) -> Option<ID3D12Resource> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
-        let sq = squeeze_of(width, height);
-        let output = (width, height, format.0, sq);
+        let output = (width, height, format.0);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
@@ -515,7 +446,7 @@ mod copy {
             if px(w + 2 * INSET) > width || px(h + 2 * INSET) > height {
                 return None;
             }
-            let picture = squeeze(raster(&panel, scale), sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+            let picture = raster(&panel, scale);
             let inset = px(INSET);
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));

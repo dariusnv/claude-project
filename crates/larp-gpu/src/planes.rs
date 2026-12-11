@@ -17,11 +17,6 @@
 //! weighted by its alpha (one, one minus alpha): that is what blending
 //! interface elements into a cleared target leaves in it.
 //!
-//! The base is the first plane, except under an HDR output mode with two
-//! planes: there `frame_end` gives the interface first (sRGB, 8 bits) and
-//! the scene second (HDR10 colour space, 10 bits), and the scene is the
-//! base, the interface blended over it (`queue::base_plane`).
-//!
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture.
 
@@ -35,11 +30,6 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
 SamplerState stretch : register(s0);
-cbuffer Params : register(b0) {
-    float exposure_mul;
-    float paper_white_nits;
-    uint flags;
-};
 struct Corner {
     float4 at : SV_Position;
     float2 uv : TEXCOORD0;
@@ -50,60 +40,10 @@ Corner corner(uint i : SV_VertexID) {
     c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
     return c;
 }
-float3 pq_to_linear(float3 pq) {
-    float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
-    float3 num = max(p - 0.8359375, 0.0);
-    float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
-    return pow(num / den, 1.0 / 0.1593017578125) * 10000.0;
-}
-float3 linear_to_pq(float3 nits) {
-    float3 y = saturate(nits / 10000.0);
-    float3 p = pow(y, 0.1593017578125);
-    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
-}
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer
-    if ((flags & 2u) != 0u) {
-        float3 lin709 = pow(saturate(col.rgb), 2.2);
-        float3 lin2020 = float3(
-            0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
-            0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
-            0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
-        );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
-        return col;
-    }
-    if (exposure_mul != 1.0) {
-        if ((flags & 1u) != 0u) {
-            col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
-        } else {
-            float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
-            col.rgb = pow(saturate(lin), 1.0 / 2.2);
-        }
-    }
-    return col;
+    return plane.Sample(stretch, c.uv);
 }
 "#;
-
-/// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
-static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
-
-/// Sets the live exposure offset in EV (clamped to `-2.0..=2.0`, 0.0 = off).
-pub fn ask_exposure(ev: f64) {
-    let clamped = if ev.is_finite() { (ev as f32).clamp(-2.0, 2.0) } else { 0.0 };
-    EXPOSURE_EV.store(clamped.to_bits(), Ordering::Relaxed);
-}
-
-/// Current exposure offset in EV.
-pub fn exposure_ev() -> f32 {
-    f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
-}
-
-/// Whether a non-zero exposure offset is currently active.
-pub(crate) fn exposure_active() -> bool {
-    exposure_ev().abs() > 1e-4
-}
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
 /// its list has run, and a present records one for each plane it draws.
@@ -149,26 +89,13 @@ impl Pass {
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
         };
-        let params = [
-            D3D12_ROOT_PARAMETER {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
-                },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        let params = [D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
             },
-            D3D12_ROOT_PARAMETER {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    Constants: D3D12_ROOT_CONSTANTS {
-                        ShaderRegister: 0,
-                        RegisterSpace: 0,
-                        Num32BitValues: 3,
-                    },
-                },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
-            },
-        ];
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        }];
         let sampler = D3D12_STATIC_SAMPLER_DESC {
             Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
             AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -284,49 +211,6 @@ impl Pass {
 /// what `back` holds (`blend`) or in place of it. The draw sets the list's
 /// descriptor heap, root signature, pipeline, target, viewport, scissor
 /// and topology and puts none of them back. False if nothing was drawn.
-/// Computes an aspect-preserving viewport inside `buf` (`[buf_w, buf_h]`) for a window
-/// client size `win` (`[win_w, win_h]`) so DWM's stretch onto 16:10 (`1920x1200`),
-/// 21:9 (`3440x1440`), or 32:9 (`5120x1440`) monitors produces unstretched square pixels
-/// with black letterbox/pillarbox bars (Issue #22). Returns `None` when the aspect ratio
-/// already matches within 1% (all 16:9 monitors) or when `LARP_STRETCH=1` is set.
-fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
-    if buf[0] == 0 || buf[1] == 0 || win[0] == 0 || win[1] == 0 {
-        return None;
-    }
-    let buf_ar = buf[0] as f32 / buf[1] as f32;
-    let win_ar = win[0] as f32 / win[1] as f32;
-    if (win_ar - buf_ar).abs() / buf_ar < 0.01 {
-        return None;
-    }
-    let (bw, bh) = (buf[0] as f32, buf[1] as f32);
-    let (x, y, w, h) = if win_ar < buf_ar {
-        // Taller monitor (e.g. 1920x1200 16:10): letterbox top & bottom.
-        let h = bh * (win_ar / buf_ar);
-        (0.0, (bh - h) * 0.5, bw, h)
-    } else {
-        // Wider monitor (e.g. 3440x1440 21:9, 5120x1440 32:9): pillarbox left & right.
-        let w = bw * (buf_ar / win_ar);
-        ((bw - w) * 0.5, 0.0, w, bh)
-    };
-    Some(D3D12_VIEWPORT {
-        TopLeftX: x,
-        TopLeftY: y,
-        Width: w,
-        Height: h,
-        MinDepth: 0.0,
-        MaxDepth: 1.0,
-    })
-}
-
-pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
-    static STRETCH: OnceLock<bool> = OnceLock::new();
-    if *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")) {
-        return None;
-    }
-    let win = crate::host::shown_client_size()?;
-    aspect_viewport_for(buf, win)
-}
-
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -360,64 +244,18 @@ pub(crate) fn record(
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
-        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
-        let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let window_viewport = aspect_viewport(size);
-        let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
+        list.OMSetRenderTargets(1, Some(&target), false, None);
+        list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
             Height: size[1] as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
-        });
-        if blend && !crate::hud_layout::active()
-            && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
-            let source = plane.GetDesc();
-            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                vp.TopLeftX += (vp.Width - width) * 0.5;
-                vp.Width = width;
-            }
-        }
-        if !blend && window_viewport.is_some() {
-            list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
-        }
-        list.OMSetRenderTargets(1, Some(&target), false, None);
-        list.RSSetViewports(&[vp]);
+        }]);
         list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
     }
     true
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
-        assert!(aspect_viewport_for([3840, 2160], [1920, 1080]).is_none());
-        assert!(aspect_viewport_for([3840, 2160], [2560, 1440]).is_none());
-        // 1920x1200 (16:10): letterboxed vertically so displayed image is 1920x1080
-        let vp = aspect_viewport_for([3840, 2160], [1920, 1200]).unwrap();
-        assert_eq!(vp.TopLeftX, 0.0);
-        assert!((vp.Height - 1944.0).abs() < 0.5);
-        assert!((vp.TopLeftY - 108.0).abs() < 0.5);
-        // 3440x1440 (21:9): pillarboxed horizontally so displayed image is 2560x1440
-        let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
-        assert_eq!(uw.TopLeftY, 0.0);
-        assert!((uw.Width - 2857.67).abs() < 1.0);
-    }
 }

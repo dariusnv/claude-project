@@ -192,24 +192,7 @@ pub fn run(
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
-        let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
-            let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
-                anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
-                let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
-                    .context("HUD dimensions exceed supported texture limits")?;
-                crate::hud_virtual::install(image.base(), &hash, &original, res)?;
-                size
-            } else {
-                (3840, 2160)
-            };
-            // SAFETY: the mapped image is live and no title thread has started.
-            unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
-            let _ = larp_core::NATIVE_OUTPUT.set(res);
-            println!("resolution     native SDR display mode {}x{}", res.0, res.1);
-        } else {
-            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
-        }
+        crate::hooks::ui_pool_for_resolution(&hash, image.base(), matches!(console, Console::SeriesS), res);
     } else if matches!(console, Console::SeriesS) {
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
     }
@@ -239,13 +222,6 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
-    if larp_hle::modules::d3d12x::virtual_hud()
-        && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
-        && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
-        && crate::hooks::frame_reset_for_hud(image.base(), &mode)
-    {
-        crate::hud_virtual::configure_live(image.base(), image.base() + mode.reset_request, output);
-    }
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());

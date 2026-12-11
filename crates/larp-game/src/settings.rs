@@ -36,16 +36,9 @@ pub enum Target {
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS.
     Upscaler,
-    /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
-    Exposure,
-    HudPlacement,
-    HudScale,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
-    /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
-    /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
-    NvapiCvv,
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
@@ -64,12 +57,8 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("dlss"),
             Target::UpscalerScale => Some("performance"),
-            Target::Exposure => Some("0.0 EV"),
-            Target::HudPlacement => Some("centered"),
-            Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
             Target::TextureDetail => Some("full"),
-            Target::NvapiCvv => Some("off"),
             Target::FirstPerson => Some("off"),
         }
     }
@@ -82,11 +71,7 @@ impl Target {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
-            | Target::HudPlacement
-            | Target::HudScale
-            | Target::Exposure
             | Target::TextureDetail
-            | Target::NvapiCvv
             | Target::FirstPerson => false,
         }
     }
@@ -243,8 +228,6 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             c("3840x2160", size(3840, 2160)),
-            c("5120x1440", size(5120, 1440)),
-            c("3440x1440", size(3440, 1440)),
             c("2560x1440", size(2560, 1440)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
@@ -294,50 +277,6 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_UPSCALER_SCALE"),
     },
     Setting {
-        key: "hud_placement",
-        page: Page::Picture,
-        label: "HUD placement",
-        about: "Experimental radar placement on native ultrawide output.",
-        target: Target::HudPlacement,
-        choices: &[c("centered", 0.0), c("screen edges", 1.0)],
-        when: When::Now,
-        env: Some("LARP_HUD_PLACEMENT"),
-    },
-    Setting {
-        key: "hud_scale",
-        page: Page::Picture,
-        label: "HUD scale",
-        about: "Experimental radar size, anchored at the bottom left.",
-        target: Target::HudScale,
-        choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
-        when: When::Now,
-        env: Some("LARP_HUD_SCALE"),
-    },
-    Setting {
-        key: "exposure",
-        page: Page::Picture,
-        label: "Exposure (EV)",
-        about: "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV). Works immediately without restarting.",
-        target: Target::Exposure,
-        choices: &[
-            c("-2.0", -2.0),
-            c("-1.5", -1.5),
-            c("-1.0", -1.0),
-            c("-0.75", -0.75),
-            c("-0.5", -0.5),
-            c("-0.25", -0.25),
-            c("0.0", 0.0),
-            c("+0.25", 0.25),
-            c("+0.5", 0.5),
-            c("+0.75", 0.75),
-            c("+1.0", 1.0),
-            c("+1.5", 1.5),
-            c("+2.0", 2.0),
-        ],
-        when: When::Now,
-        env: Some("LARP_EXPOSURE"),
-    },
-    Setting {
         key: "reflex",
         page: Page::Picture,
         label: "NVIDIA Reflex",
@@ -356,16 +295,6 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
-    },
-    Setting {
-        key: "nvapi_cvv",
-        page: Page::Picture,
-        label: "NVAPI CPU-Visible VRAM (CVV)",
-        about: "Opt-in NVIDIA NVAPI CPU-visible VRAM for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 GPU_UPLOAD is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50). Off by default; takes effect on next start.",
-        target: Target::NvapiCvv,
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Start("host GPU upload buffers are chosen once at device startup"),
-        env: Some("LARP_CVV"),
     },
     Setting {
         key: "first_person",

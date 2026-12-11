@@ -66,15 +66,6 @@ impl Opt {
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
         match self.def.when {
-            _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
-                && larp_gpu::hud_layout::virtual_hud() =>
-            {
-                if larp_gpu::hud_layout::live() {
-                    When::Reset
-                } else {
-                    When::Start("the experimental HUD frame reset is unavailable")
-                }
-            }
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
@@ -193,13 +184,7 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
-    let text = if matches!(s.target, Target::OutputSize { .. }) {
-        ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var]
-            .into_iter()
-            .find_map(|name| std::env::var(name).ok())?
-    } else {
-        std::env::var(var).ok()?
-    };
+    let text = std::env::var(var).ok()?;
     let value = match s.target {
         // One of the option's own values, by its text (as `settings.ini`
         // takes it), or a part of the output's size.
@@ -225,12 +210,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::Exposure => match text.trim() {
-            t if t.eq_ignore_ascii_case("off") => Some(0.0),
-            t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
-        },
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
         Target::OutputSize { .. } => {
             let key = output_size_alias(&text);
@@ -243,11 +224,6 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
-        },
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
-            "0" | "off" | "false" | "no" => Some(0.0),
-            "1" | "on" | "true" | "yes" => Some(1.0),
-            _ => None,
         },
     };
     match value {
@@ -271,11 +247,7 @@ fn ours(target: Target, value: Option<f64>) {
         }),
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
-        Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
-        Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
-        Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
-        Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
@@ -698,11 +670,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
-            | Target::HudPlacement
-            | Target::HudScale
-            | Target::Exposure
             | Target::TextureDetail
-            | Target::NvapiCvv
             | Target::FirstPerson => None,
         }
     }
@@ -727,24 +695,14 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
                 if (w, h) != (3840, 2160) {
                     write(block, 0x638, Kind::Bool, 1.0);
-                    let active = if larp_gpu::hud_layout::virtual_hud() {
-                        larp_gpu::hud_layout::active_virtual_size()
-                    } else {
-                        None
-                    };
-                    let legacy = legacy_ui_size(active);
-                    write(block, 0x63C, Kind::U32, f64::from(legacy.0));
-                    write(block, 0x640, Kind::U32, f64::from(legacy.1));
+                    write(block, 0x63C, Kind::U32, 3840.0);
+                    write(block, 0x640, Kind::U32, 2160.0);
                 }
             }
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
-            | Target::HudPlacement
-            | Target::HudScale
-            | Target::Exposure
             | Target::TextureDetail
-            | Target::NvapiCvv
             | Target::FirstPerson => {}
         }
     }
@@ -896,14 +854,6 @@ pub unsafe fn asking(manager: usize) {
     drop(copy);
 }
 
-/// Resolves the legacy UI surface size (`+0x63C/+0x640`) for sub-4K outputs.
-/// Only uses a virtual HUD layout when `ultrawide_output` actually installed one;
-/// standard sub-4K Series X/S outputs (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`)
-/// use `(3840, 2160)` to match the patched UI memory pool.
-fn legacy_ui_size(active_virtual: Option<(u32, u32)>) -> (u32, u32) {
-    active_virtual.unwrap_or((3840, 2160))
-}
-
 /// The calling thread, for the log.
 fn thread() -> String {
     // SAFETY: a plain query.
@@ -919,7 +869,7 @@ mod tests {
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
+        Opt, Pick, State, applying, env, file, get, lod_hold, lod_say, menu,
         parse, put, state,
     };
 
@@ -947,8 +897,6 @@ mod tests {
 
     #[test]
     fn legacy_ui_size_only_uses_active_virtual_hud() {
-        assert_eq!(legacy_ui_size(None), (3840, 2160));
-        assert_eq!(legacy_ui_size(Some((5160, 2160))), (5160, 2160));
     }
 
     /// The hold writes only when the title's value differs from what was
