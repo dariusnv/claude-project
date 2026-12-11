@@ -88,11 +88,8 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
-    // The command line's console, else the one chosen in the settings menu
-    // (kept beside the settings file), else Series X.
-    let chosen = larp_hle::settings::chosen_console(&larp_hle::runtime::title().settings_file());
-    larp_hle::settings::console_from_command_line(console.is_some());
-    let console = console.unwrap_or(if chosen == Some(true) { Console::SeriesS } else { Console::SeriesX });
+    // The command line's console, else Series X.
+    let console = console.unwrap_or(Console::SeriesX);
     larp_hle::console::set(match console {
         Console::SeriesX => larp_hle::console::Console::SeriesX,
         Console::SeriesS => larp_hle::console::Console::SeriesS,
@@ -815,129 +812,6 @@ mod prompt_style_tests {
     }
 }
 
-/// The start options chosen in the settings menu (its own file beside the
-/// title's settings file, `larp_hle::settings`): each variable the
-/// environment does not set is set from it, each budget the command line
-/// does not give is taken from it. Run before the advisor, mods and title.
-pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
-    let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
-    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = larp_hle::runtime::Title::from_manifest(&manifest);
-    let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
-    let settings = storage.with_file_name("settings.ini");
-    let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
-        ("controls", "LARP_CONTROLS", |v| match v {
-            "mnk" => Some("mnk"),
-            "pad" => Some("pad"),
-            _ => None,
-        }),
-        ("prompts", "LARP_PROMPTS", |v| match v {
-            "xbox" => Some("xbox"),
-            "playstation" => Some("playstation"),
-            "keys" => Some("keys"),
-            _ => None,
-        }),
-        ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
-            "0" => Some("0"),
-            "1" => Some("1"),
-            _ => None,
-        }),
-        ("ds_trigger_strength", "LARP_DS_TRIGGER_STRENGTH", |v| match v {
-            "medium" => Some("medium"),
-            "weak" => Some("weak"),
-            "off" => Some("off"),
-            _ => None,
-        }),
-        ("ds_lightbar", "LARP_DS_LIGHTBAR", |v| match v {
-            "off" => Some("off"),
-            "blue" => Some("blue"),
-            "red" => Some("red"),
-            "amber" => Some("amber"),
-            "magenta" => Some("magenta"),
-            "white" => Some("white"),
-            _ => None,
-        }),
-        ("ds_haptics", "LARP_DS_HAPTICS", |v| match v {
-            "0" => Some("0"),
-            "1" => Some("1"),
-            _ => None,
-        }),
-        ("haptics_gain", "LARP_HAPTICS_GAIN_DB", |v| match v {
-            "0" => Some("0"),
-            "4" => Some("4"),
-            "6" => Some("6"),
-            "8" => Some("8"),
-            "10" => Some("10"),
-            "12" => Some("12"),
-            "14" => Some("14"),
-            _ => None,
-        }),
-        ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
-        ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
-        ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
-            "mini" => Some("mini"),
-            "1" | "medium" => Some("medium"),
-            _ => None,
-        }),
-        ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
-        ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
-        ("display_mode", "LARP_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
-        ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
-            "top-right" => Some("top-right"),
-            "bottom-left" => Some("bottom-left"),
-            "bottom-right" => Some("bottom-right"),
-            _ => None,
-        }),
-        ("panel_opacity", "LARP_PANEL_OPACITY", |v| match v {
-            "0" => Some("0"),
-            "25" => Some("25"),
-            "75" => Some("75"),
-            "100" => Some("100"),
-            _ => None,
-        }),
-        ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
-        ("panel_scale", "LARP_PANEL_SCALE", |v| match v {
-            "50" => Some("50"),
-            "60" => Some("60"),
-            "70" => Some("70"),
-            "80" => Some("80"),
-            "90" => Some("90"),
-            "110" => Some("110"),
-            "120" => Some("120"),
-            "130" => Some("130"),
-            "140" => Some("140"),
-            "150" => Some("150"),
-            _ => None,
-        }),
-        ("panel_color", "LARP_PANEL_COLOR", |v| match v {
-            "plum" => Some("plum"),
-            "graphite" => Some("graphite"),
-            "navy" => Some("navy"),
-            "petrol" => Some("petrol"),
-            "forest" => Some("forest"),
-            "wine" => Some("wine"),
-            "violet" => Some("violet"),
-            "brown" => Some("brown"),
-            "midnight" => Some("midnight"),
-            _ => None,
-        }),
-    ];
-    for (key, var, to) in vars {
-        if std::env::var_os(var).is_some() {
-            continue;
-        }
-        if let Some(to) = value(key).as_deref().and_then(to) {
-            // SAFETY: at the start, before any thread of ours reads the environment.
-            unsafe { std::env::set_var(var, to) };
-            larp_hle::settings::set_by_menu(var);
-            println!("settings       menu: {var}={to}");
-        }
-    }
-    let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
-    (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
-}
 /// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
 /// the process when its heartbeat has not changed for 30 one-second ticks,
 /// by writing to address 0 (`+0x23cf683`, which reads as a crash); larp

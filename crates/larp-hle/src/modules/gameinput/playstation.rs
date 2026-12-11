@@ -365,12 +365,6 @@ pub(super) fn trigger_intensity() -> super::ps5_trigger::Intensity {
     }
 }
 
-/// Updates the DualSense trigger effect intensity live from the F10 menu.
-pub(super) fn set_live_trigger_intensity(spec: &str) {
-    let intensity = super::ps5_trigger::Intensity::parse(Some(spec));
-    LIVE_TRIGGER_INTENSITY.store(intensity as u8, std::sync::atomic::Ordering::Release);
-}
-
 /// The effects to send: the title's own effects (from the hook) when it
 /// built any this frame, otherwise the trigger levels GameInput's
 /// `SetRumble` carries, scaled by the active [`trigger_intensity`].
@@ -499,30 +493,6 @@ static TITLE_LIGHTBAR: std::sync::Mutex<Option<[u8; 3]>> = std::sync::Mutex::new
 /// - `Some(None)`: menu explicitly picked `dynamic` (follow title)
 /// - `Some(Some(rgb))`: menu picked a fixed color (or `off`)
 static LIVE_LIGHTBAR: std::sync::Mutex<Option<Option<[u8; 3]>>> = std::sync::Mutex::new(None);
-
-/// Updates the DualSense light bar live from the F10 settings menu (`None` or
-/// `"dynamic"` returns control to the title's live PS5 light bar effects).
-pub(super) fn set_live_lightbar(spec: Option<&str>) {
-    let parsed = spec.and_then(|s| {
-        let s = s.trim();
-        if s.is_empty() || s.eq_ignore_ascii_case("dynamic") {
-            None
-        } else {
-            parse_lightbar_color(s)
-        }
-    });
-    if parsed.is_none() {
-        let mut title = TITLE_LIGHTBAR
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if title.is_none() {
-            *title = Some(LIGHTBAR_DEFAULT);
-        }
-    }
-    *LIVE_LIGHTBAR
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(parsed);
-}
 
 /// The light bar to show: live F10 override when chosen, else `LARP_DS_LIGHTBAR`,
 /// else the title's live PS5 light bar colour.
@@ -2570,89 +2540,6 @@ mod tests {
     }
 
     static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn live_lightbar_override_updates_and_returns_to_dynamic() {
-        let _guard = STATE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                *LIVE_LIGHTBAR
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                *TITLE_LIGHTBAR
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            }
-        }
-        let _reset = Reset;
-
-        set_live_lightbar(Some("off"));
-        assert_eq!(lightbar(), Some([0, 0, 0]));
-        set_live_lightbar(Some("magenta"));
-        assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_MAGENTA));
-        set_live_lightbar(Some("blue"));
-        assert_eq!(lightbar(), Some(LIGHTBAR_DEFAULT));
-        set_live_lightbar(Some("dynamic"));
-        assert_eq!(lightbar(), Some(LIGHTBAR_DEFAULT));
-        *TITLE_LIGHTBAR
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(title_presets::LIGHTBAR_RED);
-        assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED));
-    }
-
-    #[test]
-    fn live_trigger_intensity_scales_and_releases_active_effects() {
-        use std::sync::atomic::Ordering;
-
-        let _guard = STATE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                LIVE_TRIGGER_INTENSITY.store(0xFF, Ordering::Release);
-                RELEASING.store(false, Ordering::Release);
-                CONNECTED_NOW.store(false, Ordering::Release);
-                sync_active_hooks();
-                clear_effects();
-            }
-        }
-        let _reset = Reset;
-
-        CONNECTED_NOW.store(true, Ordering::Release);
-        let weapon = super::super::ps5_trigger::encode(super::super::ps5_trigger::Trigger::Weapon {
-            start: 2,
-            end: 6,
-            strength: 8,
-        });
-        *HOOKED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers {
-            left: [0; 11],
-            right: weapon,
-        };
-
-        set_live_trigger_intensity("strong");
-        assert_eq!(triggers().right[3], 7);
-        set_live_trigger_intensity("medium");
-        assert_eq!(triggers().right[3], 4);
-        set_live_trigger_intensity("weak");
-        assert_eq!(triggers().right[3], 2);
-        set_live_trigger_intensity("off");
-        assert_eq!(triggers(), Triggers::default());
-        assert_eq!(
-            resolve_trigger_transition(Triggers { left: [0; 11], right: weapon }, triggers()).right,
-            effect_off()
-        );
-        // Switching back to strong restores the original full-strength effect immediately.
-        set_live_trigger_intensity("strong");
-        assert_eq!(triggers().right, weapon);
-    }
 
     #[test]
     fn shutdown_is_idempotent_uninitialized_and_through_disconnect_with_active_trigger() {

@@ -3,7 +3,6 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
-mod advisor;
 mod agility;
 mod census;
 mod copyback;
@@ -53,9 +52,6 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
-    /// Display language (e.g. en, de, fr, es, pl, pt-BR, ru, tr, zh-CN, zh-TW, auto).
-    #[arg(long, global = true, value_name = "TAG")]
-    lang: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -214,7 +210,6 @@ fn main() -> Result<()> {
     agility::choose();
     larp_core::logging::init();
     let cli = Cli::parse();
-    larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
             file,
@@ -256,19 +251,10 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            let own = nvprofile::own_name();
             // After a run that ended in a device removal with a short GPU
             // timeout: offer to raise it (`tdr_cmd.rs`).
             if execute {
                 tdr_cmd::offer(std::env::current_exe().ok().as_deref());
-            }
-            let heap = nvprofile::query_heap_mb(&own);
-            larp_hle::settings::shader_heap_is(heap);
-            // The start options chosen in the settings menu, where the
-            // environment and the command line leave them.
-            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
-            if execute {
-                advisor::check(heap);
                 mods::load_mods();
             }
             run::run(
@@ -368,9 +354,6 @@ fn describe_game_dir(path: Option<&std::path::Path>) -> String {
 fn show_config() -> Result<()> {
     let cfg = larp_core::Config::load()?;
     let game = describe_game_dir(cfg.game_dir.as_deref());
-    let tag = larp_core::i18n::language();
-    let lang_name = larp_core::i18n::language_name(tag).unwrap_or(tag);
-    println!("language    : {tag} ({lang_name})");
     println!("game_dir    : {game}");
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());

@@ -52,9 +52,6 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
-    /// Display language for the layer's menu, overlay and advisor
-    /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
-    Language,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -77,7 +74,6 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
-            Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
         }
     }
@@ -96,8 +92,7 @@ impl Target {
             | Target::Exposure
             | Target::TextureDetail
             | Target::NvapiCvv
-            | Target::FirstPerson
-            | Target::Language => false,
+            | Target::FirstPerson => false,
         }
     }
 }
@@ -238,28 +233,6 @@ pub fn renamed_key(key: &str) -> Option<&'static str> {
 /// resolutions, refresh rate, the window, triple buffering) and the HDR
 /// fields (the layer's swap chain is not an HDR one).
 pub const SETTINGS: &[Setting] = &[
-    Setting {
-        key: "language",
-        page: Page::Picture,
-        label: "Language",
-        about: "Display language for the menu, performance overlay and advisor. Takes effect immediately.",
-        target: Target::Language,
-        choices: &[
-            c("en", 0.0),
-            c("de", 1.0),
-            c("fr", 2.0),
-            c("pl", 3.0),
-            c("tr", 4.0),
-            c("zh-CN", 5.0),
-            c("zh-TW", 6.0),
-            c("es", 7.0),
-            c("pt-BR", 8.0),
-            c("ru", 9.0),
-            c("it", 10.0),
-        ],
-        when: When::Now,
-        env: Some("LARP_LANGUAGE"),
-    },
     Setting {
         key: "resolution",
         page: Page::Picture,

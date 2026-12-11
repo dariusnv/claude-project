@@ -18,11 +18,8 @@
 //! boundary before it makes the renderer's resources again
 //! (`larp_game::settings::When::Reset`).
 
-mod extra;
 mod file;
-mod look;
 mod menu;
-mod share;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -31,12 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
-pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
-    input_with_state, is_open,
-};
-#[cfg(test)]
-pub(crate) use menu::{SWALLOW_MAX, Swallow};
+pub use menu::{APPLY, CLOSE, DOWN, LEFT, RIGHT, TOGGLE, UP, input, is_open};
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -104,30 +96,6 @@ impl Opt {
         }
     }
 
-    /// Display text for the F10 overlay menu (localised, unlike [`Self::text`]).
-    fn display_text(&self, pick: Pick) -> String {
-        match pick {
-            Some(i) => display_choice(self.def.target, self.def.choices[i].text),
-            None if let Some(ours) = self.def.target.layer_default() => {
-                let default_word = larp_core::i18n::text("menu.value.default");
-                let ours_label = match self.def.target {
-                    Target::Upscaler => {
-                        larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
-                    }
-                    _ => display_choice(self.def.target, ours),
-                };
-                format!("{default_word} ({ours_label})")
-            }
-            None => {
-                let title_word = larp_core::i18n::text("menu.value.title");
-                match self.title {
-                    Some(v) => format!("{title_word} ({})", self.number(v)),
-                    None => title_word.to_owned(),
-                }
-            }
-        }
-    }
-
     /// A number as its choice's text if one has it.
     fn number(&self, v: f64) -> String {
         if let Some(c) = self.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
@@ -173,21 +141,8 @@ static LOD_WANT: AtomicU32 = AtomicU32::new(0);
 static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 /// Corrections said so far, to the log's sixteen lines a run.
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
-/// Whether the F10 settings menu overlay is currently open (lock-free read).
+/// Whether the settings menu is open (read without the state's lock).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
-
-pub(super) fn menu_open() -> bool {
-    MENU_OPEN.load(Ordering::Relaxed)
-}
-
-pub(super) fn set_menu_open(open: bool) {
-    MENU_OPEN.store(open, Ordering::Relaxed);
-}
-
-#[cfg(test)]
-pub(crate) fn set_menu_open_for_test(open: bool) {
-    set_menu_open(open);
-}
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -301,16 +256,6 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
         },
-        Target::Language => {
-            let trimmed = text.trim();
-            if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
-                Some(-1.0)
-            } else {
-                larp_core::i18n::language_tag(trimmed)
-                    .and_then(|tag| s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(tag)))
-                    .map(|c| c.value)
-            }
-        }
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -340,66 +285,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
-        Target::Language => {
-            const LANG_TAGS: [&str; 11] =
-                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
-            let tag = match value {
-                Some(v) if v >= 0.0 => LANG_TAGS.get(v as usize).copied(),
-                _ => None,
-            };
-            larp_core::i18n::set_language(tag);
-        }
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
-}
-
-fn display_choice(target: Target, text: &str) -> String {
-    if target == Target::Language {
-        return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
-    }
-    let key = match text {
-        "off" => Some("menu.choice.off"),
-        "on" => Some("menu.choice.on"),
-        "low" => Some("menu.choice.low"),
-        "medium" => Some("menu.choice.medium"),
-        "high" => Some("menu.choice.high"),
-        "ultra" => Some("menu.choice.ultra"),
-        "native" => Some("menu.choice.native"),
-        "ultra quality" => Some("menu.choice.ultra_quality"),
-        "quality" => Some("menu.choice.quality"),
-        "balanced" => Some("menu.choice.balanced"),
-        "performance" => Some("menu.choice.performance"),
-        "ultra performance" => Some("menu.choice.ultra_performance"),
-        "boost" => Some("menu.choice.boost"),
-        "full" => Some("menu.choice.full"),
-        "1 level down" => Some("menu.choice.1_level_down"),
-        "2 levels down" => Some("menu.choice.2_levels_down"),
-        "auto" => Some("menu.choice.auto"),
-        _ => None,
-    };
-    key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
-}
-
-/// How one of the layer's own options stands, where it can say: a line
-/// for the menu, empty with nothing to say.
-fn ours_status(target: Target) -> String {
-    match target {
-        Target::Reflex => larp_gpu::reflex::status(),
-        Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
-        Target::Sharpening => larp_gpu::sharpen::status(),
-        Target::Exposure => larp_gpu::planes::exposure_status(),
-        Target::HudPlacement | Target::HudScale => String::new(),
-        Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
-        Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
-    }
-}
-
-pub use extra::{set_by_menu, shader_heap_is};
-
-/// The menu's own file beside the settings file (`menu::menu_file`).
-fn menu_path(settings: &Path) -> PathBuf {
-    settings.with_file_name("menu_style.ini")
 }
 
 /// A settings file's text, decoded as `controls.ini` is
@@ -414,23 +301,6 @@ fn read_text(path: &Path) -> std::io::Result<String> {
         Some(rest) => rest.to_owned(),
         None => text,
     })
-}
-
-/// The menu's own file as key and value.
-fn menu_values(settings: &Path) -> std::collections::BTreeMap<String, String> {
-    let text = read_text(&menu_path(settings)).unwrap_or_default();
-    text.lines()
-        .filter_map(|l| {
-            let (k, v) = l.split_once('=')?;
-            Some((k.trim().to_owned(), v.trim().to_owned()))
-        })
-        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
-        .collect()
-}
-
-/// A value of the menu's own file beside `settings`.
-pub fn menu_value(settings: &Path, key: &str) -> Option<String> {
-    menu_values(settings).remove(key)
 }
 
 /// The settings file's keys that are the layer's own and no option of the
@@ -468,7 +338,7 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod layer_tests {
-    use super::{LAYER_KEYS, SETTINGS, file, layer_value, layer_value_in, menu_value};
+    use super::{LAYER_KEYS, SETTINGS, file, layer_value, layer_value_in};
 
     #[test]
     fn a_layer_key_is_read_as_written_whatever_its_section() {
@@ -481,6 +351,15 @@ mod layer_tests {
         let text = "pipeline_cache_dir = D:\\a\npipeline_cache_dir = default\n";
         assert_eq!(layer_value_in(text, "pipeline_cache_dir").as_deref(), Some("default"));
         assert_eq!(layer_value_in("[picture]\n", "pipeline_cache_dir"), None);
+    }
+
+    #[test]
+    fn layer_keys_are_no_menu_options_and_the_default_file_has_each() {
+        let text = file::default_text();
+        for key in LAYER_KEYS {
+            assert!(SETTINGS.iter().all(|s| s.key != *key), "{key} is also an option");
+            assert_eq!(layer_value_in(&text, key).as_deref(), Some("default"), "{key}");
+        }
     }
 
     /// A settings file saved as UTF-16 (PowerShell 5's `>` and `Out-File`,
@@ -511,42 +390,11 @@ mod layer_tests {
         std::fs::write(&settings, b"pipeline_cache_dir = D:\\cach\xE9\n").unwrap();
         let a_code_page_path = layer_value(&settings, "pipeline_cache_dir");
 
-        std::fs::write(dir.join("menu_style.ini"), utf16("console = series-s\n")).unwrap();
-        let menu = menu_value(&settings, "console");
-
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(from_utf16, (Some("0".to_owned()), Some(r"D:\cache".to_owned())));
         assert_eq!(beside_a_code_page_comment.as_deref(), Some(r"D:\cache"));
         assert_eq!(a_code_page_path, None);
-        assert_eq!(menu.as_deref(), Some("series-s"));
     }
-
-    #[test]
-    fn layer_keys_are_no_menu_options_and_the_default_file_has_each() {
-        let text = file::default_text();
-        for key in LAYER_KEYS {
-            assert!(SETTINGS.iter().all(|s| s.key != *key), "{key} is also an option");
-            assert_eq!(layer_value_in(&text, key).as_deref(), Some("default"), "{key}");
-        }
-    }
-}
-
-/// The console chosen in the settings menu for the next start: true for
-/// Series S, false for Series X, none if not chosen.
-pub fn chosen_console(settings: &Path) -> Option<bool> {
-    match menu_value(settings, "console")?.as_str() {
-        "series-s" => Some(true),
-        "series-x" => Some(false),
-        _ => None,
-    }
-}
-
-static CONSOLE_FROM_COMMAND_LINE: AtomicBool = AtomicBool::new(false);
-
-/// Whether the command line chose the console (the menu's choice is then
-/// not used).
-pub fn console_from_command_line(given: bool) {
-    CONSOLE_FROM_COMMAND_LINE.store(given, Ordering::Relaxed);
 }
 
 /// Writes the file's text, through a new file put in its place.
@@ -661,9 +509,7 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
-        if o.def.target != Target::Language || o.written().is_some() {
-            ours(o.def.target, o.written());
-        }
+        ours(o.def.target, o.written());
     }
     let set: Vec<String> = opts
         .iter()
@@ -722,17 +568,9 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
     });
-    larp_gpu::on_alt_enter(alt_enter_switched);
     larp_gpu::on_presenter_message(Some(
         crate::modules::gameinput::mouse::handle_window_message,
     ));
-}
-
-/// Alt+Enter switched the window, on the window's thread (`larp_gpu::on_alt_enter`).
-fn alt_enter_switched(borderless: bool) {
-    if let Some(s) = state().as_mut() {
-        extra::alt_enter_switched(s, borderless);
-    }
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -874,8 +712,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Exposure
             | Target::TextureDetail
             | Target::NvapiCvv
-            | Target::FirstPerson
-            | Target::Language => None,
+            | Target::FirstPerson => None,
         }
     }
 }
@@ -918,8 +755,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Exposure
             | Target::TextureDetail
             | Target::NvapiCvv
-            | Target::FirstPerson
-            | Target::Language => {}
+            | Target::FirstPerson => {}
         }
     }
 }

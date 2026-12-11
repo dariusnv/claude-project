@@ -105,18 +105,6 @@ pub(crate) fn exposure_active() -> bool {
     exposure_ev().abs() > 1e-4
 }
 
-/// Status string for the F10 settings menu.
-pub fn exposure_status() -> String {
-    let ev = exposure_ev();
-    if ev.abs() <= 1e-4 {
-        String::new()
-    } else {
-        let sign_ev = format!("{ev:+.2}");
-        let mul = format!("{:.2}", ev.exp2());
-        larp_core::i18n::format("status.exposure_active", &[&sign_ev, &mul])
-    }
-}
-
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
 /// its list has run, and a present records one for each plane it draws.
 const VIEWS: u32 = 64;

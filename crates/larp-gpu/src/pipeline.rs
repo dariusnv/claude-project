@@ -588,14 +588,6 @@ pub(crate) fn note_frame_duration_us(us: u64) {
     make::note_frame_duration_us(us);
 }
 
-/// Host pipelines, for the performance panel: made (compiled by the
-/// driver) and loaded from the library since the start; being made now (our
-/// translation and the driver's compile), and queued and not made yet.
-pub(crate) fn host_counts() -> [u64; 4] {
-    use std::sync::atomic::Ordering::Relaxed;
-    [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
-}
-
 /// Shader hashes as printed in the pipeline diagnostics.
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     value

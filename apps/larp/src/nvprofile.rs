@@ -351,18 +351,6 @@ pub fn status(exes: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Read-only query for the startup advisor: returns `Some(Some(mb))` if NVIDIA
-/// driver is present and shader heap is set, `Some(None)` if NVIDIA driver is
-/// present and shader heap is still at default 512 MiB, or `None` if no NVIDIA driver.
-pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
-    let drs = Drs::open().ok()?;
-    let bytes = match drs.profile_of(exe).ok()? {
-        Some((handle, _)) => drs.heap(handle).ok()?,
-        None => None,
-    };
-    Some(bytes.map(|b| b >> 20))
-}
-
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     if !SIZES_MB.contains(&mb) {
         bail!("--mb {mb}: use 1024 or 2048");

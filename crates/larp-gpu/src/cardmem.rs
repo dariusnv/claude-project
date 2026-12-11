@@ -257,15 +257,6 @@ pub fn texture_drop_placed() {
     TEXTURE_DROP_PLACED.store(true, Relaxed);
 }
 
-/// The texture detail's line for the menu: empty when it takes effect.
-pub fn texture_drop_status() -> String {
-    if TEXTURE_DROP_PLACED.load(Relaxed) {
-        String::new()
-    } else {
-        larp_core::i18n::text("status.texture_drop_inactive").to_owned()
-    }
-}
-
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.

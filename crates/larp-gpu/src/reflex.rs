@@ -147,21 +147,6 @@ pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
-/// For the settings menu: how the mode stands now.
-pub fn status() -> String {
-    let wanted = wanted_now();
-    if GIVEN.load(Relaxed) != wanted {
-        return larp_core::i18n::text("status.reflex_next_frame").to_owned();
-    }
-    match API.get() {
-        Some(Err(why)) if wanted != Mode::Off as u8 => larp_core::i18n::format("status.not_there", &[why]),
-        _ if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) => {
-            larp_core::i18n::text("status.reflex_refused").to_owned()
-        }
-        _ => String::new(),
-    }
-}
-
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
 /// The mode asked for.

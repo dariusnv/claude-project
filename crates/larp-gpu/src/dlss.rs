@@ -210,43 +210,6 @@ pub fn live() -> bool {
     NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
 }
 
-/// For the settings menu: how the upscaler stands against what was asked
-/// for: which answers (and FSR's version), why one asked is not there, or
-/// when what is asked is taken; empty with nothing to say.
-pub fn status() -> String {
-    if let Some(why) = NOT_USED.get() {
-        return larp_core::i18n::format("status.not_there", &[why]);
-    }
-    let mut said = Vec::new();
-    let asked = ASKED_UPSCALER.load(Relaxed);
-    if matches!(asked, DLSS | FSR | DITTO) && !ready(asked) {
-        let why = MISSING[asked as usize - 1]
-            .get()
-            .map(String::as_str)
-            .unwrap_or_else(|| larp_core::i18n::text("status.not_readied"));
-        said.push(larp_core::i18n::format("status.upscaler_missing", &[&name(asked), &why]));
-    }
-    match TAKEN.load(Relaxed) {
-        taken if taken != NOT_TAKEN && taken != asked_for() => {
-            let key = if live() { "status.waits_frame_reset" } else { "status.taken_next_start" };
-            said.push(larp_core::i18n::text(key).to_owned());
-        }
-        taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
-            DLSS => said.push(larp_core::i18n::text("status.dlss_answers").to_owned()),
-            DITTO => said.push(match crate::fsr::version(crate::ffx::Library::Ditto) {
-                Some(v) => larp_core::i18n::format("status.ditto_version_answers", &[&v]),
-                None => larp_core::i18n::text("status.ditto_answers").to_owned(),
-            }),
-            FSR => said.push(match crate::fsr::version(crate::ffx::Library::Amd) {
-                Some(v) => larp_core::i18n::format("status.fsr_version_answers", &[&v]),
-                None => larp_core::i18n::text("status.fsr_answers").to_owned(),
-            }),
-            _ => {}
-        },
-    }
-    said.join(" ")
-}
-
 /// What the title is answered with: at its first question what is asked,
 /// from then on what its last frame reset took ([`resetting`]).
 fn taken() -> u64 {
@@ -271,16 +234,6 @@ pub fn render_frame_begins() {
         // and render threads.
         unsafe { (request as *mut u8).write_volatile(1) };
     }
-}
-
-/// The upscaler that answers as the title was last told, or as asked
-/// before it was told anything (for the settings menu): [`OWN`], [`DLSS`]
-/// or [`FSR`].
-pub(crate) fn upscaler() -> u32 {
-    upscaler_of(match TAKEN.load(Relaxed) {
-        NOT_TAKEN => asked_for(),
-        taken => taken,
-    })
 }
 
 /// The title's frame reset is about to set its output and render size, the

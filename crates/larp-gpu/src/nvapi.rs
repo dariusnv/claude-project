@@ -52,18 +52,6 @@ pub(crate) fn note_status(text: impl Into<String>) {
     *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.into());
 }
 
-/// Current CVV status line shown in the F10 menu.
-pub fn status() -> String {
-    if let Some(s) = STATUS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        return s.clone();
-    }
-    if cvv_asked() {
-        "enabled (awaiting GPU probe)".to_owned()
-    } else {
-        "off (default)".to_owned()
-    }
-}
-
 /// `NV_HEAP_PARAMS_V1` from `nvapi.h`.
 #[repr(C)]
 struct NvHeapParams {
