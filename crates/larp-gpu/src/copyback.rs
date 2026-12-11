@@ -106,7 +106,7 @@ fn lock_mode(resource: crate::object::This, out: *mut *mut u8) -> Option<u8> {
 /// title's statement that its CPU reads what the GPU wrote there: the
 /// exposure value targets, the trail map's byte grids, the 1k block.
 /// It is answered with the
-/// texture's readback buffer (`buffers`, [`buffers::Case::ReadMap`]), made
+/// texture's readback buffer (`buffers`), made
 /// at the first such Map and filled behind each submission that writes the
 /// texture, once behind the next for a write sent before. `tex_lock` adds
 /// the subresource's offset in its layout to the answer, the read range's
@@ -150,7 +150,7 @@ pub(crate) fn mapped(
         );
         return None;
     }
-    match buffers::texture_buffer(resource as usize, buffers::Case::ReadMap) {
+    match buffers::texture_buffer(resource as usize) {
         Ok(address) => {
             Some(address as *mut u8)
         }

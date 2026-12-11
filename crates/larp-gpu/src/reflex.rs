@@ -114,9 +114,9 @@ pub enum Mode {
     Boost = 2,
 }
 
-/// NVAPI's calls, or why there are none; looked for when the mode is first
-/// asked to be on.
-static API: OnceLock<Result<Api, String>> = OnceLock::new();
+/// NVAPI's calls, or none where NVAPI cannot be loaded; looked for when the
+/// mode is first asked to be on.
+static API: OnceLock<Option<Api>> = OnceLock::new();
 /// The mode asked for, the one last given to the driver (`NONE` before the
 /// first), and whether the driver has the mode on.
 static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
@@ -141,7 +141,7 @@ fn api() -> Option<&'static Api> {
     if GIVEN.load(Relaxed) != wanted {
         give(wanted);
     }
-    if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
+    if ACTIVE.load(Relaxed) { API.get()?.as_ref() } else { None }
 }
 
 /// Gives the mode asked for to the driver: one thread at a time.
@@ -154,16 +154,10 @@ fn give(wanted: u8) {
     }
     let on = wanted != Mode::Off as u8;
     // Off with NVAPI never loaded: nothing to tell the driver.
-    let api = if on { Some(API.get_or_init(load)) } else { API.get() };
+    let api = if on { API.get_or_init(load).as_ref() } else { API.get().and_then(Option::as_ref) };
     let active = match api {
         None => false,
-        Some(Err(why)) => {
-            if on {
-                tracing::info!("Reflex: not available: {why}");
-            }
-            false
-        }
-        Some(Ok(api)) => {
+        Some(api) => {
             let boost = wanted == Mode::Boost as u8;
             let mut mode = SleepMode {
                 version: version::<SleepMode>(),
@@ -190,48 +184,45 @@ fn give(wanted: u8) {
     GIVEN.store(wanted, Relaxed);
 }
 
-fn load() -> Result<Api, String> {
+fn load() -> Option<Api> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    let host = crate::host::host().ok_or("no host device")?;
+    let host = crate::host::host()?;
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
     // SAFETY: a terminated name.
     let module = unsafe { LoadLibraryW(name.as_ptr()) };
     if module.is_null() {
-        return Err("no nvapi64.dll: the card's driver is not NVIDIA's".into());
+        return None;
     }
     // SAFETY: a loaded module and a terminated name.
-    let query = unsafe { GetProcAddress(module, c"nvapi_QueryInterface".as_ptr().cast()) }
-        .ok_or("nvapi64.dll has no nvapi_QueryInterface")?;
+    let query = unsafe { GetProcAddress(module, c"nvapi_QueryInterface".as_ptr().cast()) }?;
     // SAFETY: NVAPI's one export, which takes a function's number and
     // returns the function or null.
     let query: unsafe extern "C" fn(u32) -> *mut c_void = unsafe { std::mem::transmute(query) };
-    let find = |id: u32, name: &str| {
+    let find = |id: u32| {
         // SAFETY: as above.
         let f = unsafe { query(id) };
-        if f.is_null() { Err(format!("NVAPI has no {name}")) } else { Ok(f) }
+        (!f.is_null()).then_some(f)
     };
     // SAFETY: each is NVAPI's function of that number, with its signature
     // from NVAPI's header.
     let (initialize, set_sleep_mode, sleep, marker) = unsafe {
         (
-            std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(find(INITIALIZE, "NvAPI_Initialize")?),
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(find(INITIALIZE)?),
             std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32>(find(
                 SET_SLEEP_MODE,
-                "NvAPI_D3D_SetSleepMode",
             )?),
-            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void) -> i32>(find(SLEEP, "NvAPI_D3D_Sleep")?),
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void) -> i32>(find(SLEEP)?),
             std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32>(find(
                 SET_LATENCY_MARKER,
-                "NvAPI_D3D_SetLatencyMarker",
             )?),
         )
     };
     // SAFETY: NVAPI's initialisation, which takes nothing.
     let status = unsafe { initialize() };
     if status != 0 {
-        return Err(format!("NvAPI_Initialize: status {status}"));
+        return None;
     }
-    Ok(Api { device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
+    Some(Api { device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
 }
 
 /// The counter the frames' numbers come from (the first is 1).

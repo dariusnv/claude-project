@@ -122,13 +122,7 @@ pub(crate) fn start_once() {
 fn start() {
     sample_ram();
     let _ = now_ms();
-    WORKER.get_or_init(|| match std::thread::Builder::new().name("larp-gpu-ahead".into()).spawn(run) {
-        Ok(h) => Some(h.thread().clone()),
-        Err(e) => {
-            tracing::warn!("memory made ahead: no thread for it ({e}): memory is made where it is needed, as before");
-            None
-        }
-    });
+    WORKER.get_or_init(|| std::thread::Builder::new().name("larp-gpu-ahead".into()).spawn(run).ok().map(|h| h.thread().clone()));
     want(Job::Stats);
     // The first heap for copies, before the first burst of them.
     want(Job::CopiesHeap);
@@ -207,11 +201,7 @@ fn run() {
         };
         PENDING[i].swap(0, AcqRel);
         URGENT.fetch_and(!(1 << i), AcqRel);
-        let step = catch_unwind(AssertUnwindSafe(JOBS[i].1)).unwrap_or_else(|_| {
-            static SAID: [std::sync::Once; N] = [const { std::sync::Once::new() }; N];
-            SAID[i].call_once(|| tracing::warn!(job = ?JOBS[i].0, "memory made ahead: a job panicked: retried later (said once)"));
-            Step::Failed
-        });
+        let step = catch_unwind(AssertUnwindSafe(JOBS[i].1)).unwrap_or(Step::Failed);
         match step {
             Step::Done => {
                 (later_until[i], failed_until[i]) = (None, None);

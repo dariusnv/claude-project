@@ -73,8 +73,8 @@ static RESET_REQUEST: AtomicUsize = AtomicUsize::new(0);
 /// ([`render_frame_begins`]); without them the request is not raised.
 static RENDER_THREAD: AtomicBool = AtomicBool::new(false);
 
-/// Why DLSS does not answer in this run, where it cannot.
-static NOT_USED: OnceLock<String> = OnceLock::new();
+/// DLSS cannot answer in this run (see [`not_used`]).
+static NOT_USED: AtomicBool = AtomicBool::new(false);
 
 /// Both sides of the title's render size are multiples of this: it makes
 /// targets of a half, a quarter and a sixteenth of the size rounding down
@@ -135,14 +135,14 @@ pub fn render_thread_hooked() {
     RENDER_THREAD.store(true, Relaxed);
 }
 
-/// DLSS cannot answer in this run: why.
-pub fn not_used(why: &str) {
-    let _ = NOT_USED.set(why.to_owned());
+/// DLSS cannot answer in this run.
+pub fn not_used() {
+    NOT_USED.store(true, Relaxed);
 }
 
 /// What is asked for is taken while the title runs.
 pub fn live() -> bool {
-    NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
+    !NOT_USED.load(Relaxed) && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
 }
 
 /// What the title is answered with: at its first question what is asked,
@@ -180,7 +180,7 @@ pub fn resetting() {
 /// DLSS answers in place of the title's own upscaler (for the detour of its
 /// pick): the layer answers the title's FidelityFX path.
 pub fn answers() -> bool {
-    NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
+    !NOT_USED.load(Relaxed) && upscaler_of(taken()) != OWN
 }
 
 /// The render size on the path DLSS answers for an output of `width` x
@@ -713,13 +713,18 @@ pub extern "system" fn query(_context: *mut *mut c_void, desc: *mut u8) -> u32 {
     }
 }
 
-fn once_failed(what: &str, result: u32) {
-    static SAID: AtomicBool = AtomicBool::new(false);
-    if !SAID.swap(true, Relaxed) {
+/// One switch for each kind of failed NGX call, so each kind is logged once.
+static ALLOCATE_FAILED: AtomicBool = AtomicBool::new(false);
+static CREATE_FAILED: AtomicBool = AtomicBool::new(false);
+static EVALUATE_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Logs a failed NGX call, once for its kind (`said`: that kind's switch).
+fn once_failed(said: &AtomicBool, what: &str, result: u32) {
+    if !said.swap(true, Relaxed) {
         tracing::error!(
             what,
             result = format_args!("{result:#x}"),
-            "DLSS: a call failed; the title's upscaled picture is not written (said once)"
+            "DLSS: a call failed; the title's upscaled picture is not written"
         );
     }
 }
@@ -751,7 +756,7 @@ fn make_feature(
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { (ngx.allocate)(&mut params) };
     if !succeeded(result) || params.is_null() {
-        once_failed("allocating a parameter map", result);
+        once_failed(&ALLOCATE_FAILED, "allocating a parameter map", result);
         return None;
     }
     let map = Map { params };
@@ -798,7 +803,7 @@ fn make_feature(
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
-        once_failed("creating the feature", result);
+        once_failed(&CREATE_FAILED, "creating the feature", result);
         return None;
     }
     Some(Feature {
@@ -952,7 +957,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if succeeded(result) {
             code = FFX_OK;
         } else {
-            once_failed("evaluating", result);
+            once_failed(&EVALUATE_FAILED, "evaluating", result);
         }
     });
     code

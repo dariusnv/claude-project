@@ -14,7 +14,7 @@
 //! retargets the query step's one call; each asks here for the texture's
 //! buffer by its resource object ([`texture_buffer`]).
 //!
-//! **By a read Map** ([`Case::ReadMap`], `super::mapped`): the textures the
+//! **By a read Map** (`super::mapped`): the textures the
 //! title Maps with a read lock and reads on the CPU (the exposure value
 //! targets, the trail map's two byte grids, the 1k block).
 //! The Map is answered with
@@ -80,33 +80,6 @@ macro_rules! once {
     }};
 }
 
-/// Said once for each [`Case`].
-macro_rules! once_by {
-    ($case:expr, $($arg:tt)*) => {{
-        static ONCE: [std::sync::Once; CASES] = [const { std::sync::Once::new() }; CASES];
-        ONCE[$case as usize].call_once(|| tracing::warn!($($arg)*));
-    }};
-}
-
-/// What the title reads a buffer for: its warnings are said once each, the mechanism is one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Case {
-    /// An ocean region map's CPU view (`tex_rtgt_cpu_view_init_q`, the
-    /// query setup's fallbacks).
-    RegionMap = 0,
-    /// A water query target (`tex_water_query_readback_step_q`).
-    QueryTarget = 1,
-    /// A water set A or B target (`tex_water_uav_target_create_cpu_view_q`).
-    WaterTarget = 2,
-    /// A readback item's block.
-    Item = 3,
-    /// A texture the title Maps with a read lock (`super::mapped`).
-    ReadMap = 4,
-}
-
-const CASES: usize = 5;
-
 /// A readback buffer of the layer's, mapped from its making to its
 /// release.
 struct Block {
@@ -139,7 +112,7 @@ impl Block {
             )
         };
         if let Err(e) = made {
-            once!(error = %e, size, "readback buffers: none could be made for a texture the card writes and the CPU reads (said once)");
+            once!(error = %e, size, "readback buffers: none could be made for a texture the card writes and the CPU reads");
             return None;
         }
         let buffer = buffer?;
@@ -205,18 +178,18 @@ fn kept_mut() -> std::sync::RwLockWriteGuard<'static, Kepts> {
 // ----- A texture's buffer -----
 
 /// The texture `resource` (its `ID3D12Resource`, ours) is read by the
-/// title's CPU for `case`: the address of its buffer, made at the first
+/// title's CPU: the address of its buffer, made at the first
 /// ask (the row pitch and rows of the host texture's one level in a copy).
 /// `Err` says why there is none: the texture is no resource of ours,
 /// depth or multisampled, at a handle, or has no host copy or buffer.
-pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str> {
+pub fn texture_buffer(resource: usize) -> Result<usize, &'static str> {
     if let Some(k) = kept().by_resource.get(&resource) {
         return Ok(k.data);
     }
-    make_kept(resource, case)
+    make_kept(resource)
 }
 
-fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
+fn make_kept(resource: usize) -> Result<usize, &'static str> {
     let this = resource as crate::object::This;
     if !crate::resource::is_resource(this) {
         return Err("the texture's resource object is not one of the layer's");
@@ -239,9 +212,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     let parts = u32::from(d.MipLevels).max(1)
         * if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
     if parts > 1 {
-        once_by!(
-            case,
-            ?case,
+        once!(
             ?desc,
             parts,
             "a texture the card writes and the CPU reads has more than one subresource: its first alone is copied"
@@ -279,9 +250,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         Some((plane.layout.desc.swizzle.0 == 0, u64::from(mip.pitch) * u64::from(plane.layout.desc.element_bytes)))
     });
     if console != Some((true, u64::from(footprint.Footprint.RowPitch))) {
-        once_by!(
-            case,
-            ?case,
+        once!(
             ?desc,
             ?console,
             buffer = footprint.Footprint.RowPitch,
@@ -441,7 +410,7 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
         return Err("no copyable footprint of the item's level");
     }
     // Rows in order at the item's pitch, which its getter reads with; a
-    // pitch the host's copy cannot write is said, and the host's taken.
+    // pitch the host's copy cannot write is logged, and the host's is kept.
     if pitch >= footprint.Footprint.RowPitch && pitch.is_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) {
         footprint.Footprint.RowPitch = pitch;
     } else {

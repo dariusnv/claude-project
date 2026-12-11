@@ -2,8 +2,7 @@
 //! code expects: the object header, then device fields. Its table starts
 //! like the PC device interface (IUnknown, the object methods, then the
 //! device methods in PC order); console additions follow. Methods we have
-//! not written log their table offset and fail, so a run shows what to
-//! write next.
+//! not written fail with `E_NOTIMPL`.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
@@ -330,7 +329,7 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
 /// methods `ID3D12Device1` to `ID3D12Device8` add, in order: 3, 1, 3, 6, 9,
 /// 1, 2, 9 (0x298-0x3a0, the console's own among them), then those of
 /// `ID3D12Device9` to `ID3D12Device11`, whose console layout is unknown.
-/// Every slot exists so that a call to one we have not written logs it.
+/// Every slot exists, so a call to one we have not written fails.
 static FUNCTIONS: Table<160> = {
     let mut f = object::d3d12_object(object::missing_table::<160>());
     f[0] = query_interface as *const (); // 0x00
@@ -372,7 +371,7 @@ static FUNCTIONS: Table<160> = {
     f[73] = list::create_list_x as *const (); // 0x248
     // 0x250 `RegisterPagePoolX` and 0x258 its unregistering: the title's
     // streaming pager calls them, and it does not run (`crate::pager`); a
-    // call is said by the slot's report.
+    // call fails.
     // CreateCommittedResourceX: its description is PC's plus DCC options,
     // which we have no use for (the AMD upscaler's, on Series S).
     f[76] = resource::create_committed as *const (); // 0x260

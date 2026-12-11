@@ -36,7 +36,7 @@
 use std::sync::OnceLock;
 
 use larp_game::hooks::{CopyBack, Function};
-use larp_hle::copyback::buffers::{self, Case};
+use larp_hle::copyback::buffers;
 
 /// The table of the build and where the image is.
 struct At {
@@ -121,10 +121,10 @@ impl At {
 /// The readback buffer of the texture whose resource object is
 /// `resource`, where the title asked `tex_cpu_address_of_q` for the
 /// texture's memory.
-fn buffer_of(resource: usize, case: Case) -> u64 {
-    match buffers::texture_buffer(resource, case) {
+fn buffer_of(resource: usize) -> u64 {
+    match buffers::texture_buffer(resource) {
         Ok(address) => address as u64,
-        Err(why) => stop(&format!("no readback buffer for a texture the CPU reads by address ({case:?})"), why),
+        Err(why) => stop("no readback buffer for a texture the CPU reads by address", why),
     }
 }
 
@@ -148,7 +148,7 @@ extern "system" fn view_init(view: u64, rtgt: u64, _c: u64) -> u64 {
         let level = (get::<u8>(rtgt + 0x12) >> 1) & 0xF;
         put::<u32>(view + 0x14, (u32::from(get::<u16>(texture + 0x38)) >> level).max(1));
         put::<u32>(view + 0x18, (u32::from(get::<u16>(texture + 0x3A)) >> level).max(1));
-        let address = buffer_of(get::<usize>(texture + 0x20), Case::RegionMap);
+        let address = buffer_of(get::<usize>(texture + 0x20));
         put::<u64>(view + 8, address);
         address
     }
@@ -192,7 +192,7 @@ extern "system" fn views_setup(query: u64, slots: u64, a: f32, b: f32, c: f32) -
                 put::<u64>(at + 0x20, u64::from(get::<u16>(texture + 0x3A)) << 32 | u64::from(get::<u16>(texture + 0x38)));
                 let mut address = get::<u64>(current + 0x18);
                 if address == 0 {
-                    address = buffer_of(get::<usize>(texture + 0x20), Case::RegionMap);
+                    address = buffer_of(get::<usize>(texture + 0x20));
                 }
                 put::<u64>(at + 0x18, address);
             }
@@ -204,7 +204,7 @@ extern "system" fn views_setup(query: u64, slots: u64, a: f32, b: f32, c: f32) -
                 put::<u64>(at + 0x80, u64::from(get::<u16>(texture + 0x3A)) << 32 | u64::from(get::<u16>(texture + 0x38)));
                 let mut address = get::<u64>(previous + 0x18);
                 if address == 0 {
-                    address = buffer_of(get::<usize>(texture + 0x20), Case::RegionMap);
+                    address = buffer_of(get::<usize>(texture + 0x20));
                 }
                 put::<u64>(at + 0x78, address);
                 address
@@ -252,7 +252,7 @@ extern "system" fn target_create(object: u64, format: u64, width: u64, height: u
             return 0;
         }
         let texture = get::<usize>(get::<usize>(object) + 8);
-        put::<u64>(object + 0x10, buffer_of(get::<usize>(texture + 0x20), Case::WaterTarget));
+        put::<u64>(object + 0x10, buffer_of(get::<usize>(texture + 0x20)));
     }
     0
 }
@@ -289,7 +289,7 @@ extern "system" fn query_item_create(item: u64, layout: u64) -> u64 {
         create(item + 0x278, 0x32, 0x40, 0, 0);
         let texture = get::<usize>(get::<usize>(at + 0x278) + 8);
         put::<u64>(at + 0x288, texture as u64);
-        buffer_of(get::<usize>(texture + 0x20), Case::QueryTarget);
+        buffer_of(get::<usize>(texture + 0x20));
         texture as u64
     }
 }
@@ -298,7 +298,7 @@ extern "system" fn query_item_create(item: u64, layout: u64) -> u64 {
 /// 0x141491356 in `tex_water_query_readback_step_q` (state 3): the query
 /// target's readback buffer, which the step reads right after.
 extern "system" fn query_target(_memory: u64, resource: u64) -> u64 {
-    let address = buffer_of(resource as usize, Case::QueryTarget);
+    let address = buffer_of(resource as usize);
     address
 }
 

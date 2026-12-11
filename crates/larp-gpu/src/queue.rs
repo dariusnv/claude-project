@@ -294,7 +294,7 @@ fn drain_held(all: bool) {
                 };
                 match held.remove(0) {
                     Held::Wait(..) => {}
-                    Held::Value(wait) => {
+                    Held::Value(_) => {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
                         if let Some(after) = met
@@ -302,18 +302,6 @@ fn drain_held(all: bool) {
                         {
                             for (b, a) in behind.iter_mut().zip(after) {
                                 *b = (*b).max(a);
-                            }
-                        }
-                        // Passed at a present without being met: what the
-                        // queue stood at.
-                        if all && met.is_none() {
-                            static SEEN: AtomicU64 = AtomicU64::new(0);
-                            if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
-                                tracing::warn!(
-                                    queue = format_args!("{q:#x}"),
-                                    ?wait,
-                                    "queues: a wait for a memory value was not met at a present; the queue runs on"
-                                );
                             }
                         }
                     }
@@ -361,19 +349,7 @@ fn drain_held(all: bool) {
                                 }
                                 for _ in 0..peek {
                                     match held.remove(0) {
-                                        Held::Wait(..) => {}
-                                        Held::Value(wait) => {
-                                            if all && value_met(&wait).is_none() {
-                                                static SEEN: AtomicU64 = AtomicU64::new(0);
-                                                if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
-                                                    tracing::warn!(
-                                                        queue = format_args!("{q:#x}"),
-                                                        ?wait,
-                                                        "queues: a wait for a memory value was not met at a present; the queue runs on"
-                                                    );
-                                                }
-                                            }
-                                        }
+                                        Held::Wait(..) | Held::Value(_) => {}
                                         _ => unreachable!(),
                                     }
                                 }
@@ -386,14 +362,6 @@ fn drain_held(all: bool) {
                                 }
                             }
                             host.execute_late(lists, order, hq, after);
-                        }
-                        if all {
-                            static ONCE: AtomicBool = AtomicBool::new(false);
-                            if !ONCE.swap(true, Ordering::Relaxed) {
-                                tracing::warn!(
-                                    "queues: a queue still held a submission at a present; its fence was not reached"
-                                );
-                            }
                         }
                     }
                     // Behind what was sent to the card and not waited
@@ -833,10 +801,7 @@ extern "system" fn present(
     // runs once the queue has passed the gate. Serving that faithfully
     // means a present held in the queue behind the wait and made by another
     // thread once the queue reaches it. The layer instead runs, at the
-    // present, everything a queue still holds, the wait passed unmet. A
-    // run's log shows when it happens: "a wait for a memory value was not
-    // met at a present" (each wait passed so, the first 16) and "a queue
-    // still held a submission at a present" (once).
+    // present, everything a queue still holds, the wait passed unmet.
     release_held_at_present(true);
     FRAMES.fetch_add(1, Ordering::Relaxed);
     let all: &[Plane] = if planes > 0 && !plane_parameters.is_null() {
@@ -870,8 +835,7 @@ extern "system" fn present(
 
 /// Suspend (0xb8 in newer queues): the title calls it on its way to being
 /// suspended (window closed, `larp_hle::modules::lifecycle`), at
-/// title+0x24900a5. It got `E_NOTIMPL` from the missing slot, logged as a
-/// warning on every exit. The submissions sent to the card are settled so
+/// title+0x24900a5. The submissions sent to the card are settled so
 /// the queue is idle, as a suspended one is; arguments are not read.
 extern "system" fn suspend(_: This) -> HRESULT {
     crate::host::settle_now();
@@ -909,8 +873,7 @@ const METHODS: [(usize, *const ()); 16] = [
     (22, resume as *const ()),               // 0xb0 (newer 0xc0)
     (26, desc as *const ()),                 // 0xd0
     // 29 (0xe8) `CopyPageMappingsBatchX`: the title's streaming pager calls
-    // it, and it does not run (`crate::pager`); a call is said by the
-    // slot's report.
+    // it, and it does not run (`crate::pager`); a call fails.
     (30, present as *const ()),              // 0xf0
     (33, execute_x as *const ()),            // 0x108
     (32, signal2_x as *const ()),            // 0x100
@@ -936,7 +899,7 @@ const NEWER_METHODS: [(usize, *const ()); 2] = [
 ];
 
 /// The table has the newer queues' length, 38 methods (to 0x128): a call of
-/// one we do not have is answered and said, not a jump past the table.
+/// one we do not have is answered with `E_NOTIMPL`, not a jump past the table.
 const fn queue_table() -> [*const (); 38] {
     let mut f = object::d3d12_object(object::missing_table::<38>());
     let mut i = 0;

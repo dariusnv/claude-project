@@ -228,7 +228,7 @@ pub(crate) struct Part {
 /// Detiles the subresources `parts` of a texture laid out as `layout` from
 /// `tiled` (its memory from the start, at least as far as the levels named
 /// reach) into upload memory at `data`. False if one could not be detiled
-/// (said once).
+/// (logged once).
 pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
     for p in parts {
         let f = p.footprint.Footprint;

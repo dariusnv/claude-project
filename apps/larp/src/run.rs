@@ -164,7 +164,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
     let not_used = |why: &str| {
         println!("dlss           not used: {why}");
-        dlss::not_used(why);
+        dlss::not_used();
     };
     let Some(mode) = mode else {
         return Ok(());
