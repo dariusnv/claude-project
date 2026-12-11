@@ -93,10 +93,6 @@ pub(crate) fn is_device(iid: *const Iid) -> bool {
     object::is(iid, &[IID]) || object::is(iid, &LEVEL_IIDS)
 }
 
-/// The interface version these layouts were checked against (2.4). Both
-/// Minecraft (March 2022) and the title (April 2026) pass it.
-pub const CHECKED_VERSION: u32 = 0x0002_0004;
-
 /// Feature level 12_2, what the console hardware supports.
 const HIGHEST_FEATURE_LEVEL: u32 = 0xc200;
 
@@ -122,9 +118,9 @@ pub(crate) fn device() -> This {
     (&raw const DEVICE).cast()
 }
 
-/// Device creation: `(adapter, parameters, iid, out)`. The parameters start
-/// with the interface version; the rest (ring and scratch sizes, features
-/// to leave out) does not matter to us yet.
+/// Device creation: `(adapter, parameters, iid, out)`. The parameters (the
+/// interface version, ring and scratch sizes, features to leave out) do not
+/// matter to us.
 pub extern "system" fn create(
     _adapter: *const c_void,
     parameters: *const u32,
@@ -134,15 +130,8 @@ pub extern "system" fn create(
     if parameters.is_null() || iid.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: checked non-null; the title passes its parameters and an id.
-    let (version, iid) = unsafe { (parameters.read(), &*iid) };
-    tracing::info!(version = format_args!("{version:#x}"), "device: D3D12.X device made");
-    if version != CHECKED_VERSION {
-        tracing::warn!(
-            version = format_args!("{version:#x}"),
-            "device: its layouts were checked against version {CHECKED_VERSION:#x} only"
-        );
-    }
+    // SAFETY: checked non-null; the title passes an id.
+    let iid = unsafe { &*iid };
     if !is_device(iid) {
         tracing::warn!(iid = %guid_text(iid), "device: asked for as an unknown interface; refused");
         return E_NOINTERFACE;
@@ -150,22 +139,7 @@ pub extern "system" fn create(
     if out.is_null() {
         return S_FALSE;
     }
-    if *iid == LEVEL_IIDS[8] {
-        NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
     object::answer(object::DEVICE, iid, Some(device()), out)
-}
-
-/// Set when the title creates the device as `ID3D12Device11`. Its lists and
-/// queues then have the newer layouts (two more methods each; see
-/// `list` and `queue`), although the interface version stays 2.4.
-/// shortcut: the creation interface is the only sign of the newer layouts
-/// we have (the title, April 2026, versus Minecraft, March 2022);
-/// look for a better one if a title breaks the rule.
-static NEWER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub(crate) fn newer() -> bool {
-    NEWER.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The device, or its DXGI side.

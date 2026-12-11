@@ -897,7 +897,6 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     let (to, offset_in) = to;
     s.copies.push(crate::host::CopyUp {
-        class: crate::host::CopyClass::Pieces,
         to,
         from: buffer,
         offset,

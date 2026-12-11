@@ -1266,12 +1266,6 @@ fn table_constants(
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 
 
-/// Of the views looked at, by what named them: the slot was written; a
-/// release ended its view; the host copies of its memory changed; a pass
-/// over every slot (a heap's first, or after more releases or changes than
-/// their logs keep).
-pub(crate) static HEAP_PASS_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-
 /// What the pass over the buffer views shaders pick by index
 /// ([`State::heap_buffers`]) keeps of a title slot from pass to pass.
 struct Picked {
@@ -1332,8 +1326,6 @@ struct Picks {
     /// spans out from every slot at every pass was most of the pass (some
     /// 80,000 slots for 6,400 copies, each hashed into a map made anew).
     spans: crate::host::FastMap<usize, Span>,
-    /// The slots whose view reads a copy.
-    views: u32,
     /// Slots left out of a pass because they were not written since the last
     /// one and their watched range now lies over a buffer the GPU owns with
     /// no registered buffer covering it (upstream `larp-gpu` `draw.rs`,
@@ -1666,7 +1658,6 @@ impl Picks {
                 if span.from.is_empty() {
                     self.spans.remove(&key);
                 }
-                self.views -= 1;
             }
         }
         let emptied = if let Some(at) = self.by_watch.get_mut(&was.watch) {
@@ -1698,7 +1689,6 @@ impl Picks {
             });
             *span.from.entry(*from).or_default() += 1;
             *span.to.entry(*to).or_default() += 1;
-            self.views += 1;
         }
         let watch = picked.watch;
         let is_new = match self.by_watch.entry(watch) {
@@ -3745,34 +3735,23 @@ impl State {
         let mut written_slots = slots.clone();
         written_slots.sort_unstable();
         written_slots.dedup();
-        let mut why = [0u64; 5];
-        let all = match (picks.passes, changes, entries) {
+        match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
-                let written = slots.len();
                 for entry in entries {
                     slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
                 }
-                let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
                     picks.slots_meeting(&changes, &mut slots);
                 }
-                why[0] = written as u64;
-                why[1] = (released - written) as u64;
-                why[2] = (slots.len() - released) as u64;
-                false
             }
             _ => {
                 slots.extend(host.buffer_slots());
                 slots.extend(picks.slots.keys().copied());
-                true
             }
-        };
+        }
         slots.sort_unstable();
         slots.dedup();
-        if all {
-            why[3] = slots.len() as u64;
-        }
         picks.seq = seq;
         picks.ended = ended;
         picks.passes += 1;
@@ -3797,27 +3776,20 @@ impl State {
                 stale_taken.insert(index);
             }
         }
-        for (count, n) in HEAP_PASS_WHY.iter().zip(why) {
-            count.fetch_add(n, Ordering::Relaxed);
-        }
-        let named = usize::MAX;
-        #[allow(clippy::type_complexity)]
         let look_one = |heap_ref: &crate::descriptor::Heap,
                         host_ref: &crate::descriptor::host::HostHeap,
                         index: u32,
-                        _is_swept: bool,
                         skip_stale_taken: bool|
-         -> (Option<Picked>, bool, Option<(bool, u64, u64)>) {
-            let swept = None;
+         -> Option<Picked> {
             // A slot left out (upstream #5071): no mirror, so no stale window
             // of title memory is made over memory the card holds, and nothing
             // is picked for it this pass.
             if skip_stale_taken {
-                return (None, false, swept);
+                return None;
             }
             let handle = heap_ref.handle(index);
             let view = handle.and_then(|handle| host_ref.mirror(index, handle, true));
-            let now = match (&view, handle) {
+            match (&view, handle) {
                 (Some(view), Some(handle)) => crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
                     let copy = found.map(|((shadow, address, len), _)| {
                         (shadow.shared(), address, address + len)
@@ -3825,15 +3797,14 @@ impl State {
                     Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
                 }),
                 _ => None,
-            };
-            (now, view.is_some(), swept)
+            }
         };
-        let looked: Vec<(Option<Picked>, bool, Option<(bool, u64, u64)>)> = if slots.len() >= 128 {
+        let looked: Vec<Option<Picked>> = if slots.len() >= 128 {
             const CHUNK: usize = 256;
             let parts = slots.len().div_ceil(CHUNK);
             #[allow(clippy::type_complexity)]
             let results: std::sync::Arc<
-                Vec<std::sync::Mutex<Vec<(Option<Picked>, bool, Option<(bool, u64, u64)>)>>>,
+                Vec<std::sync::Mutex<Vec<Option<Picked>>>>,
             > = std::sync::Arc::new((0..parts).map(|_| std::sync::Mutex::new(Vec::new())).collect());
             let heap_addr = std::ptr::from_ref(heap) as usize;
             let host_addr = std::ptr::from_ref(host) as usize;
@@ -3863,13 +3834,11 @@ impl State {
                         let stale_taken = unsafe { &*(stale_taken_addr as *const std::collections::HashSet<u32>) };
                         let out: Vec<_> = slice
                             .iter()
-                            .enumerate()
-                            .map(|(k, &index)| {
+                            .map(|&index| {
                                 look_one(
                                     heap_ref,
                                     host_ref,
                                     index,
-                                    start + k >= named,
                                     stale_taken.contains(&index),
                                 )
                             })
@@ -3887,13 +3856,12 @@ impl State {
         } else {
             slots
                 .iter()
-                .enumerate()
-                .map(|(n, &index)| {
-                    look_one(heap, host, index, n >= named, stale_taken.contains(&index))
+                .map(|&index| {
+                    look_one(heap, host, index, stale_taken.contains(&index))
                 })
                 .collect()
         };
-        for (&index, (now, _has_view, _swept)) in slots.iter().zip(looked) {
+        for (&index, now) in slots.iter().zip(looked) {
             let unchanged = matches!(
                 (picks.slots.get(&index), &now),
                 (Some(before), Some(now_ref)) if before.same(now_ref)
@@ -3906,39 +3874,19 @@ impl State {
             }
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
-        let views = picks.views;
         let span_count = picks.spans.len();
-        static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
         let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = {
-            let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-            let whole = whole.get_or_insert_with(Default::default);
             let mut out = Vec::with_capacity(span_count);
             for span in picks.spans.values() {
                 let (Some(&from), Some(&to)) = (span.from.keys().next(), span.to.keys().next_back()) else {
                     continue;
                 };
-                if span.shadow.unwatched() {
-                    let key = span.shadow.id() as usize;
-                    const EVERY: u64 = 1;
-                    match whole.get(&key) {
-                        Some(&last) if frame < last + EVERY => continue,
-                        _ => {
-                            whole.insert(key, frame);
-                        }
-                    }
-                }
                 out.push((span.shadow.clone(), from, to - from));
             }
             out
         };
         drop(kept);
         list.defer_heap_refreshes(&spans);
-        static LOGGED: AtomicU64 = AtomicU64::new(0);
-        // The first pass and every growth of the set by half.
-        let seen = LOGGED.load(Ordering::Relaxed);
-        if u64::from(views) > seen + seen / 2 {
-            LOGGED.store(u64::from(views), Ordering::Relaxed);
-        }
         Some(gpu)
     }
 
@@ -3996,14 +3944,8 @@ impl State {
             return;
         }
         // More than 65,535 groups in a dimension is undefined on the host
-        // (D3D12's limit); cut to that, said once.
-        let x = if x > 65_535 {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::warn!(groups = x, "a mesh dispatch over 65,535 groups is cut to 65,535"));
-            65_535
-        } else {
-            x
-        };
+        // (D3D12's limit); cut to that.
+        let x = x.min(65_535);
         let ran = self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {

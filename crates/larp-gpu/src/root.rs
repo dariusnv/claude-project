@@ -93,7 +93,6 @@ pub extern "system" fn serialize(
     };
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
     let Some(address) = host_export(&FUNCTION, c"D3D12SerializeRootSignature") else {
-        tracing::warn!("root signatures: no host d3d12.dll to serialize them");
         return E_NOTIMPL;
     };
     // SAFETY: the export has this signature; it takes what the title passed.
@@ -119,7 +118,6 @@ pub extern "system" fn serialize_versioned(
     };
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
     let Some(address) = host_export(&FUNCTION, c"D3D12SerializeVersionedRootSignature") else {
-        tracing::warn!("root signatures: no host d3d12.dll to serialize them");
         return E_NOTIMPL;
     };
     let desc = VersionedDesc {
@@ -148,7 +146,6 @@ pub extern "system" fn create_deserializer(
     }
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
     let Some(address) = host_export(&FUNCTION, c"D3D12CreateRootSignatureDeserializer") else {
-        tracing::warn!("root signatures: no host d3d12.dll to deserialize them");
         return E_NOTIMPL;
     };
     // SAFETY: the export has this signature; it takes what the title passed.

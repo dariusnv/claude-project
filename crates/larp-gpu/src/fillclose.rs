@@ -12,12 +12,10 @@
 //! pages are reused only once the GPU passed the submission that released
 //! them; the title's upload functions write a range before they bind it;
 //! and what the title hands its callers to write is written by the
-//! recording context before it closes the list (the premise; the check
-//! below counts it).
+//! recording context before it closes the list (the premise).
 
 /// A list's fills held for its close: (destination in its scratch memory,
-/// source in title memory, bytes); with the check, the bytes each copied
-/// and where they are kept.
+/// source in title memory, bytes).
 #[derive(Default)]
 pub(crate) struct AtClose {
     fills: Vec<(usize, usize, usize)>,
@@ -35,8 +33,7 @@ impl AtClose {
     }
 
     /// The held fills, done now on this thread: at the list's close, or
-    /// (`closed` false) by the submission for a list that came to it
-    /// without one.
+    /// by the submission for a list that came to it without one.
     pub(crate) fn run(&mut self) {
         if self.fills.is_empty() {
             return;

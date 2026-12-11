@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use super::{
-    ALLOCATOR_IIDS, LIST_FUNCTIONS, LIST_IIDS, List, NEWER_LIST_FUNCTIONS, Object, PAGEABLE_IIDS,
+    ALLOCATOR_IIDS, LIST_IIDS, PAGEABLE_IIDS,
     S_OK, This, Written, close, create_allocator, defer_write, new_list,
 };
 use crate::host::wait_test_support::{QueueGate, adapter_name, queue_state};
@@ -62,7 +62,7 @@ fn queue(kind: u32) -> GuestObject {
     GuestObject(result)
 }
 
-fn list(kind: u32, newer: bool) -> GuestObject {
+fn list(kind: u32) -> GuestObject {
     let mut allocator = null();
     assert_eq!(
         create_allocator(null(), kind, &ALLOCATOR_IIDS[0], &mut allocator),
@@ -74,16 +74,6 @@ fn list(kind: u32, newer: bool) -> GuestObject {
         new_list(kind, allocator.0, null(), &LIST_IIDS[0], &mut result),
         S_OK
     );
-    // Select the guest interface independently of the global title profile.
-    // The test owns the only reference and restores its count below.
-    unsafe {
-        (*result.cast_mut().cast::<List>()).object = Object::new(if newer {
-            &NEWER_LIST_FUNCTIONS
-        } else {
-            &LIST_FUNCTIONS
-        });
-    }
-    crate::object::add_ref(result);
     assert!(super::host_list(result).is_some());
     GuestObject(result)
 }
@@ -126,10 +116,10 @@ impl GuestWords {
     }
 }
 
-fn submit_wait32(queue: &GuestObject, newer: bool, words: &'static GuestWords, mask: u32) {
-    let list = list(DIRECT, newer);
+fn submit_wait32(queue: &GuestObject, words: &'static GuestWords, mask: u32) {
+    let list = list(DIRECT);
     let wait: extern "system" fn(This, u64, u32, u32, u32, u32) =
-        unsafe { transmute(list.slot(if newer { 73 } else { 71 })) };
+        unsafe { transmute(list.slot(73)) };
     wait(list.0, words.address(), EQUAL, 1, mask, 0);
     words.increment_after(&list);
     submit(queue, &list);
@@ -174,9 +164,9 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
     static WORDS: GuestWords = GuestWords::new(0x0001_0000);
 
     let producer = queue(COMPUTE_KIND);
-    let producer_list = list(COMPUTE_KIND, false);
+    let producer_list = list(COMPUTE_KIND);
     let graphics_before = queue_state(host, GRAPHICS).signalled;
-    submit_wait32(consumer, false, &WORDS, 0xffff);
+    submit_wait32(consumer, &WORDS, 0xffff);
     check_held(
         host,
         &WORDS,
@@ -185,7 +175,7 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
     );
 
     let write: extern "system" fn(This, u64, u32, u32, u32) =
-        unsafe { transmute(producer_list.slot(69)) };
+        unsafe { transmute(producer_list.slot(71)) };
     write(producer_list.0, WORDS.address(), 0x1234_0001, 0, 0);
 
     let compute_before = queue_state(host, COMPUTE).signalled;
@@ -240,16 +230,13 @@ fn wait32_mask_on_guest_queues() {
     );
     let consumer = queue(DIRECT);
 
-    static LEGACY: GuestWords = GuestWords::new(0xabcd_0001);
-    static NEWER: GuestWords = GuestWords::new(0xabcd_0001);
-    submit_wait32(&consumer, false, &LEGACY, 0xffff);
-    check_runs_once(host, &LEGACY, "legacy table masked EQUAL");
-    submit_wait32(&consumer, true, &NEWER, 0xffff);
-    check_runs_once(host, &NEWER, "newer table masked EQUAL");
+    static MASKED: GuestWords = GuestWords::new(0xabcd_0001);
+    submit_wait32(&consumer, &MASKED, 0xffff);
+    check_runs_once(host, &MASKED, "masked EQUAL");
 
     static CPU_PUBLISHED: GuestWords = GuestWords::new(0x0001_0000);
     let before = queue_state(host, GRAPHICS).signalled;
-    submit_wait32(&consumer, false, &CPU_PUBLISHED, 0xffff);
+    submit_wait32(&consumer, &CPU_PUBLISHED, 0xffff);
     check_held(
         host,
         &CPU_PUBLISHED,
@@ -260,9 +247,9 @@ fn wait32_mask_on_guest_queues() {
     check_runs_once(host, &CPU_PUBLISHED, "masked EQUAL after CPU publication");
 
     static WIDE: GuestWords = GuestWords::new(0x0000_0002_0000_0001);
-    let wide_list = list(DIRECT, false);
+    let wide_list = list(DIRECT);
     let wait: extern "system" fn(This, u64, u32, u64, u32) =
-        unsafe { transmute(wide_list.slot(72)) };
+        unsafe { transmute(wide_list.slot(74)) };
     let reference = 0x0000_0001_0000_0001;
     wait(wide_list.0, WIDE.address(), EQUAL, reference, 0);
     WIDE.increment_after(&wide_list);
@@ -276,7 +263,7 @@ fn wait32_mask_on_guest_queues() {
 
     static ZERO_MASK: GuestWords = GuestWords::new(0xffff_ffff);
     let before = queue_state(host, GRAPHICS).signalled;
-    submit_wait32(&consumer, false, &ZERO_MASK, 0);
+    submit_wait32(&consumer, &ZERO_MASK, 0);
     check_held(
         host,
         &ZERO_MASK,

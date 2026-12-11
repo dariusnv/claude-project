@@ -270,7 +270,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             // With submissions sent to the card and not waited for
             // (`crate::host::Host::execute_late`) the signal may be behind them: settle
             // them without holding `fence.waiters` before blocking.
-            crate::host::settle_for_fence();
+            crate::host::settle_now();
         });
     }
     // Lock-free fast path when no rewind is in progress and `fence.value` has
@@ -559,7 +559,7 @@ mod tests {
     /// How long a waiter may take to return once its value is reached
     /// before the test calls it hung. Only a guard against a hang: the
     /// first null-event wait in the process makes the host device
-    /// (`crate::host::settle_for_fence`), which a loaded runner has taken
+    /// (`crate::host::settle_now`), which a loaded runner has taken
     /// seconds for, so no test asserts how soon a waiter returns.
     const HANG_GUARD: Duration = Duration::from_secs(120);
 

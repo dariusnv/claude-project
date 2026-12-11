@@ -506,11 +506,7 @@ pub(crate) extern "system" fn create(
         return E_INVALIDARG;
     };
     let queue = Box::new(Queue {
-        object: if crate::device::newer() {
-            Object::new(&NEWER_FUNCTIONS)
-        } else {
-            Object::new(&FUNCTIONS)
-        },
+        object: Object::new(&FUNCTIONS),
         kind: desc.kind,
         desc,
         held: Default::default(),
@@ -842,7 +838,7 @@ extern "system" fn present(
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
     release_held_at_present(true);
-    let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    FRAMES.fetch_add(1, Ordering::Relaxed);
     let all: &[Plane] = if planes > 0 && !plane_parameters.is_null() {
         // SAFETY: the title passes `planes` plane descriptions.
         unsafe { std::slice::from_raw_parts(plane_parameters, planes as usize) }
@@ -866,10 +862,9 @@ extern "system" fn present(
             .filter_map(|plane| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
         let reflex = crate::reflex::present_begin();
-        host.present(&texture, &over, frame);
+        host.present(&texture, &over);
         crate::reflex::present_end(reflex);
     }
-    // The profiler's frame: from present to present.
     S_OK
 }
 
@@ -879,7 +874,7 @@ extern "system" fn present(
 /// warning on every exit. The submissions sent to the card are settled so
 /// the queue is idle, as a suspended one is; arguments are not read.
 extern "system" fn suspend(_: This) -> HRESULT {
-    crate::host::settle_for_suspend();
+    crate::host::settle_now();
     S_OK
 }
 
@@ -898,7 +893,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
-/// then console ones).
+/// then console ones); [`newer_slot`] places them in the title's queues.
 const METHODS: [(usize, *const ()); 16] = [
     (0, query as *const ()),
     (2, release as *const ()),
@@ -942,24 +937,23 @@ const NEWER_METHODS: [(usize, *const ()); 2] = [
 
 /// The table has the newer queues' length, 38 methods (to 0x128): a call of
 /// one we do not have is answered and said, not a jump past the table.
-const fn queue_table(newer: bool) -> [*const (); 38] {
+const fn queue_table() -> [*const (); 38] {
     let mut f = object::d3d12_object(object::missing_table::<38>());
     let mut i = 0;
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
-        f[if newer { newer_slot(slot) } else { slot }] = method;
+        f[newer_slot(slot)] = method;
         i += 1;
     }
     let mut i = 0;
-    while newer && i < NEWER_METHODS.len() {
+    while i < NEWER_METHODS.len() {
         f[NEWER_METHODS[i].0] = NEWER_METHODS[i].1;
         i += 1;
     }
     f
 }
 
-static FUNCTIONS: Table<38> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
+static FUNCTIONS: Table<38> = Table(queue_table());
 
 #[cfg(test)]
 mod tests {
@@ -969,22 +963,15 @@ mod tests {
     /// queues (0xb8, 0xc0), and are a success.
     #[test]
     fn suspend_and_resume_are_in_the_newer_table() {
-        let newer = queue_table(true);
+        let newer = queue_table();
         assert_eq!(newer[0xb8 / 8], suspend as *const ());
         assert_eq!(newer[0xc0 / 8], resume as *const ());
         assert_eq!(resume(std::ptr::null_mut()), S_OK);
     }
 
     #[test]
-    fn old_and_newer_queue_marker_slots_match_title_layout() {
-        let older = queue_table(false);
-        assert_eq!(older[11], set_marker as *const ());
-        assert_eq!(older[12], begin_event as *const ());
-        assert_eq!(older[13], end_event as *const ());
-        assert_eq!(older[14], signal as *const ());
-        assert_eq!(older[15], wait as *const ());
-
-        let newer = queue_table(true);
+    fn queue_marker_slots_match_title_layout() {
+        let newer = queue_table();
         assert_eq!(newer[11], set_marker as *const ());
         assert_eq!(newer[12], begin_event as *const ());
         assert_eq!(newer[13], end_event as *const ());

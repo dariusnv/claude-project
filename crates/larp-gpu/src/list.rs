@@ -203,7 +203,7 @@ pub(crate) fn with_recording<R>(
     // SAFETY: the title passes a command list, ours or not: an object whose first field is
     // its function table.
     let table = unsafe { this.cast::<*const ()>().read() };
-    if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
+    if table != LIST_FUNCTIONS.0.as_ptr().cast() {
         return None;
     }
     // SAFETY: one of our lists, by its table.
@@ -274,7 +274,6 @@ const SPARE_STATES_PAYLOAD_BYTES_MOST: usize = 64 << 20;
 struct SpareStates {
     states: Vec<(crate::draw::State, usize)>,
     payload_bytes: usize,
-    over_budget_drops: u64,
 }
 
 impl SpareStates {
@@ -289,7 +288,6 @@ impl SpareStates {
             || self.states.len() >= IDLE_MOST.0
             || self.payload_bytes.saturating_add(bytes) > SPARE_STATES_PAYLOAD_BYTES_MOST
         {
-            self.over_budget_drops += 1;
             return Err(state);
         }
         self.payload_bytes += bytes;
@@ -301,7 +299,6 @@ impl SpareStates {
 static SPARE_STATES: std::sync::Mutex<SpareStates> = std::sync::Mutex::new(SpareStates {
     states: Vec::new(),
     payload_bytes: 0,
-    over_budget_drops: 0,
 });
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
@@ -825,11 +822,7 @@ fn new_list(
         return E_INVALIDARG;
     }
     let list = Box::new(List {
-        object: if crate::device::newer() {
-            Object::new(&NEWER_LIST_FUNCTIONS)
-        } else {
-            Object::new(&LIST_FUNCTIONS)
-        },
+        object: Object::new(&LIST_FUNCTIONS),
         kind,
         put: [0; 5],
         reserved: [0; 64],
@@ -934,7 +927,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
 fn recording_priority() {
     use std::cell::Cell;
     use windows::Win32::System::Threading::{
-        GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
     };
     thread_local! {
         /// Whether this thread was looked at yet.
@@ -948,15 +941,9 @@ fn recording_priority() {
         let thread = GetCurrentThread();
         // `THREAD_PRIORITY_ERROR_RETURN` is i32::MAX: left alone.
         let now = GetThreadPriority(thread);
-        let raised = now < THREAD_PRIORITY_HIGHEST.0 && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok();
-        // Once a thread (eight at most): which threads these are, for a
-        // trace of the scheduler beside the log.
-        tracing::info!(
-            thread = GetCurrentThreadId(),
-            priority = now,
-            "recording threads: a thread that records the title's lists {}",
-            if raised { "raised to HIGHEST" } else { "left as it is" },
-        );
+        if now < THREAD_PRIORITY_HIGHEST.0 {
+            let _ = SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
+        }
     }
 }
 
@@ -2423,11 +2410,7 @@ mod state {
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
-    pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
-        if y * z != 1 {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
-        }
+    pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, _y: u32, _z: u32) {
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
@@ -2778,7 +2761,7 @@ extern "system" fn insert_timing_marker(_this: This, _opcode: u8) {}
 /// The list methods by their slot in older titles' lists (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
-/// + 13): 140 slots.
+/// + 13): 140 slots; [`newer_slot`] places them in the title's lists.
 const METHODS: [(usize, *const ()); 58] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
@@ -2887,7 +2870,7 @@ const NEWER_METHODS: [(usize, *const ()); 5] = [
     (148, allocate_upload as *const ()),
 ];
 
-const fn list_table(newer: bool) -> [*const (); 160] {
+const fn list_table() -> [*const (); 160] {
     let mut f = object::d3d12_object(object::missing_table::<160>());
     let mut i = 0;
     while i < METHODS.len() + MORE_METHODS.len() {
@@ -2896,11 +2879,11 @@ const fn list_table(newer: bool) -> [*const (); 160] {
         } else {
             MORE_METHODS[i - METHODS.len()]
         };
-        f[if newer { newer_slot(slot) } else { slot }] = method;
+        f[newer_slot(slot)] = method;
         i += 1;
     }
     let mut i = 0;
-    while newer && i < NEWER_METHODS.len() {
+    while i < NEWER_METHODS.len() {
         f[NEWER_METHODS[i].0] = NEWER_METHODS[i].1;
         i += 1;
     }
@@ -2909,8 +2892,7 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 
 /// Every slot up to the limit exists and logs, for the methods newer
 /// titles add.
-static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
-static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+static LIST_FUNCTIONS: Table<160> = Table(list_table());
 
 #[cfg(test)]
 mod wait_tests;
@@ -2920,15 +2902,8 @@ mod discard_and_uav_tests {
     use super::*;
 
     #[test]
-    fn old_and_newer_list_marker_slots_match_title_layout() {
-        let older = list_table(false);
-        assert_eq!(older[56], set_marker as *const ());
-        assert_eq!(older[57], begin_event as *const ());
-        assert_eq!(older[58], end_event as *const ());
-        assert_eq!(older[59], execute_indirect as *const ());
-        assert_eq!(older[60], copy_memory as *const ());
-
-        let newer = list_table(true);
+    fn list_marker_slots_match_title_layout() {
+        let newer = list_table();
         assert_eq!(newer[56], set_marker as *const ());
         assert_eq!(newer[57], begin_event as *const ());
         assert_eq!(newer[58], end_event as *const ());
@@ -3132,9 +3107,6 @@ mod discard_and_uav_tests {
         assert_eq!(LIST_FUNCTIONS.0[53], clear_uav_uint as *const ());
         assert_eq!(LIST_FUNCTIONS.0[54], clear_uav_float as *const ());
         assert_eq!(LIST_FUNCTIONS.0[55], discard_resource as *const ());
-        assert_eq!(NEWER_LIST_FUNCTIONS.0[53], clear_uav_uint as *const ());
-        assert_eq!(NEWER_LIST_FUNCTIONS.0[54], clear_uav_float as *const ());
-        assert_eq!(NEWER_LIST_FUNCTIONS.0[55], discard_resource as *const ());
     }
 }
 
@@ -3188,7 +3160,6 @@ mod spare_state_pool_tests {
             pool.keep(crate::draw::State::default(), SPARE_STATE_PAYLOAD_BYTES_MOST + 1)
                 .is_err()
         );
-        assert_eq!(pool.over_budget_drops, 1);
 
         // Warm heavy state across ~30 containers near KEEP_BYTES (~8 MiB) must fit.
         let warm_heavy = 32 * crate::host::KEEP_BYTES;
@@ -3202,7 +3173,6 @@ mod spare_state_pool_tests {
         }
         assert_eq!(pool.payload_bytes, SPARE_STATES_PAYLOAD_BYTES_MOST);
         assert!(pool.keep(crate::draw::State::default(), 1).is_err());
-        assert_eq!(pool.over_budget_drops, 2);
 
         let state = pool.take().expect("a pooled state");
         assert_eq!(
@@ -3211,7 +3181,6 @@ mod spare_state_pool_tests {
         );
         assert!(pool.keep(state, SPARE_STATE_PAYLOAD_BYTES_MOST).is_ok());
         assert_eq!(pool.payload_bytes, SPARE_STATES_PAYLOAD_BYTES_MOST);
-        assert_eq!(pool.over_budget_drops, 2);
     }
 
     #[test]
@@ -3222,7 +3191,6 @@ mod spare_state_pool_tests {
         }
         assert_eq!(pool.states.len(), IDLE_MOST.0);
         assert!(pool.keep(crate::draw::State::default(), 0).is_err());
-        assert_eq!(pool.over_budget_drops, 1);
     }
 
     #[test]
@@ -3234,6 +3202,5 @@ mod spare_state_pool_tests {
         let bytes = state.estimated_payload_bytes();
         assert!(bytes > SPARE_STATE_PAYLOAD_BYTES_MOST);
         assert!(pool.keep(state, bytes).is_err());
-        assert_eq!(pool.over_budget_drops, 1);
     }
 }

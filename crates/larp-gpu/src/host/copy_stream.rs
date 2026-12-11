@@ -1,7 +1,7 @@
 //! Stream a single run directly when the input already proves its order and disjointness.
 
-/// Destination and source identity, byte offsets, length and accounting class.
-pub(super) type Info = (usize, usize, u64, u64, u64, usize);
+/// Destination and source identity, byte offsets and length.
+pub(super) type Info = (usize, usize, u64, u64, u64);
 
 pub(super) enum Runs {
     Direct(usize),
@@ -13,7 +13,7 @@ pub(super) enum Runs {
 fn linear(n: usize, info: &impl Fn(usize) -> Info) -> bool {
     let mut prev = None;
     for i in 0..n {
-        let (dst, src, at, _, len, _) = info(i);
+        let (dst, src, at, _, len) = info(i);
         let Some(end) = at.checked_add(len) else {
             return false;
         };
@@ -72,7 +72,7 @@ fn emit(
 }
 
 // Fold adjacent source and destination spans only within the same barrier
-// interval and accounting class. Never read the next descriptor twice.
+// interval. Never read the next descriptor twice.
 fn send(
     indices: impl Iterator<Item = usize>,
     info: impl Fn(usize) -> Info,
@@ -83,8 +83,8 @@ fn send(
     let mut current = info(first);
     for i in it {
         let next = info(i);
-        let (dst, src, at, off, len, class) = current;
-        if (dst, src, class) == (next.0, next.1, next.5)
+        let (dst, src, at, off, len) = current;
+        if (dst, src) == (next.0, next.1)
             && at.checked_add(len) == Some(next.2)
             && off.checked_add(len) == Some(next.3)
             && let Some(total) = len.checked_add(next.4)
@@ -121,20 +121,20 @@ mod tests {
     #[test]
     fn direct_only_for_disjoint_writes_in_emission_order() {
         let mut v = vec![
-            (1, 1, 0, 0, 4, 0),
-            (1, 1, 4, 4, 4, 0),
-            (1, 1, 8, 8, 4, 1),
-            (2, 1, 0, 0, 4, 0),
+            (1, 1, 0, 0, 4),
+            (1, 1, 4, 4, 4),
+            (1, 1, 8, 8, 4),
+            (2, 1, 0, 0, 4),
         ];
         assert!(linear(v.len(), &|i| v[i]));
-        assert_eq!(sequence(&v, true), [vec![(0, 8), (2, 4), (3, 4)]]);
+        assert_eq!(sequence(&v, true), [vec![(0, 12), (3, 4)]]);
         assert_eq!(sequence(&v, true), sequence(&v, false));
         for bad in [
-            (1, 1, 3, 4, 4, 0),
-            (1, 0, 4, 4, 4, 0),
-            (0, 1, 4, 4, 4, 0),
-            (1, 1, 4, 4, 0, 0),
-            (1, 1, u64::MAX, 4, 4, 0),
+            (1, 1, 3, 4, 4),
+            (1, 0, 4, 4, 4),
+            (0, 1, 4, 4, 4),
+            (1, 1, 4, 4, 0),
+            (1, 1, u64::MAX, 4, 4),
         ] {
             v[1] = bad;
             assert!(!linear(v.len(), &|i| v[i]));
@@ -157,7 +157,7 @@ mod tests {
                     _ => (seed >> 31) % 48,
                 };
                 let len = if trial % 4 == 3 { 1 + seed % 20 } else { 7 };
-                v.push((d, 2, pos, i * 32, len, i as usize % 2));
+                v.push((d, 2, pos, i * 32, len));
             }
             assert_eq!(sequence(&v, true), sequence(&v, false));
         }
@@ -173,7 +173,6 @@ mod tests {
                 i * 4,
                 i * 4 + i / 7,
                 4,
-                (i / 9) as usize % 2,
             ));
         }
         assert!(linear(v.len(), &|i| v[i]));

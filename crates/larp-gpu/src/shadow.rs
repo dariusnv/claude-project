@@ -1346,11 +1346,6 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
-    /// The copy's own number (see the field).
-    pub(crate) fn id(&self) -> u64 {
-        self.id
-    }
-
     /// An answer of [`find`] the bind path kept (`crate::draw`) is used again: a window's use is noted
     /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
     /// after the idle time from its last use.

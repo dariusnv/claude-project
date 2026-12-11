@@ -181,15 +181,8 @@ fn give(wanted: u8) {
             if status != 0 {
                 tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
                 false
-            } else if on {
-                tracing::info!(
-                    boost,
-                    "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
-                );
-                true
             } else {
-                tracing::info!("Reflex: low latency mode off");
-                false
+                on
             }
         }
     };

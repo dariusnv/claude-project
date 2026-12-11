@@ -25,7 +25,7 @@
 //! The two queues are ordered against each other by host fence waits
 //! (`ID3D12CommandQueue::Wait` on the other queue's fence, at a value
 //! already signalled), each placed by `crate::host::Host::order`, only
-//! where something asks ([`WHY_TITLE`] to [`WHY_FETCH`]), the same way
+//! where something asks, the same way
 //! round for both queues where the reason is what both lists touch:
 //! - a value wait of the title's that a flight's bottom-of-pipe write
 //!   meets;
@@ -90,27 +90,4 @@ pub(crate) fn for_kind(kind: u32) -> usize {
 /// The other host queue.
 pub(crate) const fn other(queue: usize) -> usize {
     1 - queue
-}
-
-/// Why a host queue was told to wait for the other ([`waited`]): a value
-/// wait of the title's met by a flight's bottom-of-pipe write.
-pub(crate) const WHY_TITLE: usize = 0;
-/// The layer's sends to the graphics queue: there, a send ahead of its
-/// lists (readback objects' bytes and textures up, card copies, the
-/// relay's fetch, tile mappings) touching what a compute
-/// flight names; on
-/// the compute queue, the lists behind the sends before them. (The copy
-/// queue's are not waits for the other queue.)
-pub(crate) const WHY_SEND: usize = 2;
-/// A title list with a wait for earlier work (its setup lists, run before
-/// a list that reuses a transient page another queue released): behind
-/// everything submitted before it on the other host queue.
-pub(crate) const WHY_SETUP: usize = 4;
-
-
-
-
-
-#[cfg(test)]
-mod tests {
 }
