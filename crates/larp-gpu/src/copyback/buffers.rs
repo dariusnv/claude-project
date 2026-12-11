@@ -153,7 +153,6 @@ impl Block {
             std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize);
         }
         // Count only resources that were successfully mapped for readback.
-        crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &heap, &buffer);
         Some(Block { buffer, data: data as usize, size })
     }
 }

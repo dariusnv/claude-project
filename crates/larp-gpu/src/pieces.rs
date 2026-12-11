@@ -551,7 +551,7 @@ impl State {
             Some(s) => {
                 Some(s.resource().clone())
             }
-            None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
+            None => host.uav_buffer(size),
         };
         let Some(resource) = resource else {
             said_once(&SAID_BUFFER, "pieces: no buffer on the card for more pieces; buffers made from now on are served from title memory (said once; counted)");
@@ -706,11 +706,11 @@ fn make_upload(want: Want) -> Option<Made> {
     let host = crate::host::host()?;
     Some(match want {
         Want::Own(len) => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
+            let (buffer, data) = host.upload_buffer(len)?;
             Made::Own(buffer, data)
         }
         Want::Upload => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
+            let (buffer, data) = host.upload_buffer(UPLOAD)?;
             Made::Upload(Upload { buffer, data, used: 0 })
         }
     })

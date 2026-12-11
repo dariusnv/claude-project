@@ -83,7 +83,7 @@ impl Readback {
             b.1 = number;
             return Some(b.0.clone());
         }
-        let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, self.len as u64)?;
+        let buffer = host.read_back_buffer(self.len as u64)?;
         if buffers.len() < MOST {
             buffers.push((buffer.clone(), number));
         }

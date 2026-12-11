@@ -83,12 +83,6 @@ pub(crate) enum Kind {
     Shared = 3,
 }
 
-impl Kind {
-    /// Where its heaps lie, for `crate::hostmem`.
-    fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
-    }
-}
 
 struct Heap<H = ID3D12Heap> {
     heap: H,
@@ -623,13 +617,11 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
 
 /// The piece a placed buffer lies in, given back when the host destroys the
 /// buffer: private data of the buffer, a minimal COM object (its first
-/// field the table of `IUnknown`'s three methods). Its bytes are counted in
-/// `pool` (`crate::hostmem`) while it is taken.
+/// field the table of `IUnknown`'s three methods).
 #[repr(C)]
 struct Piece {
     methods: &'static Methods,
     refs: AtomicU32,
-    pool: crate::hostmem::Pool,
     kind: Kind,
     heap: usize,
     at: u64,
@@ -676,7 +668,6 @@ impl Piece {
         if left == 0 {
             // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
-            crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
             give(piece.kind as usize, piece.heap, piece.at, piece.len);
         }
         left
@@ -691,12 +682,11 @@ impl Piece {
 pub(crate) fn buffer(
     device: &ID3D12Device,
     kind: Kind,
-    pool: crate::hostmem::Pool,
     size: u64,
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
-    match place(device, kind, pool, size, state, flags, true) {
+    match place(device, kind, size, state, flags, true) {
         Existing::Placed(buffer) => Some(buffer),
         Existing::NoRoom | Existing::Failed => None,
     }
@@ -718,19 +708,17 @@ pub(crate) enum Existing<T> {
 pub(crate) fn buffer_existing(
     device: &ID3D12Device,
     kind: Kind,
-    pool: crate::hostmem::Pool,
     size: u64,
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Existing<ID3D12Resource> {
-    place(device, kind, pool, size, state, flags, false)
+    place(device, kind, size, state, flags, false)
 }
 
 #[track_caller]
 fn place(
     device: &ID3D12Device,
     kind: Kind,
-    pool: crate::hostmem::Pool,
     size: u64,
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
@@ -761,7 +749,6 @@ fn place(
     let piece = Box::into_raw(Box::new(Piece {
         methods: &METHODS,
         refs: AtomicU32::new(1),
-        pool,
         kind,
         heap: number,
         at,
@@ -779,13 +766,11 @@ fn place(
         std::mem::forget(unknown);
     }
     // Counted while taken; a lost piece stays counted, as it stays taken.
-    crate::hostmem::piece(pool, kind.place(), len);
     Existing::Placed(buffer)
 }
 
 /// A piece of a heap of ours with no buffer placed in it: memory that tiles of a reserved
-/// resource are mapped to (`crate::sparse`). Counted in its pool (`crate::hostmem`) while it is
-/// held, and given back when it is dropped: its holder drops it only once no tile is mapped to
+/// resource are mapped to (`crate::sparse`), given back when it is dropped: its holder drops it only once no tile is mapped to
 /// it and no submission that may use it is running, so a piece is never another buffer's while
 /// the card may reach it through a mapping.
 /// A piece that was one buffer's is another's only in a later submission: D3D12 needs no
@@ -797,7 +782,6 @@ pub(crate) struct Tiles {
     at: u64,
     len: u64,
     kind: Kind,
-    pool: crate::hostmem::Pool,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
@@ -819,7 +803,6 @@ impl Tiles {
 
 impl Drop for Tiles {
     fn drop(&mut self) {
-        crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
         put_back(self.kind as usize, self.number, self.at, self.len);
     }
 }
@@ -827,13 +810,12 @@ impl Drop for Tiles {
 /// A piece of `len` bytes (whole 64 KiB tiles, at most the largest piece a buffer is cut from)
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
-pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
+pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, len: u64) -> Option<Tiles> {
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
     let (heap, number, at) = take(device, kind, len, true)?;
-    crate::hostmem::piece(pool, kind.place(), len);
-    Some(Tiles { heap, number, at, len, kind, pool })
+    Some(Tiles { heap, number, at, len, kind })
 }
 
 #[cfg(test)]

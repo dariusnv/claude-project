@@ -159,7 +159,7 @@ impl Memory {
     fn new() -> Option<Memory> {
         let host = host()?;
         let make = |dwords: u64| {
-            let (buffer, data) = host.shared_buffer(crate::hostmem::Pool::Bind, dwords * 4)?;
+            let (buffer, data) = host.shared_buffer(dwords * 4)?;
             // SAFETY: a fresh mapping of at least that many bytes.
             unsafe { std::ptr::write_bytes(data, 0, (dwords * 4) as usize) };
             // SAFETY: a live buffer.
@@ -171,7 +171,7 @@ impl Memory {
         // there: every access of a shader that walks a structure reads it
         // first, and the next node's address waits for the read. In the
         // PC's memory each was a trip over the bus.
-        let directory = match host.card_mapped_buffer(crate::hostmem::Pool::Bind, dwords * 4) {
+        let directory = match host.card_mapped_buffer(dwords * 4) {
             Some((buffer, data)) => {
                 // SAFETY: a fresh mapping of that many bytes.
                 unsafe { std::ptr::write_bytes(data, 0, (dwords * 4) as usize) };

@@ -226,7 +226,7 @@ fn make_ready() -> Option<Ready> {
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
     let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    let (counts, data) = host.shared_buffer(u64::from(dwords) * 4)?;
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
@@ -503,8 +503,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
 }
 
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
-/// `crate::host::note_buffer` logs it. Counted as ray tracing's (`crate::hostmem`): every
-/// caller is.
+/// `crate::host::note_buffer` logs it.
 #[track_caller]
 fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
     let host = host()?;
@@ -514,7 +513,6 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     if let Some(made) = crate::heaps::buffer(
         &host.device,
         crate::heaps::Kind::Card,
-        crate::hostmem::Pool::RayTracing,
         size.max(256).next_multiple_of(256),
         state,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -531,9 +529,7 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
             .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)
     };
     match r {
-        Ok(()) => made.inspect(|b| {
-            crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
-        }),
+        Ok(()) => made,
         Err(e) => {
             tracing::warn!(error = %e, size, "host ray tracing: no buffer");
             None
@@ -2848,7 +2844,7 @@ const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` when it cannot be
 /// made, and then the call's structures have no compacted size.
 fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
-    let (resource, data) = host()?.shared_scratch(crate::hostmem::Pool::RayTracing, qwords * 8).or_else(|| {
+    let (resource, data) = host()?.shared_scratch(qwords * 8).or_else(|| {
         None
     })?;
     // SAFETY: the mapping of a buffer of that many bytes.

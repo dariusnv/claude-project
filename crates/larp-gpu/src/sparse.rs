@@ -6,9 +6,8 @@
 //! whole size, and card memory is mapped into it chunk by chunk, a chunk a whole number of
 //! 64 KiB tiles (`ID3D12CommandQueue::UpdateTileMappings`, whose ranges count "in tiles (not
 //! bytes)"; a reserved resource may "have tiles from multiple heaps"). The memory of a chunk is
-//! a piece of a heap of `crate::heaps` (kind `Card`, [`crate::heaps::Tiles`]), counted in the
-//! memory account (`crate::hostmem`, the pool of the buffer's [`Class`]) while the chunk holds
-//! it and back in the heaps when it does not. A buffer's layout is row-major, reserved or not, so its bytes
+//! a piece of a heap of `crate::heaps` (kind `Card`, [`crate::heaps::Tiles`]) while the chunk
+//! holds it and back in the heaps when it does not. A buffer's layout is row-major, reserved or not, so its bytes
 //! are where a whole buffer's are.
 //!
 //! Reserved resources need tiled resources tier 1 (`D3D12_FEATURE_D3D12_OPTIONS`); below it
@@ -91,14 +90,6 @@ pub(crate) enum Class {
 }
 
 impl Class {
-    /// The pool of the memory account its chunks' memory is counted in.
-    fn pool(self) -> crate::hostmem::Pool {
-        match self {
-            Class::Positions | Class::Structures => crate::hostmem::Pool::RayTracing,
-            Class::Geometry => crate::hostmem::Pool::Geometry,
-        }
-    }
-
     /// The least tiled resources tier a buffer of it is reserved at: where nothing touches a
     /// chunk that is not mapped, the first; where a read or a late write may (module comment,
     /// the pieces' buffers), the second.
@@ -118,7 +109,6 @@ pub(crate) struct Sparse {
     width: u64,
     /// A chunk's bytes: whole tiles.
     chunk: u64,
-    class: Class,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -271,7 +261,7 @@ impl Sparse {
             );
             id
         };
-        Some(Arc::new(Sparse { id, resource, width, chunk, class }))
+        Some(Arc::new(Sparse { id, resource, width, chunk }))
     }
 
     /// The buffer (its width the size asked for, on its chunk).
@@ -295,7 +285,7 @@ impl Sparse {
                 k.idle_at = None;
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
+            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.chunk) {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));

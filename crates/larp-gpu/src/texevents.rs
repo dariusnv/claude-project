@@ -1328,11 +1328,11 @@ fn make_upload(want: Want) -> Option<Made> {
     let host = crate::host::host()?;
     Some(match want {
         Want::Own(len) => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
+            let (buffer, data) = host.upload_buffer(len)?;
             Made::Own(buffer, data)
         }
         Want::Arena => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
+            let (buffer, data) = host.upload_buffer(ARENA)?;
             Made::Arena(Arena { buffer, data, used: 0 })
         }
     })
@@ -1529,7 +1529,7 @@ pub(crate) fn make_ahead() -> crate::ahead::Step {
         return Step::Done;
     }
     let Some(host) = crate::host::host() else { return Step::Failed };
-    match host.upload_buffer_existing(crate::hostmem::Pool::Upload, ARENA) {
+    match host.upload_buffer_existing(ARENA) {
         Existing::Placed((buffer, data)) => {
             let surplus = NEXT.lock().unwrap_or_else(|e| e.into_inner()).replace(Arena { buffer, data, used: 0 });
             drop(surplus);

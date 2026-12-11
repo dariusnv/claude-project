@@ -22,7 +22,6 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
-use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
 pub(crate) mod sendprep;
@@ -2748,11 +2747,11 @@ const SPARE_MOST: u64 = 128 << 20;
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
-    if let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size) {
+    if let Some((buffer, data)) = host.card_mapped_buffer(size) {
         crate::made::at("card-mapped buffer", size);
         return Some((buffer, data, true));
     }
-    host.upload_buffer(Pool::Bind, size).map(|(buffer, data)| (buffer, data, false))
+    host.upload_buffer(size).map(|(buffer, data)| (buffer, data, false))
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
@@ -6413,7 +6412,7 @@ impl Host {
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
         const RESULTS: u64 = 1 << 20;
-        let (differs, data) = self.shared_buffer(Pool::ReadBack, RESULTS).ok_or_else(windows::core::Error::empty)?;
+        let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
         let root = card_compare_root_signature(&self.device)?;
         // SAFETY: the blob's own bytes.
         unsafe {
@@ -6468,10 +6467,10 @@ impl Host {
             let code = code.ok_or_else(windows::core::Error::empty)?;
             let slots = inflight_slots(INFLIGHT_FETCH_BYTES);
             let (table, table_data) =
-                self.shared_buffer(Pool::ReadBack, 4 + results).ok_or_else(windows::core::Error::empty)?;
+                self.shared_buffer(4 + results).ok_or_else(windows::core::Error::empty)?;
             let fetched_bytes = u64::from(slots) * INFLIGHT_SLOT;
             let (fetched, fetched_data) =
-                self.shared_buffer(Pool::ReadBack, fetched_bytes).ok_or_else(windows::core::Error::empty)?;
+                self.shared_buffer(fetched_bytes).ok_or_else(windows::core::Error::empty)?;
             // SAFETY: the mapping holds the counter; nothing of ours ran
             // on the card with it yet.
             unsafe { table_data.cast::<u32>().write_volatile(0) };
@@ -6561,7 +6560,7 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for (shadow, _) in &declared {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(Pool::Copies, crate::shadow::card_hash_bytes(size))?;
+                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
                 Some(before)
             }) {
                 whole.push(shadow.clone());
@@ -6898,7 +6897,7 @@ impl Host {
             };
         }
         let o = own.as_mut()?;
-        let buffer = self.read_back_buffer(Pool::ReadBack, total)?;
+        let buffer = self.read_back_buffer(total)?;
         o.sent += 1;
         let ((allocator, list), fence, event, sent) = (&o.list, &o.fence, o.event, o.sent);
         // SAFETY: the list's last run was waited for under this lock; a live
@@ -7026,7 +7025,7 @@ impl Host {
         };
         if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
             let size = total.next_multiple_of(16 << 20);
-            f.buffer = self.shared_buffer(Pool::ReadBack, size).map(|(buffer, data)| (buffer, data as usize, size));
+            f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
@@ -7433,7 +7432,7 @@ impl Host {
             if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
                 let size = total.next_multiple_of(16 << 20);
                 work.fetched =
-                    self.shared_buffer(Pool::ReadBack, size).map(|(buffer, data)| (buffer, data as usize, size));
+                    self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
             }
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
@@ -9244,7 +9243,7 @@ impl HostList {
         let room = len.next_multiple_of(256);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
+            let buffer = host.uav_buffer(SIZE)?;
             *c = Some((buffer, 0, false));
         }
         let (buffer, used, readable) = c.as_mut()?;
@@ -9545,7 +9544,7 @@ impl HostList {
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        let (buffer, data) = host.upload_buffer(Pool::Upload, size)?;
+        let (buffer, data) = host.upload_buffer(size)?;
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
     }
@@ -9630,7 +9629,7 @@ impl HostList {
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(Pool::Bind, 256)?;
+                let (b, d) = host()?.shared_buffer(256)?;
                 Some((b, d as usize))
             })
             .as_ref()?;
@@ -9665,7 +9664,7 @@ impl HostList {
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
+        let buffer = host()?.uav_buffer(256)?;
         Some(buffer)
     }
 
@@ -9752,12 +9751,11 @@ impl HostList {
         let buffer = crate::heaps::buffer(
             &host.device,
             crate::heaps::Kind::Card,
-            Pool::Bind,
             alloc,
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         )
-        .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
+        .or_else(|| host.uav_buffer(alloc))?;
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
         if let Some((old_buf, _)) = old {
@@ -10616,16 +10614,14 @@ fn for_pieces(start: usize, len: usize, step: usize, mut f: impl FnMut(usize, us
 
 impl Host {
     /// A buffer of `size` bytes the card writes and we read (a read back),
-    /// in the state copies into it need, counted in `pool`
-    /// (`crate::hostmem`).
+    /// in the state copies into it need.
     #[track_caller]
-    pub(crate) fn read_back_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+    pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         // A piece of a heap of ours (`crate::heaps`): a copy fills what is
         // read from it.
         if let Some(buffer) = crate::heaps::buffer(
             &self.device,
             crate::heaps::Kind::ReadBack,
-            pool,
             size,
             D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_FLAG_NONE,
@@ -10635,7 +10631,7 @@ impl Host {
         crate::made::at("read-back buffer", size);
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
         let state = D3D12_RESOURCE_STATE_COPY_DEST;
-        self.committed_buffer(pool, heap, size, D3D12_RESOURCE_FLAG_NONE, state, false, "read-back buffer").map(|(b, _)| b)
+        self.committed_buffer(heap, size, D3D12_RESOURCE_FLAG_NONE, state, false, "read-back buffer").map(|(b, _)| b)
     }
 
     /// [`Host::upload_buffer`] in the upload heaps there are only
@@ -10643,12 +10639,11 @@ impl Host {
     /// is committed; a mapping the host refuses is `Failed`. For memory made
     /// ahead (`crate::texevents`).
     #[track_caller]
-    pub(crate) fn upload_buffer_existing(&self, pool: Pool, size: u64) -> crate::heaps::Existing<(ID3D12Resource, *mut u8)> {
+    pub(crate) fn upload_buffer_existing(&self, size: u64) -> crate::heaps::Existing<(ID3D12Resource, *mut u8)> {
         use crate::heaps::Existing;
         let buffer = match crate::heaps::buffer_existing(
             &self.device,
             crate::heaps::Kind::Upload,
-            pool,
             size,
             D3D12_RESOURCE_STATE_GENERIC_READ,
             D3D12_RESOURCE_FLAG_NONE,
@@ -10665,16 +10660,14 @@ impl Host {
         Existing::Placed((buffer, data.cast()))
     }
 
-    /// A buffer in the upload heap, mapped for writing, counted in `pool`
-    /// (`crate::hostmem`).
+    /// A buffer in the upload heap, mapped for writing.
     #[track_caller]
-    pub(crate) fn upload_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // A piece of a heap of ours (`crate::heaps`): the CPU fills what it
         // sends, so what the piece held before does not matter.
         if let Some(buffer) = crate::heaps::buffer(
             &self.device,
             crate::heaps::Kind::Upload,
-            pool,
             size,
             D3D12_RESOURCE_STATE_GENERIC_READ,
             D3D12_RESOURCE_FLAG_NONE,
@@ -10688,16 +10681,15 @@ impl Host {
         crate::made::at("upload buffer", size);
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
         let state = D3D12_RESOURCE_STATE_GENERIC_READ;
-        self.committed_buffer(pool, heap, size, D3D12_RESOURCE_FLAG_NONE, state, true, "upload buffer")
+        self.committed_buffer(heap, size, D3D12_RESOURCE_FLAG_NONE, state, true, "upload buffer")
     }
 
     /// A committed buffer of `size` bytes in `heap`, in `state`, mapped whole
-    /// if `map`, counted in `pool` (`crate::hostmem`); `what` names it in the
+    /// if `map`; `what` names it in the
     /// warning when the host makes none. Buffers in the card's memory are
     /// kept resident ahead of those in system memory.
     fn committed_buffer(
         &self,
-        pool: Pool,
         heap: D3D12_HEAP_PROPERTIES,
         size: u64,
         flags: D3D12_RESOURCE_FLAGS,
@@ -10723,7 +10715,6 @@ impl Host {
                 } else {
                     crate::residency::Priority::Low
                 };
-                crate::hostmem::committed(pool, &heap, &buffer);
                 crate::residency::set_resource(&self.device, &buffer, priority);
                 Some((buffer, data.cast()))
             }
@@ -12669,11 +12660,10 @@ impl Host {
     /// reads: a piece of a heap of ours (`crate::heaps`), not zeroed; a
     /// committed one where none can be placed.
     #[track_caller]
-    pub(crate) fn shared_scratch(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    pub(crate) fn shared_scratch(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         if let Some(buffer) = crate::heaps::buffer(
             &self.device,
             crate::heaps::Kind::Shared,
-            pool,
             size,
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -12684,13 +12674,13 @@ impl Host {
                 return Some((buffer, data.cast()));
             }
         }
-        self.shared_buffer(pool, size)
+        self.shared_buffer(size)
     }
 
     /// A buffer in system memory the CPU maps and shaders read and write,
-    /// counted in `pool` (`crate::hostmem`); committed, so zeroed.
+    /// committed, so zeroed.
     #[track_caller]
-    pub(crate) fn shared_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         crate::made::at("shared buffer", size);
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
@@ -12699,22 +12689,21 @@ impl Host {
             ..Default::default()
         };
         let flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        self.committed_buffer(pool, heap, size, flags, D3D12_RESOURCE_STATE_COMMON, true, "shared buffer")
+        self.committed_buffer(heap, size, flags, D3D12_RESOURCE_STATE_COMMON, true, "shared buffer")
     }
 
     /// A buffer in the card's memory that the CPU maps (write-combined, over
     /// the bus: the CPU should write it and not read it) and shaders read,
     /// if the host has such heaps (`GPUUploadHeapSupported`; a large BAR).
-    /// Starts in the common state. Counted in `pool` (`crate::hostmem`).
-    pub(crate) fn card_mapped_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        self.card_mapped_buffer_as(pool, size, false)
+    /// Starts in the common state.
+    pub(crate) fn card_mapped_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.card_mapped_buffer_as(size, false)
     }
 
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
     /// (unordered access).
     pub(crate) fn card_mapped_buffer_as(
         &self,
-        pool: Pool,
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
@@ -12739,18 +12728,17 @@ impl Host {
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
         let flags = if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE };
         let what = "buffer in the card's memory that the CPU maps";
-        self.committed_buffer(pool, heap, size, flags, D3D12_RESOURCE_STATE_COMMON, true, what)
+        self.committed_buffer(heap, size, flags, D3D12_RESOURCE_STATE_COMMON, true, what)
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect
-    /// execution may read, starting in the common state, counted in `pool`
-    /// (`crate::hostmem`).
+    /// execution may read, starting in the common state.
     #[track_caller]
-    pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+    pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         crate::made::at("card buffer", size);
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        self.committed_buffer(pool, heap, size, flags, D3D12_RESOURCE_STATE_COMMON, false, "unordered-access buffer")
+        self.committed_buffer(heap, size, flags, D3D12_RESOURCE_STATE_COMMON, false, "unordered-access buffer")
             .map(|(b, _)| b)
     }
 
@@ -12794,7 +12782,6 @@ impl Host {
                     &mut buffer,
                 ).map(|()| {
                     if let Some(buffer) = &buffer {
-                        crate::hostmem::committed(Pool::Copies, &heap, buffer);
                         crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
                     }
                 })
@@ -12816,9 +12803,8 @@ impl Host {
     /// placed in the heap shows the same bytes from another first byte
     /// ([`Host::uav_buffer_from`]), also one from below the buffer's.
     /// Zeroed, as a committed buffer is: the heap is new and made zeroed.
-    /// The heap is counted in `pool` (`crate::hostmem`).
     #[track_caller]
-    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64, lead: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
+    pub(crate) fn uav_buffer_in_heap(&self, size: u64, lead: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
         crate::made::at("card buffer", size);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: lead.saturating_add(size).max(1),
@@ -12839,7 +12825,6 @@ impl Host {
                 return None;
             }
         };
-        crate::hostmem::heap(pool, &heap);
         crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         Some((buffer, heap))

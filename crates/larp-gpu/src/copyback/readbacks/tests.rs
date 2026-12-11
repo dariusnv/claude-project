@@ -1,5 +1,5 @@
 use super::*;
-use crate::{barriers, copyback, hostmem::Pool, regions, shadow, wcheap};
+use crate::{barriers, copyback, regions, shadow, wcheap};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1,
@@ -96,7 +96,7 @@ fn adapter_and_queue(host: &Host) -> ID3D12CommandQueue {
 
 fn upload(host: &Host, bytes: &[u8]) -> ID3D12Resource {
     let (buffer, data) = host
-        .upload_buffer(Pool::Upload, bytes.len() as u64)
+        .upload_buffer(bytes.len() as u64)
         .expect("upload buffer");
     // SAFETY: the upload buffer is mapped and has bytes.len() bytes.
     unsafe {

@@ -234,7 +234,7 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        let (buffer, data) = host.upload_buffer(bytes)?;
         Some(Made { buffer, data, own: self.own, len: bytes })
     }
 }

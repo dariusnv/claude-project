@@ -317,7 +317,7 @@ fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, bool)> {
         if reserved { *kept += size; }
         reserved
     };
-    let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
+    let buffer = host.uav_buffer(size);
     if buffer.is_none() {
         release_card(size, reserved);
     } else {
@@ -412,7 +412,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let made = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true);
+    let made = host.card_mapped_buffer_as(size, true);
     if made.is_none() {
         MAPPED[0].fetch_sub(size, Ordering::Relaxed);
     } else {
@@ -1727,7 +1727,7 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let (buffer, heap) = host()?.uav_buffer_in_heap(size, LEAD)?;
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
@@ -1841,7 +1841,7 @@ impl Shadow {
                 buffer
             }
             None => {
-                let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+                let buffer = host.uav_buffer(size)?;
                 buffer
             }
         };
@@ -3635,7 +3635,7 @@ pub(crate) fn zeros() -> Option<u64> {
     ZEROS
         .get_or_init(|| {
             // A committed resource starts zeroed.
-            let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
+            let (buffer, _) = host()?.shared_buffer(NULL_PAGE)?;
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             Some((buffer, gpu))
@@ -3981,7 +3981,7 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
-    let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+    let (buffer, data) = host()?.shared_buffer(size)?;
     let (buffer, card) = match card_for(size, len) {
         Some((on_card, reserved)) => {
             let card = Card {
@@ -4153,7 +4153,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let is_mapped = mapped.is_some();
     let (buffer, data) = match mapped {
         Some(made) => made,
-        None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
+        None => host()?.shared_buffer(len)?,
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };

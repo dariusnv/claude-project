@@ -380,7 +380,6 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             );
             return Err(Why::NoHeap);
         };
-        crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         crate::residency::set_heap(&host.device, &heap, heap_residency_priority(one_heap, n));
         heaps.push(heap);
     }

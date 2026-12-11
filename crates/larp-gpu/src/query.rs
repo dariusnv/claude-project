@@ -359,7 +359,6 @@ fn chunk() -> Option<Chunk> {
         ONCE.call_once(|| tracing::warn!(error = %e, "occlusion queries: no host query heap, the title's queries answer a million samples"));
         return None;
     }
-    crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &readback, back.as_ref()?);
     Some(Chunk { heap: heap?, back: back?, data: data.cast() })
 }
 

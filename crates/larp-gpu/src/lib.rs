@@ -24,7 +24,6 @@ mod ahead;
 mod heaps;
 mod sparse;
 pub mod cardmem;
-mod hostmem;
 mod drivercache;
 mod poolheap;
 mod ownedslab;

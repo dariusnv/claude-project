@@ -8,8 +8,7 @@
 //! the device is removed (two release runs on a card with a budget of
 //! 7.1 GB, as a Series S: 11.8 and 13.6 GB in use at the removal). Nothing
 //! of the title's sizes itself by the host's card (its budgets are constants
-//! by console), so the bound is the layer's to keep. `crate::hostmem` is
-//! the account of what each pool holds; this module is what is done with it.
+//! by console), so the bound is the layer's to keep.
 //!
 //! **The figures.** The system's budget and use ([`figures`]) are asked once
 //! a frame and held: every reader in a frame goes by the same figures, and
