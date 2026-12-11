@@ -11,7 +11,6 @@ publish.workspace = true
 blake3.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
-larp-core.workspace = true
 anyhow.workspace = true
 larp-formats.workspace = true
 larp-pipeline.workspace = true

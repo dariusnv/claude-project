@@ -208,7 +208,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "thiserror",
- "tracing",
  "tracing-subscriber",
 ]
 
@@ -234,7 +233,6 @@ dependencies = [
  "anyhow",
  "blake3",
  "cc",
- "larp-core",
  "larp-formats",
  "larp-pipeline",
  "larp-shader",
@@ -256,7 +254,6 @@ dependencies = [
  "larp-pe",
  "opus-pure",
  "tracing",
- "windows",
  "windows-sys",
  "zlib-rs",
 ]

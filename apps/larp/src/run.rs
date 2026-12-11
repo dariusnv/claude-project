@@ -133,7 +133,6 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
-    crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
