@@ -4022,7 +4022,7 @@ impl<'a> Lower<'a> {
         const MOST: u32 = 20;
         let reads = |c| self.x.io.inputs.iter().any(|i| i.1 == Input::GroupId(c));
         let words = self.x.native.layout.iter().map(|e| u32::from(e.user_data) + e.sgprs).max().unwrap_or(0);
-        matches!(self.x.native.io, StageIo::Cs(_)) && reads(0) && !reads(1) && !reads(2) && words <= MOST && !crate::spill::is_spilled(self.x.native)
+        matches!(self.x.native.io, StageIo::Cs(_)) && reads(0) && !reads(1) && !reads(2) && words <= MOST
     }
 
     fn compute_id(&mut self, name: &str, opcode: u32, c: u8) -> Val {
@@ -4219,7 +4219,7 @@ impl<'a> Lower<'a> {
             RootType::Constants | RootType::Table => {}
             _ => return Val::Missing("a root descriptor"),
         }
-        let index = u32::from(rp.user_data) + dword - self.user_first();
+        let index = u32::from(rp.user_data) + dword;
         self.user_reads.insert(
             index,
             UserData {
@@ -4230,20 +4230,6 @@ impl<'a> Lower<'a> {
             },
         );
         Val::I32(self.user_at(index))
-    }
-
-    /// The user-data index that is dword 0 of the host's user data: 0, or
-    /// 16 for a program with a spilled user-data table, whose parameters
-    /// all sit at 16 and above. (The host's root signature has 64 dwords:
-    /// a builder stage with constants up to index 45, eight root views,
-    /// their biases and the memory directory would not fit with 16 dwords
-    /// nothing reads in front.)
-    fn user_first(&self) -> u32 {
-        if crate::spill::is_spilled(self.x.native) {
-            16
-        } else {
-            0
-        }
     }
 
     /// A user-data dword no register of the console's holds: one the host
@@ -4258,14 +4244,12 @@ impl<'a> Lower<'a> {
         let index = match known {
             Some(index) => index,
             None => {
-                let first = self.user_first();
                 let layout = &self.x.native.layout;
                 let mut index = layout
                     .iter()
                     .map(|e| u32::from(e.user_data) + e.sgprs)
                     .max()
-                    .unwrap_or(0)
-                    .saturating_sub(first);
+                    .unwrap_or(0);
                 while self.user_reads.contains_key(&index) {
                     index += 1;
                 }
@@ -8788,8 +8772,7 @@ impl<'a> Lower<'a> {
 
     /// For a root view the host binds as a raw view that may begin before
     /// the title's address (`shader.rs` `USER_VIEW_BIAS`): the bytes to add
-    /// to offsets through it. Every root UAV, and the root SRVs of programs
-    /// with a spilled user-data table (the others keep the views they
+    /// to offsets through it. Every root UAV (root SRVs keep the views they
     /// have).
     fn root_bias(&mut self, param: usize) -> Option<V> {
         use super::shader::USER_VIEW_BIAS;
@@ -8804,11 +8787,7 @@ impl<'a> Lower<'a> {
             .iter()
             .find(|u| u.user_data == rp.user_data)
             .map(|u| u.kind);
-        let biased = match kind {
-            Some(ResourceType::Uav) => true,
-            Some(ResourceType::Srv) => crate::spill::is_spilled(self.x.native),
-            _ => false,
-        };
+        let biased = kind == Some(ResourceType::Uav);
         biased.then(|| self.host_word(RootType::Other(USER_VIEW_BIAS), rp.slot, 0))
     }
 
