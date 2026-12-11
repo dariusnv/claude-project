@@ -151,8 +151,6 @@ struct File {
     heap: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
-    /// Same program and interface compiled for the 2M-slot descriptor heap.
-    wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
 }
@@ -204,7 +202,7 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    for sub in ["", "nvidia-od"] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -253,16 +251,9 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     files().get(&(hash, stage))
 }
 
-fn pick_heap_variant(file: &File) -> Option<&File> {
-    if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
-        return file.wide.as_deref();
-    }
-    Some(file)
-}
-
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    entry(hash, stage).and_then(pick_heap_variant)
+    entry(hash, stage)
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -318,14 +309,6 @@ fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
-}
-
-/// Active replacements that cannot be used with the wide descriptor heap.
-pub(super) fn missing_wide_variants() -> usize {
-    FOLDER
-        .get()
-        .and_then(|folder| folder.as_ref().ok())
-        .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
@@ -540,17 +523,7 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .file_name()
             .expect("loaded from the folder")
             .to_owned();
-        file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
-        if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
-            od.wide = load_variant(
-                &dir.join("nvidia-od").join("heap-2097152").join(&fname),
-                file,
-                "-Od wide",
-                refused,
-            )
-            .map(Box::new);
-            file.od = Some(Box::new(od));
-        }
+        file.od = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused).map(Box::new);
     }
 }
 
@@ -762,7 +735,6 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         views: Vec::new(),
         heap: false,
         interface: None,
-        wide: None,
         od: None,
     };
     Ok(((hash, stage), file))
@@ -965,8 +937,7 @@ fn initialized_nvidia_shadow_info<T>(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
-    let o3_variant = pick_heap_variant(base);
-    let od_variant = base.od.as_deref().and_then(pick_heap_variant);
+    let od_variant = base.od.as_deref();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
         let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
             (h.nvidia_driver_version(), h.is_nvidia_blackwell())
@@ -993,12 +964,10 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                 );
                 od_variant?
             }
-            NvidiaShadowPolicy::UseO3 => {
-                o3_variant?
-            }
+            NvidiaShadowPolicy::UseO3 => base,
         }
     } else {
-        o3_variant?
+        base
     };
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
