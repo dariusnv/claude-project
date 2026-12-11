@@ -1192,6 +1192,24 @@ pub(crate) fn started() -> u64 {
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
+    retire_into(
+        object,
+        &RETIRED,
+        |win, token, object| win.pending_retired.push((token, Retired(Box::new(object)))),
+        |started, object| (started, Retired(Box::new(object))),
+    );
+}
+
+/// [`retire`]'s steps for one kind of retired list: dropped at once when no
+/// submission is running; queued behind a submission still registering
+/// (`pend`, under the submit window's lock); else queued in `list` behind
+/// the last started, unless it finished meanwhile.
+fn retire_into<T, E>(
+    object: T,
+    list: &Mutex<Vec<E>>,
+    pend: impl FnOnce(&mut SubmitWindow, u64, T),
+    entry: impl FnOnce(u64, T) -> E,
+) {
     #[cfg(test)]
     run_retire_entry_hook();
     if let Some(_gate) = try_enter_idle_retire_gate() {
@@ -1204,7 +1222,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         let last_token = REGISTERING.load(Ordering::SeqCst) & REG_TOKEN_MASK;
         if last_token > win.retired_contiguous {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            win.pending_retired.push((last_token, Retired(Box::new(object))));
+            pend(&mut win, last_token, object);
             return;
         }
         STARTED.load(Ordering::SeqCst)
@@ -1215,12 +1233,12 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     let drop_now = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = list.lock().unwrap_or_else(|e| e.into_inner());
         if started <= FINISHED.load(Ordering::SeqCst) {
             Some(object)
         } else {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            retired.push((started, Retired(Box::new(object))));
+            retired.push(entry(started, object));
             RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
             None
         }
@@ -1242,43 +1260,12 @@ static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
-    #[cfg(test)]
-    run_retire_entry_hook();
-    if let Some(_gate) = try_enter_idle_retire_gate() {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
-    }
-    let started = {
-        let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
-        let last_token = REGISTERING.load(Ordering::SeqCst) & REG_TOKEN_MASK;
-        if last_token > win.retired_contiguous {
-            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            win.pending_release.push((last_token, bytes, Box::new(object)));
-            return;
-        }
-        STARTED.load(Ordering::SeqCst)
-    };
-    if started <= FINISHED.load(Ordering::SeqCst) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
-    }
-    let drop_now = {
-        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-        if started <= FINISHED.load(Ordering::SeqCst) {
-            Some(object)
-        } else {
-            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            retired.push((started, bytes, Box::new(object)));
-            RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
-            None
-        }
-    };
-    if let Some(object) = drop_now {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-    }
+    retire_into(
+        object,
+        &RETIRED_RELEASE,
+        |win, token, object| win.pending_release.push((token, bytes, Box::new(object))),
+        |started, object| (started, bytes, Box::new(object) as Box<dyn std::any::Any + Send>),
+    );
 }
 
 fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
@@ -1350,15 +1337,27 @@ fn bury(finished: u64) {
     let batch_bytes = release_done
         .iter()
         .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
-    if batch_bytes <= REAPER_BYTE_BUDGET
+    reap(batch_bytes, release_done);
+}
+
+/// Immediately offloads an already-settled release-only object to `larp-reaper`
+/// when within budget; else drops inline.
+pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
+    reap(bytes, vec![(0, bytes, Box::new(object))]);
+}
+
+/// Hands `batch` (`bytes` of uploads) to `larp-reaper` when within its
+/// budget; else drops it inline.
+fn reap(bytes: usize, batch: Vec<ReleaseEntry>) {
+    if bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
     {
-        let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
-        if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
+        let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
             if let Err(
                 std::sync::mpsc::TrySendError::Full((bytes, batch))
                 | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
-            ) = tx.try_send((batch_bytes, release_done))
+            ) = tx.try_send((bytes, batch))
             {
                 if bytes != 0 {
                     REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
@@ -1367,35 +1366,9 @@ fn bury(finished: u64) {
             }
             return;
         }
-        REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
-    }
-    drop(release_done);
-}
-
-/// Immediately offloads an already-settled release-only object to `larp-reaper`
-/// when within budget; else drops inline.
-pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
-    if bytes <= REAPER_BYTE_BUDGET
-        && let Some(tx) = reaper_tx()
-    {
-        let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
-            let entry: ReleaseEntry = (0, bytes, Box::new(object));
-            if let Err(
-                std::sync::mpsc::TrySendError::Full((b, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
-            ) = tx.try_send((bytes, vec![entry]))
-            {
-                if b != 0 {
-                    REAPER_BYTES.fetch_sub(b, Ordering::Relaxed);
-                }
-                drop(batch);
-            }
-            return;
-        }
         REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
     }
-    drop(object);
+    drop(batch);
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -1707,7 +1680,6 @@ pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3) -> Option<Windo
     // SAFETY: DXGI accepts this IID to report the selected adapter's driver
     // package version, shared by its D3D9, D3D11 and D3D12 UMDs since WDDM 2.3.
     let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
-        .inspect_err(|_| ())
         .ok()? as u64;
     adapter_identity(&desc, &identity_name, driver)
 }
@@ -5086,8 +5058,9 @@ pub(crate) fn settle_now(why: usize) {
     let Some(host) = host() else {
         return;
     };
-    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
-    host.settle(&mut submitted, why);
+    // Held while settling: no submission starts meanwhile.
+    let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    host.settle(why);
 }
 
 /// [`settle_now`] for a fence the title blocks on.
@@ -6445,7 +6418,7 @@ impl Host {
     /// `flown`: the submission is sent ahead with [`Host::execute_late`]. Its compare
     /// then stores the hashes it makes (see [`flagged_pieces`] and
     /// `crate::shadow`'s notes on the relay).
-    fn card_before(&self, _runs: &[&HostList], back: &[Declared], flown: bool) -> Option<CardPlan> {
+    fn card_before(&self, back: &[Declared], flown: bool) -> Option<CardPlan> {
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy in card memory.
         let declared: Vec<Declared> = back.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect();
@@ -8007,7 +7980,7 @@ impl Host {
     /// `submitted` is the submission lock's value (held by the caller; the
     /// landing thread never takes it); `why` one of the `WHY_` places.
     /// Nothing happens if nothing flies.
-    fn settle(&self, _submitted: &mut [u64; 2], why: usize) {
+    fn settle(&self, why: usize) {
         relay_wait(why, |line| line.line.is_empty() && !line.settling);
     }
 
@@ -8040,14 +8013,14 @@ impl Host {
             PLANNED.with(|p| p.borrow_mut().clear());
         }
         if !late {
-            self.settle(&mut submitted, WHY_SYNC);
+            self.settle(WHY_SYNC);
         } else if let Some(why) = late_blocked(runs) {
             if why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
                 relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, runs).is_none());
             } else {
-                self.settle(&mut submitted, why);
+                self.settle(why);
             }
         }
         let behind = late && flying();
@@ -8163,7 +8136,7 @@ impl Host {
                 // are settled, and the asking made again: the copy-back wrote
                 // title memory, which other copies of it must see.
                 if behind && stale_under_flights(runs) {
-                    self.settle(&mut submitted, WHY_STALE);
+                    self.settle(WHY_STALE);
                     crate::watch::ask_once(ranges);
                 }
             });
@@ -8283,7 +8256,7 @@ impl Host {
         // write follows them in the same submission.
         let flown = late;
         if flown && self.card_results_low() {
-            self.settle(&mut submitted, WHY_MOST);
+            self.settle(WHY_MOST);
         }
         self.texture_send(this_submission);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
@@ -8320,7 +8293,7 @@ impl Host {
         // graphics queue ahead of them.
         crate::sparse::send(self);
         let back = declared_writes(runs);
-        let card = self.card_before(runs, &back, flown);
+        let card = self.card_before(&back, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -11972,14 +11945,13 @@ impl Host {
     /// override, the size of the largest plane. The title has handed them to the display, which
     /// on the host is the common layout (`crate::barriers`): the copy and
     /// the draws read them there, bracketed like any of the layer's own at
-    /// a submission if they are not. `None` if nothing was shown; else, in
-    /// diagnostics builds, whether the frame was black.
+    /// a submission if they are not. `None` if nothing was shown.
     pub(crate) fn present(
         &self,
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
-    ) -> Option<bool> {
+    ) -> Option<()> {
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -12142,7 +12114,7 @@ impl Host {
             }
             presented(p.swap_chain.Present(0, present_flags()));
             p.meter.frame(p.hwnd);
-            Some(false)
+            Some(())
         }
     }
 
