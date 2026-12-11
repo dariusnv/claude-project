@@ -12575,7 +12575,7 @@ impl Host {
     /// [`Host::uav_buffer_in_heap`]'s: it takes no memory of its own and
     /// shows the heap's bytes from `from` on.
     pub(crate) fn uav_buffer_from(&self, heap: &ID3D12Heap, from: u64, size: u64) -> Option<ID3D12Resource> {
-        let desc = crate::poolheap::buffer_desc(size);
+        let desc = buffer_desc(size.max(1), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation in a live heap.
         let made =

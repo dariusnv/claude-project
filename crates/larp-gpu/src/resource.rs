@@ -1585,13 +1585,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // layout (`crate::barriers`): the title's barriers of it start
         // there.
         let layout = crate::barriers::made_in(r.host.layout, r.desc.flags & 6 == 6);
-        // A title's object at an address may be a member of the alias
-        // pool, placed in its heap (`crate::poolheap`).
-        let at = match r.backing {
-            Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
-            _ => 0,
-        };
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts)) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1878,15 +1872,11 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 /// `crate::barriers`), with that list where the host casts, and without it
 /// (and none) where it does not or refuses it; one made for views placed in
 /// memory is the layer's own, placed in a heap in legacy state `state`.
-/// `at`: the address of a title's object at an address (0: none): one in
-/// the alias pool is placed in the pool's heap where its host copies share
-/// memory (`crate::poolheap`), else and otherwise committed.
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
     title: Option<&[u32]>,
-    at: usize,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
@@ -1943,45 +1933,10 @@ fn host_texture(
         Flags: plain.Flags,
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
-    let pooled = std::cell::Cell::new(false);
-    let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
-        if let Some((pool_heap, offset)) = &in_pool {
-            // SAFETY: as the committed creation below, in a live heap at
-            // an offset of its layout's.
-            let made = unsafe {
-                device.CreatePlacedResource2(
-                    pool_heap,
-                    *offset,
-                    &desc1,
-                    D3D12_BARRIER_LAYOUT(state as i32),
-                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                    (!formats.is_empty()).then_some(formats.as_slice()),
-                    &mut texture,
-                )
-            };
-            match (made, texture.take()) {
-                (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap) => {
-                    pooled.set(true);
-                    return Ok(Some(t));
-                }
-                (made, _) => {
-                    static SAID: std::sync::Once = std::sync::Once::new();
-                    SAID.call_once(|| {
-                        tracing::warn!(
-                            error = ?made.err(),
-                            desc = ?d,
-                            offset,
-                            "a texture of the alias pool could not be placed in the pool's heap: committed instead (said \
-                             once; counted)"
-                        );
-                    });
-                }
-            }
-        }
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
         // many as given; the out pointer is ours.
@@ -2016,11 +1971,8 @@ fn host_texture(
     }
     match made {
         Ok(Some(t)) => {
-            // (One placed in the alias pool's heap is counted with the heap.)
-            if !pooled.get() {
-                if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
-                    crate::residency::set_resource(&host.device, &t, priority);
-                }
+            if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
+                crate::residency::set_resource(&host.device, &t, priority);
             }
             Some((t, casts.into_boxed_slice()))
         }
@@ -2187,9 +2139,6 @@ impl Drop for Resource {
             if let Some(twin) = twin {
                 crate::host::retire(twin);
             }
-        }
-        if let Backing::Address(at) = self.backing {
-            crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
@@ -2380,35 +2329,6 @@ pub(crate) extern "system" fn create_at_address(
         iid,
         out,
     );
-    // A member of the alias pool, if it lies there (`crate::poolheap`):
-    // with its host copy's description, a buffer's as
-    // `crate::shadow` makes the copy of memory the GPU owns.
-    if made == S_OK && !this.is_null() && !out.is_null() {
-        // SAFETY: on success the title's out pointer holds the resource.
-        let object = unsafe { out.read() } as usize;
-        if desc.dimension == BUFFER {
-            let size = desc.width.next_multiple_of(1 << 16);
-            crate::poolheap::member(
-                object,
-                address as usize,
-                (address + desc.width) as usize,
-                crate::poolheap::buffer_desc(size),
-                Box::default(),
-            );
-        } else if let Some(title) = footprint(&desc) {
-            let d = host_desc(&desc);
-            // SAFETY: the description has the host layout (as in
-            // `host_texture`).
-            let plain = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };
-            // (The title gives an object at an address no castable list.)
-            let casts = if crate::formatviews::casting().is_some() {
-                crate::formatviews::casts_for(d.format, d.flags, d.sample_count, &[])
-            } else {
-                Vec::new()
-            };
-            crate::poolheap::member(object, address as usize, (address + title.size) as usize, plain, casts.into_boxed_slice());
-        }
-    }
     // The title's own texture objects at addresses (not those `texture_at`
     // makes, which pass no device): placed views of their memory are
     // theirs ([`object_at`]).
@@ -2604,7 +2524,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None).map(|(t, _)| t)
 }
 
 /// Textures the title placed in its own memory and views without a

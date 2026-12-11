@@ -341,40 +341,6 @@ impl OwnedIndex {
             .collect()
     }
 
-    fn pool_ranges(&self) -> Vec<(usize, usize)> {
-        if let Some(snap) = self.fast.snapshot() {
-            if snap.pool_count == 0 {
-                return Vec::new();
-            }
-            if snap.pool_count == 1 {
-                return vec![(snap.pool_min, snap.pool_max)];
-            }
-        }
-        self.read()
-            .map
-            .iter()
-            .filter(|(_, v)| v.1 == Owner::Pool)
-            .map(|(&s, v)| (s, v.0))
-            .collect()
-    }
-
-    #[inline]
-    fn pool_range_of(&self, address: usize) -> Option<(usize, usize)> {
-        if let Some(snap) = self.fast.snapshot() {
-            if snap.pool_count == 0 || !(snap.pool_min <= address && address < snap.pool_max) {
-                return None;
-            }
-            if snap.pool_count == 1 {
-                return Some((snap.pool_min, snap.pool_max));
-            }
-        }
-        self.read()
-            .map
-            .range(..=address)
-            .next_back()
-            .filter(|(_, v)| v.1 == Owner::Pool && address < v.0)
-            .map(|(&s, v)| (s, v.0))
-    }
 }
 
 /// The ranges the GPU owns, by start: (end, who made it the GPU's). They do
@@ -811,35 +777,9 @@ pub(crate) fn untake(start: usize) -> bool {
     true
 }
 
-/// The alias pool's reservations now: (start, end).
-pub(crate) fn pool_ranges() -> Vec<(usize, usize)> {
-    OWNED.pool_ranges()
-}
-
 /// The alias pool's reservations the title has made ([`own`]): one for each
 /// time it places the pool, the first and at every frame reset.
 static POOL_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
-
-/// How many times the title has reserved its alias pool: a reservation at
-/// addresses an earlier one had is another placement, with other pages
-/// under them.
-pub(crate) fn pool_placements() -> u64 {
-    POOL_PLACEMENTS.load(Relaxed)
-}
-
-/// The alias pool's reservation that holds `address`.
-#[inline]
-pub(crate) fn pool_range_of(address: usize) -> Option<(usize, usize)> {
-    OWNED.pool_range_of(address)
-}
-
-/// The pages of title memory in `[from, to)` that show a physical page now,
-/// in address order, each with that page's name ([`MappedPages`]). `None`
-/// where `larp_hle` cannot say without waiting, or gave no way to ask.
-pub(crate) fn pool_pages(from: usize, to: usize) -> Option<Vec<(usize, [usize; 2])>> {
-    let mut pages = Vec::new();
-    MAPPED_PAGES.get()?(from, to, &mut pages).then_some(pages)
-}
 
 /// What `larp_hle`, which maps the title's physical pages
 /// (`XMemMapPhysicalPages`), says is mapped in `[from, to)` now: for each
@@ -1391,25 +1331,13 @@ mod tests {
                     .filter(|r| r.2 == Owner::Taken)
                     .map(|r| r.0)
                     .collect();
-                let ref_pool_of = reference
-                    .range(..=at)
-                    .next_back()
-                    .filter(|(_, v)| v.1 == Owner::Pool && at < v.0)
-                    .map(|(&s, v)| (s, v.0));
 
                 assert_eq!(idx.owned(at, len), ref_owned, "owned({at:#x}, {len:#x})");
                 assert_eq!(idx.touches_owned(at, len), ref_touches_owned, "touches_owned({at:#x}, {len:#x})");
                 assert_eq!(idx.touches_taken(at, len), ref_touches_taken, "touches_taken({at:#x}, {len:#x})");
                 assert_eq!(idx.in_taken(at, len), ref_in_taken, "in_taken({at:#x}, {len:#x})");
                 assert_eq!(idx.taken_meeting(at, len), ref_taken_meeting, "taken_meeting({at:#x}, {len:#x})");
-                assert_eq!(idx.pool_range_of(at), ref_pool_of, "pool_range_of({at:#x})");
             }
-            let ref_pools: Vec<(usize, usize)> = reference
-                .iter()
-                .filter(|(_, v)| v.1 == Owner::Pool)
-                .map(|(&s, v)| (s, v.0))
-                .collect();
-            assert_eq!(idx.pool_ranges(), ref_pools);
         };
 
         // 1. Empty table.
@@ -1513,7 +1441,6 @@ mod tests {
                         // Permanent pool must never disappear or look taken.
                         assert!(idx_ref.owned(POOL_BASE + 0x1000, 0x1000));
                         assert!(idx_ref.touches_owned(POOL_END - 0x10, 0x100));
-                        assert_eq!(idx_ref.pool_range_of(POOL_BASE + 0x2000), Some((POOL_BASE, POOL_END)));
                         assert!(!idx_ref.touches_taken(POOL_BASE, 0x1000));
                         assert!(!idx_ref.in_taken(POOL_BASE, 0x1000));
 
@@ -1521,14 +1448,10 @@ mod tests {
                         assert!(!idx_ref.owned(GAP_ADDR, 0x1000));
                         assert!(!idx_ref.touches_owned(GAP_ADDR, 0x1000));
                         assert!(!idx_ref.touches_taken(GAP_ADDR, 0x1000));
-                        assert!(idx_ref.pool_range_of(GAP_ADDR).is_none());
 
                         // Probing dynamic taken region must never panic or return inconsistent states.
                         let addr = 0x1000_0000 + ((n + r) & 31) * 0x1_0000;
-                        let in_t = idx_ref.in_taken(addr, 0x1000);
-                        if in_t {
-                            assert!(idx_ref.pool_range_of(addr).is_none());
-                        }
+                        let _ = idx_ref.in_taken(addr, 0x1000);
                         n += 1;
                     }
                 });

@@ -25,7 +25,6 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod drivercache;
-mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
 pub mod pager;

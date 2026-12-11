@@ -1,5 +1,4 @@
-//! Host copies of memory the GPU owns outside the title's alias pool
-//! (`crate::shadow`'s owned copies), placed in heaps shared by many.
+//! Host copies of memory the GPU owns (`crate::shadow`'s owned copies), placed in heaps shared by many.
 //!
 //! Each such copy was a committed buffer of its own. Making one is a call
 //! into the kernel, 1 to 3 ms on an RTX 5060, on the title's render thread
@@ -12,7 +11,7 @@
 //! range is never placed twice: a heap is zeroed when it is made, so a copy
 //! starts with zeroed bytes, as a committed buffer did. When a copy does not
 //! fit, a new heap is made and the last one is let go here: each placed copy
-//! holds its heap (`crate::poolheap::hold`), so a heap goes with the last
+//! holds its heap ([`hold`]), so a heap goes with the last
 //! copy in it, after the card is done with that copy. A copy larger than
 //! [`LARGEST`] is committed as before, and so is one whose heap or placement
 //! the host refuses.
@@ -428,6 +427,27 @@ fn make() -> Option<ID3D12Heap> {
     };
     crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
     Some(heap)
+}
+
+
+/// The private data under which a placed copy holds its heap ([`hold`]).
+// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+/// `resource`, placed in `heap`, holds it until the host destroys it.
+/// `false` where it cannot be made to (said once): the caller lets the
+/// resource go and makes the copy on its own.
+pub(crate) fn hold(resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, heap: &ID3D12Heap) -> bool {
+    // SAFETY: a plain call on a live object; the host takes a reference of
+    // its own to the heap and releases it when it destroys the resource.
+    match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
+        Ok(()) => true,
+        Err(e) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(error = %e, "owned copies: a copy placed in a shared heap could not be made to hold the heap: made on its own (said once)"));
+            false
+        }
+    }
 }
 
 #[cfg(test)]

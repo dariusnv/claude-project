@@ -281,7 +281,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_most() -> u64 {
-    if crate::cardmem::share_pool() { 512 << 20 } else { CARD_MOST }
+    CARD_MOST
 }
 
 fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, bool)> {
@@ -379,11 +379,7 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// A buffer of `size` bytes in the card's memory that the CPU maps, for a
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_most() -> u64 {
-    if crate::cardmem::share_pool() {
-        1536 << 20
-    } else {
-        WINDOW_MAPPED_MOST
-    }
+    WINDOW_MAPPED_MOST
 }
 
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -1570,37 +1566,23 @@ impl Shadow {
     /// unchanged; what copies does nothing ([`Shadow::refresh`],
     /// [`Shadow::gpu_writes`], [`Shadow::update`]).
     ///
-    /// A buffer of the title's alias pool is placed in the pool's heap
-    /// where its host copies share memory (`crate::poolheap`): its bytes
-    /// are then another resource's outside its own passes, as on the
-    /// console, and it is not zeroed. Another copy of 1 MiB or less is
-    /// placed in a heap shared with other such copies, in a range never
-    /// placed before (`crate::ownedslab`), so it is still zeroed.
+    /// A copy of 1 MiB or less is placed in a heap shared with other such
+    /// copies, in a range never placed before (`crate::ownedslab`), so it
+    /// is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
-            buffer
-        });
-        // Else placed with other copies (`crate::ownedslab`), zeroed as a
+        // Placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
-        let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size, crate::ownedslab::CopyKind::Owned)?;
-            let buffer = host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
-            slab = Some(placed);
+        let placed = crate::ownedslab::place(size, crate::ownedslab::CopyKind::Owned).and_then(|(heap, offset, place)| {
+            let buffer =
+                host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::ownedslab::hold(buffer, &heap))?;
+            slab = Some(place);
             Some(buffer)
         });
-        let buffer = match pooled {
-            Some(buffer) => {
-                buffer
-            }
-            None => {
-                let buffer = host()?.owned_title_buffer(size, None)?;
-                buffer
-            }
+        let buffer = match placed {
+            Some(buffer) => buffer,
+            None => host()?.owned_title_buffer(size, None)?,
         };
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -1738,7 +1720,7 @@ impl Shadow {
         let mut slab = None;
         let placed = if crate::ahead::running() {
             crate::ownedslab::place(size, crate::ownedslab::CopyKind::Uploaded).and_then(|(heap, offset, place)| {
-                let buffer = host.uav_buffer_from(&heap, offset, size).filter(|b| crate::poolheap::hold(b, &heap))?;
+                let buffer = host.uav_buffer_from(&heap, offset, size).filter(|b| crate::ownedslab::hold(b, &heap))?;
                 slab = Some(place);
                 Some(buffer)
             })
