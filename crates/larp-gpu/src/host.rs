@@ -1607,51 +1607,6 @@ pub fn on_every_report(report: fn()) {
     let _ = ON_EVERY_REPORT.set(report);
 }
 
-/// What each of the layer's threads that does a frame's work beside the
-/// title's threads calls first (`larp-hle`'s placement: binds it where
-/// the title's threads run).
-static ON_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
-
-/// Sets what each of the layer's frame threads calls first.
-pub fn on_frame_thread(start: fn()) {
-    let _ = ON_FRAME_THREAD.set(start);
-}
-
-/// Called first by each of the layer's frame threads: the relay, its
-/// helper and the lander, the memory value watcher, the shadow refresh
-/// workers, the texture thread, the detile thread (a loaded texture's
-/// detile, `mips::send_detile`), the frame pacer. The layer's other
-/// threads (pipeline compiles, writers, watchers, the window) do not call
-/// it.
-pub(crate) fn frame_thread() {
-    if let Some(start) = ON_FRAME_THREAD.get() {
-        start();
-    }
-}
-
-/// What a thread of the title's calls when it first records a list
-/// (`larp-hle`'s placement: binds it to the host's better cores, apart from
-/// the title's other threads).
-static ON_RECORDING_THREAD: OnceLock<fn()> = OnceLock::new();
-
-/// Sets what a thread calls when it first records a list.
-pub fn on_recording_thread(start: fn()) {
-    let _ = ON_RECORDING_THREAD.set(start);
-}
-
-/// Called by a thread that resets a list: the first time on each thread it
-/// tells [`on_recording_thread`]'s.
-pub(crate) fn recording_thread() {
-    thread_local! {
-        static TOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-    if !TOLD.with(|t| t.replace(true))
-        && let Some(start) = ON_RECORDING_THREAD.get()
-    {
-        start();
-    }
-}
-
 /// Ends the run on a host GPU failure: what failed and the removal reason.
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
@@ -5187,7 +5142,6 @@ pub(crate) fn set_line_landing(landing: bool) {
 /// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
 /// process ends it.
 fn lander() {
-    frame_thread();
     loop {
         let landed = {
             let mut line = line();
@@ -5207,7 +5161,6 @@ fn lander() {
 /// away from a queue's own calls ([`Host::execute_late`]; it takes locks a waiter may
 /// hold). It never ends; the process ends it.
 fn late_helper() {
-    frame_thread();
     loop {
         {
             let mut line = line();
@@ -5278,7 +5231,6 @@ struct RelayFetch {
 /// lists is left to [`lander`], looking at what queues hold to
 /// [`late_helper`].
 fn relay_worker() {
-    frame_thread();
     let Some(host) = host() else {
         return;
     };

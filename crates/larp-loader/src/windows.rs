@@ -400,15 +400,13 @@ impl LoadedImage {
     /// Starts the title: on a new thread with the stack size from the image
     /// header, attaches `dlls` in order (see [`Self::attach`]), runs the
     /// image's TLS callbacks (`DLL_PROCESS_ATTACH`), then its original entry
-    /// point. `on_start` runs first on that thread, before any title code.
-    /// Returns the thread so the caller can join it.
+    /// point. Returns the thread so the caller can join it.
     ///
     /// # Safety
     /// Runs title code. Imports of the image and of `dlls` must be bound.
     pub unsafe fn spawn_main(
         self: Arc<Self>,
         dlls: Vec<(String, LoadedImage)>,
-        on_start: fn(),
     ) -> Result<std::thread::JoinHandle<Result<u32>>> {
         if self.info.entry_rva == 0 {
             bail!("image has no entry point");
@@ -420,7 +418,6 @@ impl LoadedImage {
             .name("title-main".into())
             .stack_size(stack)
             .spawn(move || {
-                on_start();
                 for (name, dll) in &dlls {
                     // SAFETY: forwarded from the caller of `spawn_main`.
                     unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;

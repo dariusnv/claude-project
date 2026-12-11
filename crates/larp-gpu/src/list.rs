@@ -912,7 +912,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     if allocator.is_null() {
         return E_INVALIDARG;
     }
-    crate::host::recording_thread();
     recording_priority();
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.

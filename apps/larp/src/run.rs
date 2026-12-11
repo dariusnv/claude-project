@@ -114,8 +114,6 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
         }
     }
     let _pad_release = PadReleaseGuard;
-    // Which processors title threads run on, before anything starts one.
-    larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
@@ -166,8 +164,7 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // SAFETY: imports are bound; from here on we run title code.
-    let main =
-        unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
+    let main = unsafe { image.clone().spawn_main(dlls)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;

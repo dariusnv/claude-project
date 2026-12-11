@@ -2596,7 +2596,6 @@ fn send_detile(job: Job) -> Result<(), Job> {
     let thread = THREAD.get_or_init(|| {
         let (send, receive) = mpsc::channel::<Job>();
         let work = move || {
-            crate::host::frame_thread();
             for job in receive {
                 // One job's panic must not take the thread down: the jobs
                 // behind it would strand their landings, and their staged

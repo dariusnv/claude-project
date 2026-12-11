@@ -183,7 +183,6 @@ impl QueueAccounting {
 
     fn spawn_termination_callbacks(callbacks: Vec<TermCallback>, guard: RunningCallbackGuard) {
         std::thread::spawn(move || {
-            super::placement::title_thread();
             let _guard = guard;
             for callback in callbacks {
                 callback.run();
@@ -289,7 +288,6 @@ impl Port {
             // using the port is closed) and nothing is left to run.
             let worker = port.clone();
             std::thread::spawn(move || {
-                super::placement::title_thread();
                 loop {
                     match worker.take(1000, || false) {
                         Some(task) => {
@@ -385,7 +383,6 @@ impl Pool {
         state.0.push_back(task);
         if state.0.len() > state.1 {
             std::thread::spawn(move || {
-                super::placement::title_thread();
                 self.work()
             });
         } else {
@@ -464,8 +461,6 @@ impl Queue {
             let queue = self.clone();
             let deadline = Instant::now() + Duration::from_millis(delay_ms.into());
             std::thread::spawn(move || {
-                // (It delivers: the title's monitor callbacks, and an immediate port's task.)
-                super::placement::title_thread();
                 if queue.accounting.wait_delay(deadline) {
                     scheduled.run(true);
                 } else if let Err(scheduled) = queue.deliver(port, scheduled) {
@@ -671,7 +666,6 @@ pub fn XTaskQueueTerminate(
     if !wait {
         if !pending.is_empty() {
             std::thread::spawn(move || {
-                super::placement::title_thread();
                 for task in pending {
                     task.run(true);
                 }
@@ -1153,8 +1147,6 @@ pub fn pending_with(
                 let work = worker_state.inner.lock().unwrap_or_else(|e| e.into_inner()).0.take();
                 let (block, context) = (data.block as usize, Arc::as_ptr(&worker_state) as usize);
                 std::thread::spawn(move || {
-                    // (Its completion can run the title's callback on this thread.)
-                    super::placement::title_thread();
                     let result = work.map_or(Err(E_ABORT), |work| work());
                     if worker_state.cleaned.load(Ordering::Acquire) {
                         return;

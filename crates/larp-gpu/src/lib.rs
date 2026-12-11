@@ -91,7 +91,7 @@ pub mod wcdemand;
 
 pub use host::{
     hide_cursor, on_every_report,
-    on_failure, on_frame_thread, on_recording_thread, on_report, window_message,
+    on_failure, on_report, window_message,
 };
 pub use output_mode::{set_output_sizes, set_present_size};
 pub use titleviews::title_memory_view;

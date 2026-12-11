@@ -1240,13 +1240,6 @@ fn send_late(late: &Arc<Late>) {
         for i in 0..count {
             let shared = Arc::clone(&shared);
             let work = move || {
-                // Only worker 0 inherits `frame_thread()` (`ABOVE_NORMAL`), matching
-                // the single-worker baseline; helper workers stay at normal priority so
-                // they parallelize streaming bursts without preempting title/recording
-                // threads on saturated 6C/12T hosts.
-                if i == 0 {
-                    crate::host::frame_thread();
-                }
                 let (lock, ready) = &*shared;
                 loop {
                     let next = {

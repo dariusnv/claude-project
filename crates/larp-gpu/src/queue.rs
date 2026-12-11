@@ -136,7 +136,6 @@ const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(500);
 /// (five runs, the first frame of the world at a cap of
 /// 60).
 fn watch_values() {
-    crate::host::frame_thread();
     loop {
         {
             let mut stands = lock(&STANDS_AT_VALUE.0);
