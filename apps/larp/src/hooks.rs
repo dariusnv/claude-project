@@ -2,7 +2,7 @@
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
@@ -27,33 +27,13 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Whether the title is in its mode without an audio output, as the last
-/// [`audio_output_mode`] saw it.
-static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Entered at `aud_engine_set_no_output_q(engine, on)`: says when the title
-/// gives up on an audio output, and when it has one again after that.
-unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
-    // SAFETY: the thunk passes its saved registers.
-    let on = unsafe { (*regs).rdx } & 0xFF != 0;
-    let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
-    if on && !was {
-        tracing::warn!(
-            "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
-        );
-    } else if !on && was {
-        tracing::info!("audio: the title has an output again");
-    }
-}
-
 /// Points the early return of the title's audio mix, taken when it has no
 /// output stream, at the function's own exit that gives the stream
-/// manager's lock back, and says when the title runs without an output
-/// (`larp_game::hooks::AudioMixUnlock`), if it is a build we have them
-/// for. Without the first, once the title's setup of the playback device
-/// has failed the audio thread waits for the lock forever and the title
-/// breaks when an effect command buffer is full. Call before the title
-/// runs.
+/// manager's lock back (`larp_game::hooks::AudioMixUnlock`), if it is a
+/// build we have it for. Without it, once the title's setup of the playback
+/// device has failed the audio thread waits for the lock forever and the
+/// title breaks when an effect command buffer is full. Call before the
+/// title runs.
 pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_mix_unlock.as_ref()) else {
         tracing::warn!(
@@ -61,13 +41,6 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
         );
         return;
     };
-    let f = &p.no_output;
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`, and no title code runs yet; `hook_entry` checks the prologue,
-    // which is whole instructions without a relative operand.
-    if let Err(e) = unsafe { larp_loader::callhook::hook_entry(base + f.rva, f.entry, audio_output_mode) } {
-        tracing::warn!("hook: audio output mode not watched: {e}");
-    }
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; a read of its code.
     let tail = unsafe { std::slice::from_raw_parts((base + p.tail) as *const u8, p.tail_bytes.len()) };
@@ -128,18 +101,7 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, (w, h): (u32, u32))
         (UI_POOL_X, [0xB9, 0x00, 0x00, 0x00, 0x04], [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]]);
     // SAFETY: verified retail build hash and exact stock opcode bytes before patching.
     match unsafe { larp_loader::patch(base + rva, &expected, &replacement) } {
-        Ok(()) => {
-            tracing::info!(
-                width = w,
-                height = h,
-                pool_mb = pool >> 20,
-                "hook: UI memory pool patched for custom resolution"
-            );
-            println!(
-                "resolution     UI memory pool adjusted to {} MiB for {w}x{h}",
-                pool >> 20
-            );
-        }
+        Ok(()) => (),
         Err(e) => {
             tracing::warn!("hook: UI pool at title+{rva:#x} not patched: {e}");
         }
@@ -326,46 +288,10 @@ static SLOT_ENSURE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static ALLOCATOR_LOCK_OBJECT: AtomicUsize = AtomicUsize::new(0);
 static ALLOCATOR_LOCK: AtomicUsize = AtomicUsize::new(0);
 static ALLOCATOR_UNLOCK: AtomicUsize = AtomicUsize::new(0);
-/// The allocator's capacity, watermark and two list heads, and whether the
-/// one-shot log of them has run.
-static RANGE_GLOBALS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
-static RANGE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The slot ensure's arguments and result, and the lock's one argument.
 type SlotEnsureFn = unsafe extern "system" fn(usize, u32, usize) -> usize;
 type LockFn = unsafe extern "system" fn(usize);
-
-/// Says once what the allocator's globals hold: the node array's capacity,
-/// the free-range watermark and the two reserved list heads, and whether the
-/// heads are the init's adjacent top pair (values `capacity-2`/`capacity-1`,
-/// one apart, as the init at `+0x5BA9270` sets them — the globals themselves
-/// sit two bytes apart, `0x908f030`/`0x908f032`). That is what makes the
-/// free-node patch's `jbe` exactly the out-of-range half rather than a
-/// guess (issue #395, S2 §2.2).
-fn range_geometry_once() {
-    if RANGE_LOGGED.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    // SAFETY: the title's four globals in its mapped image, read as the title
-    // writes them (a u32 and three u16); this is a diagnostic of values the
-    // allocator keeps for the run.
-    let (capacity, watermark, head_a, head_b) = unsafe {
-        (
-            (RANGE_GLOBALS[0].load(Ordering::Relaxed) as *const u32).read_volatile(),
-            (RANGE_GLOBALS[1].load(Ordering::Relaxed) as *const u16).read_volatile(),
-            (RANGE_GLOBALS[2].load(Ordering::Relaxed) as *const u16).read_volatile(),
-            (RANGE_GLOBALS[3].load(Ordering::Relaxed) as *const u16).read_volatile(),
-        )
-    };
-    tracing::info!(
-        capacity,
-        watermark,
-        head_a,
-        head_b,
-        "hook: range allocator's nodes, watermark, heads (heads adjacent, capacity-2/capacity-1: {})",
-        head_a.wrapping_add(1) == head_b
-    );
-}
 
 /// In place of `sub_140BC0380`: the slot's A and B sizes are read, the four
 /// free/alloc helpers are called and the tail call runs as one step under the
@@ -384,7 +310,6 @@ unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize
         )
     };
     let object = ALLOCATOR_LOCK_OBJECT.load(Ordering::Relaxed);
-    range_geometry_once();
     // SAFETY: the allocator's own object and entry points, and the body as it
     // was with its own arguments.
     unsafe {
@@ -417,9 +342,6 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (range allocator): {WITHOUT}");
         return;
     };
-    for (slot, rva) in RANGE_GLOBALS.iter().zip([r.capacity, r.watermark, r.head_a, r.head_b]) {
-        slot.store(base + rva, Ordering::Relaxed);
-    }
     ALLOCATOR_LOCK_OBJECT.store(base + r.lock_object, Ordering::Relaxed);
     ALLOCATOR_LOCK.store(base + r.lock, Ordering::Relaxed);
     ALLOCATOR_UNLOCK.store(base + r.unlock, Ordering::Relaxed);
@@ -436,10 +358,7 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
             &SLOT_ENSURE_ORIGINAL,
         )
     } {
-        Ok(()) => tracing::info!(
-            site = format_args!("{:#x}", f.rva),
-            "hook: range allocator's slot ensure runs under the allocator's lock (the race between workers is gone)"
-        ),
+        Ok(()) => (),
         Err(e) => tracing::warn!(
             "hook: range allocator's slot ensure at title+{:#x} not placed: {e}; {WITHOUT}",
             f.rva
@@ -448,10 +367,7 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
     let p = &r.is_free_node_head;
     // SAFETY: as above; the patch replaces bytes it compares first with as many.
     match unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
-        Ok(()) => tracing::info!(
-            site = format_args!("{:#x}", p.rva),
-            "hook: range allocator's free-node check rejects the -1 link (the merge's wild write is unreachable from there)"
-        ),
+        Ok(()) => (),
         Err(e) => tracing::warn!(
             "hook: range allocator's free-node check at title+{:#x} not patched: {e}; {WITHOUT}",
             p.rva
@@ -490,31 +406,14 @@ mod range_allocator_tests {
         assert!((5..=19).contains(&f.entry.len()));
         assert!(f.rip_relative.is_empty());
     }
-
-    /// The allocator's globals sit where the init reads and writes them: the
-    /// capacity's dword, then the watermark and the two heads as u16s. The
-    /// globals sit two bytes apart (`+0x14`/`+0x16` from the capacity's
-    /// RVA); their VALUES are `capacity-2`/`capacity-1`, adjacent, which is
-    /// what `jbe` relies on.
-    #[test]
-    fn the_allocator_geometry_is_the_one_the_init_sets() {
-        let r = range_allocator();
-        assert_eq!(r.watermark, r.capacity + 0x12);
-        assert_eq!(r.head_a, r.capacity + 0x14);
-        assert_eq!(r.head_b, r.capacity + 0x16);
-        assert_eq!(r.head_b - r.head_a, 2);
-    }
 }
 
 const RECORD_SET_PUSH_BYTES: u32 = 0x30;
 const RECORD_SET_NEAR: u32 = 0xFF00;
 const RECORD_SET_KEEP: u32 = 0x8000;
-const RECORD_SET_LOG_LIMIT: u64 = 16;
 
 static RECORD_SET_KILL: AtomicUsize = AtomicUsize::new(0);
 static RECORD_SET_COMPACT: AtomicUsize = AtomicUsize::new(0);
-static RECORD_SET_INTERVENTIONS: AtomicU64 = AtomicU64::new(0);
-static RECORD_SET_BROKEN_SETS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static RECORD_SET_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -528,7 +427,6 @@ struct RecordSetHead {
     count: u16,
     used: u16,
     cap: u16,
-    flags: u16,
 }
 
 fn record_set_head_from(b: &[u8; 0x30]) -> RecordSetHead {
@@ -537,7 +435,6 @@ fn record_set_head_from(b: &[u8; 0x30]) -> RecordSetHead {
         count: u16::from_le_bytes([b[0x24], b[0x25]]),
         used: u16::from_le_bytes([b[0x26], b[0x27]]),
         cap: u16::from_le_bytes([b[0x28], b[0x29]]),
-        flags: u16::from_le_bytes([b[0x2A], b[0x2B]]),
     }
 }
 
@@ -644,26 +541,12 @@ unsafe fn handle_near_record_set_overflow(c: u64) {
         }
         // SAFETY: `walk_record_set` bounds every read inside `[before.base, before.base + before.cap)`.
         match plan_record_set_trim(&before, |at| unsafe { std::ptr::read_volatile(at as *const [u8; 16]) }) {
-            RecordSetTrimPlan::Broken => {
-                let n = RECORD_SET_BROKEN_SETS.fetch_add(1, Ordering::Relaxed) + 1;
-                if n <= RECORD_SET_LOG_LIMIT {
-                    tracing::warn!(
-                        set = format_args!("{c:#x}"),
-                        count = before.count,
-                        used = format_args!("{:#x}", before.used),
-                        cap = format_args!("{:#x}", before.cap),
-                        flags = format_args!("{:#x}", before.flags),
-                        "record-set guard: set near 16-bit limit has an inconsistent walk; skipping trim ({n})"
-                    );
-                }
-                None
-            }
-            RecordSetTrimPlan::DeadEnough => None,
-            RecordSetTrimPlan::Kill(kill) => (!kill.is_empty()).then_some((kill, before)),
+            RecordSetTrimPlan::Broken | RecordSetTrimPlan::DeadEnough => None,
+            RecordSetTrimPlan::Kill(kill) => (!kill.is_empty()).then_some(kill),
         }
     }));
 
-    let Some((kill, before)) = (match planned {
+    let Some(kill) = (match planned {
         Ok(plan) => plan,
         Err(_) => {
             tracing::error!(
@@ -709,37 +592,6 @@ unsafe fn handle_near_record_set_overflow(c: u64) {
     // SAFETY: `c` is the set being pushed on this thread.
     unsafe { compact_fn(c) };
     drop(busy);
-
-    let verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // SAFETY: `c` remains valid on this thread after compaction.
-        let after = record_set_head_from(&unsafe { std::ptr::read_volatile(c as *const [u8; 0x30]) });
-        // SAFETY: `walk_record_set` bounds every read inside `[after.base, after.base + after.cap)`.
-        let ok = walk_record_set(&after, |at| unsafe { std::ptr::read_volatile(at as *const [u8; 16]) }).is_some()
-            && u32::from(after.used) + RECORD_SET_PUSH_BYTES <= RECORD_SET_NEAR;
-        let n = RECORD_SET_INTERVENTIONS.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= RECORD_SET_LOG_LIMIT || n.is_power_of_two() || !ok {
-            tracing::warn!(
-                set = format_args!("{c:#x}"),
-                dropped = kill.len(),
-                before_count = before.count,
-                before_used = format_args!("{:#x}", before.used),
-                before_cap = format_args!("{:#x}", before.cap),
-                before_flags = format_args!("{:#x}", before.flags),
-                after_count = after.count,
-                after_used = format_args!("{:#x}", after.used),
-                after_cap = format_args!("{:#x}", after.cap),
-                ok,
-                interventions = n,
-                "record-set guard: trimmed oldest type-0x1a records before 16-bit capacity wrap"
-            );
-        }
-    }));
-    if verified.is_err() {
-        tracing::error!(
-            set = format_args!("{c:#x}"),
-            "record-set guard: panic while verifying set after compact"
-        );
-    }
 }
 
 /// Entry hook on the title's type-`0x1a` record pusher (`rcx` = record set).
@@ -797,13 +649,7 @@ pub fn record_set_guard(blake3_hex: &str, base: usize, image_size: usize) {
     // instruction sites matched above, `f.entry` is whole position-independent instructions
     // (9 bytes), and no title thread runs yet.
     match unsafe { larp_loader::callhook::hook_entry(base + f.rva, f.entry, record_set_pusher_entry) } {
-        Ok(()) => tracing::info!(
-            site = format_args!("{:#x}", f.rva),
-            checks = r.checks.len(),
-            kill = format_args!("{:#x}", r.kill),
-            compact = format_args!("{:#x}", r.compact),
-            "hook: type-0x1a record-set 16-bit overflow guard placed"
-        ),
+        Ok(()) => (),
         Err(e) => tracing::warn!(
             "hook: type-0x1a record-set guard at title+{:#x} not placed: {e}; {WITHOUT}",
             f.rva
@@ -841,7 +687,6 @@ mod record_set_guard_tests {
             count: specs.len() as u16,
             used: used as u16,
             cap,
-            flags: 0x5000,
         };
         (buf, head)
     }
@@ -872,7 +717,6 @@ mod record_set_guard_tests {
         raw[0x24..0x26].copy_from_slice(&0x0554u16.to_le_bytes());
         raw[0x26..0x28].copy_from_slice(&0xFFD0u16.to_le_bytes());
         raw[0x28..0x2A].copy_from_slice(&0xFFE0u16.to_le_bytes());
-        raw[0x2A..0x2C].copy_from_slice(&0x5000u16.to_le_bytes());
         assert_eq!(
             record_set_head_from(&raw),
             RecordSetHead {
@@ -880,7 +724,6 @@ mod record_set_guard_tests {
                 count: 0x0554,
                 used: 0xFFD0,
                 cap: 0xFFE0,
-                flags: 0x5000,
             }
         );
     }
@@ -2393,7 +2236,7 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
     // code runs yet; the bytes are checked before they are changed.
     match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
-        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Ok(()) => (),
         Err(e) => tracing::warn!("hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short", l.rva),
     }
 }

@@ -87,7 +87,6 @@ enum Console {
 }
 
 fn main() -> Result<()> {
-    agility::choose();
     larp_core::logging::init();
     let cli = Cli::parse();
     match cli.command {

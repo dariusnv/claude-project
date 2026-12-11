@@ -1,7 +1,6 @@
-//! Where the user's files live: each from its environment variable, else
-//! the default.
+//! Where the user's files live: each from its environment variable, which
+//! the launcher sets.
 
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -22,9 +21,11 @@ pub struct Config {
 impl Config {
     /// Loads configuration from the environment.
     pub fn load() -> Result<Self> {
-        let env_path = |k: &str| std::env::var_os(k).and_then(|v| env_path_value(&v));
-        let cache_dir = env_path("LARP_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
-        let data_dir = env_path("LARP_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
+        let env_path = |k: &str| {
+            std::env::var_os(k).map(PathBuf::from).with_context(|| format!("{k} is not set"))
+        };
+        let cache_dir = env_path("LARP_CACHE_DIR")?;
+        let data_dir = env_path("LARP_DATA_DIR")?;
         Ok(Config { cache_dir, data_dir })
     }
 
@@ -44,48 +45,4 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     ensure_outside_repo(&dir)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
-}
-
-fn unquoted(value: &str) -> &str {
-    value.trim().trim_matches('"').trim()
-}
-
-/// An environment value as a path: surrounding spaces and quotes go, as cmd
-/// keeps them (`set LARP_CACHE_DIR="D:\my cache"`); a value that is no
-/// Unicode is taken as it is. Empty after that, as unset.
-fn env_path_value(v: &OsStr) -> Option<PathBuf> {
-    let v = v.to_str().map_or(v, |s| OsStr::new(unquoted(s)));
-    if v.is_empty() { None } else { Some(PathBuf::from(v)) }
-}
-
-/// `%LOCALAPPDATA%/larp/<name>` (elsewhere the XDG or home cache).
-fn default_dir(name: &str) -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .context("cannot determine a user directory; set LARP_CACHE_DIR and LARP_DATA_DIR")?;
-    Ok(base.join("larp").join(name))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A plain, unquoted value passes through byte-identical.
-    #[test]
-    fn a_plain_environment_value_is_taken_as_it_is() {
-        assert_eq!(env_path_value(OsStr::new(r"D:\pso")), Some(PathBuf::from(r"D:\pso")));
-    }
-
-    /// cmd keeps the quotes of `set LARP_CACHE_DIR="D:\my pso"`; the value is
-    /// trimmed and unquoted, and quotes alone are as unset.
-    #[test]
-    fn an_environment_path_value_is_trimmed_and_unquoted() {
-        assert_eq!(
-            env_path_value(OsStr::new("\"D:\\my pso\"")),
-            Some(PathBuf::from(r"D:\my pso"))
-        );
-        assert_eq!(env_path_value(OsStr::new("\"\"")), None);
-    }
 }

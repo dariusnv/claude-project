@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use larp_game::hooks::{Function, HeapEvents, ViewItems};
@@ -1177,17 +1177,13 @@ unsafe fn map_holds(v: &ViewItems, image: usize, key: u32) -> bool {
     }
 }
 
-/// How often the finish job was spared an object its map does not hold.
-static UNHELD: AtomicU64 = AtomicU64::new(0);
-
 /// Calls the finish job `original` for `vis`, but first asks the frame's
 /// instance map for every object of the view's list as the job will: the
 /// job's own probe has no end, so one object the map does not hold keeps it
 /// turning and the frame never begins (the stall reporter's "no frame
 /// begun", then the title's watchdog). Such entries are left out of the
 /// list the job reads (a list of our own, the title's put back at the
-/// return), so their objects are not drawn in this view this frame, and
-/// each case is told with what the map and the object say. Costs a hash
+/// return), so their objects are not drawn in this view this frame. Costs a hash
 /// probe per entry; the list is untouched when every object is held.
 ///
 /// # Safety
@@ -1214,18 +1210,17 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
         if entries == 0 || count == 0 || count > WALK_GUARD {
             return original(vis);
         }
-        let unheld = |i: usize| -> Option<(usize, u32, usize)> {
+        let unheld = |i: usize| -> bool {
             let entry = entries + v.entry * i;
             let entity: usize = load(entry + v.entry_entity_at);
             if entity != 0 && load::<u8>(entity + v.skip_at) & v.skip_bit != 0 {
-                return None;
+                return false;
             }
             let object: usize = load(entry + v.entry_object_at);
             let pool = if object == 0 { 0 } else { load::<u8>(object + v.pool_at) as usize };
-            let key = instance_key(v, image, object, pool)?;
-            (!map_holds(v, image, key)).then_some((object, key, pool))
+            instance_key(v, image, object, pool).is_some_and(|key| !map_holds(v, image, key))
         };
-        let Some(first) = (0..count).find(|&i| unheld(i).is_some()) else {
+        let Some(first) = (0..count).find(|&i| unheld(i)) else {
             return original(vis);
         };
         // Eight-byte words, as aligned as the title's entries.
@@ -1234,29 +1229,8 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
         let mut left = 0;
         for i in 0..count {
             let entry = entries + v.entry * i;
-            if i >= first
-                && let Some((object, key, pool)) = unheld(i)
-            {
+            if i >= first && unheld(i) {
                 left += 1;
-                let n = UNHELD.fetch_add(1, Ordering::Relaxed);
-                if n < 32 || n.is_power_of_two() {
-                    let entity: usize = load(entry + v.entry_entity_at);
-                    // The test of the bulk inserter, which takes the pool's
-                    // index from a 4-bit field: does the map hold the object
-                    // under the index's low four bits?
-                    let low = instance_key(v, image, object, pool & 0xF).is_some_and(|k| map_holds(v, image, k));
-                    tracing::warn!(
-                        "view finish: the frame's instance map does not hold the object of entry {i} of view \
-                         {view}'s {count} (object {object:#x}, pool {pool}, key {key:#010x}, entity \
-                         {entity:#x}, has an item: {}); held under pool {}: {low}; map {} groups, {} entries; \
-                         left out so the finish job does not turn for ever (case {})",
-                        view_item(t, entity, view as u32) != 0,
-                        pool & 0xF,
-                        global::<u32>(image + v.map),
-                        global::<u32>(image + v.map + 4),
-                        n + 1,
-                    );
-                }
                 continue;
             }
             kept.extend_from_slice(std::slice::from_raw_parts(entry as *const u64, words));

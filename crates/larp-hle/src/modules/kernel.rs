@@ -18,7 +18,7 @@ pub extern "system" fn GetModuleHandleW(name: *const u16) -> *mut c_void {
     if name.is_null() {
         return runtime::main_image().unwrap_or(0) as *mut c_void;
     }
-    find_module(&wide(name), false).unwrap_or_else(|| host::get_module_handle_w(name))
+    find_module(&wide(name)).unwrap_or_else(|| host::get_module_handle_w(name))
 }
 
 /// See [`GetModuleHandleW`].
@@ -26,7 +26,7 @@ pub extern "system" fn GetModuleHandleA(name: *const u8) -> *mut c_void {
     if name.is_null() {
         return runtime::main_image().unwrap_or(0) as *mut c_void;
     }
-    find_module(&narrow(name), false).unwrap_or_else(|| host::get_module_handle_a(name))
+    find_module(&narrow(name)).unwrap_or_else(|| host::get_module_handle_a(name))
 }
 
 /// A NUL-terminated string from the title.
@@ -100,15 +100,15 @@ fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 /// Console-only DLLs we implement load as a pseudo handle (titles load
-/// `xgameruntime.dll` this way), the title's DLLs as the images we map
-/// (on first use if nothing imports them); anything else loads on the host.
+/// `xgameruntime.dll` this way), the title's DLLs as the images we
+/// mapped; anything else loads on the host.
 pub extern "system" fn LoadLibraryExA(
     name: *const u8,
     file: *mut c_void,
     flags: u32,
 ) -> *mut c_void {
     if !name.is_null()
-        && let Some(handle) = find_module(&narrow(name), runs_code(flags))
+        && let Some(handle) = find_module(&narrow(name))
     {
         return handle;
     }
@@ -122,18 +122,11 @@ pub extern "system" fn LoadLibraryExW(
     flags: u32,
 ) -> *mut c_void {
     if !name.is_null()
-        && let Some(handle) = find_module(&wide(name), runs_code(flags))
+        && let Some(handle) = find_module(&wide(name))
     {
         return handle;
     }
     host::load_library_ex_w(name, file, flags)
-}
-
-/// False for loads as data or resources (`DONT_RESOLVE_DLL_REFERENCES`,
-/// `LOAD_LIBRARY_AS_DATAFILE(_EXCLUSIVE)`, `AS_IMAGE_RESOURCE`): those run
-/// no code, so a title DLL we have not mapped can go to the host.
-fn runs_code(flags: u32) -> bool {
-    flags & (0x1 | 0x2 | 0x20 | 0x40) == 0
 }
 
 pub extern "system" fn LoadLibraryA(name: *const u8) -> *mut c_void {
@@ -219,7 +212,6 @@ pub extern "system" fn DisableThreadLibraryCalls(module: *mut c_void) -> i32 {
 pub extern "system" fn OutputDebugStringA(text: *const u8) {
     if !text.is_null() {
         let text = narrow(text);
-        host::note_title_output(text.trim());
         tracing::info!(target: "title", "{}", text.trim_end());
     }
 }
@@ -228,7 +220,6 @@ pub extern "system" fn OutputDebugStringA(text: *const u8) {
 pub extern "system" fn OutputDebugStringW(text: *const u16) {
     if !text.is_null() {
         let text = wide(text);
-        host::note_title_output(text.trim());
         tracing::info!(target: "title", "{}", text.trim_end());
     }
 }
@@ -262,50 +253,16 @@ pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
     host::abort()
 }
 
-/// Logs where the host C runtime's `abort` was called from: an exit with
-/// code 3 that the title's own hooks above never see, from inside a host
-/// DLL the title passes through to (its C++ runtime terminating on an
-/// exception nothing catches, a library's own fatal check) or from ours.
-/// The handler returns, and the abort goes on.
-pub fn report_host_aborts() {
-    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
-    unsafe extern "C" {
-        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
-    }
-    extern "C" fn on_abort(_: i32) {
-        let mut frames = [std::ptr::null_mut(); 40];
-        // SAFETY: fills at most `frames.len()` return addresses.
-        let n = unsafe {
-            RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut())
-        };
-        let stack: Vec<_> = frames[..usize::from(n)]
-            .iter()
-            .map(|&f| larp_loader::locate(f as usize))
-            .collect();
-        let thread = std::thread::current();
-        larp_loader::log_crash(&format!(
-            "host abort (the process exits with code 3) on thread {:?} ({}): {}",
-            thread.id(),
-            thread.name().unwrap_or("unnamed"),
-            stack.join(" < ")
-        ));
-    }
-    const SIGABRT: i32 = 22;
-    // SAFETY: the C runtime's `signal` with a handler of the right type.
-    unsafe { signal(SIGABRT, on_abort) };
-}
-
-/// The title's unhandled-exception filter. Ours stands in front of it and
-/// reports the crash first; the title still gets its own back.
+/// The title's unhandled-exception filter, which ours passes the exception
+/// to; the title gets its own back, not the host's.
 static TITLE_FILTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub extern "system" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
-    host::set_unhandled_exception_filter(report_unhandled);
+    host::set_unhandled_exception_filter(title_unhandled);
     TITLE_FILTER.swap(filter, std::sync::atomic::Ordering::AcqRel)
 }
 
-extern "system" fn report_unhandled(info: *const c_void) -> i32 {
-    host::report_unhandled(info);
+extern "system" fn title_unhandled(info: *const c_void) -> i32 {
     match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
         0 => 0, // EXCEPTION_CONTINUE_SEARCH
         filter => {
@@ -333,9 +290,8 @@ fn handle(m: &HleModule) -> *mut c_void {
 
 /// The title's images and our console modules by name; `None` leaves the
 /// name to the host, which only DLLs `HostPolicy` passes through get (as at
-/// import binding); others fail. With `load`, a title DLL not mapped yet is
-/// mapped now.
-fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
+/// import binding); others fail.
+fn find_module(path: &str) -> Option<*mut c_void> {
     let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
     // As the Windows loader does, a name without extension means a DLL.
     let file = if file.contains('.') {
@@ -343,20 +299,6 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     } else {
         format!("{file}.dll")
     };
-    // Loads go through the title DLL loader first: it waits for a DLL that
-    // another thread is still initialising, as the Windows loader lock does.
-    if load {
-        match runtime::load_title_dll(&file) {
-            Ok(Some(base)) => return Some(base as *mut c_void),
-            Ok(None) => {}
-            // Not the host: it would load the unpatched DLL from the title's folder.
-            Err(error) => {
-                tracing::error!(dll = file, %error, "title DLL: mapping failed");
-                host::set_last_error(ERROR_MOD_NOT_FOUND);
-                return Some(std::ptr::null_mut());
-            }
-        }
-    }
     if let Some(base) = runtime::image_named(&file) {
         return Some(base as *mut c_void);
     }
@@ -592,15 +534,6 @@ mod host {
                 >(filter),
             )
         };
-    }
-
-    pub(super) fn report_unhandled(info: *const c_void) {
-        // SAFETY: the system's exception pointers, passed to the filter.
-        unsafe { larp_loader::report_unhandled(info.cast()) };
-    }
-
-    pub(super) fn note_title_output(line: &str) {
-        larp_loader::note_title_output(line);
     }
 
     /// Our caller's callers, as `module+rva`.

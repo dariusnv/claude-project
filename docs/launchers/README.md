@@ -5,7 +5,7 @@ Plain `.bat` files for the top of your larp folder, next to `bin\`. Copy all fou
 | File | Run as | What it does |
 |---|---|---|
 | `1-Select-Game-Folder.bat` | you | Opens a folder picker. If the chosen folder holds `game_scarlett_master.exe`, it writes the folder's path to `game-dir.txt` (UTF-8, no byte order mark). |
-| `2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat` | administrator, once | Asks for 2048 MiB (cards with 12 GB or more) or 1024 MiB (8 to 10 GB), runs `bin\larp.exe nv-profile --mb <size>`, then shows the result with `bin\larp.exe nv-profile`. This raises the NVIDIA driver's shader heap for `larp.exe` and prevents `0x887A0005` device-removed crashes. |
+| `2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat` | administrator, once | Runs `bin\larp.exe nv-profile --mb 2048`, then shows the result with `bin\larp.exe nv-profile`. This raises the NVIDIA driver's shader heap for `larp.exe` and prevents `0x887A0005` device-removed crashes. |
 | `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` | administrator, optional | Adds or removes a Windows Defender real-time scanning exclusion for `cache\pipelines` only. |
 | `4-Play-SeriesX-Gamepad-Xbox.bat` | you (not as administrator) | Starts the game. |
 

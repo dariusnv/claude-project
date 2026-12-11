@@ -318,16 +318,6 @@ pub struct RangeAllocator {
     /// `capacity-1`), so "from the lower head up" is exactly the out-of-range
     /// half, -1 included, and every legal node index means what it did.
     pub is_free_node_head: Load,
-    /// Offsets in the image of the allocator's globals: the node array's
-    /// capacity (u32, `+0x908F01C`), the free-range watermark (u16,
-    /// `+0x908F02E`) and the two reserved list heads (u16,
-    /// `+0x908F030`/`+0x908F032`), which the init at `+0x5BA9270` sets to
-    /// the capacity's last two nodes. Logged once at the first slot ensure,
-    /// to see on the running image that they are what the patch assumes.
-    pub capacity: usize,
-    pub watermark: usize,
-    pub head_a: usize,
-    pub head_b: usize,
 }
 
 /// The title's record-set 16-bit capacity overflow guard: `reserve/grow`
@@ -1013,13 +1003,11 @@ pub struct RecordPool {
 /// (frame 82). On the console the setup does not fail, so the path is not
 /// taken. The early return is pointed at the function's own unlocking
 /// exit, which ends the same way otherwise: the title then runs, without
-/// sound, and the layer says so when it enters that mode. Whether sound
+/// sound. Whether sound
 /// comes back is up to the title: its recovery thread (title+0x1DA_8740)
 /// sets the outputs up again on a device change and leaves the mode when
 /// the setup had failed at init; entered from the audio loop (no render
-/// endpoint), nothing seen leaves it until the title restarts. The mode is
-/// also the engine's vtable +0x10, so a virtual call elsewhere would reach
-/// the hook too; none was found.
+/// endpoint), nothing seen leaves it until the title restarts.
 ///
 /// Seen on one PC on its first runs, with the default playback device's
 /// spatial sound never set; after it was set once (Windows Sonic for
@@ -1044,10 +1032,6 @@ pub struct AudioMixUnlock {
     /// is as the exit expects it.
     pub tail: usize,
     pub tail_bytes: [u8; 30],
-    /// `aud_engine_set_no_output_q(engine, on)`: `on` (dl) 1 when the
-    /// title gives up on an output, 0 when it has one again; hooked to say
-    /// so, every register kept.
-    pub no_output: Function,
 }
 
 impl AudioMixUnlock {
@@ -1462,10 +1446,6 @@ const HOOKS: &[Hooks] = &[Hooks {
             old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
             new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
         },
-        capacity: 0x908_F01C,
-        watermark: 0x908_F02E,
-        head_a: 0x908_F030,
-        head_b: 0x908_F032,
     }),
     record_set_guard: Some(RecordSetGuard {
         pusher: Function {
@@ -1782,8 +1762,6 @@ const HOOKS: &[Hooks] = &[Hooks {
             0x48, 0x89, 0xF9, 0x48, 0x81, 0xC4, 0x68, 0x04, 0x00, 0x00, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5D,
             0x41, 0x5E, 0x41, 0x5F, 0xC5, 0xF8, 0x77, 0xE9, 0x13, 0x5E, 0xB3, 0xFF,
         ],
-        // push rsi, rdi, rbx; sub rsp, 20h.
-        no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
     // ja +326h becomes nops.
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),

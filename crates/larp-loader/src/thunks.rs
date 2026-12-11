@@ -8,66 +8,26 @@
 //! jmp rax                          ; FF E0
 //! ```
 //!
-//! The jump keeps the title's return address on the stack, so the handler
-//! returns straight to the caller. Bring-up then shows exactly which API to
-//! implement next, rather than failing at load time.
-
-use std::sync::atomic::{AtomicU64, Ordering};
+//! The handler says which import was called and ends the process: a title
+//! fails only when it calls one, not at load time.
 
 use anyhow::{Result, bail};
-use windows_sys::Win32::System::Diagnostics::Debug::{
-    DebugBreak, FlushInstructionCache, IsDebuggerPresent,
-};
+use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
-/// What an unimplemented import does when called.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum UnimplementedPolicy {
-    /// Log, break into an attached debugger, then abort. The default:
-    /// silently continuing usually crashes later and further from the cause.
-    #[default]
-    Trap,
-    /// Log once per import and return 0. Useful to push through bring-up.
-    ReturnZero,
-}
 
 /// Identifies one unresolved import. Leaked: lives as long as the process.
 #[derive(Debug)]
 pub struct ImportSite {
     pub dll: String,
     pub symbol: String,
-    pub policy: UnimplementedPolicy,
-    pub calls: AtomicU64,
 }
 
 extern "system" fn unimplemented_import(site: &'static ImportSite) -> u64 {
-    let previous = site.calls.fetch_add(1, Ordering::Relaxed);
-    match site.policy {
-        UnimplementedPolicy::ReturnZero => {
-            if previous == 0 {
-                tracing::warn!(dll = %site.dll, symbol = %site.symbol, "unimplemented import: called, returning 0");
-            }
-            0
-        }
-        UnimplementedPolicy::Trap => {
-            tracing::error!(dll = %site.dll, symbol = %site.symbol, "unimplemented import: called");
-            // Into the crash log too: `abort` ends the process without
-            // running the handlers that write it.
-            let (dll, symbol) = (&site.dll, &site.symbol);
-            let text = format!("larp: unimplemented import {dll}!{symbol} called");
-            crate::log_crash(&text);
-            // SAFETY: plain Win32 calls without preconditions.
-            unsafe {
-                if IsDebuggerPresent() != 0 {
-                    DebugBreak();
-                }
-            }
-            std::process::abort();
-        }
-    }
+    tracing::error!(dll = %site.dll, symbol = %site.symbol, "unimplemented import: called");
+    std::process::abort();
 }
 
 const THUNK_SIZE: usize = 32;

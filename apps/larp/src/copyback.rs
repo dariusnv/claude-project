@@ -34,7 +34,6 @@
 //! no memory of the title's behind these addresses to fall back on.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_game::hooks::{CopyBack, Function};
 use larp_hle::copyback::buffers::{self, Case};
@@ -66,12 +65,10 @@ unsafe fn put<T>(at: usize, value: T) {
 }
 
 /// The layer could not give a texture or an item what the title reads:
-/// said in the log and the crash log (`abort` runs no handler that writes
-/// it), then the process stops.
+/// said in the log, then the process stops.
 fn stop(what: &str, why: &str) -> ! {
     let text = format!("copies back: {what}: {why}; stopping");
     tracing::error!("{text}");
-    larp_loader::log_crash(&format!("larp: {text}"));
     std::process::abort()
 }
 
@@ -374,10 +371,8 @@ pub(crate) fn card_written(resource: usize) -> bool {
 /// (`buffers::item_block`) of the item's level at the item's row pitch
 /// (+0x58), as large as the layout says the item is (layout vt+56, what
 /// `tex_readback_item_copy_out_q` reads), is the copy's destination
-/// (+0x50) and the CPU's source (+0x18); +0x24 the layout's size. The
-/// layout's offset of the element at (0, 1, 0) (vt+16, what
-/// `tex_readback_item_texel_address_q` asks) must be the pitch: said once
-/// if not. Returns the size.
+/// (+0x50) and the CPU's source (+0x18); +0x24 the layout's size. Returns
+/// the size.
 ///
 /// # Safety
 /// `item` is the title's readback item in its making, `layout` the
@@ -390,19 +385,8 @@ pub(crate) unsafe fn item_block(item: usize, resource: usize, layout: usize) -> 
     unsafe {
         let methods = get::<usize>(layout);
         let size: extern "system" fn(usize) -> u64 = std::mem::transmute(get::<usize>(methods + 56));
-        let offset: extern "system" fn(usize, u32, u32, u32, u32) -> u64 = std::mem::transmute(get::<usize>(methods + 16));
         let pitch = get::<u32>(item + 0x58);
         let layout_size = size(layout) & 0xFFFF_FFFF;
-        let row = offset(layout, 0, 1, 0, 0);
-        if row != u64::from(pitch) {
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    "copies back: a readback item's plain layout has rows {row} bytes apart, its pitch is {pitch}; \
-                     its reader finds texels where the block does not hold them"
-                );
-            }
-        }
         let level = get::<u32>(item + 0x40);
         let slice = get::<u32>(item + 0x44);
         let rows = u64::from(get::<u32>(item + 0x24));

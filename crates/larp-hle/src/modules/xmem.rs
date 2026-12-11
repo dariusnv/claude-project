@@ -1194,7 +1194,7 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
         };
         // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
         let queried = unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0;
-        larp_loader::log_crash(&commit_limit_message(len, &error, queried.then_some(&info)));
+        tracing::error!("{}", commit_limit_message(len, &error, queried.then_some(&info)));
     } else {
         tracing::warn!(len, %error, "physical pages: committing failed");
     }

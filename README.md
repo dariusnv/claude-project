@@ -54,12 +54,12 @@ Larp\
     └── D3D12\D3D12Core.dll               Microsoft's Agility SDK 1.620.2, with d3d12SDKLayers.dll
 ```
 
-Without `D3D12\D3D12Core.dll`, larp falls back to the Direct3D 12 runtime that comes with Windows and says so at start. Take both files from `build\native\bin\x64` of the NuGet package `Microsoft.Direct3D.D3D12` version 1.620.2.
+larp needs `D3D12\D3D12Core.dll` (Agility SDK 1.620). Take both files from `build\native\bin\x64` of the NuGet package `Microsoft.Direct3D.D3D12` version 1.620.2.
 
 Then:
 
 1. Run `1-Select-Game-Folder.bat` and pick the folder that holds `game_scarlett_master.exe`.
-2. Run `2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat` once, as administrator. It raises the NVIDIA driver's shader heap for `larp.exe` (`larp.exe nv-profile --mb 2048`, or 1024 on cards with 8 to 10 GB). This prevents `0x887A0005` device-removed crashes.
+2. Run `2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat` once, as administrator. It raises the NVIDIA driver's shader heap for `larp.exe` (`larp.exe nv-profile --mb 2048`). This prevents `0x887A0005` device-removed crashes.
 3. Start the game with `4-Play-SeriesX-Gamepad-Xbox.bat` (not as administrator). It runs:
 
    ```bat
@@ -74,10 +74,9 @@ More detail: [setup](docs/setup-and-quickstart.md), [the launchers](docs/launche
 
 | What | Where (with the launcher) | Without the launcher | Notes |
 |---|---|---|---|
-| Cache | `Larp\cache` | `%LOCALAPPDATA%\larp\cache` | Translated shaders, compiled pipelines, prepared game images. Safe to delete, but the next start compiles everything again. Set with `LARP_CACHE_DIR`. |
-| Data | `Larp\data` | `%LOCALAPPDATA%\larp\data` | Holds the saves. Set with `LARP_DATA_DIR`. Each game has a folder named after its title id (8 hex digits, printed at start), with `saves\`, `storage\`, `temp\`, `settings.ini` and `crashes.log`. |
+| Cache | `Larp\cache` | required: `LARP_CACHE_DIR` | Translated shaders, compiled pipelines, prepared game images. Safe to delete, but the next start compiles everything again. Set with `LARP_CACHE_DIR`. |
+| Data | `Larp\data` | required: `LARP_DATA_DIR` | Holds the saves. Set with `LARP_DATA_DIR`. Each game has a folder named after its title id (8 hex digits, printed at start), with `saves\`, `storage\`, `temp\` and `settings.ini`. |
 | Log | `Larp\logs\larp-seriesx-xbox-<date>-<time>.log` | the console window | Everything larp prints. The launcher writes it, not larp. |
-| Stall report | `Larp\data\stalls.log` | only when `LARP_DATA_DIR` is set | Written when no frame has started for 20 seconds. It says what larp's threads were waiting for. The same lines go to the log. |
 
 ## The settings menu (F10)
 
@@ -87,7 +86,7 @@ The menu lists the options of `settings.ini`. First come those whose effect is k
 
 ## Mods
 
-larp loads every `.dll` and `.asi` file in `Larp\mods\` before the game starts. It also looks in `Larp\bin\mods\` and `%LOCALAPPDATA%\larp\mods`, and skips a file name it has already loaded from an earlier folder. When `ViceHook.dll` is in a mods folder, larp loads it and leaves the `.asi` files beside it to ViceHook, which loads them itself. Kerosene works this way: put `ViceHook.dll`, `Kerosene.asi` and the `Kerosene\` folder in `Larp\mods\`. Kerosene's menu opens with F4, or RB + d-pad left on the controller.
+larp loads every `.dll` file in `Larp\mods\` before the game starts, in name order. `.asi` files there are left to `ViceHook.dll`, which loads them itself. Kerosene works this way: put `ViceHook.dll`, `Kerosene.asi` and the `Kerosene\` folder in `Larp\mods\`. Kerosene's menu opens with F4, or RB + d-pad left on the controller.
 
 ## Owned DLC
 

@@ -21,7 +21,7 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
-mod crash;
+mod locate;
 mod detour;
 mod hooks;
 pub mod prepare;
@@ -35,9 +35,7 @@ mod thunks;
 mod tls;
 mod windows;
 
-pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
-};
+pub use locate::locate;
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
@@ -46,12 +44,8 @@ pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for
 pub use hooks::watchdog_heartbeat;
 pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use threads::disable_thread_calls;
-pub use thunks::UnimplementedPolicy;
 pub use tls::title_tls_index;
-pub use windows::{
-    BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll,
-    load_title_dlls,
-};
+pub use windows::{LoadedImage, WithTitleDlls, load, load_title_dlls};
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.
 pub const DLL_PROCESS_ATTACH: u32 = 1;

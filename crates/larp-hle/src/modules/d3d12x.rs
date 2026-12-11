@@ -22,12 +22,11 @@ extern "system" fn create_device(
     device::create(adapter, parameters, iid, out)
 }
 
-/// A host GPU failure ends the run like a crash: reported to the crash log,
-/// then the process ends as the console ends a title.
-fn host_gpu_failed(what: &str) -> ! {
+/// A host GPU failure (`larp_gpu` has logged what failed) ends the run as
+/// the console ends a title.
+fn host_gpu_failed(_: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     super::gameinput::shutdown();
-    larp_loader::log_crash(&format!("larp: host GPU failure: {what}"));
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };

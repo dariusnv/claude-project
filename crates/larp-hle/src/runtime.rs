@@ -32,12 +32,6 @@ pub fn set_image_path(base: usize, path: &Path) {
     paths.push((base, path));
 }
 
-/// Forgets a title image that was unmapped again.
-pub fn forget_image(base: usize) {
-    let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
-    paths.retain(|(b, _)| *b != base);
-}
-
 pub fn image_path(base: usize) -> Option<PathBuf> {
     let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
     paths
@@ -53,22 +47,6 @@ pub fn image_named(file: &str) -> Option<usize> {
         .iter()
         .find(|(_, p)| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(file)))
         .map(|(b, _)| *b)
-}
-
-/// Maps a title DLL the title loads itself (`LoadLibrary`) and returns its
-/// base; `Ok(None)` if `file` is not one of the title's DLLs.
-pub type TitleDllLoader = Box<dyn Fn(&str) -> Result<Option<usize>, String> + Send + Sync>;
-
-static TITLE_DLL_LOADER: std::sync::OnceLock<TitleDllLoader> = std::sync::OnceLock::new();
-
-/// Set once, by whoever mapped the title (it knows the folders and the
-/// resolver); later calls are ignored.
-pub fn set_title_dll_loader(loader: TitleDllLoader) {
-    let _ = TITLE_DLL_LOADER.set(loader);
-}
-
-pub fn load_title_dll(file: &str) -> Result<Option<usize>, String> {
-    TITLE_DLL_LOADER.get().map_or(Ok(None), |load| load(file))
 }
 
 /// What the title's manifest (`MicrosoftGame.config` beside its executable)

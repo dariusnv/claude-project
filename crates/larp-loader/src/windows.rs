@@ -5,22 +5,21 @@ use std::ffi::{CString, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
 use anyhow::{Context, Result, bail};
 use larp_pe::{ImageInfo, ImportSymbol};
-use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
-use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
+use crate::thunks::{ImportSite, ThunkBlock};
 use crate::{
-    DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, ImportResolver, PreparedImage, Provenance, Resolution,
+    DLL_PROCESS_ATTACH, ImportResolver, PreparedImage, Provenance, Resolution,
     prepare,
 };
 
 /// A title image mapped into this process. A clone names the same mapping
-/// (no reference of its own): unload one copy only.
+/// (no reference of its own).
 #[derive(Debug, Clone)]
 pub struct LoadedImage {
     module: HMODULE,
@@ -32,21 +31,6 @@ pub struct LoadedImage {
 unsafe impl Send for LoadedImage {}
 // SAFETY: as above; `LoadedImage` has no interior mutability.
 unsafe impl Sync for LoadedImage {}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MissingImport {
-    pub dll: String,
-    pub symbol: String,
-}
-
-/// Outcome of [`LoadedImage::bind_imports`].
-#[derive(Debug, Default, Clone)]
-pub struct BindReport {
-    pub hle: usize,
-    pub host: usize,
-    pub title: usize,
-    pub missing: Vec<MissingImport>,
-}
 
 /// Writes the prepared copy into `dir` and maps it with the Windows loader.
 ///
@@ -99,22 +83,6 @@ pub fn load_title_dlls(
     let mut loaded = Vec::new();
     let dirs = (title_dir, cache_dir);
     map_imports(main, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
-    Ok(loaded)
-}
-
-/// Maps the DLL `name` from `title_dir` like [`load_title_dlls`] does, with
-/// the title DLLs it imports (dependencies first, `name` last); empty if
-/// `wanted` refuses it or the folder has no such file. For DLLs a title
-/// loads itself; `wanted` must refuse those already mapped.
-pub fn load_title_dll(
-    name: &str,
-    title_dir: &Path,
-    cache_dir: &Path,
-    wanted: &dyn Fn(&str) -> bool,
-) -> Result<Vec<(String, LoadedImage)>> {
-    let mut loaded = Vec::new();
-    let dirs = (title_dir, cache_dir);
-    map_dll(name, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
     Ok(loaded)
 }
 
@@ -215,13 +183,8 @@ impl LoadedImage {
     /// Fills every IAT slot of the image.
     ///
     /// Each import goes to `resolver`; whatever it cannot resolve gets an
-    /// unimplemented-import stub that behaves according to `policy`.
-    pub fn bind_imports(
-        &self,
-        resolver: &dyn ImportResolver,
-        policy: UnimplementedPolicy,
-    ) -> Result<BindReport> {
-        let mut report = BindReport::default();
+    /// unimplemented-import stub that ends the process when it is called.
+    pub fn bind_imports(&self, resolver: &dyn ImportResolver) -> Result<()> {
         let mut slots: Vec<(u32, usize)> = Vec::with_capacity(self.info.import_count());
         let mut unresolved: Vec<(u32, &str, &ImportSymbol)> = Vec::new();
 
@@ -230,15 +193,7 @@ impl LoadedImage {
         for module in self.info.imports.iter().chain(&self.info.delay_imports) {
             for entry in &module.entries {
                 match resolver.resolve(&module.dll, &entry.symbol) {
-                    Resolution::Found {
-                        address,
-                        provenance,
-                    } => {
-                        match provenance {
-                            Provenance::Hle => report.hle += 1,
-                            Provenance::Host => report.host += 1,
-                            Provenance::Title => report.title += 1,
-                        }
+                    Resolution::Found { address, .. } => {
                         slots.push((entry.iat_slot_rva, address));
                     }
                     Resolution::Missing => {
@@ -254,20 +209,13 @@ impl LoadedImage {
                 let site: &'static ImportSite = Box::leak(Box::new(ImportSite {
                     dll: dll.to_owned(),
                     symbol: symbol.to_string(),
-                    policy,
-                    calls: AtomicU64::new(0),
                 }));
                 slots.push((slot, block.emit(site)?));
-                report.missing.push(MissingImport {
-                    dll: site.dll.clone(),
-                    symbol: site.symbol.clone(),
-                });
             }
             block.seal()?;
         }
 
-        self.write_slots(&slots)?;
-        Ok(report)
+        self.write_slots(&slots)
     }
 
     /// The IAT slot (RVA) of the import of a DLL whose name holds `dll`
@@ -360,18 +308,6 @@ impl LoadedImage {
         Ok(())
     }
 
-    /// `DLL_PROCESS_DETACH` as `FreeLibrary` sends it (TLS callbacks, then
-    /// `DllMain`); the image hears of no more threads.
-    ///
-    /// # Safety
-    /// Runs title code. The image must have been attached (or its attach
-    /// failed), and no other thread may be using it.
-    pub unsafe fn detach(&self) {
-        crate::threads::detached(self.base());
-        // SAFETY: forwarded from the caller.
-        unsafe { self.notify(DLL_PROCESS_DETACH, true, std::ptr::null_mut()) };
-    }
-
     /// Runs the image's TLS callbacks with `reason`, then, if `dll_main` and
     /// the image is a DLL with an entry point, its `DllMain`, whose result
     /// is returned. `reserved` is the entry points' third argument.
@@ -433,17 +369,6 @@ impl LoadedImage {
                 Ok(unsafe { entry(std::ptr::null_mut()) })
             })
             .context("spawning title main thread")
-    }
-
-    /// Unmaps the image.
-    ///
-    /// # Safety
-    /// No title code may be running or run later, and no pointer into the
-    /// image may be used afterwards.
-    pub unsafe fn unload(self) {
-        crate::threads::unmapped(self.base());
-        // SAFETY: guaranteed by the caller.
-        unsafe { FreeLibrary(self.module) };
     }
 }
 

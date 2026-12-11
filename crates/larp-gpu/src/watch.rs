@@ -1546,8 +1546,8 @@ fn unguarded(at: usize, len: usize) {
 /// Whether [`install`] has registered the write-fault vectored handler.
 static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// Registers the handler that takes writes to guarded blocks, once, ahead
-/// of the crash reporter's.
+/// Registers the handler that takes writes to guarded blocks, once, first in
+/// the list.
 fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{

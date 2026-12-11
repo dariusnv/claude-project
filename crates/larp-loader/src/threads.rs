@@ -61,12 +61,6 @@ pub(crate) fn attached(base: usize) {
     });
 }
 
-pub(crate) fn detached(base: usize) {
-    if let Some(m) = images().iter_mut().find(|m| m.image.base() == base) {
-        m.attached = false;
-    }
-}
-
 unsafe extern "C" {
     fn atexit(f: extern "C" fn()) -> i32;
 }
@@ -214,10 +208,6 @@ fn end_other_threads(keep: &[u32]) {
     }
 }
 
-pub(crate) fn unmapped(base: usize) {
-    images().retain(|m| m.image.base() != base);
-}
-
 /// `DisableThreadLibraryCalls` for a title image; `None` if `base` is not
 /// one. Fails, as on Windows, for an image with static TLS.
 pub fn disable_thread_calls(base: usize) -> Option<bool> {
@@ -244,7 +234,8 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     if EXITING.load(Ordering::SeqCst) {
         return; // our exit watchdog, or threads ending with the process
     }
-    // A snapshot: title code may map and attach another DLL from here.
+    // A snapshot: title code run from here may take the list's lock
+    // (`DisableThreadLibraryCalls`).
     let notify: Vec<_> = images()
         .iter()
         .filter(|m| m.attached)

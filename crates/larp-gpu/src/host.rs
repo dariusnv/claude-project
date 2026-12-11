@@ -1392,12 +1392,12 @@ pub(crate) fn now_us() -> u64 {
 }
 
 
-/// What the runtime does when the host GPU fails for good: report it like a
-/// crash and end the run. The console has no such state, and carrying on
+/// What the runtime does when the host GPU fails for good: say why and end
+/// the run. The console has no such state, and carrying on
 /// draws nothing at seconds per frame.
 static ON_FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
 
-/// Sets what a host GPU failure does (the runtime's crash report).
+/// Sets what a host GPU failure does (`larp_hle`'s ending of the run).
 pub fn on_failure(report: fn(&str) -> !) {
     let _ = ON_FAILURE.set(report);
 }

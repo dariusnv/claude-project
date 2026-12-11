@@ -61,12 +61,6 @@ frame_rate = 60
 
 ## 3. Mods
 
-larp loads `.dll` and `.asi` mods itself, before the game starts. It looks in these folders, in this order:
+larp loads every `.dll` in `mods\` in the larp folder (beside `bin\`; the launcher makes it) before the game starts, in name order. A mod that fails to load is reported as `Mod <name> did not load (Windows error <code>): running without it.`, and the game starts anyway.
 
-1. `mods\` in the larp folder (beside `bin\`; the launcher makes it)
-2. `bin\mods\`
-3. `%LOCALAPPDATA%\larp\mods`
-
-Within a folder the files load in name order. A file name already loaded from an earlier folder is skipped. A mod that fails to load is reported as `Mod <name> did not load (Windows error <code>): running without it.`, and the game starts anyway.
-
-**ViceHook and Kerosene.** A folder with `ViceHook.dll` in it is a ViceHook plugin folder. larp loads `ViceHook.dll` and leaves the `.asi` files beside it to ViceHook, which loads them itself. If `ViceHook.dll` fails to load, larp loads those `.asi` files itself. For Kerosene, put `ViceHook.dll`, `Kerosene.asi` and the `Kerosene\` folder in `mods\`. Kerosene's menu opens with F4, or RB + d-pad left on the controller. To have larp alone load a standalone `.asi`, put it in a mods folder without ViceHook, such as `%LOCALAPPDATA%\larp\mods`.
+**ViceHook and Kerosene.** larp never loads `.asi` files: `ViceHook.dll` loads the `.asi` files beside it itself. For Kerosene, put `ViceHook.dll`, `Kerosene.asi` and the `Kerosene\` folder in `mods\`. Kerosene's menu opens with F4, or RB + d-pad left on the controller.
