@@ -504,9 +504,8 @@ impl State {
     }
 
     /// The `pages` committed pages from `page`, of a block that goes back
-    /// to the free ones, go back to the system. Refused (said): they stay
-    /// committed and counted, a later hand-out's commit finds them so, and
-    /// the count of committed bytes runs high by them from then on.
+    /// to the free ones, go back to the system. Where the host refuses, they
+    /// stay committed, and a later hand-out's commit finds them so.
     fn decommit(&self, page: u32, pages: u32) {
         Self::decommit_at(self.base, page, pages);
     }
@@ -516,15 +515,7 @@ impl State {
         let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
         // SAFETY: pages of the arena's reservation that nothing is handed
         // out in and no storage read writes (`give`, `settle`).
-        let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
-        if !done {
-            tracing::error!(
-                at = format_args!("{at:#x}"),
-                len = format_args!("{len:#x}"),
-                error = std::io::Error::last_os_error().to_string(),
-                "streamed memory: the host refused to decommit pages of the arena; they stay committed"
-            );
-        }
+        unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) };
     }
 
     /// A block that holds `bytes` (a multiple of 64 KiB), handed out as

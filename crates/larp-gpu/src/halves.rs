@@ -64,37 +64,10 @@ pub(crate) fn twin(view: &View) -> Option<View> {
 /// (none at the place, or not a typed buffer view, or of another format:
 /// the integers move unconverted, where the console would convert them).
 pub(crate) fn looked(view: Option<&View>) -> Option<View> {
-    let format = view.and_then(buffer_format);
-    match format {
-        Some(f) if UNSIGNED.contains(&f) => None,
-        Some(f) => {
-            let twin = view.and_then(twin);
-            if twin.is_none() {
-                once(f);
-            }
-            twin
-        }
-        None => {
-            if view.is_some() {
-                once(0);
-            }
-            None
-        }
+    let format = view.and_then(buffer_format)?;
+    if UNSIGNED.contains(&format) {
+        return None;
     }
-}
-
-/// Said once: a program moves halves through a view the integers do not
-/// serve as the console's conversion would (`format` 0: not a typed buffer
-/// view).
-fn once(format: u32) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        tracing::warn!(
-            format,
-            "16-bit halves: a program moves them as unsigned integers through a view that is no 16-bit float, signed \
-             or unsigned buffer view (format 0: not a typed buffer view): they are read and written unconverted, \
-             where the console converts them by the view's format"
-        );
-    });
+    view.and_then(twin)
 }
 

@@ -101,7 +101,7 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
 }
 
 fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
-    let Ok(device1) = device.cast::<ID3D12Device1>() else { return };
+    let device1 = device.cast::<ID3D12Device1>().expect("an ID3D12Device1");
     let objects = [Some(pageable.clone())];
     let priorities = [priority.raw()];
     // SAFETY: `objects` and `priorities` are valid 1-element arrays backed by a live pageable.

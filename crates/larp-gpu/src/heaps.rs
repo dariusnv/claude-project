@@ -102,7 +102,7 @@ impl<H> Heap<H> {
 struct Pool<H = ID3D12Heap> {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap<H>>>,
-    /// Said once: no more heaps of this kind can be made.
+    /// The host refused a heap of this kind: none more is made.
     refused: bool,
 }
 
@@ -178,7 +178,7 @@ fn create(device: &ID3D12Device, kind: Kind, latch: bool) -> Option<ID3D12Heap> 
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.ok().and(heap) else {
-        refuse(&mut pools()[kind as usize], kind, latch);
+        refuse(&mut pools()[kind as usize], latch);
         return None;
     };
     crate::residency::set_heap(
@@ -189,12 +189,11 @@ fn create(device: &ID3D12Device, kind: Kind, latch: bool) -> Option<ID3D12Heap> 
     Some(heap)
 }
 
-/// A heap of `kind` the host refused to make: with `latch`, the kind is committed from then on
-/// (said once); without, nothing.
-fn refuse(pool: &mut Pool, kind: Kind, latch: bool) {
-    if latch && !pool.refused {
+/// A heap of `kind` the host refused to make: with `latch`, the kind is committed from then on;
+/// without, nothing.
+fn refuse(pool: &mut Pool, latch: bool) {
+    if latch {
         pool.refused = true;
-        tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
     }
 }
 

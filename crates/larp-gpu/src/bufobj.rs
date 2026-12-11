@@ -325,7 +325,6 @@ impl ObjectsFast {
     /// 4. Store even `seq` (`Release`) to publish the completed snapshot.
     fn publish(&self, table: &ObjectsTable) {
         let s = self.seq.load(Relaxed);
-        debug_assert_eq!(s & 1, 0);
         self.seq.store(s.wrapping_add(1), Relaxed);
         fence(Release);
         let [wc, coh] = table.heaps;

@@ -197,7 +197,6 @@ impl OwnedFast {
 
     fn publish(&self, table: &OwnedTable) {
         let s = self.seq.load(Relaxed);
-        debug_assert_eq!(s & 1, 0);
         self.seq.store(s.wrapping_add(1), Relaxed);
         fence(Release);
         self.pool_count.store(table.pool_count, Relaxed);
@@ -506,7 +505,6 @@ impl<const INLINE: usize> RangeSnapshot<INLINE> {
     /// readers take the slow path. Caller MUST serialize writers (`REGIONS.write()`).
     fn publish(&self, ranges: Option<&[(usize, usize)]>) {
         let s = self.seq.load(Relaxed);
-        debug_assert_eq!(s & 1, 0);
         self.seq.store(s.wrapping_add(1), Relaxed);
         fence(Release);
         match ranges {

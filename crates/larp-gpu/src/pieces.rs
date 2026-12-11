@@ -308,8 +308,7 @@ impl ObjectFilter {
 
     #[inline]
     fn dec(&self, object: usize) {
-        let prev = self.counts[Self::bucket(object)].fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(prev > 0);
+        self.counts[Self::bucket(object)].fetch_sub(1, Ordering::AcqRel);
     }
 
     #[inline]

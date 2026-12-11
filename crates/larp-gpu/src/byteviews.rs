@@ -18,8 +18,8 @@
 //! error in place of the removal. It needs the Agility SDK's runtime
 //! (`apps/larp` names it to the loader) and a driver that supports it
 //! (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`; the owner's does).
-//! Every buffer view is made that way; by element only if the device is
-//! not an `ID3D12Device15`.
+//! Every buffer view is made that way, except one with an element size of 0,
+//! which is made by element.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -60,33 +60,31 @@ unsafe impl Send for ByOffset {}
 unsafe impl Sync for ByOffset {}
 
 /// Asked of the host device once.
-fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
-    static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();
-    BY_OFFSET
-        .get_or_init(|| {
-            let mut raw: *mut c_void = std::ptr::null_mut();
-            // SAFETY: a live device; `raw` takes a reference of its own.
-            let device15 = unsafe { device.query(&DEVICE15, &mut raw) }
-                .ok()
-                .ok()
-                .filter(|()| !raw.is_null())
-                // SAFETY: the reference `query` gave.
-                .map(|()| unsafe { IUnknown::from_raw(raw) });
-            let device = device15?;
-            // `ID3D12Device15` adds RegisterTrimNotificationCallback,
-            // UnregisterTrimNotificationCallback and then
-            // TryCreateShaderResourceView to `ID3D12Device14`'s methods.
-            let index = size_of::<ID3D12Device14_Vtbl>() / size_of::<usize>() + 2;
-            // SAFETY: a COM object's first word is its table of methods,
-            // which for this interface has more than `index` entries.
-            let create = unsafe { *(*device.as_raw().cast::<*const TryCreate>()).add(index) };
-            Some(ByOffset { device, create })
-        })
-        .as_ref()
+fn by_offset(device: &ID3D12Device) -> &'static ByOffset {
+    static BY_OFFSET: OnceLock<ByOffset> = OnceLock::new();
+    BY_OFFSET.get_or_init(|| {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: a live device; `raw` takes a reference of its own.
+        let device15 = unsafe { device.query(&DEVICE15, &mut raw) }
+            .ok()
+            .ok()
+            .filter(|()| !raw.is_null())
+            // SAFETY: the reference `query` gave.
+            .map(|()| unsafe { IUnknown::from_raw(raw) });
+        let device = device15.expect("the device is an ID3D12Device15 (Windows 11 with a driver of 621 or later)");
+        // `ID3D12Device15` adds RegisterTrimNotificationCallback,
+        // UnregisterTrimNotificationCallback and then
+        // TryCreateShaderResourceView to `ID3D12Device14`'s methods.
+        let index = size_of::<ID3D12Device14_Vtbl>() / size_of::<usize>() + 2;
+        // SAFETY: a COM object's first word is its table of methods,
+        // which for this interface has more than `index` entries.
+        let create = unsafe { *(*device.as_raw().cast::<*const TryCreate>()).add(index) };
+        ByOffset { device, create }
+    })
 }
 
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
-/// by byte offset where the device has it, else by element. `element` is the
+/// by byte offset, or by element if `element` is 0. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
 /// structured one, the format's size of a typed one). A view the runtime
 /// refuses by byte offset leaves the slot as it was, said once.
@@ -97,11 +95,12 @@ pub(crate) fn srv(
     element: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
-    let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
+    if element == 0 {
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
         return;
-    };
+    }
+    let by_offset = by_offset(device);
     // SAFETY: the caller's view is a buffer's.
     let view = unsafe { desc.Anonymous.Buffer };
     let by_bytes = Desc {

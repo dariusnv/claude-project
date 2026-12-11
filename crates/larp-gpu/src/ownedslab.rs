@@ -413,13 +413,7 @@ fn make() -> Option<ID3D12Heap> {
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.as_ref().ok().and(heap) else {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(error = ?made.err(), "host copies: no heap to place them in: each is made on its own (said once)")
-        });
-        return None;
-    };
+    let heap = made.ok().and(heap)?;
     crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
     Some(heap)
 }
