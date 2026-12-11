@@ -231,18 +231,6 @@ fn submit_cut(this: This, lists: &[This]) {
         // Large submissions are split into closed groups (`sendprep`) so the
         // GPU starts executing earlier groups while later groups prepare.
         crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
-    } else if first > 0 {
-        let now: Vec<_> = lists[..first]
-            .iter()
-            .flat_map(|&l| crate::list::host_lists_of(l))
-            .collect();
-        host.execute(&now);
-        // They have run: their descriptor tables' slots are free again, as
-        // on the path without cuts ([`execute`]). This path replaced that
-        // one without the call, so the lists that run at once kept their
-        // slots until the title's reset and the ring ran out as before
-        // (one run: 3,143 of 15,942 tables refused in one frame).
-        crate::list::tables_done(&lists[..first]);
     }
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
@@ -402,22 +390,6 @@ fn drain_held(all: bool) {
                                 }
                             }
                             host.execute_late(lists, order, hq, after);
-                        } else {
-                            let ran = {
-                                let runs: Vec<&crate::host::HostList> =
-                                    order.iter().map(|&i| lists[i].host()).collect();
-                                match crate::host::host() {
-                                    Some(host) => {
-                                        host.execute(&runs);
-                                        true
-                                    }
-                                    None => false,
-                                }
-                            };
-                            // They have run: their host lists are used again.
-                            if ran {
-                                crate::list::recycle(lists, &order);
-                            }
                         }
                         if all {
                             static ONCE: AtomicBool = AtomicBool::new(false);
@@ -674,32 +646,13 @@ extern "system" fn release(this: This) -> u32 {
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
-    if lists.is_null() {
+    if lists.is_null() || this.is_null() {
         return;
     }
-    if let Some(host) = crate::host::host() {
+    if crate::host::host().is_some() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        if !this.is_null() {
-            submit_cut(this, lists);
-            return;
-        }
-        let kept = hold(this, || {
-            let (taken, order) = crate::list::detach(lists);
-            Held::Run(taken, order, [0; 2])
-        });
-        if kept {
-            return;
-        }
-        let host_lists: Vec<_> = lists
-            .iter()
-            .flat_map(|&l| crate::list::host_lists_of(l))
-            .collect();
-        host.execute(&host_lists);
-        crate::list::tables_done(lists);
-        // What the lists wrote at the bottom of the pipe may be a fence
-        // another queue waits for.
-        release_held(false, Releaser::Queue);
+        submit_cut(this, lists);
         return;
     }
     static ONCE: AtomicBool = AtomicBool::new(false);
@@ -712,7 +665,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
 /// 72 bytes each): frame token, the plane's resources, then the part of
 /// each that is shown and where on the screen (the title gives the whole
 /// of one resource over the whole screen, `crate::planes`) and its colour
-/// space.
+/// space (always SDR: the title is told HDR is off).
 #[repr(C)]
 pub(crate) struct Plane {
     token: u64,
@@ -720,13 +673,10 @@ pub(crate) struct Plane {
     resources: *const This,
     _source: *const u8,
     _placement: *const u8,
-    colour_space: u32,
+    _colour_space: u32,
     _rest: [u32; 7],
 }
 const _: () = assert!(std::mem::size_of::<Plane>() == 72);
-/// The colour space a plane in HDR10 has: PQ over BT.2020
-/// (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
-const HDR10_COLOUR_SPACE: u32 = 12;
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
@@ -909,40 +859,13 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-/// What runs after each present, on the presenting thread, once the host's
-/// Present has returned (`larp-hle` gameinput: the time from a change of
-/// pad state to the presents after it).
-static ON_PRESENT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
-
 /// Frames presented so far ([`FRAMES`]).
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// The plane the others are laid over: the first in the HDR10 colour space
-/// that has a resource, else the first plane.
-///
-/// Under its HDR output mode with an interface plane of its own (which a
-/// custom output size brings, through the legacy 4K interface flag), the
-/// title gives the interface first (sRGB, 8 bits) and its scene second
-/// (HDR10, 10 bits), and the console's display lays the interface over the
-/// scene. Taken as the base, the interface would set the swap chain's
-/// format (8 bits, so HDR10 never on) and the opaque scene would cover it.
-/// Otherwise (SDR, where the scene comes first, or a first plane in the
-/// HDR10 colour space) the first plane stays the base.
-fn base_plane(planes: &[Plane]) -> usize {
-    planes
-        .iter()
-        .position(|plane| {
-            plane.colour_space == HDR10_COLOUR_SPACE
-                && plane.count > 0
-                && !plane.resources.is_null()
-        })
-        .unwrap_or(0)
-}
-
 /// Shows the planes' first resources in our window, the others laid over
-/// the base plane ([`base_plane`], `crate::planes`).
+/// the first (`crate::planes`).
 ///
 /// shortcut: every plane whole over the whole window, whatever part and
 /// placement its parameters give; the sources expected in the common
@@ -984,18 +907,7 @@ extern "system" fn present(
     } else {
         &[]
     };
-    let base = base_plane(all);
-    if base != 0 {
-        static ONCE: AtomicBool = AtomicBool::new(false);
-        if !ONCE.swap(true, Ordering::Relaxed) {
-            tracing::info!(
-                base,
-                planes,
-                "present: the plane in the HDR10 colour space is the base, the others are laid over it (said once)"
-            );
-        }
-    }
-    if let Some(plane) = all.get(base)
+    if let Some(plane) = all.first()
         && plane.count > 0
         && !plane.resources.is_null()
         // SAFETY: the plane lists `count` resources.
@@ -1003,21 +915,17 @@ extern "system" fn present(
         && let Some((texture, _)) = crate::resource::host_side(resource)
         && let Some(host) = crate::host::host()
     {
-        // The planes other than the base, in their order, each by its first
+        // The planes other than the first, in their order, each by its first
         // resource.
-        let over: Vec<_> = all
+        let over: Vec<_> = all[1..]
             .iter()
-            .enumerate()
-            .filter(|&(i, plane)| i != base && plane.count > 0 && !plane.resources.is_null())
+            .filter(|plane| plane.count > 0 && !plane.resources.is_null())
             // SAFETY: each plane lists `count` resources.
-            .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
+            .filter_map(|plane| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
         let reflex = crate::reflex::present_begin();
         host.present(&texture, &over, frame);
         crate::reflex::present_end(reflex);
-    }
-    if let Some(hook) = ON_PRESENT.get() {
-        hook();
     }
     // The profiler's frame: from present to present.
     S_OK
@@ -1114,62 +1022,6 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const SRGB: u32 = 0; // DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
-
-    fn plane(colour_space: u32, resource: &This) -> Plane {
-        Plane {
-            token: 0,
-            count: 1,
-            resources: resource,
-            _source: std::ptr::null(),
-            _placement: std::ptr::null(),
-            colour_space,
-            _rest: [0; 7],
-        }
-    }
-
-    #[test]
-    fn the_first_plane_is_the_base_in_sdr() {
-        let resource: This = std::ptr::null();
-        // The scene, then the interface: both sRGB.
-        assert_eq!(
-            base_plane(&[plane(SRGB, &resource), plane(SRGB, &resource)]),
-            0
-        );
-        assert_eq!(base_plane(&[plane(SRGB, &resource)]), 0);
-    }
-
-    #[test]
-    fn the_hdr10_scene_is_the_base_when_the_interface_comes_first() {
-        let resource: This = std::ptr::null();
-        let planes = [plane(SRGB, &resource), plane(HDR10_COLOUR_SPACE, &resource)];
-        assert_eq!(base_plane(&planes), 1);
-    }
-
-    #[test]
-    fn an_hdr10_scene_given_first_stays_the_base() {
-        let resource: This = std::ptr::null();
-        let planes = [plane(HDR10_COLOUR_SPACE, &resource), plane(SRGB, &resource)];
-        assert_eq!(base_plane(&planes), 0);
-        assert_eq!(base_plane(&[plane(HDR10_COLOUR_SPACE, &resource)]), 0);
-    }
-
-    #[test]
-    fn an_hdr10_plane_without_a_resource_is_not_the_base() {
-        let resource: This = std::ptr::null();
-        let mut empty = plane(HDR10_COLOUR_SPACE, &resource);
-        empty.count = 0;
-        assert_eq!(base_plane(&[plane(SRGB, &resource), empty]), 0);
-        let mut unlisted = plane(HDR10_COLOUR_SPACE, &resource);
-        unlisted.resources = std::ptr::null();
-        assert_eq!(base_plane(&[plane(SRGB, &resource), unlisted]), 0);
-    }
-
-    #[test]
-    fn no_plane_gives_the_first() {
-        assert_eq!(base_plane(&[]), 0);
-    }
 
     /// Suspend and resume answer where the title calls them in newer
     /// queues (0xb8, 0xc0), and are a success.

@@ -274,8 +274,6 @@ pub(crate) struct State {
     /// Per-list deduplication of `Constants::At` raw SRVs keyed by
     /// `(heap_key, buffer_raw, offset, aligned_size) -> slot`.
     const_at_cache: crate::host::FastMap<(usize, usize, u64, u64), u32>,
-    /// The list ran and its dynamic slots were given back.
-    tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
     /// `allocate_upload`) since its reset.
     upload_blocks: Vec<UploadBlock>,
@@ -532,51 +530,6 @@ fn retained_map_payload_bytes<K, V>(values: &crate::host::FastMap<K, V>) -> usiz
         .saturating_mul(std::mem::size_of::<(K, V)>())
 }
 
-impl State {
-    /// The list's submission has run (submissions are waited for): the
-    /// dynamic slots its lists and root views took, and what those slots
-    /// show, are given back, not kept until the title resets the list.
-    /// shortcut: a list the title runs a second time without a reset then
-    /// reads slots others may have taken (logged once).
-    pub(crate) fn tables_done(&mut self) {
-        self.mark_used();
-        self.memo.clear();
-        self.input_vertex = None;
-        self.input_index = None;
-        self.input_copies.clear();
-        self.host_input.clear();
-        // The staged slots its lists named may be given back.
-        self.live.end();
-        if self.tables_gone && self.dynamic.is_empty() {
-            return;
-        }
-        if self.tables_gone {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!("descriptor tables: a list ran again after they were given back"));
-        }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
-        self.held.clear();
-        self.root_uav_slots.clear();
-        // The lists name the slots given back: built again at their next
-        // bind (the tables stay described).
-        self.table_slots.iter_mut().flatten().for_each(SlotTable::reuse);
-        for (_, mut b) in self.persistent.drain() {
-            b.reuse();
-            if self.built_pool.len() < BUILT_POOL_MOST {
-                self.built_pool.push(b);
-            }
-        }
-        crate::host::Reuse::reuse(&mut self.persistent);
-        self.singles.1.clear();
-        self.table_slab.clear();
-        self.list_views.clear();
-        self.const_at_cache.clear();
-        self.tables_gone = true;
-    }
-}
-
 /// Size of each scratch slab carved from [`HostList::scratch_view`] for
 /// `SLOT_TABLES` descriptor-slot lists (64 KiB = 16,384 `u32` words per slab).
 const TABLE_SLAB_BYTES: usize = 64 << 10;
@@ -793,16 +746,10 @@ impl Reads<'_> {
 /// The view table a root parameter has, as the title last bound it there:
 /// its address, what describes it, and its list if it is a transient table
 /// (a persistent table's is the state's, [`State::persistent`]).
-///
-/// `used`: the slot was set or its list built since its list was last
-/// emptied ([`SlotTable::reuse`]): the empty at a list's end skips the
-/// slots no bind of the list touched, whose lists, behind boxes of their
-/// own, are empty already.
 #[derive(Default)]
 struct SlotTable {
     table: u64,
     described: Described,
-    used: bool,
     built: Box<Built>,
 }
 
@@ -851,14 +798,6 @@ impl Built {
 }
 
 impl SlotTable {
-    /// Its list emptied ([`Built::reuse`]); nothing to do where it was not
-    /// used since it was last emptied.
-    fn reuse(&mut self) {
-        if std::mem::take(&mut self.used) {
-            self.built.reuse();
-        }
-    }
-
     fn forget(&mut self) {
         self.table = 0;
         self.described = Described::None;
@@ -2311,7 +2250,6 @@ impl State {
             table_slab,
             list_views,
             const_at_cache,
-            tables_gone,
             upload_blocks,
             part,
             scratch,
@@ -2379,7 +2317,6 @@ impl State {
         table_slab.clear();
         list_views.reuse();
         const_at_cache.reuse();
-        *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
         scratch.clear();
@@ -2438,7 +2375,6 @@ impl State {
             lent,
             singles,
             list_views,
-            tables_gone: _,
             upload_blocks,
             part: _,
             scratch,
@@ -2754,7 +2690,6 @@ impl State {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
-        at.used = true;
         if let Some(layout) = crate::tablefill::noted(handle) {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
@@ -4777,9 +4712,7 @@ impl State {
     fn built_mut(&mut self, compute: bool, at: At) -> &mut Box<Built> {
         match at {
             At::Slot(slot) => {
-                let at = &mut self.table_slots[usize::from(compute)][usize::from(slot)];
-                at.used = true;
-                &mut at.built
+                &mut self.table_slots[usize::from(compute)][usize::from(slot)].built
             }
             At::Persistent(i) => {
                 let pool = &mut self.built_pool;
@@ -6222,14 +6155,6 @@ mod tests {
         state.reset(std::ptr::null());
         assert!(!state.recycled_clean);
         assert!(state.upload_blocks.is_empty());
-
-        // `tables_done()` must also clear `recycled_clean` so `tables_gone` is reset.
-        state.clear_for_recycle();
-        state.tables_done();
-        assert!(!state.recycled_clean);
-        assert!(state.tables_gone);
-        state.reset(std::ptr::null());
-        assert!(!state.tables_gone);
     }
 
     #[test]
@@ -6261,7 +6186,7 @@ mod tests {
 
 
     #[test]
-    fn const_at_cache_clears_on_drop_tables_and_clear() {
+    fn const_at_cache_clears_on_clear() {
         use super::State;
 
         let mut state = Box::<State>::default();
@@ -6269,9 +6194,6 @@ mod tests {
         state.const_at_cache.insert((1, 0x1000, 256, 256), 78);
         assert_eq!(state.const_at_cache.get(&(1, 0x1000, 0, 256)), Some(&77));
         assert_eq!(state.const_at_cache.get(&(2, 0x1000, 0, 256)), None);
-
-        state.tables_done();
-        assert!(state.const_at_cache.is_empty());
 
         state.const_at_cache.insert((1, 0x2000, 512, 256), 99);
         state.clear();
@@ -6528,30 +6450,6 @@ mod rect_input_invalidation_tests {
     }
 }
 
-#[cfg(test)]
-mod slot_table_tests {
-    use super::SlotTable;
-
-    /// The empty at a list's end leaves a slot not set or built since the
-    /// last one, and empties one that was.
-    #[test]
-    fn an_empty_skips_a_slot_not_used_since_the_last() {
-        let mut s = SlotTable { used: true, ..Default::default() };
-        s.built.made = true;
-        s.built.words.push(3);
-        s.reuse();
-        assert!(!s.built.made && s.built.words.is_empty());
-        // Untouched since: left as the empty left it.
-        s.built.words.push(7);
-        s.reuse();
-        assert_eq!(s.built.words, [7], "an unused slot's list is not touched");
-        // Used again: emptied at the next.
-        s.used = true;
-        s.reuse();
-        assert!(s.built.words.is_empty());
-    }
-
-}
 #[cfg(test)]
 mod retained_capacity_tests {
     use super::*;
