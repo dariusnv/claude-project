@@ -221,10 +221,6 @@ dependencies = [
 [[package]]
 name = "larp-game"
 version = "0.1.0"
-dependencies = [
- "memchr",
- "zlib-rs",
-]
 
 [[package]]
 name = "larp-gpu"

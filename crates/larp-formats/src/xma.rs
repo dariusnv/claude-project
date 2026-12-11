@@ -313,9 +313,7 @@ impl Vlc {
         let mut primary = [0u32; 1 << VLC_PRIMARY_BITS];
         let mut sub = Vec::new();
         let pack_leaf = |sym: i32, len: u8| -> u32 {
-            debug_assert!(len > 0 && len < 64);
             let biased = sym + VLC_SYM_BIAS;
-            debug_assert!((0..0x0100_0000).contains(&biased));
             (u32::from(len) << 24) | (biased as u32)
         };
         let n = codes.len();

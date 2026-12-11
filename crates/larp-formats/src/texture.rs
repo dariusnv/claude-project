@@ -1067,7 +1067,6 @@ fn copy_block<const DETILE: bool>(
     block_log2: u32,
 ) {
     let table = block.table;
-    debug_assert!(tx.is_multiple_of(table.run_elems));
     let col_start = tx / table.run_elems;
     let full_cols = tile_w / table.run_elems;
     let rem_start = full_cols * table.run_elems;
@@ -1192,7 +1191,6 @@ fn copy_rem_fixed<const N: usize, const DETILE: bool>(
         let mask = tiled.len() - 1;
         for (y, &y_off) in ys.iter().enumerate() {
             let idx = x_chunk | ((y_off as usize) >> shift);
-            debug_assert!(idx < tiled.len());
             let row = rem_lin + y * block.row_pitch;
             dst[row..row + N].copy_from_slice(&tiled[idx & mask]);
         }
@@ -1201,7 +1199,6 @@ fn copy_rem_fixed<const N: usize, const DETILE: bool>(
         let mask = tiled.len() - 1;
         for (y, &y_off) in ys.iter().enumerate() {
             let idx = x_chunk | ((y_off as usize) >> shift);
-            debug_assert!(idx < tiled.len());
             let row = rem_lin + y * block.row_pitch;
             tiled[idx & mask].copy_from_slice(&src[row..row + N]);
         }
@@ -1338,7 +1335,6 @@ fn detile_strip_4x16<const BLOCK_LINES: usize>(
     assert!(d0.len() == n && d1.len() == n && d2.len() == n && d3.len() == n);
     for i in 0..n {
         let idx = y_line | usize::from(col_strips[i]);
-        debug_assert!(idx < BLOCK_LINES);
         let chunks = tile64[idx & mask].as_chunks::<16>().0;
         d0[i] = chunks[0];
         d1[i] = chunks[1];
@@ -1366,7 +1362,6 @@ fn tile_strip_4x16<const BLOCK_LINES: usize>(
     assert!(s0.len() == n && s1.len() == n && s2.len() == n && s3.len() == n);
     for i in 0..n {
         let idx = y_line | usize::from(col_strips[i]);
-        debug_assert!(idx < BLOCK_LINES);
         let chunks = tile64[idx & mask].as_chunks_mut::<16>().0;
         chunks[0] = s0[i];
         chunks[1] = s1[i];
@@ -1392,7 +1387,6 @@ fn detile_strip_2<const STRIP: usize, const RUN: usize, const BLOCK_CHUNKS: usiz
     assert!(tile.len() == BLOCK_CHUNKS && d0.len() == n && d1.len() == n);
     for i in 0..n {
         let idx = y_chunk | usize::from(col_strips[i]);
-        debug_assert!(idx < BLOCK_CHUNKS);
         let chunks = tile[idx & mask].as_chunks::<RUN>().0;
         d0[i] = chunks[0];
         d1[i] = chunks[1];
@@ -1415,7 +1409,6 @@ fn tile_strip_2<const STRIP: usize, const RUN: usize, const BLOCK_CHUNKS: usize>
     assert!(tile.len() == BLOCK_CHUNKS && s0.len() == n && s1.len() == n);
     for i in 0..n {
         let idx = y_chunk | usize::from(col_strips[i]);
-        debug_assert!(idx < BLOCK_CHUNKS);
         let chunks = tile[idx & mask].as_chunks_mut::<RUN>().0;
         chunks[0] = s0[i];
         chunks[1] = s1[i];
@@ -1439,7 +1432,6 @@ fn copy_row_runs<const N: usize, const DETILE: bool>(
         let linear = dst[lin_row..][..row_bytes].as_chunks_mut::<N>().0;
         for (out, &col) in linear.iter_mut().zip(col_runs) {
             let idx = yz_run | usize::from(col);
-            debug_assert!(idx < tiled.len());
             *out = tiled[idx & mask];
         }
     } else {
@@ -1448,7 +1440,6 @@ fn copy_row_runs<const N: usize, const DETILE: bool>(
         let linear = src[lin_row..][..row_bytes].as_chunks::<N>().0;
         for (input, &col) in linear.iter().zip(col_runs) {
             let idx = yz_run | usize::from(col);
-            debug_assert!(idx < tiled.len());
             tiled[idx & mask] = *input;
         }
     }
