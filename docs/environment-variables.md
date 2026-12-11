@@ -25,7 +25,6 @@ larp reads only these. Any other `LARP_*` variable from older guides or launcher
 | `LARP_CACHE_DIR` | a folder | required (the launcher sets `Larp\cache`) | Where translated shaders, compiled pipelines and prepared game images are kept. Safe to delete; the next start compiles again. |
 | `LARP_DATA_DIR` | a folder | required (the launcher sets `Larp\data`) | Where saves and `settings.ini` are kept, in a folder per title id. |
 | `LARP_DLSS_PATH` | a folder | `dlss\` beside `larp.exe`, if it exists (the launcher sets `bin\dlss`) | The folder where NVIDIA's DLSS looks for its model (`nvngx_dlss.dll`). |
-| `LARP_SHADER_REPLACE` | a folder, or `0` / `off` / `none` | `shader-replace\` beside `larp.exe`, then the build's `target\shader-replace` (the launcher sets `bin\shader-replace`) | The folder of compiled replacement shaders. `0`, `off` or `none` runs every shader as translated, with no replacements: only for finding out whether a fault comes from a replacement shader. |
 | `LARP_OWNED` | store ids, separated by commas | none | The add-ons (DLC) you own, for example `9PN4LLBR8RCH`. When it is unset or blank, larp reads `owned.txt` beside `larp.exe` instead (ids separated by commas or lines). |
 | `LARP_RELAUNCHED_FROM` | (internal) | | larp sets this itself when the game restarts itself. Do not set it. |
 

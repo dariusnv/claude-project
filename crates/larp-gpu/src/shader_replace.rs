@@ -1,13 +1,12 @@
 ﻿//! Our own compiled shaders in place of the translator's output, chosen by
 //! the title program's hash (the binding contract: `shaders/replace/README.md`).
 //!
-//! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
-//! set, else the first that exists of `shader-replace` in the executable's
-//! folder (a distribution's layout), then the build tree's
+//! The folder ([`folder`]) is the first that exists of `shader-replace` in
+//! the executable's folder (a distribution's layout), then the build tree's
 //! `target\shader-replace`, where the build compiles the replacements
 //! ([`candidates`] lists them).
-//! `larp run` and `translate` stop at their start, with the folders
-//! they looked for, when none is found or it cannot be read ([`open`]):
+//! `larp run` stops at its start, with the folders it looked for, when
+//! none is found or it cannot be read ([`open`]):
 //! the programs the layer runs are those with their replacements.
 //!
 //! The folder holds `<hash>.<stage>.dxil`: the 16 hex digits the layer
@@ -157,11 +156,9 @@ static FOLDER: OnceLock<Result<HashMap<(ReplacementHash, &'static str), File>, S
 static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
 /// What identifies the replacements this run uses, for the pipelines' warm
-/// manifest (`pipeline::manifest`): whether they are switched off, whether
-/// and why the folder was not read, and what it holds ([`READ_IDENTITY`]).
+/// manifest (`pipeline::manifest`): whether and why the folder was not read, and what it holds ([`READ_IDENTITY`]).
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    hash.update(&[u8::from(switched_off())]);
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -237,15 +234,12 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     entry(hash, stage)
 }
 
-/// Reads the folder, once. Called at the start of `larp run` and
-/// `translate`, before any program is translated; each stops on the error,
-/// which names the folders looked for.
+/// Reads the folder, once. Called at the start of `larp run`, before any
+/// program is translated; it stops on the error, which names the folders
+/// looked for.
 pub fn open() -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
-            if switched_off() {
-                return Ok(HashMap::new());
-            }
             folder().and_then(|dir| {
                 // Before the files load: an edit while reading changes this, so it fails closed.
                 let _ = READ_IDENTITY.set(folder_identity(&dir));
@@ -257,55 +251,20 @@ pub fn open() -> Result<(), String> {
         .map_err(Clone::clone)
 }
 
-/// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read and every
-/// shader is the translation's, to tell a fault that goes with a
-/// replacement from one that does not without moving the folder.
-fn switched_off() -> bool {
-    std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| off_value(&v))
-}
-
-/// Whether a `LARP_SHADER_REPLACE` value is an off value: `0`, `off` or
-/// `none`, in any case, the spaces around it left out. (`OFF` was taken
-/// for a folder of that name, and `larp run` stopped at the start.)
-fn off_value(value: &str) -> bool {
-    let value = value.trim();
-    ["0", "off", "none"].iter().any(|off| value.eq_ignore_ascii_case(off))
-}
-
-/// The folder a `LARP_SHADER_REPLACE` value names, the spaces around it
-/// left out: a cmd line's `set X=<folder> && ...` keeps the one before
-/// `&&`, no Windows name ends in a space, and the folder with it could not
-/// be read, which stopped `larp run` at the start. Spaces alone name none
-/// (the default folders are looked for, as when it is unset).
-fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
-    match value.to_str() {
-        Some(text) => Some(text.trim()).filter(|t| !t.is_empty()).map(PathBuf::from),
-        None => Some(PathBuf::from(value)),
-    }
-}
-
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
-/// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
-/// [`switched_off`]), else the
-/// first that exists of [`candidates`].
+/// The replacements' folder: the first that exists of [`candidates`].
 fn folder() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE").as_deref().and_then(named_folder) {
-        return Ok(dir);
-    }
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
     let looked = candidates(at);
     let taken = first_folder(&looked).ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
-        format!(
-            "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
-            looked.join(", ")
-        )
+        format!("no replacement shaders: none of these folders exists: {}", looked.join(", "))
     })?;
     Ok(taken)
 }
@@ -454,7 +413,7 @@ fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
         )
     } else {
         "no usable replacement in the folder: every program runs as translated, and ray traced shadows and \
-         reflections are missing (LARP_SHADER_REPLACE=0 is the way to run without them on purpose)"
+         reflections are missing"
             .to_owned()
     })
 }

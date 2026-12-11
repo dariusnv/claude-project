@@ -37,7 +37,6 @@ if not exist "%LARP_ROOT%\mods" mkdir "%LARP_ROOT%\mods"
 set "LARP_CACHE_DIR=%LARP_ROOT%\cache"
 set "LARP_DATA_DIR=%LARP_ROOT%\data"
 set "LARP_DLSS_PATH=%LARP_ROOT%\bin\dlss"
-set "LARP_SHADER_REPLACE=%LARP_ROOT%\bin\shader-replace"
 rem Owned DLC: put the store ids in bin\owned.txt, or set them here, e.g.
 rem set "LARP_OWNED=9PN4LLBR8RCH"
 

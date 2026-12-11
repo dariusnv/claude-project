@@ -125,7 +125,7 @@ pub use shader::{
 };
 
 /// The iteration count after which a translated loop is left, per lane and
-/// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
+/// per entry into the loop: [`lower::LOOP_LIMIT`].
 ///
 /// The value is part of the translation, so the shader cache keys on it
 /// (`larp-gpu`'s does).

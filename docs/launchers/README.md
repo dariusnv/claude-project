@@ -13,7 +13,7 @@ Plain `.bat` files for the top of your larp folder, next to `bin\`. Copy all fou
 
 1. Reads the game folder from `game-dir.txt`, and stops with a message if the file or `game_scarlett_master.exe` is missing.
 2. Makes `cache\`, `data\`, `logs\` and `mods\` beside itself if they are missing.
-3. Sets `LARP_CACHE_DIR` to `cache\`, `LARP_DATA_DIR` to `data\`, `LARP_DLSS_PATH` to `bin\dlss` and `LARP_SHADER_REPLACE` to `bin\shader-replace`.
+3. Sets `LARP_CACHE_DIR` to `cache\`, `LARP_DATA_DIR` to `data\`, and `LARP_DLSS_PATH` to `bin\dlss`.
 4. Runs `bin\larp.exe run "<game folder>\game_scarlett_master.exe" --console series-x --execute` and copies everything larp prints to `logs\larp-seriesx-xbox-<date>-<time>.log`.
 5. Keeps its window open if larp ends with an error, so you can read it.
 

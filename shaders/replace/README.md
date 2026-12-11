@@ -4,11 +4,9 @@ HLSL of our own for title programs whose translation is the wrong shape: written
 the translation (below, "From a translation"). Each file here,
 `<hash>.<stage>.hlsl`, compiles to `target/shader-replace/<hash>.<stage>.dxil`; every run uses the compiled
 container in place of the translator's code for that program. The layer finds that folder from its executable's
-place (or `shader-replace` beside it, a distribution's), and `LARP_SHADER_REPLACE=<folder, as a Windows path>`
-names another. The mechanism, the folder's lookup and what it checks: `crates/larp-gpu/src/shader_replace.rs`.
+place (or `shader-replace` beside it, a distribution's). The mechanism, the folder's lookup and what it checks: `crates/larp-gpu/src/shader_replace.rs`.
 
-- `<hash>`: the program's 16 lower-case hex digits as the layer's log prints them (`hash=` in "first bind",
-  "shader translated").
+- `<hash>`: the program's 16 lower-case hex digits (the `hash` the layer's warnings give).
 - `<stage>`: `compute`, `pixel`, `vertex` or `mesh` (profiles `cs_6_6`, `ps_6_6`, `vs_6_6`, `ms_6_6`; entry
   `main`).
 - Nothing derived from the title's files goes in this folder beyond what the HLSL itself states.
@@ -48,13 +46,6 @@ user data b0 space0 8 dwords [dword:root parameter/type/dword 0:2/Constants/0 1:
 root CBVs b space1 []; raw SRVs t space1 [1]; structures t space1 []; raw UAVs u space1 [4]; immediate samplers
 s0..s-1 space0
 ```
-
-To see it before writing anything, put the translator's own output for the program in a folder of its own under the
-replacement's name (it is saved by `LARP_SHADER_SAVE=<dir>` as `<hash>.<stage>.dxil`) and translate the
-program's console container offline
-with that folder named: `LARP_SHADER_REPLACE=<folder> larp translate <hash>.<stage>.cdxil
---pipelines --list`. The translated program's DXIL, disassembled, shows how it
-reads each binding.
 
 ## Bindings
 
@@ -255,8 +246,7 @@ sampler 0 00000000 00c00000 18500000 00000000  # s0 from the console's four word
 ```
 
 The `.views` structure views follow, as for any replacement. Take the indices and samplers from the translation
-of the program changed so that it translates (the "Starting text" of `07c93bfb77fecebb.compute.hlsl` says how); the
-`shader does not translate: its replacement's interface is made ...` line prints the interface made.
+of the program changed so that it translates (the "Starting text" of `07c93bfb77fecebb.compute.hlsl` says how).
 A program with a spilled user-data table is refused.
 
 ## From a translation
@@ -281,31 +271,17 @@ dxc and flags), so `cargo build` of the program is enough and a file that fails 
 refuses a source changed since the build. One file by hand, into a folder of one's own:
 dxc with the build script's flags (validated, so the container's digest is set, and
 reflection stripped). A container compiled without
-validation (`-Vd`, digest zero) is accepted: the layer sets the digest native D3D12 checks and says so in the
-log line.
+validation (`-Vd`, digest zero) is accepted: the layer sets the digest native D3D12 checks.
 
 ## What the log says
 
-- `shader replacements` with the folder, the usable files, those with declared structure views, those with an
-  interface (`with_interface`) and the refused files, at the first program looked up; before it, `shader replacement refused: <why>` for each file that is
+Only problems are logged; each names the file, and the hash and stage once a program is known.
+
+- `shader replacement refused: <why>; the translation is used`: when the folder is read, for each file that is
   misnamed, not a DXIL container, of another stage than its name, or carries a root signature, and for each
-  declaration refused.
-- `shader replaced` per program: hash, stage, file, size, `blake3` (of the bytes used), `vkd3d_hash` (the
-  name of vkd3d-proton's dumps), `digest` kept or set, `structure_views` declared (`t<248+k>=<root
-  parameter>/<dword>`, `+positions(u<248+k>,u254)` for one declared with positions),
-  `positions` (whether the container reads the pool), `heap_structures` (a `heap` line), and the interface with
-  them.
-- `shader does not translate: its replacement's interface is made from the console layout and its .interface
-  file`, with that interface, before `shader replaced`, for a program that does not translate.
-- `shader replacement refused: it binds <binding>, which the host does not declare` at the program's first
-  use, or `it declares structure view k at ..., the translation at ...`: the translation runs instead.
-- Diagnostics report: in `host ray tracing, query programs per frame`, per program
-  with declared views, `(a replacement with declared structure views)` and its views bound to a host top level,
-  to the empty one, and its dispatches dropped before the host side was ready.
-- Diagnostics report: `shader replacements (since the start)` with the counts, `without_translation` among them.
-- Diagnostics report: `host ray tracing: structures in view-heap slots`: slots showing a host top level and the
-  empty one, slots made before the host side was ready, remakes after a build retired and run, dispatches of
-  programs with a `heap` line and those with no slot showing a structure (warned once).
-- Diagnostics report: `host ray tracing, vertex positions`: the pool, the copies
-  and arrays alive, what was written and refused per frame, instances with and without a copy, and the
-  counters a replacement added ("The hit triangle's positions").
+  declaration refused; at a program's first use, `it binds <binding>, which the host does not declare` or
+  `it declares structure view k at ..., the translation at ...`.
+- `shader replacement interface refused: <why>` for an `.interface` file that cannot be used.
+- `shader replacements: <why>` with the folder, when it holds nothing usable.
+- `shader replacement not used: the program does not translate, and its binding interface comes from the
+  translation` for a program that does not translate and has no `.interface` file.

@@ -8,7 +8,7 @@ This fork of larp is cut down to one supported setup. Keep it that way unless th
 - An Xbox controller over XInput, with rumble. The keyboard is used only for the F10 settings menu and the mod menu key.
 - Series X profile, DLSS (DLAA = `native`), borderless window, a frame-rate cap. F10 menu: `crates/larp-hle/src/settings/`, options in `crates/larp-game/src/settings.rs`.
 - Mods from `mods\` (`apps/larp/src/mods.rs`); owned DLC from `LARP_OWNED` or `owned.txt` (`crates/larp-hle/src/modules/xstore.rs`).
-- Environment variables the code reads: `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, `LARP_SHADER_REPLACE`, `LARP_OWNED`, and the internal `LARP_RELAUNCHED_FROM`. Do not add new ones.
+- Environment variables the code reads: `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, `LARP_OWNED`, and the internal `LARP_RELAUNCHED_FROM`. Do not add new ones.
 - Do not bring back what was removed: AMD/Intel/Linux/Wine paths, keyboard and mouse play, PlayStation/SDL pads, Series S, frame generation, HDR, FSR and other upscalers, diagnostics builds, statistics and report-only log lines, other CLI commands, test suites.
 
 ## Hard rules
