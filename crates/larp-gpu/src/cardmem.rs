@@ -13,10 +13,7 @@
 //!
 //! **The figures.** The system's budget and use ([`figures`]) are asked once
 //! a frame and held: every reader in a frame goes by the same figures, and
-//! a copy made on a title thread costs no call into the system. The launch
-//! may name a lower budget (`larp run --card-budget`, [`ask`]): for a
-//! card other programs share, and for a run on a large card that is to
-//! behave as a small one.
+//! a copy made on a title thread costs no call into the system.
 //!
 //! **The target** is the budget less a margin ([`Figures::target`]): the
 //! system's budget moves by hundreds of MB while a title runs, and what no
@@ -32,35 +29,19 @@
 //! - the title's own demand is left to the title, which bounds it by its
 //!   stream budget: that budget stepped down while the world ran had the
 //!   title retry refused loads tens of thousands of times a frame and shed
-//!   slowly, so nothing here moves it; the player can ask for coarser
-//!   streamed textures (the texture detail, [`ask_texture_drop`]), which the
-//!   title then streams by its own level choice;
+//!   slowly, so nothing here moves it;
 //! - the rest is required and is never refused.
 //!
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
-
-/// The budget the launch asked for, in bytes; 0: the system's.
-static ASKED: AtomicU64 = AtomicU64::new(0);
-
-/// The launch names a budget of the card's memory (`larp run
-/// --card-budget`), in bytes: it takes the place of the system's where it
-/// is lower. Call before the title runs.
-pub fn ask(budget: Option<u64>) {
-    ASKED.store(budget.unwrap_or(0), Relaxed);
-    if let Some(b) = budget {
-        tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
-    }
-}
 
 /// The card's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Figures {
-    /// The budget: the system's, or the launch's where that is lower.
+    /// The system's budget.
     pub(crate) budget: u64,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
@@ -140,11 +121,7 @@ fn refresh(l: &mut Look, host: &crate::host::Host) {
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return;
     }
-    let asked = ASKED.load(Relaxed);
-    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        used,
-    });
+    l.figures = host.video_memory().map(|[budget, used, ..]| Figures { budget, used });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.reset_charges();
     (l.frame, l.at) = (frame, Some(Instant::now()));
@@ -168,33 +145,6 @@ fn look() -> (Option<Figures>, u64) {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().0
-}
-
-/// The texture detail the player asked for (`larp_game` `settings.rs`
-/// `Target::TextureDetail`): how many levels below the title's choice every
-/// streamed texture is asked for, 0 to 2. The title's own band choice is
-/// replaced whole by one that takes this many bands off its answer
-/// (`apps/larp` `hooks.rs` `stream_band`); the title then drops the
-/// levels through its own jobs and sets its own views. Textures loaded
-/// whole with their resource have no bands and keep every level.
-static TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
-
-/// The player's texture detail: `levels` below the title's choice.
-pub fn ask_texture_drop(levels: u32) {
-    let levels = levels.min(MOST_TEXTURE_DROP);
-    if TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
-        tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
-    }
-}
-
-/// The most levels [`ask_texture_drop`] takes: the bands are four, and the
-/// coarsest stays.
-const MOST_TEXTURE_DROP: u32 = 2;
-
-/// The levels below the title's choice; read at every band the title
-/// chooses.
-pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
 }
 
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with

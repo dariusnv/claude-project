@@ -36,12 +36,6 @@ pub enum Target {
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS.
     Upscaler,
-    /// The levels below the title's choice every streamed texture is asked
-    /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
-    TextureDetail,
-    /// The title's first-person view (`larp_hle::firstperson`): 0 off,
-    /// 1 on.
-    FirstPerson,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -58,8 +52,6 @@ impl Target {
             Target::Upscaler => Some("dlss"),
             Target::UpscalerScale => Some("performance"),
             Target::Reflex => Some("on"),
-            Target::TextureDetail => Some("full"),
-            Target::FirstPerson => Some("off"),
         }
     }
 
@@ -68,11 +60,7 @@ impl Target {
     pub const fn in_block(self) -> bool {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => true,
-            Target::UpscalerScale
-            | Target::Reflex
-            | Target::Upscaler
-            | Target::TextureDetail
-            | Target::FirstPerson => false,
+            Target::UpscalerScale | Target::Reflex | Target::Upscaler => false,
         }
     }
 }
@@ -276,24 +264,6 @@ pub const SETTINGS: &[Setting] = &[
         about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards.",
         target: Target::Reflex,
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
-        when: When::Now,
-    },
-    Setting {
-        key: "texture_detail",
-        page: Page::Picture,
-        label: "Texture detail",
-        about: "Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the panel, F9).",
-        target: Target::TextureDetail,
-        choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
-        when: When::Now,
-    },
-    Setting {
-        key: "first_person",
-        page: Page::Picture,
-        label: "First-person view",
-        about: "The view from the character's eyes, on foot and driving (the title has it, no control of its reaches it). F7 switches it too. Game build 1.0.2.1 only.",
-        target: Target::FirstPerson,
-        choices: SWITCH,
         when: When::Now,
     },
     Setting {

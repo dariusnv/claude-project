@@ -21,8 +21,7 @@
 //! alive, each of the 95,000 held its own cache of the driver's code and
 //! its SPIR-V in the host's memory for the whole run (11.7 GB resident in
 //! one run, the size of the blobs on disk), for the few thousand a
-//! session draws with. Set `keep_graphics_pipelines = on` to retain those
-//! pipelines through first use.
+//! session draws with.
 //!
 //! A compute pipeline is kept from its making on, as the title holds its
 //! own: it creates each of its few thousand before its world. They are the
@@ -269,10 +268,10 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        // In resident mode an existing blob must still become a live D3D12
-        // object during warmup, including for a quad-mask variant. Graphics
-        // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
-        // are also kept resident unless opted out or Windows commit headroom is low.
+        // One kept resident is made even when its blob is there, a quad mask
+        // variant too. Graphics pipelines that draws asked for in earlier
+        // runs (`drawn-pipelines.txt`) are kept resident unless Windows
+        // commit headroom is low.
         let compute = self.computes();
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
         // A quad mask variant is kept once made, under the same commit
@@ -285,9 +284,8 @@ impl Pending {
         // Loading draw history for the first time can publish a commit pause.
         // (Upstream larpcity/larp `8f49177b`, #4499, by hand.)
         let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
-        let always_keep = compute || keep_graphics_pipelines();
         let guarded = keep_drawn || keep_quad;
-        let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
+        let keep_resident = compute || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
@@ -344,7 +342,7 @@ impl Pending {
         };
         // A worker or the progress thread can pause retention while the driver builds.
         // A draw that asked meanwhile still wins under the queue lock in release_if_unasked.
-        let keep_finished = always_keep
+        let keep_finished = compute
             || (made.is_some()
                 && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard));
         if made.is_none() || !self.release_if_unasked(keep_finished) {
@@ -430,12 +428,6 @@ pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, grap
     key_of_described(shaders, described.as_deref().unwrap_or(""))
 }
 
-static KEEP_GRAPHICS_PIPELINES: OnceLock<bool> = OnceLock::new();
-
-// The resident gameplay run reached about 65 GiB of process private commit.
-// Warn about comparable workloads at startup without imposing a hard limit.
-const STARTUP_COMMIT_HEADROOM_BYTES: u64 = 64 << 30;
-const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
 /// Stop retaining additional previously-drawn graphics pipelines once Windows
 /// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
 const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
@@ -570,24 +562,6 @@ fn keep_drawn_pipeline(key: &str) -> bool {
     !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
 }
 
-/// Sets the startup policy before any host pipelines are created.
-pub fn configure_graphics_pipeline_residency(keep: bool) {
-    if KEEP_GRAPHICS_PIPELINES.set(keep).is_ok() {
-        tracing::info!(keep_graphics_pipelines = keep, "pipelines: graphics pipeline residency");
-        if keep {
-            if let Some(commit) = SystemCommit::sample() {
-                commit.report(STARTUP_COMMIT_HEADROOM_BYTES, "startup");
-            } else {
-                tracing::warn!("resident graphics pipelines: could not read Windows system commit");
-            }
-        }
-    }
-}
-
-fn keep_graphics_pipelines() -> bool {
-    KEEP_GRAPHICS_PIPELINES.get().copied().unwrap_or(false)
-}
-
 struct SystemCommit {
     used: u64,
     limit: u64,
@@ -613,21 +587,6 @@ impl SystemCommit {
 
     fn headroom(&self) -> u64 {
         self.limit.saturating_sub(self.used)
-    }
-
-    fn report(&self, threshold: u64, phase: &str) {
-        let used_mib = self.used >> 20;
-        let limit_mib = self.limit >> 20;
-        let headroom_mib = self.headroom() >> 20;
-        if self.headroom() < threshold {
-            tracing::warn!(
-                phase, used_mib, limit_mib, headroom_mib,
-                warning_below_mib = threshold >> 20,
-                "resident graphics pipelines: Windows commit headroom is low. Close other apps, check the Windows page file, or disable pipeline retention and restart."
-            );
-        } else {
-            tracing::info!(phase, used_mib, limit_mib, headroom_mib, "resident graphics pipelines: Windows system commit");
-        }
     }
 }
 
@@ -1461,22 +1420,12 @@ fn progress() {
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
-        let mut commit_warning_active = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             if last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL {
                 last_commit_sample = Instant::now();
-                if let Some(commit) = SystemCommit::sample() {
-                    if keep_graphics_pipelines() {
-                        let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
-                        if low && !commit_warning_active {
-                            commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
-                        }
-                        commit_warning_active = low;
-                    }
-                    if drawn_commit_headroom_low(commit.headroom()) {
-                        refresh_drawn_commit_guard();
-                    }
+                if SystemCommit::sample().is_some_and(|commit| drawn_commit_headroom_low(commit.headroom())) {
+                    refresh_drawn_commit_guard();
                 }
             }
             let waiting = WAITING.load(Ordering::Relaxed);

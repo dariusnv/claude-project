@@ -14,8 +14,8 @@
 //! the other).
 //!
 //! - An entry's name is split into its first two hex digits and the rest.
-//!   Native Windows uses a directory for the adapter, driver and PIX mode,
-//!   or keeps blobs in process if that identity is unavailable.
+//!   A directory for the adapter and driver holds them, or, if that
+//!   identity is unavailable, the process keeps them in memory.
 //!   Each file has a header of ours (a tag, the blob's length and a hash
 //!   of it), then the host's blob. A file that is short, of another tag or
 //!   whose hash does not match is taken as absent.

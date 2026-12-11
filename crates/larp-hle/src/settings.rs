@@ -187,8 +187,6 @@ fn ours(target: Target, value: Option<f64>) {
         }),
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
-        Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
-        Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -215,69 +213,13 @@ fn read_text(path: &Path) -> std::io::Result<String> {
     })
 }
 
-/// The settings file's keys that are the layer's own and no option of the
-/// menu: `larp run` reads them before the title starts ([`layer_value`]).
-pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines"];
-
-/// The value of one of the layer's own keys ([`LAYER_KEYS`]) in the
-/// settings file at `settings`, as written (its last line); none without
-/// the file or the key.
-pub fn layer_value(settings: &Path, key: &str) -> Option<String> {
-    let text = read_text(settings).ok()?;
-    // A value with a replaced byte (a folder named in a code page) names
-    // no folder that is there: as if the key were not written.
-    let value = layer_value_in(&text, key)?;
-    if value.contains('\u{FFFD}') {
-        tracing::warn!(
-            "settings: {} `{key}` has a byte that is not text in UTF-8 or UTF-16, so it is not used",
-            settings.display()
-        );
-        return None;
-    }
-    Some(value)
-}
-
-fn layer_value_in(text: &str, key: &str) -> Option<String> {
-    let file = file::File::parse(text);
-    let mut value = None;
-    for e in file.entries() {
-        if e.key == key {
-            value = Some(e.value.to_owned());
-        }
-    }
-    value
-}
-
 #[cfg(test)]
-mod layer_tests {
-    use super::{LAYER_KEYS, SETTINGS, file, layer_value, layer_value_in};
-
-    #[test]
-    fn a_layer_key_is_read_as_written_whatever_its_section() {
-        let text = "[picture]\nresolution = default\n\n[layer]\npipeline_cache_dir = D:\\larp cache\\pipelines ; mine\n";
-        assert_eq!(layer_value_in(text, "pipeline_cache_dir").as_deref(), Some(r"D:\larp cache\pipelines"));
-    }
-
-    #[test]
-    fn the_last_line_of_a_layer_key_counts_and_a_missing_key_is_none() {
-        let text = "pipeline_cache_dir = D:\\a\npipeline_cache_dir = default\n";
-        assert_eq!(layer_value_in(text, "pipeline_cache_dir").as_deref(), Some("default"));
-        assert_eq!(layer_value_in("[picture]\n", "pipeline_cache_dir"), None);
-    }
-
-    #[test]
-    fn layer_keys_are_no_menu_options_and_the_default_file_has_each() {
-        let text = file::default_text();
-        for key in LAYER_KEYS {
-            assert!(SETTINGS.iter().all(|s| s.key != *key), "{key} is also an option");
-            assert_eq!(layer_value_in(&text, key).as_deref(), Some("default"), "{key}");
-        }
-    }
+mod text_tests {
+    use super::read_text;
 
     /// A settings file saved as UTF-16 (PowerShell 5's `>` and `Out-File`,
     /// Notepad's "Unicode") or with one code-page byte (an accented comment
-    /// saved as ANSI) is read, as `controls.ini` is; a value with a byte
-    /// that is not UTF-8 is taken as not written.
+    /// saved as ANSI) is read.
     #[test]
     fn a_settings_file_that_is_not_utf8_is_read() {
         let dir = std::env::temp_dir().join(format!("larp-settings-text-{}", std::process::id()));
@@ -289,23 +231,16 @@ mod layer_tests {
             bytes
         };
 
-        let text = "keep_graphics_pipelines = 0\r\npipeline_cache_dir = D:\\cache\r\n";
+        let text = "\u{FEFF}reflex = on\r\ngamma = 15\r\n";
         std::fs::write(&settings, utf16(text)).unwrap();
-        let from_utf16 = (
-            layer_value(&settings, "keep_graphics_pipelines"),
-            layer_value(&settings, "pipeline_cache_dir"),
-        );
+        let from_utf16 = read_text(&settings).unwrap();
 
-        std::fs::write(&settings, b"; r\xE9glages\npipeline_cache_dir = D:\\cache\n").unwrap();
-        let beside_a_code_page_comment = layer_value(&settings, "pipeline_cache_dir");
-
-        std::fs::write(&settings, b"pipeline_cache_dir = D:\\cach\xE9\n").unwrap();
-        let a_code_page_path = layer_value(&settings, "pipeline_cache_dir");
+        std::fs::write(&settings, b"; r\xE9glages\nreflex = on\n").unwrap();
+        let beside_a_code_page_comment = read_text(&settings).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(from_utf16, (Some("0".to_owned()), Some(r"D:\cache".to_owned())));
-        assert_eq!(beside_a_code_page_comment.as_deref(), Some(r"D:\cache"));
-        assert_eq!(a_code_page_path, None);
+        assert_eq!(from_utf16, "reflex = on\r\ngamma = 15\r\n");
+        assert_eq!(beside_a_code_page_comment, "; r\u{FFFD}glages\nreflex = on\n");
     }
 }
 
@@ -388,10 +323,6 @@ pub fn load(path: PathBuf) {
         );
     }
     for e in file.entries() {
-        // Read by `larp run` before the title starts.
-        if LAYER_KEYS.contains(&e.key) {
-            continue;
-        }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
@@ -592,11 +523,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
                 read(block, width_at, Kind::U32) as u32,
                 read(block, height_at, Kind::U32) as u32,
             )),
-            Target::UpscalerScale
-            | Target::Reflex
-            | Target::Upscaler
-            | Target::TextureDetail
-            | Target::FirstPerson => None,
+            Target::UpscalerScale | Target::Reflex | Target::Upscaler => None,
         }
     }
 }
@@ -624,11 +551,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                     write(block, 0x640, Kind::U32, 2160.0);
                 }
             }
-            Target::UpscalerScale
-            | Target::Reflex
-            | Target::Upscaler
-            | Target::TextureDetail
-            | Target::FirstPerson => {}
+            Target::UpscalerScale | Target::Reflex | Target::Upscaler => {}
         }
     }
 }

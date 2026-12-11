@@ -785,9 +785,6 @@ pub struct StreamPager {
     pub budget: usize,
     pub starved: usize,
     pub peak: usize,
-    /// `g_mem_stream_category_budgets`: ten budgets of eight bytes each,
-    /// set with the pool's by `xmem_set_stream_budgets`.
-    pub categories: usize,
     /// `g_mem_pager_window_A_prereserved` and
     /// `g_mem_pager_window_size_prereserved`: the windows the boot reserved
     /// (`xmem_init_memtype_heaps`), whose size overrides the init's argument.
@@ -1353,16 +1350,6 @@ pub struct Hooks {
     /// of the free list besides the pool's init and its alloc; its callers
     /// reach it through a jump and a tail call.
     pub view_pool_free: Option<Function>,
-    /// `tex_stream_band_from_thresholds(d2, thresholds, n, scale) -> band`
-    /// (xmm0, rdx, r8d, xmm3; the band in eax): the first `i` below `n`
-    /// with `thresholds[i] > d2 * scale` (an unordered compare is not
-    /// above), else `n`, through the byte table {3, 2, 1, 0, 0, 0, 0, 0}.
-    /// A leaf, and the one place every streamed texture's band is chosen:
-    /// its five callers are the entity, sized, type-2 and drawable request
-    /// paths, which cap the result by the view afterwards.
-    /// Replaced whole (`apps/larp` `hooks.rs`
-    /// `stream_band`).
-    pub stream_band: Option<Function>,
     pub settings: Option<SettingsManager>,
     /// The title's world LOD scale and the metres global beside it, which
     /// the layer's `lod_scale` option holds (`apps/larp` `hooks.rs`
@@ -1376,7 +1363,6 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
-    pub first_person: Option<FirstPerson>,
     /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, its `sas` branch, 3c3ed03):
     /// the jump to where the title turns the last frame's camera towards
     /// this one when the turn between them is above a rate (about 330
@@ -1563,7 +1549,6 @@ const HOOKS: &[Hooks] = &[Hooks {
         budget: 0x9C3_E060,
         starved: 0x98D_26D0,
         peak: 0x75D_DB98,
-        categories: 0x98D_26E0,
         prereserved: 0x71B_F970,
         prereserved_size: 0x71B_F980,
         window_a: 0x9E1_DAC0,
@@ -1830,9 +1815,6 @@ const HOOKS: &[Hooks] = &[Hooks {
         entry: &[0x48, 0x89, 0xC8, 0x48, 0x2B, 0x05, 0x5E, 0x6F, 0x63, 0x02],
         rip_relative: &[6],
     }),
-    // test r8d, r8d; jz short (compared only: the function is replaced, not
-    // run).
-    stream_band: Some(Function { rva: 0x4F5_0520, entry: &[0x45, 0x85, 0xC0, 0x74, 0x2C], rip_relative: &[] }),
     settings: Some(SettingsManager {
         apply: Function {
             rva: 0x1D7_0C40,
@@ -2122,49 +2104,9 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         force_stereo_rva: 0x9AE_A534,
     }),
-    first_person: Some(FirstPerson {
-        // push r15, r14, rsi, rdi, rbx.
-        select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
-        view_state: 0x507_3C20,
-        view_mode_at: 0x98,
-    }),
     // ja +326h becomes nops.
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
 }];
-
-/// The title's first-person view, which no control of its reaches
-/// (`larp_hle::firstperson`). Seen working in this build on foot and in a
-/// car (2026-12-04, under another layer, from the same hook). What did not
-/// work there: asking for the camera's hash at the camera switch
-/// (title+0x1DBBD50) or holding the director's phone flags (+0xBEB to
-/// +0xBEE) leaves the camera at the hips; the class
-/// `camFirstPersonOrFreeCam` (factory title+0x3236360) ships no metadata.
-///
-/// Its field of view stays the title's (issue #490): the hook holds a view
-/// mode and reaches nothing of the camera picked. The one field of view
-/// the layer knows is the drawn frame's in [`Viewports`] (`perspective`),
-/// a copy the title has made by then: nothing is known to make a
-/// projection from it, and a value there other than the upscaler
-/// dispatch's has frame generation leave the frame out
-/// (`larp_gpu::dlssfg` `View::of`). Not found yet: where the picked camera,
-/// or its metadata, holds the field of view its frame is made from, on the
-/// camera thread; and whether on foot and at the wheel it is the same
-/// field (`larp_hle::vehicle` `seat` tells the two apart, while one of its
-/// own options is on). Written there, the record and the dispatch follow
-/// by the title's own path.
-#[derive(Debug, Clone, Copy)]
-pub struct FirstPerson {
-    /// The camera selector, on the title's camera thread: it picks the
-    /// first-person camera (metadata hash 0xE7F48565, the one the phone
-    /// uses in a car) when the title's own test (title+0xB79480) finds the
-    /// view mode 2. Its arguments are not known: the hook keeps every
-    /// register.
-    pub select: Function,
-    /// Offset in the image of the accessor (no arguments) of the object
-    /// that holds the view mode, a u32 at `view_mode_at` in it.
-    pub view_state: usize,
-    pub view_mode_at: usize,
-}
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {

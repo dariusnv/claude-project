@@ -25,11 +25,8 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
-    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
-    let keep = larp_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
-    larp_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep.as_deref() == Some("on"));
     let images = cfg.cache_subdir("images")?;
-    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
+    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, cfg.cache_subdir("pipelines")?);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
@@ -70,7 +67,6 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
     println!("console        {}", larp_hle::console::NAME);
-    larp_hle::cardmem::ask(None);
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
@@ -142,7 +138,7 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     crate::hooks::range_allocator(&hash, image.base());
     crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::stream_pager(&hash, image.base(), None).map_err(anyhow::Error::msg)?;
+    crate::hooks::stream_pager(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
@@ -152,10 +148,8 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
     crate::hooks::view_pool_free(&hash, image.base());
-    crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
-    crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -180,29 +174,6 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
-}
-
-/// The folder compiled pipelines are kept in: `pipeline_cache_dir` of the
-/// title's settings file (read here, before the title starts), else the
-/// cache's `pipelines`. A folder asked for that is inside the source tree or
-/// cannot be made is said once, and the cache's is used.
-fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
-    use larp_core::config::{cache_dir_at, pipelines_override};
-    let setting = larp_hle::settings::layer_value(settings, "pipeline_cache_dir");
-    if let Some(dir) = pipelines_override(setting.as_deref()) {
-        match cache_dir_at(&dir) {
-            Ok(dir) => {
-                println!("pipelines      kept in {} (from pipeline_cache_dir in {})", dir.display(), settings.display());
-                return Ok(dir);
-            }
-            Err(e) => tracing::warn!(
-                "pipeline cache: {} (from pipeline_cache_dir in {}) cannot be used ({e:#}); the cache's pipelines folder is used",
-                dir.display(),
-                settings.display()
-            ),
-        }
-    }
-    cfg.cache_subdir("pipelines")
 }
 
 /// The title's calls into the console's ray-tracing structure builder

@@ -88,7 +88,7 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::{self, Relaxed}};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -117,19 +117,10 @@ pub struct Title {
     pub budget: usize,
     pub starved: usize,
     pub peak: usize,
-    /// `g_mem_stream_category_budgets`: [`CATEGORIES`] budgets of eight
-    /// bytes each.
-    pub categories: usize,
 }
-
-/// The title's streaming categories, each with a budget of its own.
-const CATEGORIES: usize = 10;
 
 /// Where the title keeps the allocator's lock and counters ([`install`]).
 static TITLE: OnceLock<Title> = OnceLock::new();
-/// The pool budget the launch asked for, in bytes; 0 for the title's own
-/// ([`install`], [`lower_budget`]).
-static ASKED: AtomicU64 = AtomicU64::new(0);
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
@@ -158,143 +149,10 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
 
 /// The front end replaced the pager's entry points; `title` is where the
 /// title keeps its lock and counters, `in_flight` whether a storage read
-/// still writes a range, `budget` the pool budget the launch asked for in
-/// place of the title's ([`lower_budget`]). Call before the title runs.
-pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option<u64>) {
+/// still writes a range. Call before the title runs.
+pub fn install(title: Title, in_flight: fn(usize, usize) -> bool) {
     let _ = TITLE.set(title);
     let _ = IN_FLIGHT.set(in_flight);
-    ASKED.store(budget.unwrap_or(0), Relaxed);
-}
-
-/// The pool budget to lower the title's to: the launch's own where it asked
-/// for one, else — on a card whose dedicated memory is under 10 GiB — a
-/// third of the smaller of that and the process's current card budget,
-/// else none (the title's stands). The classification is by the adapter's
-/// physical memory, not the process budget (which moves with other
-/// processes and `--card-budget`): a large card under pressure is not a
-/// small card. The title's budgets are sized for a console's memory and
-/// it asks the system nothing, so on an 8 GB card the unasked-for budget
-/// streams past what the card can hold beside the title's other memory
-/// and the layer's own heaps; a third leaves that memory its room while
-/// staying near the 2500 MB the setup guide recommends there.
-/// [`lower_budget`] still only ever lowers.
-fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
-    if asked != 0 {
-        return asked;
-    }
-    if physical == 0 || physical >= (10 << 30) {
-        return 0;
-    }
-    (process_budget.min(physical) / 3) & !0xFFFF
-}
-
-/// Where the title's pool budget came from: [`BUDGET_TITLES`] until
-/// [`lower_budget`] lowers it.
-static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
-const BUDGET_TITLES: u8 = 0;
-const BUDGET_ASKED: u8 = 1;
-const BUDGET_AUTO: u8 = 2;
-
-/// [`BUDGET_FROM`] in words, for the refusal line.
-fn budget_from(from: u8) -> &'static str {
-    match from {
-        BUDGET_ASKED => "asked for at launch",
-        BUDGET_AUTO => "automatic for this card's memory",
-        _ => "the title's own",
-    }
-}
-
-/// The budget the launch asked for (`larp run --stream-budget`) takes
-/// the place of the title's, with the large category budgets lowered in
-/// its ratio and the small ones kept ([`category_budget`]). Where the
-/// launch asked for none and the adapter's dedicated
-/// memory is under 10 GiB, a third of the smaller of that and the
-/// process's card budget is asked for instead ([`auto_stream_budget`]).
-///
-/// The title's budgets are constants its graphics init sets by the console
-/// it sees (`xmem_set_stream_budgets`: the pool's and one for each
-/// category), sized for a console's memory; it asks the system nothing.
-/// The card's memory the layer takes for streamed textures and buffers
-/// follows what the title streams, so a card with less memory than the
-/// console needs the title to stream less, and the budgets are the title's
-/// own means for that: its fit lowers the level caps of the lowest
-/// priority owners of a category that is over its budget, and a hand-out
-/// past the pool's is refused. Lowering the pool's alone would refuse
-/// loads without telling the fit what to thin, hence the categories.
-///
-/// Called from [`open`]: the title's init calls the pager's init right
-/// after it has set the budgets and has read the pool's for nothing but
-/// that call's arguments, and no hand-out comes before it. A budget is a
-/// multiple of 64 KiB, as the title counts its use (a small page is
-/// refused where the use equals the budget). Only lower: one at or above
-/// the title's leaves the title's.
-fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
-    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
-    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical);
-    if asked == 0 {
-        return;
-    }
-    let t = title();
-    // SAFETY: the title's pool budget, eight bytes in its mapped image.
-    let own = unsafe { (t.budget as *const u64).read_volatile() };
-    if own == 0 || asked >= own {
-        tracing::warn!(
-            asked_mb = asked >> 20,
-            title_mb = own >> 20,
-            "streamed memory: the budget asked for ({}) is not below the title's, which stays",
-            source
-        );
-        return;
-    }
-    let mut categories = [[0u64; 2]; CATEGORIES];
-    for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
-        // SAFETY: the title's ten budgets, eight bytes each, in its mapped
-        // image; its init thread is in the pager's init and nothing reads
-        // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = category_budget(c[0], asked, own);
-            if c[1] != c[0] {
-                at.write_volatile(c[1]);
-            }
-        }
-    }
-    // SAFETY: the title's pool budget, as above.
-    unsafe { (t.budget as *mut u64).write_volatile(asked) };
-    BUDGET_FROM.store(from, Relaxed);
-    let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
-    tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
-        own >> 20,
-        asked >> 20,
-        source,
-        mb(0),
-        mb(1)
-    );
-}
-
-/// The largest of the title's category budgets [`lower_budget`] leaves at
-/// the title's size.
-const SMALL_CATEGORY: u64 = 16 << 20;
-
-/// One of the title's category budgets (`category`) once the pool's goes
-/// from `own` to `asked` ([`lower_budget`]). A small category (at most
-/// [`SMALL_CATEGORY`]) keeps the title's budget, capped at the new pool
-/// budget: lowering those with the pool (1 to 16 MB at the title's, halved
-/// at a 2000 MB pool) left the map screen on its loading screen for good.
-/// A larger one is lowered by the pool's ratio, a multiple of 64 KiB, so
-/// that the largest does not take most of a lowered pool.
-fn category_budget(category: u64, asked: u64, own: u64) -> u64 {
-    if category <= SMALL_CATEGORY {
-        category.min(asked)
-    } else {
-        ((u128::from(category) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
-    }
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -305,7 +163,6 @@ pub fn open(base: usize, len: usize) {
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages));
-    lower_budget();
     // A structure buffer made before the range was known may meet it (counted).
     crate::rt::window_opened(base as u64, len as u64);
 }
@@ -1300,15 +1157,8 @@ fn must_note(r: Refused, held: bool) -> bool {
 }
 
 /// The INFO line of the refusals `r` said `since` the last (`None`: since
-/// the start), with the title's pool's use and budget in bytes and where
-/// the budget came from ([`budget_from`]).
-fn refusals_line(
-    r: Refused,
-    since: Option<std::time::Duration>,
-    used: u64,
-    budget: u64,
-    from: &str,
-) -> String {
+/// the start), with the title's pool's use and budget in bytes.
+fn refusals_line(r: Refused, since: Option<std::time::Duration>, used: u64, budget: u64) -> String {
     let mb = |b: u64| b as f64 / (1 << 20) as f64;
     let since = since.map_or_else(
         || "since the start".to_owned(),
@@ -1317,7 +1167,7 @@ fn refusals_line(
     let refusals = if r.budget == 1 { "refusal" } else { "refusals" };
     format!(
         "streamed memory: {} {refusals} of {:.1} MB in all for the title's budget and {} of {:.1} MB \
-         for room in the arena {since} (in use {:.1} MB of a {:.1} MB budget, {from}); while \
+         for room in the arena {since} (in use {:.1} MB of a {:.1} MB budget); while \
          refused, the title may show lower-detail or missing streamed models and textures",
         r.budget,
         mb(r.budget_bytes),
@@ -1332,39 +1182,6 @@ static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
 /// [`Refusals::held`] as of the last report, so a report with nothing
 /// refused and nothing held skips the lock.
 static REFUSALS_HELD: AtomicBool = AtomicBool::new(false);
-
-/// Refusals for the title's budget in one line's period (at least
-/// [`REFUSALS_EVERY`]) from which a budget asked for at launch is said to
-/// keep the pool full; start-up blips are a few.
-const STARVED_REFUSALS: u64 = 10_000;
-
-/// Whether the refusals `r` of one line show the budget asked for at launch
-/// ([`BUDGET_ASKED`]) keeping the pool full. Not from the use: a period of
-/// millions had more than a MB free. A budget the user did not set never is.
-fn starved_by_asked_budget(r: Refused, from: u8) -> bool {
-    from == BUDGET_ASKED && r.budget >= STARVED_REFUSALS
-}
-
-/// The WARN line, said once, of the refusals `r` said `since` the last under
-/// a `budget` (bytes) asked for at launch ([`starved_by_asked_budget`]).
-/// (Upstream larpcity/larp `1bbec0a4`, #4320 / #4414, by hand.)
-fn starved_line(r: Refused, since: Option<std::time::Duration>, budget: u64) -> String {
-    let since = since.map_or_else(
-        || "since the start".to_owned(),
-        |d| format!("in the last {} s", d.as_secs()),
-    );
-    format!(
-        "streamed memory: the title's budget of {} MB was asked for at launch, and {} streamed loads were \
-         refused for it {since}; the title asks for them again, so streamed models and textures stay \
-         lower-detail or missing. If the card has the memory, raise the Streaming budget (stream_budget \
-         in the settings menu, or --stream-budget) or leave it at default",
-        budget >> 20,
-        r.budget,
-    )
-}
-
-/// Whether [`starved_line`] was said.
-static STARVED_SAID: AtomicBool = AtomicBool::new(false);
 
 /// The title's streamed pool's use and budget, in bytes.
 fn title_use() -> (u64, u64) {
@@ -1402,12 +1219,7 @@ pub(crate) fn line() {
     };
     if let Some((r, since)) = said {
         let (used, budget) = title_use();
-        let from = BUDGET_FROM.load(Relaxed);
-        let words = budget_from(from);
-        tracing::info!("{}", refusals_line(r, since, used, budget, words));
-        if starved_by_asked_budget(r, from) && !STARVED_SAID.swap(true, Relaxed) {
-            tracing::warn!("{}", starved_line(r, since, budget));
-        }
+        tracing::info!("{}", refusals_line(r, since, used, budget));
     }
 }
 
@@ -1415,53 +1227,6 @@ pub(crate) fn line() {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
-
-    #[test]
-    fn small_category_budgets_keep_the_titles_and_large_ones_scale() {
-        const MB: u64 = 1 << 20;
-        // The title's ten budgets, and a pool lowered from its 3977 MB to 2000 MB.
-        let (own, asked) = (3977 * MB, 2000 * MB);
-        for c in [16 * MB, 8 * MB, MB, 0] {
-            assert_eq!(
-                category_budget(c, asked, own),
-                c,
-                "a small category keeps the title's"
-            );
-        }
-        for c in [1029 * MB, 100 * MB, 96 * MB, 80 * MB] {
-            let got = category_budget(c, asked, own);
-            let exact = c * (asked / MB) / (own / MB);
-            assert!(
-                got <= exact && exact - got < 64 * 1024,
-                "{c}: {got} is not {exact} to 64 KiB"
-            );
-            assert_eq!(got & 0xFFFF, 0, "a multiple of 64 KiB");
-        }
-        // A small category never passes the pool's budget.
-        assert_eq!(category_budget(16 * MB, 8 * MB, own), 8 * MB);
-    }
-
-    #[test]
-    fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
-        const MIB: u64 = 1 << 20;
-        // An asked-for budget always stands, whatever the card.
-        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
-        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
-        // No ask: a third of the smaller of process budget and the adapter's
-        // physical memory, gated on the physical size being under 10 GiB.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
-        // A larger adapter whose process budget currently sits below the
-        // gate (pressure, or a low --card-budget) is not a small card.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
-        // At and above the physical gate, and with either figure unknown,
-        // nothing is asked for.
-        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 0, 0), 0);
-        assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
-    }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
         Refused { budget, budget_bytes, room, room_bytes }
@@ -1548,53 +1313,18 @@ mod tests {
             Some(REFUSALS_EVERY),
             1998 << 20,
             2000 << 20,
-            budget_from(BUDGET_AUTO),
         );
         assert_eq!(
             line,
             "streamed memory: 12 refusals of 48.0 MB in all for the title's budget and 3 of 1.2 MB \
-             for room in the arena in the last 60 s (in use 1998.0 MB of a 2000.0 MB budget, \
-             automatic for this card's memory); while refused, the title may show lower-detail or \
-             missing streamed models and textures"
+             for room in the arena in the last 60 s (in use 1998.0 MB of a 2000.0 MB budget); while \
+             refused, the title may show lower-detail or missing streamed models and textures"
         );
-        let first = refusals_line(
-            refused(1, 64 << 10, 0, 0),
-            None,
-            0,
-            0,
-            budget_from(BUDGET_TITLES),
-        );
+        let first = refusals_line(refused(1, 64 << 10, 0, 0), None, 0, 0);
         assert!(first.contains(
             "1 refusal of 0.1 MB in all for the title's budget and 0 of 0.0 MB for room in the \
-             arena since the start (in use 0.0 MB of a 0.0 MB budget, the title's own)"
+             arena since the start (in use 0.0 MB of a 0.0 MB budget)"
         ));
-        assert_eq!(budget_from(BUDGET_ASKED), "asked for at launch");
-    }
-
-    #[test]
-    fn only_an_asked_budget_refusing_thousands_a_period_warns() {
-        // The reporter's period (#4320): 28,034,417 refusals under 2600 MB
-        // asked for at launch.
-        let storm = refused(28_034_417, 4_842_576_000_000, 0, 0);
-        assert!(starved_by_asked_budget(storm, BUDGET_ASKED));
-        // The user set nothing: the title's own budget, or the automatic one.
-        assert!(!starved_by_asked_budget(storm, BUDGET_AUTO));
-        assert!(!starved_by_asked_budget(storm, BUDGET_TITLES));
-        // A start-up blip, and the boundary.
-        for (n, warns) in [(4, false), (9_999, false), (10_000, true)] {
-            let r = refused(n, n << 16, 0, 0);
-            assert_eq!(starved_by_asked_budget(r, BUDGET_ASKED), warns, "{n}");
-        }
-        // Refusals for room in the arena are not the budget's.
-        let room = refused(0, 0, 1_000_000, 0);
-        assert!(!starved_by_asked_budget(room, BUDGET_ASKED));
-
-        let line = starved_line(storm, Some(Duration::from_secs(60)), 2600 << 20);
-        assert!(line.contains("2600 MB"), "{line}");
-        assert!(line.contains("28034417 streamed loads"), "{line}");
-        assert!(line.contains("in the last 60 s"), "{line}");
-        assert!(line.contains("stream_budget"), "{line}");
-        assert!(line.contains("--stream-budget"), "{line}");
     }
 
     #[test]

@@ -321,16 +321,15 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
-    // Alt+Enter is the layer's (a console title has no such key): the
-    // window the picture is shown in becomes a borderless one over its
-    // monitor, or goes back.
     if message == wm::WM_SETTINGCHANGE {
         super::theme::apply_for_setting(hwnd, lparam);
     }
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
     }
-    if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
+    // The layer's own message: the window the picture is shown in becomes
+    // a borderless one over its monitor.
+    if larp_gpu::window_message(hwnd, message, wparam) {
         return 0;
     }
     if larp_gpu::hide_cursor(hwnd, message, lparam) {

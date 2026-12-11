@@ -406,7 +406,7 @@ fn to_hex(bytes: &[u8; 16]) -> String {
 /// What a blob's name follows from, beyond the title pipeline's key.
 #[derive(Clone)]
 struct Parts {
-    /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
+    /// The blobs' folder (adapter and driver).
     dir: Vec<u8>,
     /// The executable's hash: the translator, the host's description of a
     /// pipeline and every other compiled part.

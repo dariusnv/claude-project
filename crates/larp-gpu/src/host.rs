@@ -12565,9 +12565,9 @@ impl Host {
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
-            // title's picture. The layer takes the key itself
-            // ([`alt_enter`]). On the factory the swap chain names as its
-            // parent, which is the one whose association counts.
+            // title's picture. So DXGI leaves the key alone. On the factory
+            // the swap chain names as its parent, which is the one whose
+            // association counts.
             let associated = swap_chain
                 .GetParent::<IDXGIFactory1>()
                 .and_then(|parent| parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER));
@@ -12762,16 +12762,6 @@ impl Host {
             self.log_video_memory();
         }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
-    }
-
-    /// The host adapter's dedicated video memory in bytes (its physical
-    /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
-    /// budget this does not move with other processes or `--card-budget`.
-    pub(crate) fn adapter_memory(&self) -> u64 {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
     /// Whether the active adapter is an NVIDIA Blackwell GPU
@@ -13297,7 +13287,7 @@ fn handle_presenter_window_proc(
     if message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU as usize {
         return true;
     }
-    if alt_enter(hwnd, message, wparam, lparam) {
+    if window_message(hwnd, message, wparam) {
         return true;
     }
     hide_cursor(hwnd, message, lparam)
@@ -13316,166 +13306,51 @@ extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
-/// For the procedure of a window (the title's, through `larp-hle`, or
-/// ours), before anything else sees `message`: true if it is Alt+Enter in
-/// the window the picture is shown in, which then goes no further. The key
-/// switches that window between how it was and a borderless window over
-/// its monitor ([`switch_borderless`]). The swap chain is not touched: its
-/// buffers keep the title's size and stretch to the window, as they do to
-/// a window of any size, so neither the copy into them nor frame
-/// generation (made for the picture's size) is told anything.
-/// Private message posted from the render thread to switch `hwnd` to
-/// borderless fullscreen safely on its own Win32 message-loop thread.
+/// Private message posted from the render thread to make the shown window
+/// borderless over its monitor, on the window's own message-loop thread.
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
 
-/// What the layer does after Alt+Enter switched the shown window, given
-/// whether it is now borderless (`larp-hle`'s settings keep the mode, so the
-/// menu's row shows it and the next start opens in it). Only the key calls
-/// it: the menu's own switch ([`set_borderless`]) and the start's do not.
-static ON_ALT_ENTER: OnceLock<fn(bool)> = OnceLock::new();
+/// Whether the shown window is a pixel short of its monitor and so held
+/// topmost while it is active ([`make_borderless`]).
+static TOPMOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Sets what Alt+Enter's switch is followed by.
-pub fn on_alt_enter(switched: fn(bool)) {
-    let _ = ON_ALT_ENTER.set(switched);
-}
-/// The window back as it was, if it is borderless ([`set_borderless`]).
-const WM_APP_WINDOWED: u32 = 0x8000 + 0x4D;
-
-/// Makes the shown window borderless over its monitor (`on`) or puts it
-/// back as it was, as Alt+Enter does, on the window's own thread. False if
-/// no window is shown yet.
-pub fn set_borderless(on: bool) -> bool {
-    let hwnd = SHOWN_IN.load(Ordering::Acquire);
-    if hwnd == 0 {
-        return false;
-    }
-    let message = if on { WM_APP_BORDERLESS } else { WM_APP_WINDOWED };
-    // SAFETY: a plain post to the window the swap chain was made for.
-    unsafe {
-        windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-            Some(HWND(hwnd as *mut std::ffi::c_void)),
-            message,
-            windows::Win32::Foundation::WPARAM(0),
-            windows::Win32::Foundation::LPARAM(0),
-        )
-        .is_ok()
-    }
-}
-
-pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+/// For the procedure of a window (the title's, through `larp-hle`, or
+/// ours), before anything else sees `message`: true if it is the layer's
+/// [`WM_APP_BORDERLESS`], which then goes no further. A window held topmost
+/// leaves the topmost band while it is not active (Alt+Tab).
+pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize) -> bool {
     if message == WM_APP_BORDERLESS {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            switch_borderless(HWND(hwnd));
-        }
+        make_borderless(HWND(hwnd));
         return true;
     }
-    if message == WM_APP_WINDOWED {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-            switch_borderless(HWND(hwnd));
+    if message == WM_ACTIVATE && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) && TOPMOST.load(Ordering::Relaxed) {
+        let active = (wparam & 0xFFFF) != WA_INACTIVE as usize;
+        let z_after = if active { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        // SAFETY: the shown window on its own thread; Z-order update only.
+        unsafe {
+            let _ = SetWindowPos(
+                HWND(hwnd),
+                Some(z_after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
         }
-        return true;
     }
-    if message == WM_ACTIVATE && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
-        let topmost = WINDOWED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|w| w.hwnd == hwnd as usize && w.topmost);
-        if topmost {
-            let active = (wparam & 0xFFFF) != WA_INACTIVE as usize;
-            let z_after = if active { HWND_TOPMOST } else { HWND_NOTOPMOST };
-            // SAFETY: the shown window on its own thread; Z-order update only.
-            unsafe {
-                let _ = SetWindowPos(
-                    HWND(hwnd),
-                    Some(z_after),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                );
-            }
-        }
-        return false;
-    }
-    // Alt held: bit 29 of the key's flags.
-    const ALT: isize = 1 << 29;
-    // The key was already down: a repeat.
-    const REPEAT: isize = 1 << 30;
-    const VK_RETURN: usize = 0x0D;
-    let enter = match message {
-        WM_SYSKEYDOWN => wparam == VK_RETURN,
-        // The character the key makes, which the default procedure would
-        // turn into the window menu's key.
-        WM_SYSCHAR => wparam == usize::from(b'\r'),
-        _ => false,
-    };
-    if !enter || lparam & ALT == 0 || hwnd as usize != SHOWN_IN.load(Ordering::Acquire) {
-        return false;
-    }
-    if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
-        // On the window's own thread and synchronous: the style and place
-        // are changed and `WINDOWED` updated before it returns (only the
-        // menu's and the start's switches are posted, as `WM_APP_*`).
-        switch_borderless(HWND(hwnd));
-        report_key_switch(ON_ALT_ENTER.get());
-    }
-    true
+    false
 }
 
-/// Gives `switched` what the window is after the key's switch: borderless
-/// while [`WINDOWED`] keeps how it was before. A switch that could not be
-/// made leaves `WINDOWED` as it was, so the mode reported is the unchanged
-/// one and nothing new is kept.
-fn report_key_switch(switched: Option<&fn(bool)>) {
-    let borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    if let Some(switched) = switched {
-        switched(borderless);
-    }
-}
-
-/// How a window was before [`switch_borderless`] made it cover its monitor.
-struct Windowed {
-    hwnd: usize,
-    style: isize,
-    ex_style: isize,
-    placement: WINDOWPLACEMENT,
-    topmost: bool,
-}
-
-// SAFETY: a window's handle as a number and plain values.
-unsafe impl Send for Windowed {}
-
-static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
-
-/// Makes `hwnd` a borderless window over the monitor it is on, or, if it
-/// is one, puts back its frame, place and size. On the window's thread.
-fn switch_borderless(hwnd: HWND) {
+/// Makes `hwnd` a borderless window over the monitor it is on. On the
+/// window's thread.
+fn make_borderless(hwnd: HWND) {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-    // Not held while the window is moved: that sends it messages.
-    let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
     // SAFETY: our caller's window, on its own thread; plain calls on it.
     unsafe {
-        if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
-            let _ = SetWindowPlacement(hwnd, &was.placement);
-            // The frame put back is drawn; also drop HWND_TOPMOST if composed borderless set it.
-            let (after, flags) = if was.topmost {
-                (Some(HWND_NOTOPMOST), SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
-            } else {
-                (None, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
-            };
-            let _ = SetWindowPos(hwnd, after, 0, 0, 0, 0, flags);
-            return;
-        }
-        let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetWindowPlacement(hwnd, &mut placement).is_err()
-            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
-        {
-            tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() {
+            tracing::warn!("window: its monitor is not known; the window stays as it is");
             return;
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -13507,64 +13382,7 @@ fn switch_borderless(hwnd: HWND) {
             borderless_h,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
-        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
-            hwnd: hwnd.0 as usize,
-            style,
-            ex_style,
-            placement,
-            topmost: short,
-        });
-    }
-}
-
-#[cfg(test)]
-mod alt_enter_tests {
-    use std::sync::atomic::{AtomicU8, Ordering};
-
-    use super::{WINDOWED, WINDOWPLACEMENT, Windowed, report_key_switch};
-
-    /// What the callback was last given: 0 nothing, 1 windowed, 2 borderless.
-    static GIVEN: AtomicU8 = AtomicU8::new(0);
-
-    fn record(borderless: bool) {
-        GIVEN.store(if borderless { 2 } else { 1 }, Ordering::SeqCst);
-    }
-
-    fn set_windowed(was: Option<Windowed>) {
-        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = was;
-    }
-
-    fn a_window_before() -> Windowed {
-        Windowed { hwnd: 1, style: 0, ex_style: 0, placement: WINDOWPLACEMENT::default(), topmost: false }
-    }
-
-    /// The callback gets the mode the window ended in: borderless after a
-    /// switch to it, windowed after the way back, the unchanged mode after a
-    /// switch that could not be made, and nothing is called without one.
-    #[test]
-    fn the_key_switch_reports_the_resulting_mode() {
-        let switched: fn(bool) = record;
-        // Windowed -> borderless succeeded: `WINDOWED` keeps how it was.
-        set_windowed(Some(a_window_before()));
-        report_key_switch(Some(&switched));
-        let to_borderless = GIVEN.load(Ordering::SeqCst);
-        // Borderless -> windowed succeeded: `WINDOWED` is empty again.
-        set_windowed(None);
-        report_key_switch(Some(&switched));
-        let to_windowed = GIVEN.load(Ordering::SeqCst);
-        // Windowed -> borderless failed (place or monitor unknown): still empty.
-        GIVEN.store(0, Ordering::SeqCst);
-        report_key_switch(Some(&switched));
-        let after_failure = GIVEN.load(Ordering::SeqCst);
-        // No callback registered: nothing to call.
-        GIVEN.store(0, Ordering::SeqCst);
-        report_key_switch(None);
-        let unregistered = GIVEN.load(Ordering::SeqCst);
-        set_windowed(None);
-        assert_eq!(to_borderless, 2);
-        assert_eq!(to_windowed, 1);
-        assert_eq!(after_failure, 1, "a failed switch reports the unchanged (windowed) mode");
-        assert_eq!(unregistered, 0);
+        TOPMOST.store(short, Ordering::Relaxed);
     }
 }
 

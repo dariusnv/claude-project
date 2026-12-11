@@ -46,16 +46,6 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// The pipelines folder the settings file asks for (`pipeline_cache_dir`).
-/// An empty value or `default` asks for none: `<cache>/pipelines` is then
-/// the folder.
-pub fn pipelines_override(setting: Option<&str>) -> Option<PathBuf> {
-    let dir = setting
-        .map(unquoted)
-        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))?;
-    Some(PathBuf::from(dir))
-}
-
 fn unquoted(value: &str) -> &str {
     value.trim().trim_matches('"').trim()
 }
@@ -66,16 +56,6 @@ fn unquoted(value: &str) -> &str {
 fn env_path_value(v: &OsStr) -> Option<PathBuf> {
     let v = v.to_str().map_or(v, |s| OsStr::new(unquoted(s)));
     if v.is_empty() { None } else { Some(PathBuf::from(v)) }
-}
-
-/// Returns `dir` as an absolute path, creating it, after checking that it is
-/// outside the source tree: a cache folder kept elsewhere than under the
-/// cache's root.
-pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
-    let dir = std::path::absolute(dir).with_context(|| format!("resolving {}", dir.display()))?;
-    ensure_outside_repo(&dir)?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    Ok(dir)
 }
 
 /// `%LOCALAPPDATA%/larp/<name>` (elsewhere the XDG or home cache).
@@ -92,34 +72,6 @@ fn default_dir(name: &str) -> Result<PathBuf> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn neither_asks_for_no_pipelines_folder() {
-        assert_eq!(pipelines_override(None), None);
-    }
-
-    #[test]
-    fn the_settings_file_names_the_pipelines_folder() {
-        assert_eq!(
-            pipelines_override(Some(r"E:\larp\pipelines")),
-            Some(PathBuf::from(r"E:\larp\pipelines"))
-        );
-    }
-
-    #[test]
-    fn default_or_nothing_in_the_settings_file_is_as_unset() {
-        for nothing in ["", "   ", "default", "Default", " default ", "\"\""] {
-            assert_eq!(pipelines_override(Some(nothing)), None, "{nothing:?}");
-        }
-    }
-
-    #[test]
-    fn the_settings_file_value_is_trimmed_and_unquoted() {
-        assert_eq!(
-            pipelines_override(Some("  \"E:\\my cache\\pipelines\" ")),
-            Some(PathBuf::from(r"E:\my cache\pipelines"))
-        );
-    }
-
     /// A plain, unquoted value passes through byte-identical.
     #[test]
     fn a_plain_environment_value_is_taken_as_it_is() {
@@ -127,7 +79,7 @@ mod tests {
     }
 
     /// cmd keeps the quotes of `set LARP_CACHE_DIR="D:\my pso"`; the value is
-    /// read as the settings file's folder is, and quotes alone are as unset.
+    /// trimmed and unquoted, and quotes alone are as unset.
     #[test]
     fn an_environment_path_value_is_trimmed_and_unquoted() {
         assert_eq!(
@@ -135,38 +87,5 @@ mod tests {
             Some(PathBuf::from(r"D:\my pso"))
         );
         assert_eq!(env_path_value(OsStr::new("\"\"")), None);
-    }
-
-    /// A folder of this test's own under the system's temporary folder.
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("larp-core-config-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
-    }
-
-    #[test]
-    fn a_cache_folder_elsewhere_is_created_and_absolute() {
-        let root = scratch("made");
-        let made = cache_dir_at(&root.join("a").join("pipelines")).expect("a folder under the temporary folder");
-        assert!(made.is_absolute());
-        assert!(made.is_dir());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_cache_folder_that_cannot_be_made_is_refused() {
-        let root = scratch("refused");
-        std::fs::create_dir_all(&root).expect("the scratch folder");
-        let file = root.join("a-file");
-        std::fs::write(&file, b"").expect("the scratch file");
-        assert!(cache_dir_at(&file.join("pipelines")).is_err());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_cache_folder_inside_the_source_tree_is_refused() {
-        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("pipelines-never-made");
-        assert!(cache_dir_at(&inside).is_err());
-        assert!(!inside.exists());
     }
 }
