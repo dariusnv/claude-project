@@ -40,10 +40,6 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
-        // A `winmm.dll` proxy beside the program is loaded by `mods::load_all`,
-        // not while Windows starts the process: mods that read the host's
-        // name then see `LARP_HOST_NAME` (`src/host_name.rs`).
-        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winmm.dll");
         // Windows reads `D3D12SDKVersion` when `d3d12.dll` is loaded: on
         // its first use, after `agility::choose` set it in `main`.
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");

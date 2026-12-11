@@ -43,15 +43,10 @@ pub mod slotfree;
 mod shows;
 pub mod bvh;
 pub mod dlss;
-pub mod dlssfg;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
-pub mod mfg;
-pub mod slfg;
 pub mod ffx;
 pub mod fsr;
-mod fsrfg;
-mod mvfg;
 pub mod capture;
 pub mod console;
 pub mod copyback;
@@ -67,7 +62,6 @@ mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
-pub(crate) mod hudless;
 mod host;
 pub mod nvapi;
 mod indirect;
@@ -147,21 +141,6 @@ pub fn mapping_call_of<T>(kind: MappingCall, f: impl FnOnce() -> T, ok: impl FnO
 /// placeholder, 5 of those mappings failing all the same).
 pub fn mapping_note(what: usize, n: u64) {
     let _ = (what, n);
-}
-/// Where a change of title memory's mapping comes from ([`mapping_change`]).
-#[derive(Clone, Copy)]
-pub enum MappingOrigin {
-    /// `XMemMapPhysicalPages` called by `XMemMapPhysicalPagesScatter`, page
-    /// by page.
-    Scatter,
-    /// `XMemMapPhysicalPages` called by the title, returning to `at`; the
-    /// title's image is at `image` (0 unknown).
-    Title { at: usize, image: usize },
-}
-/// Diagnostics: one change of title memory's mapping from `origin`, mapping
-/// (`map`) or clearing `pages` pages.
-pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
-    let _ = (origin, map, pages);
 }
 pub use watch::{
     ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,

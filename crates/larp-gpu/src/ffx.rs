@@ -30,8 +30,6 @@ use windows::core::Interface;
 /// `ffxReturnCode_t` values (`FfxApiReturnCodes`).
 pub const OK: u32 = 0;
 pub const ERROR: u32 = 1;
-pub const UNKNOWN_DESCTYPE: u32 = 2;
-pub const PARAMETER: u32 = 6;
 
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
@@ -45,19 +43,11 @@ pub const QUERY_UPSCALE_JITTER_OFFSET: u64 = 0x0001_0005;
 pub const QUERY_UPSCALE_GPU_MEMORY: u64 = 0x0001_0008;
 pub const CREATE_UPSCALE_VERSION: u64 = 0x0001_000B;
 pub const CREATE_FRAMEGENERATION: u64 = 0x0002_0001;
-pub const CONFIGURE_FRAMEGENERATION: u64 = 0x0002_0002;
-pub const DISPATCH_FRAMEGENERATION: u64 = 0x0002_0003;
-pub const DISPATCH_FRAMEGENERATION_PREPARE: u64 = 0x0002_0004;
-pub const DISPATCH_FRAMEGENERATION_PREPARE_CAMERAINFO: u64 = 0x0002_000A;
-pub const QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE: u64 = 0x0002_0007;
-pub const DISPATCH_FRAMEGENERATION_PREPARE_V2: u64 = 0x0002_000C;
-pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
 
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
 pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
 pub const STATE_COMPUTE_READ: u32 = 1 << 2;
-pub const STATE_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
 
 /// `FfxApiResourceDescription`.
 #[repr(C)]

@@ -17,12 +17,6 @@ pub fn set_output_sizes(sizes: &[(u32, u32)]) {
     let _ = OFFERED.set(sizes.to_vec());
 }
 
-/// The sizes the resolution setting takes; empty until the settings set
-/// them.
-pub(crate) fn output_sizes() -> &'static [Size] {
-    OFFERED.get().map_or(&[], Vec::as_slice)
-}
-
 /// Set at launch only; the title's resolution setting requires a restart.
 pub fn set_present_size(width: u32, height: u32) {
     if width != 0 && height != 0 {

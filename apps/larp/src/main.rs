@@ -9,7 +9,6 @@ mod census;
 mod copyback;
 mod heap_events;
 mod hooks;
-mod host_name;
 mod hud_virtual;
 mod inspect;
 mod mips;
@@ -257,27 +256,20 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            // Save the real profile name, then apply the mod alias before
-            // querying the driver. Loading `nvapi64.dll` can pull in a
-            // `winmm.dll` proxy beside larp.exe as its own dependency.
-            // A proxy or mod reads the process' name once, in its
-            // `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`) has to
-            // be in place by then, or a patch gated on that name stays off.
-let own = nvprofile::own_name();
+            let own = nvprofile::own_name();
             // After a run that ended in a device removal with a short GPU
             // timeout: offer to raise it (`tdr_cmd.rs`).
             if execute {
                 tdr_cmd::offer(std::env::current_exe().ok().as_deref());
             }
-            let host = execute.then(host_name::apply);
             let heap = nvprofile::query_heap_mb(&own);
             larp_hle::settings::shader_heap_is(heap);
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
-            if let Some(host) = host {
+            if execute {
                 advisor::check(heap);
-                mods::load_all(host);
+                mods::load_mods();
             }
             run::run(
                 &exe,

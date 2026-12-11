@@ -111,10 +111,6 @@ fn missing_slots<'a, T>(
     &slots[..count]
 }
 
-/// `FFX_UPSCALE_ENABLE_*` create flags the frame generation is told.
-const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
-const MV_JITTERED: u32 = 1 << 2;
-const DEPTH_INVERTED: u32 = 1 << 3;
 
 /// FSR's optional automatic exposure adjustment.
 const AUTO_EXPOSURE: u32 = 1 << 5;
@@ -485,26 +481,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;
-        // The frame's depth, motion vectors and camera, for the frame
-        // generated at its present.
-        crate::dlssfg::dispatched(
-            list,
-            title_list,
-            &crate::dlssfg::Dispatched {
-                depth: named[1],
-                vectors: named[2],
-                render: title.render,
-                upscale: title.upscale,
-                vectors_scale: title.vectors_scale,
-                jitter: title.jitter,
-                reset: title.reset != 0,
-                planes: title.planes,
-                fov: title.fov,
-                depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
-                vectors_jittered: ctx_flags & MV_JITTERED != 0,
-                vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
-            },
-        );
     });
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);

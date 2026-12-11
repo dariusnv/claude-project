@@ -223,12 +223,6 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
 /// prompt for forward shows Z, the key pressed, not W. Unset: the US letters.
 static PRINTED: OnceLock<[u8; 26]> = OnceLock::new();
 
-/// Has the prompts name letters as `printed` gives them (`gameinput::printed_letters`).
-/// Called before the hook is placed; `false` when given already.
-pub fn use_printed_letters(printed: [u8; 26]) -> bool {
-    PRINTED.set(printed).is_ok()
-}
-
 /// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
 /// when it is on: the prompts show those in place of the stand-in pad's.
 static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();

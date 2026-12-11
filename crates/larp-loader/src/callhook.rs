@@ -186,21 +186,6 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     unsafe { write_code(entry, &jump) }
 }
 
-/// Writes `new` over the code at `at` if the bytes there are `expected`
-/// (refuses, changing nothing, otherwise; the error names what is there).
-///
-/// # Safety
-/// `at` is mapped title code that no thread runs yet.
-pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<()> {
-    // SAFETY: the caller's mapped code.
-    let found = unsafe { std::slice::from_raw_parts(at as *const u8, expected.len()) };
-    if found != expected {
-        bail!("bytes at {at:#x} are {found:02x?}, expected {expected:02x?}");
-    }
-    // SAFETY: the caller's promise.
-    unsafe { write_code(at, new) }
-}
-
 /// The address of a stub that calls `after` (see the module); one per
 /// routine, made once.
 pub fn after_stub(after: After) -> Result<usize> {

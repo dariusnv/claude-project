@@ -414,39 +414,6 @@ pub fn buffer_releasing(resource: Resource) {
     }
 }
 
-/// Where the title keeps what the ring functions read of the calling
-/// thread, and nothing else: read by the open-lock diagnostic of the two
-/// rings locked across the render frame (`crate::bufobj`, diagnostics).
-#[derive(Clone, Copy, Debug)]
-pub struct RingWatch {
-    /// The slot of the thread's TLS array holding the title's static TLS
-    /// block (`larp_loader::title_tls_index`).
-    pub tls_index: Option<u32>,
-    /// The thread's flags byte in that block (+0x12D8) and the bits the
-    /// ring functions test (6: the snapshot count, else the live one).
-    pub flags_at: usize,
-    pub flags_mask: u8,
-    /// The live game tick count (a dword), and the pointer to the snapshot
-    /// count, as addresses.
-    pub live_counter: usize,
-    pub snapshot_counter: usize,
-}
-
-/// The open-lock diagnostic's thread state is read as `watch` says (once,
-/// before the title runs).
-pub fn watch_rings(watch: RingWatch) {
-    let _ = watch;
-}
-
-/// `gbuf_ring_lock_write` returned true on one of the two watched rings
-/// (its global at image offset `name`, the ring object `ring`): `member`
-/// the index of the member locked, if it is one of the `count` members
-/// whose memory is `members`, and the ring's counter (ring+0x20) after the
-/// lock. Diagnostics.
-pub fn watched_ring_locked(name: usize, ring: usize, member: Option<u8>, members: [usize; 3], count: u8, counter: u64) {
-    let _ = (name, ring, member, members, count, counter);
-}
-
 /// Whether `resource` is a taken buffer (its range is the GPU's).
 fn is_taken(resource: &Resource) -> bool {
     resource.len > 0

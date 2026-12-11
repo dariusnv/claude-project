@@ -283,12 +283,6 @@ pub(crate) fn upscaler() -> u32 {
     })
 }
 
-/// DLSS or FSR answers as the title was last told, or as asked before it
-/// was told anything (for the settings menu).
-pub(crate) fn on() -> bool {
-    upscaler() != OWN
-}
-
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
@@ -615,7 +609,6 @@ pub(crate) struct Layout {
     set_i32: usize,
     set_f32: usize,
     set_d3d12: usize,
-    set_pointer: usize,
     get_u32: usize,
     get_i32: usize,
     get_f32: usize,
@@ -628,7 +621,6 @@ const LAYOUTS: [Layout; 2] = [
         set_i32: 3,
         set_f32: 6,
         set_d3d12: 1,
-        set_pointer: 0,
         get_u32: 12,
         get_i32: 11,
         get_f32: 14,
@@ -639,7 +631,6 @@ const LAYOUTS: [Layout; 2] = [
         set_i32: 4,
         set_f32: 1,
         set_d3d12: 6,
-        set_pointer: 7,
         get_u32: 11,
         get_i32: 12,
         get_f32: 9,
@@ -693,16 +684,6 @@ impl Map {
         unsafe { f(self.params, name.as_ptr().cast(), value) };
     }
 
-    /// A pointer the feature reads at its evaluation (a matrix): it must stay
-    /// valid until then.
-    pub(crate) fn set_pointer(&self, name: &std::ffi::CStr, value: *const c_void) {
-        // SAFETY: as `set_u32`.
-        let f: unsafe extern "C" fn(*mut Params, *const u8, *const c_void) =
-            unsafe { std::mem::transmute(self.slot(self.layout.set_pointer)) };
-        // SAFETY: as `set_u32`.
-        unsafe { f(self.params, name.as_ptr().cast(), value) };
-    }
-
     /// A `Get` overload into eight bytes (wider than any of the kinds read).
     fn get(&self, index: usize, name: &std::ffi::CStr) -> Option<u64> {
         let mut out = 0u64;
@@ -743,11 +724,6 @@ unsafe impl Send for Ngx {}
 unsafe impl Sync for Ngx {}
 
 static NGX: OnceLock<Ngx> = OnceLock::new();
-
-/// NGX, once [`prepare`] made it ready.
-pub(crate) fn ngx() -> Option<&'static Ngx> {
-    NGX.get()
-}
 
 /// NGX's calls are not thread-safe: every one goes under this.
 static LOCK: Mutex<()> = Mutex::new(());
@@ -1673,26 +1649,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
-            // The frame's depth, motion vectors and camera, for the frame
-            // generated at its present.
-            crate::dlssfg::dispatched(
-                list,
-                title_list,
-                &crate::dlssfg::Dispatched {
-                    depth: title_depth,
-                    vectors: title_vectors,
-                    render,
-                    upscale,
-                    vectors_scale: scale,
-                    jitter,
-                    reset,
-                    planes: [read(desc, 0x19C), read(desc, 0x1A0)],
-                    fov: read(desc, 0x1A4),
-                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
-                    vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
-                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
-                },
-            );
         } else {
             once_failed("evaluating", result);
         }

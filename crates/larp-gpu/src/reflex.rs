@@ -115,9 +115,6 @@ enum Kind {
 }
 
 struct Api {
-    /// Through Streamline (`crate::slfg`, whose frame generation needs its
-    /// Reflex): the NVAPI fields are not used.
-    streamline: bool,
     /// The host device (it lives as long as the process), as NVAPI takes it.
     device: usize,
     set_sleep_mode: unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32,
@@ -167,11 +164,9 @@ pub fn status() -> String {
 
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
-/// The mode asked for; at least on while Streamline generates frames,
-/// which needs Reflex.
+/// The mode asked for.
 fn wanted_now() -> u8 {
-    let wanted = WANTED.load(Relaxed);
-    if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+    WANTED.load(Relaxed)
 }
 
 fn api() -> Option<&'static Api> {
@@ -215,11 +210,7 @@ fn give(wanted: u8) {
             // SAFETY: the host device and a structure of the version it
             // names. The mode is the device's: a swap chain made later
             // takes it.
-            let status = if api.streamline {
-                crate::slfg::reflex_set(u32::from(on) + u32::from(boost))
-            } else {
-                unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
-            };
+            let status = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
             if status != 0 {
                 tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
                 false
@@ -242,19 +233,6 @@ fn give(wanted: u8) {
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let host = crate::host::host().ok_or("no host device")?;
-    if crate::slfg::reflex_ready() {
-        unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
-            -1
-        }
-        unsafe extern "C" fn unused_sleep(_: *mut c_void) -> i32 {
-            -1
-        }
-        unsafe extern "C" fn unused_marker(_: *mut c_void, _: *mut Marker) -> i32 {
-            -1
-        }
-        tracing::info!("Reflex: through Streamline (its frame generation needs Streamline's Reflex and PCL markers)");
-        return Ok(Api { streamline: true, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
-    }
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
     // SAFETY: a terminated name.
     let module = unsafe { LoadLibraryW(name.as_ptr()) };
@@ -293,7 +271,7 @@ fn load() -> Result<Api, String> {
     if status != 0 {
         return Err(format!("NvAPI_Initialize: status {status}"));
     }
-    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
+    Ok(Api { device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
 }
 
 /// The counter the frames' numbers come from (the first is 1).
@@ -347,12 +325,6 @@ static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: &Api, frame: u64, kind: Kind) {
-    if api.streamline {
-        if crate::slfg::pcl_marker(frame, kind as u32) != 0 {
-            REFUSED.fetch_add(1, Relaxed);
-        }
-        return;
-    }
     let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
     // SAFETY: the host device and a structure of the version it names.
     if unsafe { (api.marker)(api.device as *mut c_void, &mut marker) } != 0 {
@@ -389,12 +361,8 @@ pub fn tick_begin() {
     let frame = number();
     if sleep_enabled() {
         let before = Instant::now();
-        let refused = if api.streamline {
-            crate::slfg::reflex_sleep(frame) != 0
-        } else {
-            // SAFETY: the host device.
-            unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
-        };
+        // SAFETY: the host device.
+        let refused = unsafe { (api.sleep)(api.device as *mut c_void) != 0 };
         if refused {
             REFUSED.fetch_add(1, Relaxed);
         }
@@ -481,10 +449,6 @@ pub(crate) fn present_begin() -> u64 {
 /// The number of the frame being presented (0: none, Reflex inactive), for
 /// Streamline's tags of it (`crate::slfg`).
 static PRESENTING: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn presenting() -> u64 {
-    if ACTIVE.load(Relaxed) { PRESENTING.load(Relaxed) } else { 0 }
-}
 
 /// The present [`present_begin`] opened has been made.
 pub(crate) fn present_end(frame: u64) {

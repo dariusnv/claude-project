@@ -2336,10 +2336,6 @@ fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
     Some((m.lLastX, m.lLastY))
 }
 
-pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
-    let _ = register_raw_mouse_if_unset(hwnd as usize);
-}
-
 fn register_raw_mouse_if_unset(hwnd: usize) -> bool {
     register_raw_mouse_inner(hwnd, false)
 }

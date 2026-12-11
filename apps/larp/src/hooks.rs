@@ -2205,9 +2205,6 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     answered
 }
 
-/// The title's viewport records, as addresses ([`camera_source`]).
-static VIEWPORTS: std::sync::OnceLock<(larp_game::hooks::Viewports, usize, u32)> = std::sync::OnceLock::new();
-
 /// The calling thread's block of the title's static thread-local data.
 /// The title's code reads it as slot 0 of the thread's TLS array (it was
 /// built as the process's executable); the loader maps the title as a
@@ -2223,54 +2220,6 @@ pub(crate) fn title_tls_block() -> usize {
     let index = larp_loader::title_tls_index().unwrap_or(0) as usize;
     // SAFETY: the array has a slot for every TLS index of the process.
     unsafe { ((array + index * 8) as *const usize).read() }
-}
-
-/// The camera of the frame the calling thread draws, from the title's
-/// viewport record: the one `pass_postfx_chain_q` takes its upscaler's
-/// planes and field of view from, picked as it picks it (by the thread's
-/// flags). For frame generation (`larp_gpu::dlssfg`), which checks it
-/// against the dispatch.
-fn camera() -> Option<larp_hle::dlssfg::Camera> {
-    let (v, base, tls_index) = VIEWPORTS.get()?;
-    let array: usize;
-    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
-    if array == 0 {
-        return None;
-    }
-    // SAFETY: the thread's TLS array and, if the thread has one, the
-    // title's static block in it (the dispatch is recorded by a thread of
-    // the title's); the title's globals in its mapped image, the index
-    // bounded so that the record read is inside it.
-    unsafe {
-        let block = ((array + 8 * *tls_index as usize) as *const usize).read();
-        if block == 0 {
-            return None;
-        }
-        let flags = ((block + v.thread_flags) as *const u32).read_unaligned();
-        let index = ((base + v.index[usize::from(flags & v.thread_mask != 0)]) as *const i32).read_volatile();
-        if !(0..16).contains(&index) {
-            return None;
-        }
-        let record = base + v.table + index as usize * v.record;
-        let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
-        let [near, far, fov_degrees, aspect] = ((record + v.perspective) as *const [f32; 4]).read_volatile();
-        Some(larp_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect })
-    }
-}
-
-/// Gives frame generation the title's camera, if this build's viewport
-/// records are known; false if not. Call before the title runs.
-pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
-    let Some(viewports) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.viewports) else {
-        return false;
-    };
-    let Some(tls_index) = larp_loader::title_tls_index() else {
-        return false;
-    };
-    let _ = VIEWPORTS.set((viewports, base, tls_index));
-    larp_hle::dlssfg::set_camera_source(camera);
-    true
 }
 
 /// The FidelityFX object's render size as it was.

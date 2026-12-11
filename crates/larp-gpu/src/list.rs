@@ -153,7 +153,6 @@ impl OpenEvents {
 
 impl Drop for List {
     fn drop(&mut self) {
-        crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
     }
 }
 
@@ -1020,7 +1019,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     crate::host::recording_thread();
     recording_priority();
-    crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };

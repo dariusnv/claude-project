@@ -43,10 +43,6 @@ fn find_index(tag: &str) -> Option<usize> {
     }
 }
 
-pub fn languages() -> impl Iterator<Item = (&'static str, &'static str)> {
-    CATALOGS.iter().map(|locale| (locale.tag, locale.name))
-}
-
 pub fn language_tag(tag: &str) -> Option<&'static str> {
     find_index(tag).map(|idx| CATALOGS[idx].tag)
 }

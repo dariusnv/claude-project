@@ -17,7 +17,6 @@ pub struct FourCC(pub [u8; 4]);
 
 impl FourCC {
     pub const DXIL: FourCC = FourCC(*b"DXIL");
-    pub const STAT: FourCC = FourCC(*b"STAT");
     pub const RTS0: FourCC = FourCC(*b"RTS0");
     pub const PSV0: FourCC = FourCC(*b"PSV0");
     pub const ISG1: FourCC = FourCC(*b"ISG1");
@@ -26,8 +25,6 @@ impl FourCC {
     pub const PSG1: FourCC = FourCC(*b"PSG1");
     pub const SFI0: FourCC = FourCC(*b"SFI0");
     pub const HASH: FourCC = FourCC(*b"HASH");
-    pub const ILDB: FourCC = FourCC(*b"ILDB");
-    pub const ILDN: FourCC = FourCC(*b"ILDN");
 }
 
 impl std::fmt::Debug for FourCC {

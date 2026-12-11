@@ -5404,29 +5404,6 @@ impl State {
         Some(first)
     }
 
-    /// With frame generation (`crate::hudless`), before a draw into one
-    /// colour target without depth: if the target is one the title
-    /// presents, the draw is told there, where the colour without the
-    /// interface is copied in front of the title's interface composite.
-    /// `triangle`: one triangle, one instance (the composite's shape).
-    /// Only copies and barriers are recorded; the target is moved back to
-    /// a render target by the draw's own preparation.
-    fn before_shown_target(&self, list: &HostList, triangle: bool) {
-        if self.depth != 0 {
-            return;
-        }
-        let &[target] = self.targets.as_slice() else {
-            return;
-        };
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return;
-        };
-        if p.compute || p.mesh {
-            return;
-        }
-        crate::hudless::before_target_draw(list, target as This, &p, triangle);
-    }
-
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -5437,9 +5414,6 @@ impl State {
     ) {
         if self.masked_out() {
             return;
-        }
-        if crate::hudless::wanted() {
-            self.before_shown_target(list, vertices == 3 && instances == 1);
         }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
@@ -5738,9 +5712,6 @@ impl State {
         let lost = self.topology == RECTANGLES && !self.completes_rects();
         if lost {
             once!("rectangles: indexed ones not drawn");
-        }
-        if crate::hudless::wanted() {
-            self.before_shown_target(list, false);
         }
         let ran = !lost && self.prepare(list, true);
         if ran {
@@ -6865,51 +6836,6 @@ mod tests {
             opt_dt.as_secs_f64() * 1e9 / (ROUNDS * LOOKUPS) as f64,
         );
 }
-    fn table_slab_bumps_4byte_aligned_and_invalidates_on_list_or_heap_change() {
-        use std::ptr::NonNull;
-        use super::TableSlab;
-
-        let mut backing = [0u32; 16];
-        let mut slab = TableSlab {
-            list_id: 7,
-            heap_key: 0x1000,
-            chunk: 0x2000,
-            base_offset: 256,
-            base_ptr: NonNull::new(backing.as_mut_ptr().cast()),
-            used: 0,
-            cap: 64,
-            view: 99,
-        };
-
-        // Zero-byte requests must not bump or return a dangling end pointer.
-        assert!(slab.alloc(7, 0x1000, 0).is_none());
-        assert_eq!(slab.used, 0);
-
-        let (c1, off1, p1) = slab.alloc(7, 0x1000, 12).expect("first alloc fits");
-        assert_eq!((c1, off1), (0x2000, 256));
-        assert_eq!(p1 as usize, backing.as_ptr() as usize);
-
-        let (c2, off2, p2) = slab.alloc(7, 0x1000, 20).expect("second alloc bumps 4B-aligned");
-        assert_eq!((c2, off2), (0x2000, 268));
-        assert_eq!(p2 as usize, backing.as_ptr() as usize + 12);
-
-        // Wrong list_id, wrong heap_key, or chunk == 0 must miss without advancing `used`.
-        assert!(slab.alloc(8, 0x1000, 4).is_none());
-        assert!(slab.alloc(7, 0x1001, 4).is_none());
-        assert_eq!(slab.used, 32);
-
-        // Overflow or exceeding remaining capacity (32 bytes left) must miss.
-        assert!(slab.alloc(7, 0x1000, usize::MAX).is_none());
-        assert!(slab.alloc(7, 0x1000, 36).is_none());
-        let (_, off3, _) = slab.alloc(7, 0x1000, 32).expect("exact fit");
-        assert_eq!(off3, 288);
-        assert!(slab.alloc(7, 0x1000, 4).is_none());
-        assert!(slab.alloc(7, 0x1000, 0).is_none());
-
-        slab.clear();
-        assert!(slab.alloc(7, 0x1000, 4).is_none());
-        assert!(slab.base_ptr.is_none());
-    }
 
     #[test]
     #[ignore = "microbenchmark: compares baseline HostList::scratch_view vs TableSlab in release"]

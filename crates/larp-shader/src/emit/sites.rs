@@ -341,46 +341,14 @@ pub const SAMPLES: u32 = SAMPLE_SITES * SITE_SAMPLES;
 /// `RootType::Other` code: see [`SLOT_RTAS`].
 pub const USER_RTAS: u32 = 0x105;
 
-/// Of the site with ordinal `n` (its counters' place), for the host's report: the program's
-/// hash, the site's place among the program's sites, the program's number of sites, and the
-/// site's entry offset.
-pub fn counter_site(n: usize) -> Option<(u64, usize, usize, usize)> {
-    TABLE
-        .iter()
-        .flat_map(|e| e.sites.iter().enumerate().map(move |(k, s)| (e.hash, k, e.sites.len(), s.entry)))
-        .nth(n)
-}
-
-/// Whether the site with ordinal `n` has a candidate body: only such a site has counters and
-/// samples in [`SLOT_RT_COUNTS`].
-pub fn has_body(n: usize) -> bool {
-    site(n as u32).is_some_and(|s| s.body.is_some())
-}
-
-/// Sites in the table, all programs.
-pub fn sites_listed() -> usize {
-    TABLE.iter().map(|e| e.sites.len()).sum()
-}
-
 /// Whether the program with this hash (as logs name it) has sites in the table.
 pub fn listed(hash: u64) -> bool {
     TABLE.iter().any(|e| e.hash == hash)
 }
 
-/// Whether the program with this hash has a site with a candidate body: its translation
-/// counts in diagnostics builds ([`counted`]).
-pub fn has_bodies(hash: u64) -> bool {
-    TABLE.iter().any(|e| e.hash == hash && e.sites.iter().any(|s| s.body.is_some()))
-}
-
 /// The place in the table (below [`PROGRAMS`]) of the program with this hash.
 pub fn program(hash: u64) -> Option<usize> {
     TABLE.iter().position(|e| e.hash == hash)
-}
-
-/// The hash of the program at place `k` in the table.
-pub fn program_hash(k: usize) -> Option<u64> {
-    TABLE.get(k).map(|e| e.hash)
 }
 
 /// The site with ordinal `n`.
