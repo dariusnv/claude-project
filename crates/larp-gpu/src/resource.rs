@@ -423,26 +423,28 @@ fn twin_texture(
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
-    let mut texture: Option<ID3D12Resource> = None;
-    // SAFETY: the description has the host layout, as in `host_texture`;
-    // the out pointer is ours.
-    let made = unsafe {
-        host.device.CreateCommittedResource(
-            &heap,
-            D3D12_HEAP_FLAG_NONE,
-            (&raw const d).cast(),
-            D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-            None,
-            &mut texture,
-        )
+    let make = |d: &ResourceDesc, what: &str| {
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: the description has the host layout, as in `host_texture`;
+        // the out pointer is ours.
+        let made = unsafe {
+            host.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                (&raw const *d).cast(),
+                D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
+                None,
+                &mut texture,
+            )
+        };
+        if let Err(e) = made {
+            tracing::warn!(error = %e, desc = ?d, "{what}");
+        }
+        let texture = texture?;
+        crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
+        Some(texture)
     };
-    if let Err(e) = made {
-        tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
-    }
-    let Some(texture) = texture else {
-        return None;
-    };
-    crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
+    let texture = make(&d, "no colour twin for a depth texture")?;
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
@@ -481,25 +483,7 @@ fn twin_texture(
         } else {
             39
         };
-        let mut texture: Option<ID3D12Resource> = None;
-        // SAFETY: as for the first twin.
-        let made = unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-                None,
-                &mut texture,
-            )
-        };
-        if let Err(e) = made {
-            tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
-        }
-        texture.map(|texture| {
-            crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
-            std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS))
-        })
+        make(&d, "no twin for a depth plane").map(|texture| std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)))
     } else {
         None
     };

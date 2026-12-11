@@ -1371,47 +1371,23 @@ fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64,
     old
 }
 
-/// The kept view of table entry `i` at `generation`, found or made now.
-fn take_kept(i: u32, generation: u32) -> Got {
-    let now = now();
-    let Some(e) = entry(i) else {
-        // Past the table: made at a single slot of the list's.
-        return match view_at(i, generation) {
-            Some(view) if is_other(&view) => Got::Other(view),
-            Some(view) => {
-                Got::Direct(view)
-            }
-            None => Got::Gone,
-        };
-    };
-    if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, None) {
-        touch(&e.used, now);
-        return Got::Staged(Taken { shows: Shows::Kept(kept) });
-    }
-    // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
-    let key = e.key.load(Acquire);
-    if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, None)) {
-        touch(&e.used, now);
-        return Got::Staged(Taken::kept(kept));
-    }
-    let Some(view) = view_at(i, generation) else {
-        return Got::Gone;
-    };
-    if is_other(&view) {
-        return Got::Other(view);
-    }
-    let kept = match make_kept(view, u64::from(generation) << 32 | u64::from(i)) {
-        Ok(kept) => kept,
-        Err(got) => return got,
-    };
-    let mut flags = 0;
-    if kept.is_texture {
-        flags |= TEXTURE;
-    }
+/// Makes the kept view of `view` (keyed `key`) for entry `e`, `i` at
+/// `generation`, under its lock `held`, and records its range in `ranged`.
+/// The entry's new key and the view, or what the bind gets instead.
+fn make_and_put(
+    e: &Entry,
+    mut held: std::sync::MutexGuard<'_, Option<Arc<Kept>>>,
+    ranged: &Mutex<Option<Ranged<u32, u32>>>,
+    (i, generation): (u32, u32),
+    view: View,
+    key: u64,
+    now: u64,
+) -> Result<(u64, Arc<Kept>), Got> {
+    let kept = make_kept(view, key)?;
+    let flags = if kept.is_texture { TEXTURE } else { 0 };
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
     let old = {
-        let mut ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ranged = ranged.lock().unwrap_or_else(|e| e.into_inner());
         let ranged = ranged.get_or_insert_with(Ranged::default);
         // A change told while it was made (after the stamp) that meets it:
         // this bind uses it, no other finds it, and it ends now, counted as
@@ -1421,7 +1397,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
         if kept.range.is_some_and(|range| SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, range)) {
             moved_now();
             retire(Ended::Kept(kept.clone()));
-            return Got::Staged(Taken::kept(&kept));
+            return Err(Got::Staged(Taken::kept(&kept)));
         }
         match kept.range {
             Some((start, end)) => ranged.insert(i, generation, start, end),
@@ -1433,6 +1409,42 @@ fn take_kept(i: u32, generation: u32) -> Got {
     if let Some(old) = old {
         retire(Ended::Kept(old));
     }
+    Ok((new, kept))
+}
+
+/// The kept view of table entry `i` at `generation`, found or made now.
+fn take_kept(i: u32, generation: u32) -> Got {
+    let now = now();
+    let Some(e) = entry(i) else {
+        // Past the table: made at a single slot of the list's.
+        return match view_at(i, generation) {
+            Some(view) if is_other(&view) => Got::Other(view),
+            Some(view) => Got::Direct(view),
+            None => Got::Gone,
+        };
+    };
+    if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, None) {
+        touch(&e.used, now);
+        return Got::Staged(Taken { shows: Shows::Kept(kept) });
+    }
+    // Made here, under the entry's lock (once, whoever asks meanwhile).
+    let held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let key = e.key.load(Acquire);
+    if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, None)) {
+        touch(&e.used, now);
+        return Got::Staged(Taken::kept(kept));
+    }
+    let Some(view) = view_at(i, generation) else {
+        return Got::Gone;
+    };
+    if is_other(&view) {
+        return Got::Other(view);
+    }
+    let key = u64::from(generation) << 32 | u64::from(i);
+    let (new, kept) = match make_and_put(e, held, &RANGED, (i, generation), view, key, now) {
+        Ok(made) => made,
+        Err(got) => return got,
+    };
     // Its resource released while it was made (`forgot` found its key
     // not yet there): forgotten here.
     if view_at(i, generation).is_none() && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
@@ -1460,7 +1472,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
         return Got::Staged(Taken { shows: Shows::Kept(kept) });
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, Some(words))) {
         touch(&e.used, now);
@@ -1478,38 +1490,10 @@ fn take_entry(r: &Record, make: bool) -> Got {
     let Some(view) = view_at(r.i, r.generation) else {
         return Got::Gone;
     };
-    let kept = match make_kept(view, words) {
-        Ok(kept) => kept,
+    let (new, kept) = match make_and_put(e, held, &RANGED_ENTRIES, (i, generation), view, words, now) {
+        Ok(made) => made,
         Err(got) => return got,
     };
-    let mut flags = 0;
-    if kept.is_texture {
-        flags |= TEXTURE;
-    }
-    let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
-    let old = {
-        let mut ranged = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
-        let ranged = ranged.get_or_insert_with(Ranged::default);
-        // A change told while it was made (after the stamp) that meets it:
-        // this bind uses it, no other finds it, and it ends now, counted as
-        // moved ([`MOVED`]: the list that takes its word is taken again at
-        // its next bind). (A change told after this look finds it in
-        // `ranged` and clears the key.)
-        if kept.range.is_some_and(|range| SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, range)) {
-            moved_now();
-            retire(Ended::Kept(kept.clone()));
-            return Got::Staged(Taken::kept(&kept));
-        }
-        match kept.range {
-            Some((start, end)) => ranged.insert(i, generation, start, end),
-            None => ranged.remove(i),
-        };
-        put_kept(e, &mut held, &kept, new, now)
-    };
-    drop(held);
-    if let Some(old) = old {
-        retire(Ended::Kept(old));
-    }
     // The entry ended while its view was made ([`left`] found its key not
     // yet there): forgotten here.
     if e.generation.load(Acquire) != generation && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {

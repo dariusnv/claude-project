@@ -425,18 +425,6 @@ unsafe impl Send for Hosted {}
 // SAFETY: as above.
 unsafe impl Sync for Hosted {}
 
-/// The same by what a texture takes of its heap: up to each of
-/// [`SIZES`], then more; the count and the bytes.
-static ALIVE_BY: [[AtomicU64; 2]; SIZES.len() + 1] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; SIZES.len() + 1];
-/// The bounds of [`ALIVE_BY`]'s classes, in bytes. A texture placed at the
-/// default alignment takes 64 KiB at least (`crate::texheap`).
-const SIZES: [u64; 7] = [16 << 10, 32 << 10, 64 << 10, 128 << 10, 256 << 10, 1 << 20, 4 << 20];
-
-/// The class of [`ALIVE_BY`] a texture of `bytes` is in.
-fn size_class(bytes: u64) -> usize {
-    SIZES.iter().position(|&most| bytes <= most).unwrap_or(SIZES.len())
-}
-
 /// A thing made early, ahead of the one that needs it
 /// ([`Hosted::make_early`]): that one takes it ([`Early::close`]), waiting
 /// for one being made, and from then on none is made early. A making
@@ -643,24 +631,17 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
 /// Populates `cell` with `Some(v)` under `lock` if `make()` succeeds, without
-/// caching a transient `None` failure. Returns `true` only when this call
-/// installed the value.
-fn try_init_non_caching<T>(
-    cell: &OnceLock<Option<T>>,
-    lock: &Mutex<()>,
-    make: impl FnOnce() -> Option<T>,
-) -> bool {
+/// caching a transient `None` failure.
+fn try_init_non_caching<T>(cell: &OnceLock<Option<T>>, lock: &Mutex<()>, make: impl FnOnce() -> Option<T>) {
     if cell.get().is_some() {
-        return false;
+        return;
     }
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if cell.get().is_some() {
-        return false;
+    if cell.get().is_none()
+        && let Some(val) = make()
+    {
+        let _ = cell.set(Some(val));
     }
-    let Some(val) = make() else {
-        return false;
-    };
-    cell.set(Some(val)).is_ok()
 }
 
 /// Authoritatively populates `cell` under `lock` (caching `None` on failure),
@@ -744,8 +725,7 @@ impl Hosted {
             if let Some(made) = self.early.close() {
                 return Some(made);
             }
-            let made = self.make_texture();
-            made
+            self.make_texture()
         })
         .as_ref()
         .map(|(texture, _)| texture)
@@ -760,37 +740,8 @@ impl Hosted {
     /// trim), `self.made` stays uninitialized and `NOT_MADE` is not incremented,
     /// so the authoritative [`Hosted::texture`] call on the submit/drain path
     /// can still retry once memory frees up.
-    pub(crate) fn try_precreate(&self) -> bool {
-        let mut installed_bytes = 0u64;
-        let installed = try_init_non_caching(&self.made, &self.make_lock, || {
-            let host = crate::host::host()?;
-            let texture = crate::resource::placed_host_texture(&self.title)?;
-            // SAFETY: plain queries on a live resource and device.
-            let (made, bytes) = unsafe {
-                let made = texture.GetDesc();
-                (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-            };
-            let d = &self.desc;
-            let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-            if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                tracing::error!(
-                    ?made,
-                    described = ?d,
-                    "texture events: a host texture was made with another description than the one its levels' \
-                     footprints were worked out from (said once; counted)"
-                );
-            }
-            installed_bytes = bytes;
-            Some((texture, bytes))
-        });
-        if installed {
-            let sized = &ALIVE_BY[size_class(installed_bytes)];
-            sized[0].fetch_add(1, Relaxed);
-            sized[1].fetch_add(installed_bytes, Relaxed);
-        }
-        installed
+    pub(crate) fn try_precreate(&self) {
+        try_init_non_caching(&self.made, &self.make_lock, || self.make_texture());
     }
 
     /// Makes the texture ahead of the drain that needs it (`crate::mips`'s
@@ -866,9 +817,6 @@ impl Hosted {
                  footprints were worked out from (said once; counted)"
             );
         }
-        let sized = &ALIVE_BY[size_class(bytes)];
-        sized[0].fetch_add(1, Relaxed);
-        sized[1].fetch_add(bytes, Relaxed);
         Some((texture, bytes))
     }
 
@@ -930,9 +878,6 @@ impl Drop for Hosted {
         let early = self.early.close();
         // (One that left before any needed it was never made.)
         let Some((texture, bytes)) = self.made.take().flatten().or(early) else { return };
-        let by = &ALIVE_BY[size_class(bytes)];
-        by[0].fetch_sub(1, Relaxed);
-        by[1].fetch_sub(bytes, Relaxed);
         // A running submission may still read it; offload D3D12 Release() to
         // `larp-reaper` so dropping large streamed textures does not stall the
         // submitting or title threads.
@@ -1901,9 +1846,6 @@ struct Held {
     hosted: Arc<Hosted>,
     /// The drain is making it now ([`due`]).
     due: bool,
-    /// It showed nothing when the hold began: its making once the copy
-    /// runs first is its flip, as the others' is.
-    nothing: bool,
 }
 
 static HELD: Mutex<BTreeMap<u64, Held>> = Mutex::new(BTreeMap::new());
@@ -2114,10 +2056,10 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View) -> Hold {
         if !keep {
             r.show(handle, view, &texture);
         }
-        (texture, Ok((new, class, early, keep)))
+        (texture, Ok((new, early, keep)))
     });
     let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
-    let (new, class, early, keep) = match found {
+    let (new, early, keep) = match found {
         Ok(found) => found,
         Err(released) => {
             // No texture to show: the making reads null (and counts why),
@@ -2139,17 +2081,11 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View) -> Hold {
         match held.get_mut(&handle) {
             Some(h) => {
                 (h.key, h.hosted, h.due) = (key, new, false);
-                h.nothing &= class == SHOWED_NOTHING;
             }
             None => {
                 held.insert(
                     handle,
-                    Held {
-                        key,
-                        hosted: new,
-                        due: false,
-                        nothing: class == SHOWED_NOTHING,
-                    },
+                    Held { key, hosted: new, due: false },
                 );
                 HOLDING.fetch_add(1, Relaxed);
                 exposed(early);
@@ -2702,41 +2638,16 @@ pub(crate) struct ObjectUpload {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for ObjectUpload {}
 
-/// What last filled the host copies of the textures at an address.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Fill {
-    /// A host copy was made, filled from what the memory holds (what the
-    /// texture's last event left there).
-    #[default]
-    Made,
-    /// The last Unmap closing locks of which one may have written.
-    Unmap,
-    /// The video write-back of plane `plane` (Y, cR, cB, A, H) of set `set`.
-    Video { plane: u32, set: u32 },
-}
-
 /// The texture memory at an address, by its window-B address: what its last
 /// event read.
 #[derive(Default)]
 struct Filled {
-    fill: Fill,
     /// Whether an event of the title's (an Unmap after a write, a video
     /// write-back) has filled the memory: only then does a host copy made
     /// later take its contents from it and count as fed.
     told: bool,
-    /// The first title level the last event showed (0: all), and the pieces
-    /// of the memory that hold its levels ([`runs`]; none: all `size`).
+    /// The first title level the last event showed (0: all).
     from: u32,
-    runs: Vec<(u64, u64)>,
-    /// Events at the address so far.
-    events: u64,
-    /// The bytes the last event's textures take (the runs lie in them),
-    /// the hash of the runs read (with the check), its frame, and the frame
-    /// of the last check at a use.
-    size: usize,
-    hash: Option<blake3::Hash>,
-    frame: u64,
-    checked: u64,
 }
 
 /// How a title texture is detiled into its host copy: for the host copy it
@@ -2915,7 +2826,7 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
             host: crate::resource::host_copy_made(resource),
         }]
     };
-    feed(address, found, Fill::Unmap, &UNMAP_COUNTS, 0);
+    feed(address, found, true, false, 0);
 }
 
 /// The last Unmap of texture `resource` after a lock whose mode may write,
@@ -2947,16 +2858,14 @@ fn lock_written(resource: crate::object::This) {
     // Recorded before the host copy is looked for: one made from here on is
     // filled from this memory at its making (`object_made`).
     with_objects(|o| {
-        let p = o.filled.entry(address).or_default();
-        p.fill = Fill::Unmap;
-        p.told = true;
+        o.filled.entry(address).or_default().told = true;
     });
     let host = crate::resource::host_copy_made(resource);
     let Some(host) = host else {
         return;
     };
     let t = crate::resource::AtAddress { resource, placed: false, desc, host: Some(host) };
-    feed(address, vec![t], Fill::Unmap, &LOCK_COUNTS, 0);
+    feed(address, vec![t], true, true, 0);
 }
 
 /// The host copy `host` of texture `resource`, whose contents come from the
@@ -2983,51 +2892,35 @@ pub(crate) fn object_made(resource: crate::object::This, host: &Arc<crate::resou
         desc,
         host: Some(host.clone()),
     };
-    feed(memory as u64, vec![t], Fill::Made, &MADE_COUNTS, from);
+    feed(memory as u64, vec![t], false, false, from);
 }
-
-/// Where one class of event counts its uploads: textures uploaded, their
-/// bytes, and textures not uploaded, each two (by kind: a texture placed
-/// views show, the title's own object).
-/// `host_wrote`: whether a texture the host wrote is uploaded too (a
-/// lock's write, [`lock_written`]) rather than left to the host.
-struct Counts {
-    host_wrote: bool,
-}
-
-const VIDEO_COUNTS: Counts =
-    Counts { host_wrote: false };
-const UNMAP_COUNTS: Counts =
-    Counts { host_wrote: false };
-const MADE_COUNTS: Counts = Counts { host_wrote: false };
-const LOCK_COUNTS: Counts = Counts { host_wrote: true };
 
 /// The texture memory at `address` (window B) goes up whole, read once,
 /// into the host copy of every texture of `found` (textures the title fills
 /// whose memory starts there, each detiled in its own layout), ahead of the
 /// next submission's lists ([`take_objects`]):
 /// at the event, never deferred. Each host copy uploaded is fed from then
-/// on ([`serves`]). Not uploaded (counted by kind): a texture with
-/// no host copy (its making fills it), one the host wrote (unless `counts`
-/// takes those: a lock's write), one with no
+/// on ([`serves`]). `told`: whether the event is the title's (not a host
+/// copy's making). Not uploaded: a texture with
+/// no host copy (its making fills it), one the host wrote (unless
+/// `host_wrote`: a lock's write), one with no
 /// console layout, a texture made for placed views that does not take its
 /// contents from this memory's events. No event is skipped as a repeat.
 /// With `from` above 0 only the levels from `from` of each slice go, and
 /// only their runs of the memory are read ([`runs`]; a texture whose slices
-/// are not the title's goes whole). The textures uploaded.
+/// are not the title's goes whole).
 ///
 /// A texture of `found` with no host copy and slots waiting for one
 /// (`crate::descriptor` `WAITING`) gets its copy here, once the statement is
 /// recorded and with no lock of the objects' held: its making fills it from
 /// the statement ([`object_made`]) and notes it made, so the next submission
 /// makes those slots and then sends the fill, both ahead of its lists.
-fn feed(address: u64, found: Vec<crate::resource::AtAddress>, fill: Fill, counts: &Counts, from: u32) -> usize {
+fn feed(address: u64, found: Vec<crate::resource::AtAddress>, told: bool, host_wrote: bool, from: u32) {
     let mut unmade = Vec::new();
-    let uploaded = feed_made(address, found, fill, counts, from, &mut unmade);
+    feed_made(address, found, told, host_wrote, from, &mut unmade);
     for resource in unmade {
         crate::resource::host_copy_stated(resource);
     }
-    uploaded
 }
 
 /// [`feed`] of the textures that have a host copy; `unmade` takes those that
@@ -3035,19 +2928,18 @@ fn feed(address: u64, found: Vec<crate::resource::AtAddress>, fill: Fill, counts
 fn feed_made(
     address: u64,
     found: Vec<crate::resource::AtAddress>,
-    fill: Fill,
-    counts: &Counts,
+    told: bool,
+    host_wrote: bool,
     from: u32,
     unmade: &mut Vec<crate::object::This>,
-) -> usize {
+) {
     let mut jobs = Vec::with_capacity(found.len());
     for t in found {
-        let kind = usize::from(!t.placed);
         let Some(host) = t.host else {
             unmade.push(t.resource);
             continue;
         };
-        if !counts.host_wrote && crate::texture::host_wrote(t.resource as usize)
+        if !host_wrote && crate::texture::host_wrote(t.resource as usize)
             || t.placed && !crate::resource::evented(t.resource)
         {
             continue;
@@ -3094,18 +2986,17 @@ fn feed_made(
         let Some(footprints) = footprints else {
             continue;
         };
-        jobs.push((t.resource, kind, host, layout, footprints, runs));
+        jobs.push((host, layout, footprints, runs));
     }
     if jobs.is_empty() {
-        stated(address, fill, from);
-        return 0;
+        stated(address, told, from);
+        return;
     }
-    let size = jobs.iter().map(|(_, _, _, layout, _, _)| layout.size as usize).max().unwrap_or(0);
+    let size = jobs.iter().map(|(_, layout, _, _)| layout.size as usize).max().unwrap_or(0);
     let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
-    let hash = None;
-    let mut fed = Vec::with_capacity(jobs.len());
+    let mut uploaded = false;
     let ((), _missing) = with_runs(address, size, &runs, |tiled| {
-        for (resource, _, host, layout, f, _) in jobs {
+        for (host, layout, f, _) in jobs {
             // A host copy fed already that misses an event keeps the last
             // one's contents: counted apart.
             let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
@@ -3126,29 +3017,19 @@ fn feed_made(
                 .collect();
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
-            fed.push((resource, host));
+            with_queue(|q| q.objects.push(ObjectUpload { host, buffer, copies }));
+            uploaded = true;
         }
     });
-    let uploaded = fed.len();
-    if uploaded == 0 {
-        stated(address, fill, from);
-        return 0;
+    if !uploaded {
+        stated(address, told, from);
+        return;
     }
-    let frame = crate::frame::current();
     with_objects(|o| {
         let p = o.filled.entry(address).or_default();
-        p.fill = fill;
-        p.told |= !matches!(fill, Fill::Made);
+        p.told |= told;
         p.from = from;
-        p.runs = runs;
-        p.events += 1;
-        p.size = size;
-        p.hash = hash;
-        p.frame = frame;
-        p.checked = 0;
     });
-    uploaded
 }
 
 /// Whether an event of the title's has said the memory of texture object
@@ -3159,29 +3040,20 @@ pub(crate) fn object_told(resource: crate::object::This) -> bool {
         .is_some_and(|(memory, _)| with_objects(|o| o.filled.get(&(memory as u64)).is_some_and(|p| p.told)))
 }
 
-/// An event of the title's (`fill`, from level `from`) said the memory at
+/// An event of the title's (from level `from`) said the memory at
 /// `address` written and no texture there was uploaded (none has a host
 /// copy yet, or none could take it). The statement stands whoever heard it:
 /// a host copy made from here on is filled from this memory at its making
 /// ([`object_made`]), as after an event that uploaded. A texture the title
 /// makes, locks, fills and unlocks before its first use is such a one.
-/// Nothing is read, so the check has no hash of this event.
-fn stated(address: u64, fill: Fill, from: u32) {
-    if matches!(fill, Fill::Made) {
+fn stated(address: u64, told: bool, from: u32) {
+    if !told {
         return;
     }
-    let frame = crate::frame::current();
     with_objects(|o| {
         let p = o.filled.entry(address).or_default();
-        p.fill = fill;
         p.told = true;
         p.from = from;
-        p.runs.clear();
-        p.events += 1;
-        p.size = 0;
-        p.hash = None;
-        p.frame = frame;
-        p.checked = 0;
     });
 }
 
@@ -3218,8 +3090,7 @@ fn video_plane(address: u64, at: usize, plane: u32, set: u32) {
         }
         return;
     }
-    if feed(address, found, Fill::Video { plane, set }, &VIDEO_COUNTS, 0) > 0 {
-    }
+    feed(address, found, true, false, 0);
 }
 
 /// The uploads into title texture objects' host copies that wait (`Host::

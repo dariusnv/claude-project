@@ -172,9 +172,6 @@ pub(crate) struct State {
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     depth: usize,
-    /// The bound targets as one number, for the zones of the card's time
-    /// (`crate::cardzones::mark`): another set, another zone.
-    targets_key: u64,
     /// What the bound depth view needs of its texture ([`depth_state`]):
     /// `DEPTH_WRITE` or `DEPTH_READ`.
     depth_state: u32,
@@ -187,11 +184,9 @@ pub(crate) struct State {
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
     /// the host list that continues this one after a cut ([`State::replay`]):
-    /// whether a topology was set, the render target and depth handles, the
-    /// viewports, the scissors, the blend factor and the stencil reference.
+    /// whether a topology was set, whether targets were, the viewports, the
+    /// scissors, the blend factor and the stencil reference.
     topology_set: bool,
-    target_handles: Vec<u64>,
-    depth_handle: u64,
     targets_set: bool,
     /// The views those handles named when the title set the targets: what
     /// the host list is given when the targets are set on it again
@@ -2283,13 +2278,10 @@ impl State {
             index,
             targets,
             depth,
-            targets_key,
             depth_state,
             targets_noted,
             topology,
             topology_set,
-            target_handles,
-            depth_handle,
             targets_set,
             target_views,
             depth_view,
@@ -2346,13 +2338,10 @@ impl State {
         *index = IndexView::default();
         targets.reuse();
         *depth = 0;
-        *targets_key = 0;
         *depth_state = 0;
         *targets_noted = None;
         *topology = 0;
         *topology_set = false;
-        target_handles.reuse();
-        *depth_handle = 0;
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
@@ -2418,13 +2407,10 @@ impl State {
             index: _,
             targets,
             depth: _,
-            targets_key: _,
             depth_state: _,
             targets_noted: _,
             topology: _,
             topology_set: _,
-            target_handles,
-            depth_handle: _,
             targets_set: _,
             target_views,
             depth_view: _,
@@ -2468,7 +2454,6 @@ impl State {
         let mut bytes = std::mem::size_of::<Self>()
             + retained_vec_payload_bytes(compute)
             + retained_vec_payload_bytes(targets)
-            + retained_vec_payload_bytes(target_handles)
             + retained_vec_payload_bytes(target_views)
             + retained_vec_payload_bytes(viewports)
             + retained_vec_payload_bytes(scissors)
@@ -2825,9 +2810,6 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
-        self.target_handles.clear();
-        self.target_handles.extend_from_slice(handles);
-        self.depth_handle = depth;
         self.targets_set = true;
         self.target_views.clear();
         for &h in handles {
@@ -2880,7 +2862,6 @@ impl State {
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
-        self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(

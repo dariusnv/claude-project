@@ -44,7 +44,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
@@ -158,12 +157,6 @@ struct File {
 /// The usable files of the folder, or why the folder was not read.
 static FOLDER: OnceLock<Result<HashMap<(ReplacementHash, &'static str), File>, String>> =
     OnceLock::new();
-
-/// Programs replaced; files refused (when the folder was read, or at a
-/// program's first use); files whose program does not translate.
-static REPLACED: AtomicU64 = AtomicU64::new(0);
-static REFUSED: AtomicU64 = AtomicU64::new(0);
-static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 
 /// What the folder [`open`] read holds, taken just before [`read`]: its path
 /// and every file of it and of its variant folders, by name and bytes
@@ -467,7 +460,6 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         }
     }
     attach_variants(dir, &mut files, &mut refused);
-    REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
@@ -843,12 +835,6 @@ fn reads_positions(file: &File) -> bool {
     })
 }
 
-/// vkd3d-proton's hash of a shader (`vkd3d_shader_hash`, FNV-1 over the
-/// bytes): the name of its dumps (`VKD3D_SHADER_DUMP_PATH`).
-fn fnv1(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| h.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(b))
-}
-
 /// `host` with the structure views `views` declared as the translation of a
 /// substituted walk declares them (`emit::sites`): root SRV `SLOT_RTAS + k`,
 /// and a user-data dword of kind `USER_RTAS + k` naming the view's table and
@@ -972,7 +958,6 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
-            REFUSED.fetch_add(1, Relaxed);
             tracing::warn!(
                 hash,
                 stage,
@@ -987,7 +972,6 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
     });
     if let Some(b) = undeclared {
-        REFUSED.fetch_add(1, Relaxed);
         tracing::warn!(
             hash,
             stage,
@@ -1017,7 +1001,6 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         .collect();
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
-    REPLACED.fetch_add(1, Relaxed);
     if file.heap {
         let hash = ReplacementHash::parse(hash).expect("entry validated the replacement hash");
         record_heap_in(&HEAP_NONEMPTY, &HEAP, hash);
@@ -1028,7 +1011,6 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         file = %file.path.display(),
         size = file.bytes.len(),
         blake3 = %&blake3::hash(&file.bytes).to_hex()[..16],
-        vkd3d_hash = format_args!("{:016x}", fnv1(&file.bytes)),
         digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
         structure_views = %views_text(&file.views),
         heap_structures = file.heap,
@@ -1049,7 +1031,6 @@ pub fn untranslated(hash: &str, stage: &str) {
         // Its interface from the layout was refused: said there.
         return;
     }
-    UNTRANSLATED.fetch_add(1, Relaxed);
     tracing::warn!(
         hash,
         stage,
@@ -1078,7 +1059,6 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
     let file = file(hash, stage)?;
     let f = file.interface.as_ref()?;
     let refuse = |why: String| {
-        REFUSED.fetch_add(1, Relaxed);
         tracing::warn!(hash, stage, file = %file.path.display(), "shader replacement refused: {why}");
         None
     };
@@ -1200,12 +1180,6 @@ fn clear_heap_in(
 /// the view heap (its `.views` file's `heap` line).
 pub fn heap_structures(hash: &str) -> bool {
     heap_structures_in(&HEAP_NONEMPTY, &HEAP, hash)
-}
-
-/// Programs replaced, files refused and files for programs that do not
-/// translate (and have no interface of their own), since the start.
-pub fn counts() -> [u64; 3] {
-    [REPLACED.load(Relaxed), REFUSED.load(Relaxed), UNTRANSLATED.load(Relaxed)]
 }
 
 #[cfg(test)]
