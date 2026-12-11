@@ -8,8 +8,7 @@
 //! on the paths that do not wait.
 //!
 //! A thread of ours ([`start`]) looks at the frame count once a second.
-//! When no frame has begun for `LARP_STALL_S` seconds (20 by default; 0
-//! turns it off) it says, once per stall, every slot that is not idle: the
+//! When no frame has begun for [`AFTER_S`] seconds it says, once per stall, every slot that is not idle: the
 //! thread (its id and name), what it waits for, where, and for how long;
 //! and the state of the locks it can look at without waiting (the guards'
 //! and the journal's: held or free, and the thread that last took each).
@@ -103,7 +102,7 @@ static SLOT: [Slot; SLOTS] = [const {
 static COARSE: AtomicU64 = AtomicU64::new(0);
 
 /// [`COARSE`], or the clock itself while nothing keeps it (the watching
-/// thread not started, or `LARP_STALL_S=0`).
+/// thread not started).
 fn coarse() -> u64 {
     match COARSE.load(Relaxed) {
         0 => now_ms(),

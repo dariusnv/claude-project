@@ -172,9 +172,8 @@ pub(super) fn default_text() -> String {
 ;
 ; `default` leaves the title's own value (the layer's, for one of the layer's options): with every key at
 ; default this file changes nothing. The menu over the game (F10) shows the same options and writes
-; each change here at once, keeping these comments. An environment variable that sets the same thing
-; (each option's comment names it) wins over this file. Unknown keys and values not listed are
-; reported in the log and ignored.
+; each change here when Enter applies it, keeping these comments. Unknown keys and values not listed
+; are reported in the log and ignored.
 ",
     );
     for page in [Page::Picture, Page::Untested] {
