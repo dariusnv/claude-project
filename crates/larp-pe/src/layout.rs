@@ -35,9 +35,7 @@ pub const TLS64_ADDRESS_OF_CALLBACKS: usize = 24;
 /// Data directory indices.
 pub mod dir {
     pub const IMPORT: usize = 1;
-    pub const EXCEPTION: usize = 3;
     pub const BASERELOC: usize = 5;
-    pub const LOAD_CONFIG: usize = 10;
     pub const BOUND_IMPORT: usize = 11;
 }
 
@@ -50,10 +48,6 @@ pub mod file_flags {
 /// `IMAGE_OPTIONAL_HEADER64::DllCharacteristics` flags.
 pub mod dll_flags {
     pub const FORCE_INTEGRITY: u16 = 0x0080;
-}
-
-/// `IMAGE_OPTIONAL_HEADER64::Subsystem` values.
-pub mod subsystem {
 }
 
 /// Offset of the optional header from the start of the file.

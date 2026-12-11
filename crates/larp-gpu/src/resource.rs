@@ -1342,9 +1342,6 @@ pub(crate) enum Creation {
     PlacedView,
 }
 
-impl Creation {
-}
-
 /// How `this` (a texture) came to be.
 pub(crate) fn creation(this: This) -> Creation {
     let r = resource(this);

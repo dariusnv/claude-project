@@ -10,7 +10,7 @@ pub mod implib;
 pub mod layout;
 
 pub use image::{
-    CodeViewInfo, ExportInfo, ImageInfo, ImportEntry, ImportModule, ImportSymbol, SectionInfo,
+    ExportInfo, ImageInfo, ImportEntry, ImportModule, ImportSymbol, SectionInfo,
     TlsInfo,
 };
 

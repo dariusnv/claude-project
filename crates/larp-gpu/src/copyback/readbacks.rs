@@ -262,9 +262,6 @@ pub(super) struct Copy {
     ranges: Vec<(usize, usize)>,
 }
 
-impl Copy {
-}
-
 /// A copy recorded behind a submission, landed once it has run.
 pub(crate) struct Back {
     copy: Copy,

@@ -343,9 +343,6 @@ impl<H: Clone> Slabs<H> {
     }
 }
 
-impl Reason {
-}
-
 /// `crate::ahead`'s job: the next heap for copies, made ahead and installed
 /// as `next`, if one is still wanted and may be made.
 ///

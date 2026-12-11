@@ -3551,11 +3551,6 @@ impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
     }
 }
 
-impl Drop for Deferred {
-    fn drop(&mut self) {
-    }
-}
-
 /// Told when something joins [`LINE`], for the thread that lands flights
 /// ([`Host::execute_late`]); [`LINE_MOVED`] stays the word for the thread that looks at
 /// what queues hold.

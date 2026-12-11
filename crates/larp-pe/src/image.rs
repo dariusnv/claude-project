@@ -1,5 +1,4 @@
 use object::LittleEndian as LE;
-use object::Object;
 use object::pe::{self, ImageNtHeaders64};
 use object::read::pe::{
     ExportTarget, ImageNtHeaders, ImageOptionalHeader, Import, ImportTable, ImportThunkList,
@@ -12,27 +11,20 @@ use crate::{MACHINE_AMD64, PeError};
 /// Everything we need to know about a PE32+ image, extracted in one pass.
 #[derive(Debug, Clone)]
 pub struct ImageInfo {
-    pub machine: u16,
     /// `IMAGE_FILE_HEADER::Characteristics`.
     pub characteristics: u16,
-    pub timestamp: u32,
-    pub subsystem: u16,
     /// `IMAGE_OPTIONAL_HEADER64::DllCharacteristics`.
     pub dll_characteristics: u16,
     pub image_base: u64,
     pub size_of_image: u32,
     pub entry_rva: u32,
     pub stack_reserve: u64,
-    pub stack_commit: u64,
     pub sections: Vec<SectionInfo>,
     pub imports: Vec<ImportModule>,
     pub delay_imports: Vec<ImportModule>,
     pub exports: Vec<ExportInfo>,
     pub tls: Option<TlsInfo>,
     pub has_relocations: bool,
-    pub has_exception_table: bool,
-    pub has_load_config: bool,
-    pub codeview: Option<CodeViewInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,17 +87,6 @@ pub struct TlsInfo {
     pub callback_rvas: Vec<u32>,
 }
 
-/// CodeView (RSDS) record: identifies the exact build that produced an image.
-#[derive(Debug, Clone)]
-pub struct CodeViewInfo {
-    pub pdb_path: String,
-    pub guid: [u8; 16],
-    pub age: u32,
-}
-
-impl CodeViewInfo {
-}
-
 /// Upper bound on TLS callbacks we are willing to walk (defends against garbage).
 const MAX_TLS_CALLBACKS: usize = 1024;
 
@@ -158,23 +139,14 @@ impl ImageInfo {
         let delay_imports = parse_delay_imports(&file, size_of_image)?;
         let exports = parse_exports(&file)?;
         let tls = parse_tls(&file, data, opt.image_base(), size_of_image)?;
-        let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
-            pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
-            guid: cv.guid(),
-            age: cv.age(),
-        });
 
         Ok(ImageInfo {
-            machine,
             characteristics: fh.characteristics.get(LE).0,
-            timestamp: fh.time_date_stamp.get(LE),
-            subsystem: opt.subsystem().0,
             dll_characteristics: opt.dll_characteristics().0,
             image_base: opt.image_base(),
             size_of_image,
             entry_rva: opt.address_of_entry_point(),
             stack_reserve: opt.size_of_stack_reserve(),
-            stack_commit: opt.size_of_stack_commit(),
             sections,
             imports,
             delay_imports,
@@ -185,9 +157,6 @@ impl ImageInfo {
                     fh.characteristics.get(LE).0,
                     layout::file_flags::RELOCS_STRIPPED,
                 ),
-            has_exception_table: dir_present(dir::EXCEPTION),
-            has_load_config: dir_present(dir::LOAD_CONFIG),
-            codeview,
         })
     }
 
