@@ -161,11 +161,6 @@ pub enum Target {
     Unread,
     /// The primitive export of a merged or mesh stage.
     Primitive,
-    /// A mesh program's per-primitive output (a row of `PSG1`).
-    PrimitiveParam {
-        usage: Usage,
-        row: u8,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,22 +347,9 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 .flat_map(move |(i, inst)| inst.writes.iter().map(move |w| (w.1, (b, i))))
         })
         .collect();
-    let phis: std::collections::HashMap<Value, (usize, usize)> = p
-        .blocks
-        .iter()
-        .enumerate()
-        .flat_map(|(b, block)| {
-            block
-                .phis
-                .iter()
-                .enumerate()
-                .map(move |(i, phi)| (phi.value, (b, i)))
-        })
-        .collect();
     let halves = Halves {
         p,
         defs: &defs,
-        phis: &phis,
     };
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
@@ -431,16 +413,14 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                         20 => Target::Primitive,
                         32 if params.is_empty() => Target::Unread,
                         t @ 32..=63 => {
-                            // Bit 7: a mesh program's per-primitive output.
                             let o = params.iter().find(|o| o.param & 0x7F == t - 32).ok_or(
                                 unsupported(at, "a parameter export the stage data does not list"),
                             )?;
-                            let (usage, row) = (o.usage, o.row);
+                            // Bit 7: a mesh program's per-primitive output.
                             if o.param & 0x80 != 0 {
-                                Target::PrimitiveParam { usage, row }
-                            } else {
-                                Target::Param { usage, row }
+                                return Err(unsupported(at, "a per-primitive output"));
                             }
+                            Target::Param { usage: o.usage, row: o.row }
                         }
                         _ => return Err(unsupported(at, "an export target")),
                     };
@@ -520,7 +500,6 @@ fn push_pair(io: &mut Io, site: Site, pair: Pair, attribute: Attribute) {
 struct Halves<'a> {
     p: &'a Program,
     defs: &'a std::collections::HashMap<Value, Site>,
-    phis: &'a std::collections::HashMap<Value, (usize, usize)>,
 }
 
 impl Halves<'_> {
@@ -536,12 +515,8 @@ impl Halves<'_> {
         j: Option<Value>,
         barycentric: &impl Fn(Option<Value>) -> Option<(Barycentric, u8)>,
     ) -> Result<Pair, &'static str> {
-        let mut first = Vec::new();
-        self.sites(
-            acc.ok_or("an interpolation without its first half")?,
-            &mut Vec::new(),
-            &mut first,
-        )?;
+        let acc = acc.ok_or("an interpolation without its first half")?;
+        let first = vec![*self.defs.get(&acc).ok_or("an interpolation whose first half is a phi")?];
         let mut kind = match barycentric(j) {
             Some((kind, 1)) => Some(kind),
             _ => None,
@@ -573,30 +548,4 @@ impl Halves<'_> {
         })
     }
 
-    /// The instructions `v` comes from, through phis (`seen`: phis on the
-    /// way; a loop back to one adds nothing).
-    fn sites(
-        &self,
-        v: Value,
-        seen: &mut Vec<Value>,
-        out: &mut Vec<Site>,
-    ) -> Result<(), &'static str> {
-        if let Some(&site) = self.defs.get(&v) {
-            if !out.contains(&site) {
-                out.push(site);
-            }
-            return Ok(());
-        }
-        let &(b, i) = self
-            .phis
-            .get(&v)
-            .ok_or("an interpolation without its first half")?;
-        if !seen.contains(&v) {
-            seen.push(v);
-            for &a in &self.p.blocks[b].phis[i].args {
-                self.sites(a, seen, out)?;
-            }
-        }
-        Ok(())
-    }
 }

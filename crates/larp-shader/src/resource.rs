@@ -73,18 +73,6 @@ pub enum Source {
     /// Chosen by control flow: one source per predecessor of `block`, in
     /// [`crate::ir::Block::preds`] order.
     Phi { block: usize, args: Vec<Source> },
-    /// Chosen by SCC (`scc`, the value an `s_cselect` or `s_cmov` of each
-    /// dword reads): the source when it is set, then when it is clear.
-    Select { scc: Value, args: Vec<Source> },
-    /// Dwords `first..` of what the vector load at `load` (`global_load_*`)
-    /// reads, each lane at its own address (see [`Resources::scalar`]); the
-    /// dwords past that load come from loads of the bytes that follow. A
-    /// descriptor that differs between lanes.
-    Fetched { load: Site, first: u8 },
-    /// Picked per lane by `v_cndmask_b32` reading the lane mask whose low
-    /// dword is `mask`: the source where the lane's bit is set, then where it
-    /// is clear.
-    Lanes { mask: Value, args: Vec<Source> },
     /// Per-lane dwords chosen by control flow (VGPRs joined where lanes
     /// that took different paths meet): one source per predecessor of
     /// `block`, in [`crate::ir::Block::preds`] order, `None` on an edge no
@@ -100,9 +88,7 @@ impl Source {
     /// The sources this one picks from (itself unless a phi).
     pub fn leaves(&self) -> Vec<&Source> {
         match self {
-            Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
-                args.iter().flat_map(Source::leaves).collect()
-            }
+            Source::Phi { args, .. } => args.iter().flat_map(Source::leaves).collect(),
             Source::LanePhi { args, .. } => {
                 args.iter().flatten().flat_map(Source::leaves).collect()
             }
@@ -125,25 +111,12 @@ pub struct Descriptor {
     pub source: Source,
 }
 
-/// A view-heap descriptor whose byte address can be evaluated when binding
-/// the draw, using a table base and a root constant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RootIndexedView {
-    pub table_slot: u8,
-    pub constant_slot: u8,
-    pub constant_dword: u32,
-    pub byte_offset: u32,
-    pub shift: u8,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Resources {
     /// Every scalar memory access by address (`s_load_*`, `s_store_*`), and
     /// every global memory access (`global_*`, the dynamic term per lane).
     pub scalar: Vec<(Site, Address)>,
     pub descriptors: Vec<Descriptor>,
-    /// Direct descriptor sources with a draw-evaluable index.
-    pub root_indexed_views: Vec<RootIndexedView>,
     /// User SGPRs holding root parameters: value on entry, layout index,
     /// dword within the parameter.
     pub params: Vec<(Value, usize, u32)>,
@@ -158,26 +131,21 @@ pub struct Resources {
 }
 
 /// Where a ray-tracing node test ([`crate::bvh`]) reads its nodes. Its
-/// descriptor operand names a range of memory, not a texture.
+/// descriptor operand names a range of memory, not a texture: title memory
+/// by address, the code making the descriptor from numbers (the title: the
+/// whole address space, or one structure's address in dword 0). Dwords 1
+/// and 3, which hold its flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BvhNodes {
-    /// A buffer of the host: the descriptor is loaded from a table (it is
-    /// among [`Resources::descriptors`]), and node pointers count from the
-    /// buffer's start. Its flags are not known to the shader: boxes are
-    /// sorted and triangles return barycentrics, as every descriptor
-    /// the title builds asks.
-    Resource,
-    /// Title memory by address: the code makes the descriptor from numbers
-    /// (the title: the whole address space, or one structure's address in
-    /// dword 0). Dwords 1 and 3, which hold its flags.
-    Memory { word1: u32, word3: u32 },
+pub struct BvhNodes {
+    pub word1: u32,
+    pub word3: u32,
 }
 
 /// Waterfall loops over descriptors that differ between lanes: each pass
 /// reads the first active lane's descriptor with `v_readfirstlane_b32`,
 /// compares it with every lane's own (`v_cmp_eq`), and runs the access with
 /// the lanes that match. Their accesses take each lane's own descriptor
-/// ([`Source::Fetched`], [`Source::Lanes`]), so the first lane's dwords are
+/// ([`Source::LanePhi`]), so the first lane's dwords are
 /// each lane's own too: the compares hold in every lane and one pass serves
 /// all lanes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -257,8 +225,7 @@ pub fn track(
                     // type is a ray-tracing structure is a range of title
                     // memory (the title: all of it, or from one structure's
                     // address on), and the node's address is among the
-                    // operands; any other descriptor must be a resource of
-                    // the host.
+                    // operands.
                     let word = |k: u8| match *rsrc {
                         Operand::Scalar { code, dwords } if k < dwords => {
                             inst.read(Reg::S(code + k)).map(|v| t.origin(v))
@@ -269,12 +236,9 @@ pub fn track(
                         (Some(Term::Const(word1)), Some(Term::Const(word3)))
                             if word3 >> 28 == crate::bvh::DESCRIPTOR_TYPE =>
                         {
-                            out.bvh.push((site, BvhNodes::Memory { word1, word3 }));
+                            out.bvh.push((site, BvhNodes { word1, word3 }));
                         }
-                        _ => {
-                            descriptor(rsrc, Role::Resource)?;
-                            out.bvh.push((site, BvhNodes::Resource));
-                        }
+                        _ => return Err(fail("a ray-tracing structure in a view")),
                     }
                 }
                 Fields::Image { rsrc, sampler, .. } => {
@@ -366,11 +330,6 @@ pub fn track(
     out.lane_copied = t.lane_copied.take();
     out.lane_copied.sort_unstable();
     out.lane_copied.dedup();
-    out.root_indexed_views = out
-        .descriptors
-        .iter()
-        .filter_map(|d| t.root_indexed_view(d, &out.scalar))
-        .collect();
     Ok(out)
 }
 
@@ -602,42 +561,6 @@ impl<'a> Tracer<'a> {
                 self.term(inst, src.get(1)?)?,
             ],
         ))
-    }
-
-    fn root_indexed_view(
-        &self,
-        descriptor: &Descriptor,
-        scalar: &[(Site, Address)],
-    ) -> Option<RootIndexedView> {
-        if descriptor.role != Role::Resource {
-            return None;
-        }
-        let Source::Loaded { load, first } = descriptor.source else {
-            return None;
-        };
-        let i = scalar.binary_search_by_key(&load, |(site, _)| *site).ok()?;
-        let address = scalar[i].1;
-        let base = self.layout.get(address.param)?;
-        if base.root != RootType::Table {
-            return None;
-        }
-        let dynamic = address.dynamic?;
-        let (input, shift) = match self.sop2(dynamic, &["s_lshl_b32"]) {
-            Some((_, [Term::Value(input), Term::Const(shift)])) => (input, (shift & 31) as u8),
-            _ => (dynamic, 0),
-        };
-        let (param, constant_dword) = self.param_of(self.inputs[input.0 as usize]?)?;
-        let constant = self.layout.get(param)?;
-        if constant.root != RootType::Constants {
-            return None;
-        }
-        Some(RootIndexedView {
-            table_slot: base.slot,
-            constant_slot: constant.slot,
-            constant_dword,
-            byte_offset: address.offset.wrapping_add(u32::from(first) * 4),
-            shift,
-        })
     }
 
     fn sum(&self, t: Term) -> Sum {
@@ -1147,8 +1070,14 @@ impl<'a> Tracer<'a> {
         if let Some(source) = self.phi(words, joins, known)? {
             return Ok(source);
         }
-        if let Some(source) = self.select(words, joins, known)? {
-            return Ok(source);
+        // Words an `s_cselect` or `s_cmov` picks by SCC.
+        let picked = |w: &Term| {
+            matches!(*w, Term::Value(v) if self.def(v).is_some_and(|i| {
+                matches!(i.name(), "s_cselect_b32" | "s_cselect_b64" | "s_cmov_b32" | "s_cmov_b64")
+            }))
+        };
+        if words.iter().any(picked) {
+            return Err("a descriptor chosen by a condition");
         }
         let read = |w: &Term| match *w {
             Term::Value(v) => self.first_lane_source(v),
@@ -1378,97 +1307,6 @@ impl<'a> Tracer<'a> {
         only
     }
 
-    /// Words that `s_cselect` (or `s_cmov`) picks by one SCC value, traced
-    /// per outcome (other words are the same for both).
-    fn select(
-        &self,
-        words: &[Term],
-        joins: &mut Vec<usize>,
-        known: &mut Known,
-    ) -> Result<Option<Source>, &'static str> {
-        let picks: Vec<_> = words
-            .iter()
-            .map(|w| match *w {
-                Term::Value(v) => self.picked(v),
-                Term::Const(_) => None,
-            })
-            .collect();
-        let Some(scc) = picks.iter().flatten().map(|p| p.0).next() else {
-            return Ok(None);
-        };
-        if picks.iter().flatten().any(|p| p.0 != scc) {
-            return Err("a descriptor chosen by several conditions");
-        }
-        // Each level doubles the sources; selects count like joins (a
-        // marker no block index reaches).
-        if joins.len() >= MAX_JOINS {
-            return Err("a descriptor joined too often");
-        }
-        joins.push(usize::MAX);
-        let side = |set: bool| -> Vec<Term> {
-            words
-                .iter()
-                .zip(&picks)
-                .map(|(w, p)| match p {
-                    Some((_, t, f)) => {
-                        if set {
-                            *t
-                        } else {
-                            *f
-                        }
-                    }
-                    None => *w,
-                })
-                .collect()
-        };
-        let args = [true, false]
-            .into_iter()
-            .map(|set| self.classify(&side(set), joins, known))
-            .collect::<Result<_, _>>();
-        joins.pop();
-        Ok(Some(Source::Select { scc, args: args? }))
-    }
-
-    /// For `v` written by `s_cselect_b32`/`_b64` or `s_cmov_b32`/`_b64`:
-    /// the SCC it reads and the dword it is when SCC is set, then clear.
-    fn picked(&self, v: Value) -> Option<(Value, Term, Term)> {
-        let inst = self.def(v)?;
-        let Fields::Sop { dst, src, .. } = &inst.fields else {
-            return None;
-        };
-        let k = inst.writes.iter().position(|w| w.1 == v)? as u8;
-        let wide = match inst.name() {
-            "s_cselect_b32" | "s_cmov_b32" => false,
-            "s_cselect_b64" | "s_cmov_b64" => true,
-            _ => return None,
-        };
-        // A dword of a 32- or 64-bit operand: 64-bit inline integers are
-        // sign-extended; 64-bit literals and float constants are not
-        // followed.
-        let dword = |op: &Operand| match *op {
-            Operand::Scalar { code: NULL, .. } => Some(Term::Const(0)),
-            Operand::Scalar { code, .. } => Some(self.origin(inst.read(Reg::S(code + k))?)),
-            Operand::Const(c) if !wide => inline(c).map(Term::Const),
-            Operand::Const(c @ 128..=208) => {
-                let low = inline(c)?;
-                Some(Term::Const(if k == 0 {
-                    low
-                } else {
-                    ((low as i32) >> 31) as u32
-                }))
-            }
-            Operand::Literal(x) if !wide => Some(Term::Const(x)),
-            _ => None,
-        };
-        let set = dword(src.first()?)?;
-        let clear = if inst.name().starts_with("s_cmov") {
-            dword(dst.as_ref()?)?
-        } else {
-            dword(src.get(1)?)?
-        };
-        Some((inst.read(Reg::Scc)?, set, clear))
-    }
-
     /// `v` as some other dword with constant bits set.
     fn set_bits(&self, v: Value) -> Option<(Term, u32)> {
         if let Some((_, [x, Term::Const(bits)] | [Term::Const(bits), x])) =
@@ -1650,9 +1488,8 @@ impl<'a> Tracer<'a> {
 
     /// The source of descriptor dwords each lane holds its own of (a
     /// waterfall loop reads them from the first active lane): the same in
-    /// every lane, loaded per lane from memory a heap address points to, or
-    /// picked per lane between such sources, by a lane mask or by the path
-    /// the lane took. `known` holds in every lane that accesses them.
+    /// every lane, or picked per lane between such sources by the path the
+    /// lane took. `known` holds in every lane that accesses them.
     fn per_lane(
         &self,
         words: &[Term],
@@ -1664,183 +1501,12 @@ impl<'a> Tracer<'a> {
             .map(|&w| self.lane_value(w, known))
             .collect::<Result<Vec<_>, _>>()?;
         let words = &words[..];
-        let Some(&lane) = words.iter().find(|&&w| self.varies(w)) else {
+        if !words.iter().any(|&w| self.varies(w)) {
             return self.classify(words, joins, known);
-        };
-        if let Some(source) = self.fetched(words, known)? {
-            return Ok(source);
         }
-        if let Some(source) = self.lane_select(words, joins, known)? {
-            return Ok(source);
-        }
-        if let Some(source) = self.lane_phi(words, joins, known)? {
-            return Ok(source);
-        }
-        let Term::Value(v) = lane else { unreachable!() };
-        let name = self.def(v).map(|i| i.name());
-        Err(match name {
-            _ if self.inputs[v.0 as usize].is_some() => {
-                "a descriptor read from the first lane of an input VGPR"
-            }
-            None => "a descriptor read from the first lane of a phi",
-            Some(n) if n.starts_with("ds_read") => {
-                "a descriptor read from the first lane of an LDS read"
-            }
-            Some(n) if n.starts_with("buffer_load") => {
-                "a descriptor read from the first lane of a buffer load"
-            }
-            Some(n) if n.starts_with("global_load") || n.starts_with("flat_load") => {
-                "a descriptor read from the first lane of a partial or mixed load"
-            }
-            Some(_) => "a descriptor read from the first lane of computed VGPRs",
-        })
+        self.lane_phi(words, joins, known)?
+            .ok_or("a descriptor read from the first lane of computed VGPRs")
     }
-
-    /// Dwords of `global_load_dword*` that line up: `first..` of one load,
-    /// then the bytes that follow (an image descriptor takes two
-    /// `global_load_dwordx4`).
-    fn fetched(&self, words: &[Term], known: &Known) -> Result<Option<Source>, &'static str> {
-        let at = |w: &Term| -> Option<(Site, usize)> {
-            let Term::Value(v) = *w else { return None };
-            let site = self.defs[v.0 as usize]?;
-            let inst = self.inst(site);
-            if !inst.name().starts_with("global_load_dword") {
-                return None;
-            }
-            let k = inst
-                .writes
-                .iter()
-                .filter(|w| matches!(w.0, Reg::V(_)))
-                .position(|w| w.1 == v)?;
-            Some((site, k))
-        };
-        let Some(sites) = words.iter().map(at).collect::<Option<Vec<_>>>() else {
-            return Ok(None);
-        };
-        let address = |site: Site| {
-            let inst = self.inst(site);
-            let Fields::Flat {
-                addr,
-                saddr,
-                offset,
-                ..
-            } = &inst.fields
-            else {
-                return Err("a global load");
-            };
-            self.flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset)
-        };
-        let (load, first) = sites[0];
-        let a0 = address(load)?;
-        for (k, &(site, dword)) in sites.iter().enumerate() {
-            self.runs(site, known)?;
-            let a = address(site)?;
-            let want = a0.offset.wrapping_add(4 * (first + k) as u32);
-            if (a.param, a.dynamic) != (a0.param, a0.dynamic)
-                || a.offset.wrapping_add(4 * dword as u32) != want
-            {
-                return Err("a descriptor read from the first lane of loads that do not line up");
-            }
-        }
-        Ok(Some(Source::Fetched {
-            load,
-            first: first as u8,
-        }))
-    }
-
-    /// Words that `v_cndmask_b32` picks by one lane mask, traced per outcome
-    /// (other words are the same for both).
-    fn lane_select(
-        &self,
-        words: &[Term],
-        joins: &mut Vec<usize>,
-        known: &mut Known,
-    ) -> Result<Option<Source>, &'static str> {
-        let picks: Vec<_> = words
-            .iter()
-            .map(|w| match *w {
-                Term::Value(v) => self.lane_picked(v),
-                Term::Const(_) => None,
-            })
-            .collect();
-        let Some(mask) = picks.iter().flatten().map(|p| p.0).next() else {
-            return Ok(None);
-        };
-        if picks.iter().flatten().any(|p| p.0 != mask) {
-            return Err("a descriptor chosen per lane by several masks");
-        }
-        for (w, p) in words.iter().zip(&picks) {
-            if let (Term::Value(v), Some(_)) = (*w, p)
-                && let Some(site) = self.defs[v.0 as usize]
-            {
-                self.runs(site, known)?;
-            }
-        }
-        if joins.len() >= MAX_JOINS {
-            return Err("a descriptor joined too often");
-        }
-        joins.push(usize::MAX);
-        // Each side holds where the lane's bit of the mask is set, or clear.
-        let bit = self.lanes.and_then(|l| l.masks.get(&mask).copied());
-        let side = |set: bool| -> Vec<Term> {
-            words
-                .iter()
-                .zip(&picks)
-                .map(|(w, p)| match p {
-                    Some((_, t, f)) => {
-                        if set {
-                            *t
-                        } else {
-                            *f
-                        }
-                    }
-                    None => *w,
-                })
-                .collect()
-        };
-        let args = [true, false]
-            .into_iter()
-            .map(|set| {
-                let n = known.len();
-                known.extend(bit.map(|b| (b, set)));
-                let arg = self.per_lane(&side(set), joins, known);
-                known.truncate(n);
-                arg
-            })
-            .collect::<Result<_, _>>();
-        joins.pop();
-        Ok(Some(Source::Lanes { mask, args: args? }))
-    }
-
-    /// For `v` written by a plain `v_cndmask_b32`: the low dword of the
-    /// lane mask it reads, and the dword it is where the lane's bit is set
-    /// (src1), then clear (src0).
-    fn lane_picked(&self, v: Value) -> Option<(Value, Term, Term)> {
-        let inst = self.def(v)?;
-        let Fields::Valu(f) = &inst.fields else {
-            return None;
-        };
-        let Some(Operand::Vector { reg, .. }) = f.dst else {
-            return None;
-        };
-        if inst.name() != "v_cndmask_b32"
-            || inst.write(Reg::V(reg)) != Some(v)
-            || f.abs != 0
-            || f.neg != 0
-            || f.clamp
-            || f.omod != 0
-            || f.sdwa.is_some()
-            || f.dpp.is_some()
-        {
-            return None;
-        }
-        let [clear, set, Operand::Scalar { code, .. }] = f.src[..] else {
-            return None;
-        };
-        let mask = inst.read(Reg::S(code))?;
-        Some((mask, self.raw(inst, &set)?, self.raw(inst, &clear)?))
-    }
-
     /// Per-lane words that phis of one block join, as an if/else on a
     /// per-lane condition leaves them: traced on each edge into the block
     /// that lanes in `known` can take (other words hold on every edge).

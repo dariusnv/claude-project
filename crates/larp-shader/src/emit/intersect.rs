@@ -25,17 +25,17 @@
 
 use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
 use crate::bvh;
-use crate::resource::BvhNodes;
 
-/// Where the instruction's node is.
+/// Where the instruction's node is, in title memory: the raw view of the
+/// host copy holding the node's first 64 bytes and the node's byte in it
+/// ([`Lower::memory`]), and the node's address, for the second half of a
+/// 128-byte node.
 #[derive(Clone, Copy)]
-enum NodeAt {
-    /// At this byte of a raw buffer of the host.
-    Buffer { handle: V, byte: V },
-    /// In title memory: the raw view of the host copy holding the node's
-    /// first 64 bytes and the node's byte in it ([`Lower::memory`]),
-    /// and the node's address, for the second half of a 128-byte node.
-    Memory { handle: V, byte: V, low: V, high: V },
+struct NodeAt {
+    handle: V,
+    byte: V,
+    low: V,
+    high: V,
 }
 
 /// The ray operands, as floats.
@@ -91,13 +91,8 @@ impl<'a> Lower<'a> {
             .find(|n| n.0 == site)
             .map(|n| n.1)
             .ok_or("an untracked ray-tracing structure")?;
-        let (sort, barycentrics) = match nodes {
-            BvhNodes::Resource => (true, true),
-            BvhNodes::Memory { word1, word3 } => (
-                word1 & bvh::BOX_SORT != 0,
-                word3 & bvh::RETURN_BARYCENTRICS != 0,
-            ),
-        };
+        let sort = nodes.word1 & bvh::BOX_SORT != 0;
+        let barycentrics = nodes.word3 & bvh::RETURN_BARYCENTRICS != 0;
         if !barycentrics {
             // Mode 0 returns a triangle id and a hit status in the last two
             // dwords; no program of the title asks for it.
@@ -121,50 +116,27 @@ impl<'a> Lower<'a> {
             direction: [f[4], f[5], f[6]],
             inverse: [f[7], f[8], f[9]],
         };
-        let c = self.cur;
-        let at = match nodes {
-            BvhNodes::Resource => {
-                let src = self
-                    .descriptors
-                    .get(&(site, false))
-                    .copied()
-                    .ok_or("an untracked ray-tracing structure")?;
-                let handle = self.handle(src, false, (11, 0))?;
-                // (pointer >> 3) << 6 from the buffer's start.
-                let (kind_bits, k3) = (self.s.m.i32(!7), self.s.m.i32(3));
-                let byte = self.s.m.bin(c, Bin::And, pointer, kind_bits);
-                let byte = self.s.m.bin(c, Bin::Shl, byte, k3);
-                // Plus the bytes the host's raw view begins early by, as
-                // every raw read through a view from a table or the heap
-                // (`shader.rs` `SLOT_SHIFTS`).
-                let byte = match self.view_shift(src)? {
-                    Some(shift) => self.shifted(byte, shift),
-                    None => byte,
-                };
-                NodeAt::Buffer { handle, byte }
+        let at = {
+            let Operand::Scalar { code, .. } = *rsrc else {
+                return Err("a ray-tracing structure descriptor not in SGPRs");
+            };
+            let mut words = [pointer; 2];
+            for (k, w) in words.iter_mut().enumerate() {
+                let v = inst
+                    .read(Reg::S(code + k as u8))
+                    .ok_or("an unread operand")?;
+                *w = self.i32_of(v)?;
             }
-            BvhNodes::Memory { .. } => {
-                let Operand::Scalar { code, .. } = *rsrc else {
-                    return Err("a ray-tracing structure descriptor not in SGPRs");
-                };
-                let mut words = [pointer; 2];
-                for (k, w) in words.iter_mut().enumerate() {
-                    let v = inst
-                        .read(Reg::S(code + k as u8))
-                        .ok_or("an unread operand")?;
-                    *w = self.i32_of(v)?;
-                }
-                let (low, high) = self.bvh_address(words[0], words[1], pointer, pointer_high);
-                // One look for the node's copy, before the branches: a
-                // node is 64 bytes on 64, so its first half lies in one
-                // 64 KiB page whatever its kind.
-                let (handle, byte) = self.memory(low, high, guard);
-                NodeAt::Memory {
-                    handle,
-                    byte,
-                    low,
-                    high,
-                }
+            let (low, high) = self.bvh_address(words[0], words[1], pointer, pointer_high);
+            // One look for the node's copy, before the branches: a
+            // node is 64 bytes on 64, so its first half lies in one
+            // 64 KiB page whatever its kind.
+            let (handle, byte) = self.memory(low, high, guard);
+            NodeAt {
+                handle,
+                byte,
+                low,
+                high,
             }
         };
         let zero = self.s.m.i32(0);
@@ -229,16 +201,16 @@ impl<'a> Lower<'a> {
         for start in (0..count).step_by(4) {
             let n = (count - start).min(4);
             let node_byte = offset + 4 * start;
-            let (handle, mut byte) = match at {
-                NodeAt::Buffer { handle, byte } => (handle, byte),
-                NodeAt::Memory { handle, byte, .. } if node_byte < 64 => (handle, byte),
-                NodeAt::Memory { low, high, .. } => *second.get_or_insert_with(|| {
-                    let (low, high) = self.address_plus(low, high, 64);
+            let (handle, mut byte) = if node_byte < 64 {
+                (at.handle, at.byte)
+            } else {
+                *second.get_or_insert_with(|| {
+                    let (low, high) = self.address_plus(at.low, at.high, 64);
                     // Every lane in this block runs the instruction.
                     let (handle, byte) = self.memory(low, high, None);
                     let k64 = self.s.m.i32(64);
                     (handle, self.s.m.bin(self.cur, Bin::Sub, byte, k64))
-                }),
+                })
             };
             let c = self.cur;
             if let Some(b) = base {

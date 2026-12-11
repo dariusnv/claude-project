@@ -130,7 +130,6 @@ pub use shader::{
     SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
-pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
@@ -189,8 +188,6 @@ pub struct HostShader {
     /// Root UAVs (raw buffers) the shader reads or writes: `u<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_uavs: Vec<u8>,
-    /// Heap descriptors that can be selected from root state at bind time.
-    pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
     /// Table descriptors (root parameter, dword in the table), in order,
     /// whose buffer the shader moves sixteen bits a channel through as
     /// unsigned integers, through an unsigned handle: every access through
@@ -264,23 +261,6 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    let first = translate_for_host(container);
-    // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a program
-    // that does not translate for 64 lanes is translated once more with the forms for 32
-    // lanes, the ones tested on NVIDIA. Every program that translates stays as it was.
-    // (Upstream larpcity/larp `750aabb`: without it, four compute programs were refused on
-    // such hosts and their draws dropped - issue #39's broken faces.)
-    if matches!(first, Err(ShaderError::Unsupported { .. })) && lower::host_runs_wave64() && !host_uses_wave32() {
-        if let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container)) {
-            return Ok(shader);
-        }
-    }
-    first
-}
-
-/// [`translate`] with the forms of the host's wave size (or those
-/// [`lower::with_forced_wave32`] asks for).
-fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
     let p = crate::spill::build(&native)?;
@@ -338,7 +318,6 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
-        root_indexed_views: Vec::new(),
         half_views: Vec::new(),
         half_accesses: 0,
         constant_reads: Vec::new(),
@@ -491,29 +470,6 @@ fn emit_forms(
         }
     }
     let original = emit_program(c, native, p, st, io, res);
-    // A console wave64 compute program on a host that runs the console's waves (64 lanes,
-    // AMD) refused where not every lane runs: once more without its early-outs, then
-    // without its skips, as the 32-lane forms below do. Both forms are the program as it
-    // is (EXEC still masks every vector instruction and effect, and a wave with no lane
-    // left walks the region inert), so the cross-lane code then sits where every lane
-    // runs. Only for programs that do not translate otherwise; every other program's
-    // translation stays as it was. (Upstream larpcity/larp `750aabb`, for #39.)
-    if !host_uses_wave32()
-        && native.stage == HwStage::Cs
-        && native.wave64
-        && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what))
-    {
-        for form in [ir::without_early_outs(p), ir::without_skips(p, false), ir::without_skips(p, true)] {
-            let Some(p) = form else { continue };
-            let Ok(st) = structure::structure(&p) else { continue };
-            let Ok(io) = io::raise(&p, native) else { continue };
-            let Ok(res) = resource::track(&p, &native.layout, native.stage, Some(&st)) else { continue };
-            let again = emit_program(c, native, &p, &st, &io, &res);
-            if again.is_ok() {
-                return again.map(|(shader, _)| shader);
-            }
-        }
-    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -1119,13 +1075,11 @@ fn emit_program(
             }
         }
     }
-    // Per-primitive outputs are constant. The console never exports a
-    // primitive id or cull flag a mesh shader writes (it culls with the
-    // primitive export), so those rows are left out.
-    let mut prims = sig(FourCC::PSG1)?;
-    prims.retain(|e| !matches!(e.kind, 10 | 30));
-    for e in &mut prims {
-        e.interp = 1;
+    // The console never exports a primitive id or cull flag a mesh shader
+    // writes (it culls with the primitive export), so those rows are left
+    // out; other per-primitive outputs are not translated.
+    if sig(FourCC::PSG1)?.iter().any(|e| !matches!(e.kind, 10 | 30)) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "a per-primitive output" });
     }
     // A mesh group's id arrives multiplied by max(threads, vertices,
     // primitives) (the code divides by that); the thread count is in PSV0
@@ -1152,7 +1106,6 @@ fn emit_program(
         res,
         inputs,
         outputs,
-        prims,
         mesh_stride,
     };
     let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
@@ -1174,10 +1127,9 @@ fn emit_program(
             })
             .collect(),
         samplers: l.samplers,
-        root_cbvs: l.root_cbvs,
+        root_cbvs: Vec::new(),
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
-        root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
         half_accesses: l.half_accesses,
         lds_meetings: l.lds_meetings,

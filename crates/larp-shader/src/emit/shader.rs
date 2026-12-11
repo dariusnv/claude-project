@@ -130,26 +130,6 @@ pub fn heap_view_slot() -> u32 {
     view_title_limit() + 1
 }
 
-/// Entries of the loop report's buffer ([`loop_report_slot`]), a power of
-/// two; an entry is four dwords.
-pub const LOOP_REPORT_ENTRIES: u32 = 1 << 16;
-
-/// The view-heap slot of the loop report's buffer ([`super::loop_report`]):
-/// the slot after [`heap_view_slot`], the same in every shader translated
-/// under one limit. The host shows the buffer there, writable; where it
-/// does not, the slot is null and the stores do nothing.
-pub fn loop_report_slot() -> u32 {
-    heap_view_slot() + 1
-}
-
-const LOOP_REPORT_MARK: u32 = 0x4c4f_4f50;
-
-/// The program and loop offset of a loop report entry, if it is whole
-/// ([`loop_report_entry`]).
-pub fn loop_report_read(d: [u32; 4]) -> Option<(u64, u32)> {
-    (d[3] == d[0] ^ d[1] ^ d[2] ^ LOOP_REPORT_MARK).then(|| (u64::from(d[0]) << 32 | u64::from(d[1]), d[2]))
-}
-
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the
@@ -306,8 +286,6 @@ pub(crate) struct Shader {
     pub pixel: bool,
     pub inputs: Vec<SigElement>,
     pub outputs: Vec<SigElement>,
-    /// A mesh shader's per-primitive outputs.
-    pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
@@ -319,7 +297,6 @@ pub(crate) struct Shader {
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
     /// Root CBVs read, by root parameter index, with their handles.
-    pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
@@ -405,13 +382,11 @@ impl Shader {
             pixel,
             inputs: Vec::new(),
             outputs: Vec::new(),
-            prims: Vec::new(),
             mesh: None,
             geometry: None,
             user_data: 0,
             samplers: 0,
             cmp_samplers: 0,
-            root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             flags: 0,
@@ -552,30 +527,6 @@ impl Shader {
         );
         // The size is known in `finish`, which fixes this placeholder.
         self.annotate(block, h, 13, u32::MAX)
-    }
-
-    /// The handle of the root CBV of root parameter `slot`, made in the
-    /// entry block.
-    pub fn root_cbv_handle(&mut self, slot: u8) -> V {
-        if let Some(&(_, h)) = self.root_cbvs.iter().find(|r| r.0 == slot) {
-            return h;
-        }
-        let r = self.m.i32(u32::from(slot));
-        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(2)];
-        let bind = self.m.aggregate(self.t.bind, &bind);
-        let f = self.m.bool(false);
-        let block = self.entry;
-        let h = self.op(
-            block,
-            "createHandleFromBinding",
-            Attr::ReadNone,
-            self.t.handle,
-            217,
-            &[bind, r, f],
-        );
-        let h = self.annotate(block, h, 13, 65536);
-        self.root_cbvs.push((slot, h));
-        h
     }
 
     /// The handle of the root SRV (a raw buffer) of root parameter `slot`.
@@ -812,7 +763,6 @@ impl Shader {
         };
         if self.user_data > 0
             || self.samplers > 0
-            || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
         {
@@ -842,29 +792,11 @@ impl Shader {
                     dxil_kind: 13,
                 });
             }
+            // (made as they always were: the output keeps them)
             let blob = self.m.array(16384, self.t.i32);
             let ty = self.m.named_struct("RootCbv", vec![blob]);
             let p = self.m.ptr(ty);
-            let u = self.m.undef(p);
-            for (slot, _) in self.root_cbvs.clone() {
-                let ops = vec![
-                    Some(i32c(&mut self, cbv_list.len() as u32)),
-                    Some(self.m.md_value(u)),
-                    Some(empty),
-                    Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                    Some(i32c(&mut self, u32::from(slot))),
-                    Some(i32c(&mut self, 1)),
-                    Some(i32c(&mut self, 65536)),
-                    None,
-                ];
-                cbv_list.push(Some(self.m.md_node(ops)));
-                bindings.push(Binding {
-                    kind: 2,
-                    space: ROOT_CBV_SPACE,
-                    register: u32::from(slot),
-                    dxil_kind: 13,
-                });
-            }
+            self.m.undef(p);
             if !cbv_list.is_empty() {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
@@ -1000,9 +932,10 @@ impl Shader {
             };
             let (ni, no) = (scalars(&self.inputs), scalars(&self.outputs));
             let mut view = vec![ni, no];
-            // Mesh shaders have no inputs: then the primitive outputs' count.
+            // Mesh shaders have no inputs: then the primitive outputs' count
+            // (none).
             if self.mesh.is_some() {
-                view.push(scalars(&self.prims));
+                view.push(0);
             }
             for _ in 0..ni {
                 for k in 0..no.div_ceil(32) {
@@ -1030,7 +963,7 @@ impl Shader {
         let sigs = if graphics {
             let ins = self.signature_md(self.inputs.clone());
             let outs = self.signature_md(self.outputs.clone());
-            let prims = self.signature_md(self.prims.clone());
+            let prims = self.signature_md(Vec::new());
             Some(self.m.md_node(vec![ins, outs, prims]))
         } else {
             None
@@ -1180,7 +1113,6 @@ impl Shader {
             flag: flag && self.threads.is_none(),
             inputs: &self.inputs,
             outputs: &self.outputs,
-            prims: &self.prims,
             mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
@@ -1188,7 +1120,7 @@ impl Shader {
             wave_size: self.wave_size,
         });
         let hash = [0u8; 20];
-        let psg1 = container::signature(&self.prims, false);
+        let psg1 = container::signature(&[], false);
         let mut parts: Vec<(&[u8; 4], &[u8])> =
             vec![(b"SFI0", &sfi0), (b"ISG1", &isg1), (b"OSG1", &osg1)];
         if self.mesh.is_some() {

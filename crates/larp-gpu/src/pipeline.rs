@@ -978,7 +978,6 @@ mod stream_tests {
                 root_cbvs: Vec::new(),
                 root_srvs: vec![SLOT_TABLES, SLOT_MEMORY],
                 root_uavs: Vec::new(),
-                root_indexed_views: Vec::new(),
                 half_views: vec![(2, 16), (2, 8)],
                 half_accesses: 2,
                 constant_reads: Vec::new(),

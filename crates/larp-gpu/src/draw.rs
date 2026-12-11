@@ -4328,24 +4328,14 @@ impl State {
                 Described::Persistent(i) => At::Persistent(i),
             };
             // The entries the stage reads beside those it names: those it
-            // selects by a root constant, those it moves halves through (a
-            // range of several views names only its first).
-            let picks: &[u32] = if table_plan.indexed.is_empty() && table_plan.halves.last().is_none_or(|&k| k < LIST_MOST) {
+            // moves halves through (a range of several views names only its
+            // first), in order, each once.
+            let picks: &[u32] = if table_plan.halves.last().is_none_or(|&k| k < LIST_MOST) {
                 &table_plan.halves
             } else {
+                once!(slot, "table entry: one selected past the most a list holds is not written");
                 selected.clear();
-                selected.extend(table_plan.indexed.iter().map(|index| {
-                    let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
-                    // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                }));
-                selected.extend_from_slice(&table_plan.halves);
-                selected.sort_unstable();
-                selected.dedup();
-                if selected.last().is_some_and(|&k| k >= LIST_MOST) {
-                    once!(slot, "table entry: one selected past the most a list holds is not written");
-                    selected.retain(|&k| k < LIST_MOST);
-                }
+                selected.extend(table_plan.halves.iter().copied().filter(|&k| k < LIST_MOST));
                 &selected[..]
             };
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };

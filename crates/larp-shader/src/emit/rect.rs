@@ -45,8 +45,7 @@ const MAX_SCALARS: u32 = 1024;
 /// translated pixel shader `ps` (both as [`super::HostShader::dxil`]). Its
 /// inputs and outputs are the vertex shader's outputs, register for
 /// register, so it links with both. A pixel shader that declares a
-/// primitive id gets the rectangle's number, which the host leaves to the
-/// geometry stage when there is one.
+/// primitive id is refused.
 pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
     let sig = |dxil: &[u8], fourcc| -> Result<Vec<SigElement>, ShaderError> {
         let c = Container::parse(dxil)?;
@@ -92,32 +91,14 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         max_vertices: VERTICES,
     });
     s.inputs = outputs.clone();
-    // The primitive id the pixel shader declares, as one more output.
+    // The primitive id the pixel shader declares, which no output gives.
     let wanted = ps_inputs
         .iter()
         .find(|e| e.kind == 10 && e.row.is_some())
         .filter(|_| !outputs.iter().any(|o| o.kind == 10));
-    let primitive = match wanted {
-        Some(e) => {
-            // Alone in its columns, and in a row of constant elements.
-            let clash = outputs.iter().any(|o| {
-                let overlap = o.col < e.col + e.cols && e.col < o.col + o.cols;
-                o.row == e.row && (o.interp != 1 || overlap)
-            });
-            if clash {
-                return Err(unsupported(
-                    "a rectangle list whose primitive id shares a register with a vertex output",
-                ));
-            }
-            outputs.push(SigElement {
-                interp: 1,
-                usage: (1 << e.cols) - 1,
-                ..e.clone()
-            });
-            Some(outputs.len() - 1)
-        }
-        None => None,
-    };
+    if wanted.is_some() {
+        return Err(unsupported("a rectangle list whose pixel shader reads the primitive id"));
+    }
     let scalars: u32 = outputs.iter().map(|e| u32::from(e.cols)).sum();
     if scalars * VERTICES > MAX_SCALARS {
         return Err(unsupported(
@@ -203,12 +184,6 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         emitted.push(out);
     }
 
-    // The rectangle's number: the triangle's, three vertices a rectangle.
-    let mut number = None;
-    if let Some(id) = primitive {
-        let n = s.op(b, "primitiveID.i32", Attr::ReadNone, s.t.i32, 108, &[]);
-        number = Some((id, n));
-    }
     let stream = s.m.i8(0);
     for vertex in 0..VERTICES as usize {
         for (id, columns) in emitted.iter().enumerate() {
@@ -226,10 +201,6 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
                 ];
                 s.op(b, name, Attr::NoUnwind, s.t.void, 5, &args);
             }
-        }
-        if let Some((id, n)) = number {
-            let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(0), n];
-            s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &args);
         }
         s.op(b, "emitStream", Attr::NoUnwind, s.t.void, 97, &[stream]);
         // The strip ends after the first triangle.

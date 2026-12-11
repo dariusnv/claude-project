@@ -119,17 +119,12 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
 pub(crate) const MESH_OUTPUT_LIMIT: u64 = 32 * 1024;
 
 /// A mesh shader's output size as the DXIL validator measures it against
-/// [`MESH_OUTPUT_LIMIT`]: 4 bytes per component of every vertex element
-/// and primitive element, times the maxima rounded up to multiples of 32.
-pub(crate) fn mesh_output_bytes(
-    vertex: &[SigElement],
-    primitive: &[SigElement],
-    max_vertices: u32,
-    max_primitives: u32,
-) -> u64 {
-    let scalars = |els: &[SigElement]| els.iter().map(|e| u64::from(e.cols)).sum::<u64>();
-    let align = |n: u32| u64::from(n).next_multiple_of(32);
-    4 * (scalars(vertex) * align(max_vertices) + scalars(primitive) * align(max_primitives))
+/// [`MESH_OUTPUT_LIMIT`]: 4 bytes per component of every vertex element,
+/// times the vertex maximum rounded up to a multiple of 32 (the programs
+/// translated have no per-primitive outputs).
+pub(crate) fn mesh_output_bytes(vertex: &[SigElement], max_vertices: u32) -> u64 {
+    let scalars: u64 = vertex.iter().map(|e| u64::from(e.cols)).sum();
+    4 * scalars * u64::from(max_vertices).next_multiple_of(32)
 }
 
 /// A resource bound by register, as `PSV0` lists it.
@@ -150,8 +145,6 @@ pub(crate) struct Psv<'a> {
     pub flag: bool,
     pub inputs: &'a [SigElement],
     pub outputs: &'a [SigElement],
-    /// Mesh: per-primitive outputs.
-    pub prims: &'a [SigElement],
     /// Mesh: its state and the group-shared bytes it declares.
     pub mesh: Option<(super::shader::Mesh, u32)>,
     /// Geometry (triangles in, triangle strips out on stream 0): its
@@ -206,9 +199,7 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         info[0..4].copy_from_slice(&shared.to_le_bytes());
         info[12..14].copy_from_slice(&(mesh.max_vertices as u16).to_le_bytes());
         info[14..16].copy_from_slice(&(mesh.max_primitives as u16).to_le_bytes());
-        info[26] = vectors(p.prims) as u8;
         info[27] = mesh.topology;
-        info[30] = p.prims.len() as u8;
     }
     if let Some(max_vertices) = p.geometry {
         // Input primitive (3: triangles), output topology (5: triangle
@@ -234,7 +225,7 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     let mut strings = vec![0u8];
     let mut indices: Vec<u32> = Vec::new();
     let mut elements = Vec::new();
-    for e in p.inputs.iter().chain(p.outputs).chain(p.prims) {
+    for e in p.inputs.iter().chain(p.outputs) {
         let name = if e.kind == 0 {
             let needle: Vec<u8> = e.name.bytes().chain([0]).collect();
             match find(&strings, &needle) {

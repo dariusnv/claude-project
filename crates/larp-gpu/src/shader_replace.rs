@@ -1136,7 +1136,6 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
-        root_indexed_views: Vec::new(),
         half_views: Vec::new(),
         half_accesses: 0,
         lds_meetings: [0; 2],

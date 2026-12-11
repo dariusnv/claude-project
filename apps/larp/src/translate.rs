@@ -644,7 +644,6 @@ fn tally_io(r: &io::Io, t: &mut Tally) {
             io::Target::Param { .. } => "param",
             io::Target::Unread => "unread param",
             io::Target::Primitive => "primitive",
-            io::Target::PrimitiveParam { .. } => "primitive param",
         };
         *t.exports.entry(kind).or_default() += 1;
         t.compressed += usize::from(e.compressed);
@@ -659,7 +658,7 @@ fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
     let mut traced = HashSet::new();
     for leaf in r.descriptors.iter().flat_map(|d| d.source.leaves()) {
         let a = match *leaf {
-            resource::Source::Loaded { load, .. } | resource::Source::Fetched { load, .. } => {
+            resource::Source::Loaded { load, .. } => {
                 t.loaded += 1;
                 address(load)
             }
@@ -672,10 +671,7 @@ fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
                 t.constant += 1;
                 None
             }
-            resource::Source::Phi { .. }
-            | resource::Source::Select { .. }
-            | resource::Source::Lanes { .. }
-            | resource::Source::LanePhi { .. } => {
+            resource::Source::Phi { .. } | resource::Source::LanePhi { .. } => {
                 unreachable!("leaves are no phis, selects or per-lane choices")
             }
         };

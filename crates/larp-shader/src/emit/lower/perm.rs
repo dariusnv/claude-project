@@ -310,7 +310,6 @@ mod tests {
                 res: &res,
                 inputs: Vec::new(),
                 outputs: Vec::new(),
-                prims: Vec::new(),
                 mesh_stride: 0,
             })
             .expect("lower");
@@ -326,10 +325,9 @@ mod tests {
                 user_data: l.user_data,
                 static_samplers: Vec::new(),
                 samplers: l.samplers,
-                root_cbvs: l.root_cbvs,
+                root_cbvs: Vec::new(),
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
-                root_indexed_views: res.root_indexed_views.clone(),
                 half_views: l.half_views,
                 half_accesses: l.half_accesses,
                 lds_meetings: l.lds_meetings,

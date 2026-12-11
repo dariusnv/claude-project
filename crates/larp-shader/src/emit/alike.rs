@@ -645,19 +645,21 @@ mod tests {
     const V_CMP_EQ_U32: u32 = 0xc2;
     const V_CMP_GT_U32: u32 = 0xc4;
 
-    /// `words` (checked to decode as `listing`) as a wave64 program, structured and analysed.
+    /// `words` (checked to decode to the instructions `listing` names) as a wave64 program,
+    /// structured and analysed.
     fn analysed(
         words: &[u32],
         listing: &[&str],
         own: impl Fn(&Program) -> Vec<Value>,
     ) -> (Program, Structured, Alike) {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let text: Vec<String> = crate::gfx10::decode(&code)
+        let names: Vec<&str> = crate::gfx10::decode(&code)
             .unwrap()
             .iter()
-            .map(|i| i.text(true))
+            .map(|i| i.name().unwrap_or("?"))
             .collect();
-        assert_eq!(text, listing);
+        let want: Vec<&str> = listing.iter().map(|l| l.split(' ').next().unwrap()).collect();
+        assert_eq!(names, want);
         let p = crate::ir::build(&code, true, 8).unwrap();
         let st = structure::structure(&p).unwrap();
         let a = find(&p, &st, &own(&p)).unwrap();

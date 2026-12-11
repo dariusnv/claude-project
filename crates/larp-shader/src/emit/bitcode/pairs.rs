@@ -318,29 +318,8 @@ impl Module {
                     WAVE_BALLOT => {
                         ballots.insert(i);
                     }
-                    WAVE_ACTIVE_OP | WAVE_PREFIX_OP => {
-                        let Op::Call(_, args) = &inst.op else { unreachable!() };
-                        let op = args.get(2).and_then(|&a| self.int_value(a));
-                        let plain = matches!(
-                            self.types[inst.ty.0 as usize],
-                            TypeDef::Int(32) | TypeDef::Float | TypeDef::Double
-                        );
-                        let double = self.types[inst.ty.0 as usize] == TypeDef::Double;
-                        let ok = match (code, op) {
-                            (_, Some(0)) => plain,
-                            (WAVE_ACTIVE_OP, Some(2 | 3)) => plain && !double,
-                            _ => false,
-                        };
-                        if !ok {
-                            return Err(REDUCTION);
-                        }
-                    }
-                    WAVE_ACTIVE_BIT => {
-                        let Op::Call(_, args) = &inst.op else { unreachable!() };
-                        if !matches!(args.get(2).and_then(|&a| self.int_value(a)), Some(0..=2)) {
-                            return Err(REDUCTION);
-                        }
-                    }
+                    // (no reduction is paired)
+                    WAVE_ACTIVE_OP | WAVE_PREFIX_OP | WAVE_ACTIVE_BIT => return Err(REDUCTION),
                     _ => {}
                 }
             }
@@ -772,55 +751,6 @@ impl Pairing<'_> {
                 let a = read(self, la);
                 let b = if la == lb { a } else { read(self, lb) };
                 self.map.insert(i, [a, b]);
-            }
-            WAVE_ACTIVE_OP | WAVE_ACTIVE_BIT => {
-                self.m.insts[i as usize].op = with(xa);
-                out.push(i);
-                let a = V::Inst(i);
-                let b = if xa == xb { a } else { self.m.make(out, ty, with(xb)) };
-                let op = args.get(2).and_then(|&k| self.m.int_value(k)).ok_or(REDUCTION)?;
-                let both = match (code, op) {
-                    (WAVE_ACTIVE_OP, 0) => self.m.make(out, ty, Op::Bin(Bin::Add, a, b)),
-                    (WAVE_ACTIVE_OP, 2 | 3) => {
-                        let float = self.m.types[ty.0 as usize] == TypeDef::Float;
-                        let unsigned = args.get(3).and_then(|&k| self.m.int_value(k)) == Some(1);
-                        // FMax 35, FMin 36, IMax 37, IMin 38, UMax 39, UMin 40
-                        let binary = match (float, unsigned, op == 3) {
-                            (true, _, true) => 35,
-                            (true, _, false) => 36,
-                            (false, false, true) => 37,
-                            (false, false, false) => 38,
-                            (false, true, true) => 39,
-                            (false, true, false) => 40,
-                        };
-                        let g = self.m.dx_func(if float { "binary.f32" } else { "binary.i32" }, Attr::ReadNone, ty, &[ty, ty]);
-                        let k = self.m.i32(binary);
-                        self.m.make(out, ty, Op::Call(g, vec![k, a, b]))
-                    }
-                    (WAVE_ACTIVE_BIT, 0) => self.m.make(out, ty, Op::Bin(Bin::And, a, b)),
-                    (WAVE_ACTIVE_BIT, 1) => self.m.make(out, ty, Op::Bin(Bin::Or, a, b)),
-                    (WAVE_ACTIVE_BIT, 2) => self.m.make(out, ty, Op::Bin(Bin::Xor, a, b)),
-                    _ => return Err(REDUCTION),
-                };
-                self.map.insert(i, [both, both]);
-            }
-            WAVE_PREFIX_OP => {
-                self.m.insts[i as usize].op = with(xa);
-                out.push(i);
-                let sfx = match self.m.types[ty.0 as usize] {
-                    TypeDef::Int(32) => "i32",
-                    TypeDef::Float => "f32",
-                    TypeDef::Double => "f64",
-                    _ => return Err(REDUCTION),
-                };
-                let i8t = self.m.int(8);
-                let g = self.m.dx_func(&format!("waveActiveOp.{sfx}"), Attr::NoUnwind, ty, &[ty, i8t, i8t]);
-                let (k, sum) = (self.m.i32(WAVE_ACTIVE_OP as u32), self.m.i8(0));
-                let sign = args.get(3).copied().ok_or(NOT_KNOWN)?;
-                let total = self.m.make(out, ty, Op::Call(g, vec![k, xa, sum, sign]));
-                let below = self.m.make(out, ty, with(xb));
-                let second = self.m.make(out, ty, Op::Bin(Bin::Add, total, below));
-                self.map.insert(i, [V::Inst(i), second]);
             }
             _ => return Err(NOT_KNOWN),
         }
