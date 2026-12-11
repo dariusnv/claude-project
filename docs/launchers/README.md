@@ -1,45 +1,20 @@
-# Windows Launcher Templates (KB+M, Xbox, PlayStation)
+# Launchers
 
-Ready-to-use, pure-ASCII `.bat` launchers for the root of a LarpCity `Larp\` runtime folder (next to `bin\`, `controls.ini`, `cache\`, and `data\`).
+Plain `.bat` files for the top of your larp folder, next to `bin\`. Copy all four there. See [setup](../setup-and-quickstart.md) for the whole folder layout.
 
-Each launcher pairs the right input mode (`LARP_CONTROLS`) with matching on-screen button prompts (`LARP_PROMPTS`) and writes timestamped logs under `logs\`. The console window of each play launcher is titled `LarpCity - Series S/X (...)`; folder, file and `LARP_*` variable names are unchanged.
+| File | Run as | What it does |
+|---|---|---|
+| `1-Select-Game-Folder.bat` | you | Opens a folder picker. If the chosen folder holds `game_scarlett_master.exe`, it writes the folder's path to `game-dir.txt` (UTF-8, no byte order mark). |
+| `2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat` | administrator, once | Asks for 2048 MiB (cards with 12 GB or more) or 1024 MiB (8 to 10 GB), runs `bin\larp.exe nv-profile --mb <size>`, then shows the result with `bin\larp.exe nv-profile`. This raises the NVIDIA driver's shader heap for `larp.exe` and prevents `0x887A0005` device-removed crashes. |
+| `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` | administrator, optional | Adds or removes a Windows Defender real-time scanning exclusion for `cache\pipelines` only. |
+| `4-Play-SeriesX-Gamepad-Xbox.bat` | you (not as administrator) | Starts the game. |
 
-## Quick Usage
+## What the play launcher does
 
-Copy the `.bat` files from this folder into the root of your `Larp\` folder, then:
+1. Reads the game folder from `game-dir.txt`, and stops with a message if the file or `game_scarlett_master.exe` is missing.
+2. Makes `cache\`, `data\`, `logs\` and `mods\` beside itself if they are missing.
+3. Sets `LARP_CACHE_DIR` to `cache\`, `LARP_DATA_DIR` to `data\`, `LARP_DLSS_PATH` to `bin\dlss` and `LARP_SHADER_REPLACE` to `bin\shader-replace`.
+4. Runs `bin\larp.exe run "<game folder>\game_scarlett_master.exe" --console series-x --execute` and copies everything larp prints to `logs\larp-seriesx-xbox-<date>-<time>.log`.
+5. Keeps its window open if larp ends with an error, so you can read it.
 
-1. **`1-Select-Game-Folder.bat`** — opens a folder picker for the directory containing `game_scarlett_master.exe` and writes `game-dir.txt`.
-   - *Creating `game-dir.txt` by hand:* put the full path of the game folder on the first line and save the file as UTF-8 without a BOM (Notepad: **UTF-8**, not *UTF-8 with BOM* or *ANSI*), the same way the folder picker writes it. With another encoding, letters outside English (e.g. Cyrillic) can be misread, and older copies of these launchers reject any path saved with a BOM.
-2. **`2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat`** *(NVIDIA GPUs only, run once as Administrator)* — sets the NVIDIA driver shader heap (`2048 MiB` for 12 GB+ VRAM or `1024 MiB` for 8–10 GB VRAM) via `larp.exe nv-profile`.
-   - *Optional:* **`2b-Optional-Defender-Exclusion-RunAsAdmin.bat`** *(run as Administrator)* - excludes only `cache\pipelines` from Windows Defender real-time scanning, or removes that exclusion again. The first start writes about 75,000 small files there; Defender used about 4.5% of all processor time during a measured first compilation, so the gain is a few percent at most.
-3. **Launch normally (NOT as Administrator)** using the file that matches your console profile and controller:
-
-| Launcher | Profile | Input Mode | On-Screen Prompts | Notes |
-|---|---|---|---|---|
-| `3-Play-SeriesS-KBM.bat` / `3-Play-SeriesX-KBM.bat` | Series S / X | `LARP_CONTROLS=mnk` | PC key caps (`LARP_PROMPTS=keys`) | Direct 1:1 mouse (`LARP_MOUSE_CAMERA=direct`), `LARP_KEYBOARD_DRIVING=1`, `LARP_VEHICLE_AUTO_CENTER=0`, uses `controls.ini` |
-| `4-Play-SeriesS-Gamepad-Xbox.bat` / `4-Play-SeriesX-Gamepad-Xbox.bat` | Series S / X | `LARP_CONTROLS=pad` | Xbox (`A/B/X/Y`, `LARP_PROMPTS=xbox`) | Pure gamepad mode, mouse cursor stays free |
-| `5-Play-SeriesS-Gamepad-PS.bat` / `5-Play-SeriesX-Gamepad-PS.bat` | Series S / X | `LARP_CONTROLS=pad` | PlayStation (`LARP_PROMPTS=playstation`) | Native DualSense / DualShock 4 over USB & Bluetooth (no DS4Windows needed) + `LARP_DS_TRIGGERS=1` adaptive triggers |
-
-All six play launchers also set `LARP_OPT_RECORD_PRIORITY=1`: the title's list-recording threads run at `THREAD_PRIORITY_HIGHEST`, so the card stops sitting idle waiting for the CPU to send it work (measured 78% -> 91% card busy, 35.6 -> 34.0 ms a frame on an RTX 4070 with a Ryzen 5 7600). Remove that line, or set it to `0`, to compare against the title's own thread priorities.
-
-## Optional: External MFG Unlocker (RTX 20/30)
-
-RTX 40 (Ada) and RTX 50 (Blackwell) GPUs use `larp`'s built-in MFG unlocker (`LARP_MFG_UNLOCKER=1` or `F10` -> **MFG Unlocker**) without any external DLL.
-
-If you use a third-party `MFGUnlocker.dll` or `winmm.dll` (for example on RTX 20/30 alongside NVIDIA Streamline DLLs in `bin\streamline\`):
-
-1. **Auto-discovery (recommended):** Place `MFGUnlocker.dll` or `winmm.dll` in `Larp\mfg\`, `Larp\bin\mfg\`, or `%LOCALAPPDATA%\larp\mfg-unlocker\`, and enable `LARP_MFG_UNLOCKER=1` (or `F10` -> **MFG Unlocker**).
-2. **Custom folder via `LARP_MFG_UNLOCKER_DLL`:** If you place the DLL at `Larp\bin\mfg-unlocker\MFGUnlocker.dll`, use a launcher-relative path rather than a hardcoded drive letter:
-   - In `bin\launch.ps1`:
-     ```powershell
-     $env:LARP_MFG_UNLOCKER = '1'
-     $env:LARP_MFG_UNLOCKER_DLL = Join-Path $bin 'mfg-unlocker\MFGUnlocker.dll'
-     ```
-   - In any `.bat` launcher from this folder (before `pushd "%LARP_ROOT%"`):
-     ```bat
-     set "LARP_MFG_UNLOCKER=1"
-     set "LARP_MFG_UNLOCKER_DLL=%LARP_ROOT%\bin\mfg-unlocker\MFGUnlocker.dll"
-     ```
-
-> [!NOTE]
-> On RTX 20/30, an external unlocker's NGX detours can break DLSS SuperSampling (`0xBAD00004`, `#818`/`#1080`) while Streamline Frame Generation continues to work; see [docs/environment-variables.md](../environment-variables.md) for details.
+To give larp another setting, add a `set` line beside the others. For example, `set "LARP_OWNED=9PN4LLBR8RCH"` names an add-on you own. You can also list owned add-ons in `bin\owned.txt` and leave the launcher as it is. [environment-variables.md](../environment-variables.md) lists every variable larp reads. Any other `LARP_*` variable does nothing.

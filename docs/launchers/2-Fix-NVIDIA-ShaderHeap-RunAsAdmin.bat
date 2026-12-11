@@ -37,6 +37,6 @@ echo.
 echo Verifying current status:
 "%LARP_ROOT%\bin\larp.exe" nv-profile
 echo.
-echo Done! Now launch one of the Play .bat files normally (NOT as administrator).
+echo Done! Now start 4-Play-SeriesX-Gamepad-Xbox.bat normally (NOT as administrator).
 echo.
 pause

@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title LarpCity - Series X (Xbox Gamepad)
+title larp - Series X (Xbox controller)
 set "LARP_ROOT=%~dp0"
 if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
 
@@ -37,30 +37,16 @@ if not exist "%LARP_ROOT%\mods" mkdir "%LARP_ROOT%\mods"
 set "LARP_CACHE_DIR=%LARP_ROOT%\cache"
 set "LARP_DATA_DIR=%LARP_ROOT%\data"
 set "LARP_DLSS_PATH=%LARP_ROOT%\bin\dlss"
-set "LARP_FSR_PATH=%LARP_ROOT%\bin\fsr"
 set "LARP_SHADER_REPLACE=%LARP_ROOT%\bin\shader-replace"
-set "LARP_CONTROLS=pad"
-set "LARP_PROMPTS=xbox"
-set "LARP_KEYBOARD_DRIVING=0"
-set "LARP_DISPLAY_MODE=borderless"
-set "LARP_PRELOAD_THREADS=high"
-rem The card sat ~9 ms a frame idle waiting for the CPU to send it work; the title's
-rem recording threads at HIGHEST close most of that gap (78% -> 91% card busy).
-set "LARP_OPT_RECORD_PRIORITY=1"
-rem Given-back arena pages stay committed (256 MB), so streaming does not pay a
-rem decommit and a fresh commit at every block handed out again.
-set "LARP_ARENA_KEEP=256"
-rem The driver maps its whole DXCache of compiled shaders into the process and leaves what it
-rem read in the working set: taking those views out once leaves the memory counted as
-rem available instead of paging the layer's own pages out under commit pressure.
-set "LARP_DRIVER_CACHE_TRIM=1"
+rem Owned DLC: put the store ids in bin\owned.txt, or set them here, e.g.
+rem set "LARP_OWNED=9PN4LLBR8RCH"
 
-echo Starting Larp (Series X, Xbox Gamepad)...
+echo Starting Larp (Series X, Xbox controller)...
 echo Game:     %LARP_GAME_DIR%
-echo Mode:     Xbox Gamepad (A/B/X/Y prompts, mouse cursor free)
 echo Data:     %LARP_DATA_DIR%
 echo Cache:    %LARP_CACHE_DIR%
-echo In-game:  F10 = Settings, F9 = Overlay, F7 = 1st-Person, Alt+Enter = Fullscreen
+echo Mods:     %LARP_ROOT%\mods
+echo In-game:  F10 or View+Menu = settings menu
 echo.
 
 pushd "%LARP_ROOT%"

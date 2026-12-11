@@ -4,7 +4,6 @@ title Larp - Optional: exclude the pipeline cache from Windows Defender (Run as 
 set "LARP_ROOT=%~dp0"
 if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
 set "PIPELINES=%LARP_ROOT%\cache\pipelines"
-if not "%LARP_PIPELINE_CACHE_DIR%"=="" set "PIPELINES=%LARP_PIPELINE_CACHE_DIR%"
 
 net session >nul 2>&1
 if errorlevel 1 (
@@ -21,11 +20,11 @@ echo ====================================================================
 echo  OPTIONAL: Windows Defender exclusion for the compiled pipeline cache
 echo ====================================================================
 echo.
-echo  The first start writes about 75,000 small files (2.5 GB) to:
+echo  The first start writes the compiled pipelines (several GB) to:
 echo    %PIPELINES%
-echo  Defender's real-time protection scans each one. Measured on a
-echo  6-core PC it used about 4.5%% of all processor time during that
-echo  first compilation, so expect a few percent at most.
+echo  Defender's real-time protection scans those writes. Excluding the
+echo  folder saves a little processor time during the first compilation;
+echo  expect a few percent at most.
 echo.
 echo  Only this one folder is excluded. It holds compiled shader data,
 echo  no programs.
