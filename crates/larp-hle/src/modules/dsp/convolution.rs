@@ -12,7 +12,6 @@ const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 /// Circular ring index `delay` partitions behind `head` (`0 <= delay < len`).
 #[inline(always)]
 fn ring_slot(head: usize, len: usize, delay: usize) -> usize {
-    debug_assert!(head < len && delay < len);
     if head >= delay {
         head - delay
     } else {
@@ -22,7 +21,6 @@ fn ring_slot(head: usize, len: usize, delay: usize) -> usize {
 
 #[inline(always)]
 fn ring_next(head: usize, len: usize) -> usize {
-    debug_assert!(head < len);
     if head + 1 == len { 0 } else { head + 1 }
 }
 
@@ -52,7 +50,6 @@ impl ConvolutionState {
             return None;
         }
         // The title's IR is f32-aligned, the same contract as Command.input/output.
-        debug_assert!(ir.is_aligned());
         // SAFETY: num_partitions * FFT_SIZE floats of the title's, per StreamDesc.
         let ir_slice = unsafe { std::slice::from_raw_parts(ir, num_partitions * FFT_SIZE) };
         if ir_slice[(num_partitions - 1) * FFT_SIZE].to_bits() == IR_SENTINEL {

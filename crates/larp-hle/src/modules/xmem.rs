@@ -153,18 +153,7 @@ pub extern "system" fn XMemVirtualAlloc(
     };
     if at.is_null() {
         let error = std::io::Error::last_os_error();
-        tracing::warn!(
-            base = format_args!("{base:p}"),
-            size,
-            size_mb = size / MIB,
-            asked_kind = format_args!("{asked_kind:#x}"),
-            kind = format_args!("{kind:#x}"),
-            flags = format_args!("{flags:#x}"),
-            lowest = format_args!("{lowest:#x}"),
-            highest = format_args!("{highest:#x}"),
-            %error,
-            "XMemVirtualAlloc: failed"
-        );
+        tracing::warn!(size, %error, "XMemVirtualAlloc: failed");
     }
     if !at.is_null() {
         larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());

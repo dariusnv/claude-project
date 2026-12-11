@@ -198,10 +198,7 @@ pub(crate) fn open(dir: PathBuf) {
                     STATE.store(READY, Release);
                     write(store, files);
                 }
-                Err(error) => {
-                    fail_open_with(store, &STATE, &WRITING);
-                    tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
-                }
+                Err(_) => fail_open_with(store, &STATE, &WRITING),
             }
         });
     if started.is_err() && let Some(store) = STORE.get() {
@@ -369,13 +366,6 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     })
 }
 
-enum WriteOutcome {
-    Stored,
-    Duplicate,
-    OverCap,
-    Oversized,
-}
-
 /// Appends one entry to `files` and publishes it into `store.index`, reusing
 /// `write_buf` across calls to avoid per-entry heap allocations and extra
 /// `seek_write` syscalls.
@@ -384,13 +374,13 @@ fn append_entry(
     files: &mut Files,
     entry: &Entry,
     write_buf: &mut Vec<u8>,
-) -> std::io::Result<WriteOutcome> {
+) -> std::io::Result<()> {
     if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&entry.key) {
-        return Ok(WriteOutcome::Duplicate);
+        return Ok(());
     }
     let bytes = &entry.bytes.0;
     let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
-        return Ok(WriteOutcome::Oversized);
+        return Ok(());
     };
     let loc = Loc {
         offset: files.data_end,
@@ -399,7 +389,7 @@ fn append_entry(
         crc: zlib_rs::crc32::crc32(0, bytes),
     };
     if files.data_end.saturating_add(loc.record_len()) > store.cap {
-        return Ok(WriteOutcome::OverCap);
+        return Ok(());
     }
     let head_len = RECORD_HEAD + entry.path.len();
     let merge = bytes.len() <= WRITE_MERGE_MAX;
@@ -434,12 +424,12 @@ fn append_entry(
     files.data_end += loc.record_len();
     files.index_end += INDEX_RECORD as u64;
     store.index.write().unwrap_or_else(|e| e.into_inner()).insert(entry.key, loc);
-    Ok(WriteOutcome::Stored)
+    Ok(())
 }
 
 /// The writer: appends each queued entry not already stored, data record
 /// first, then its index record, then makes it visible. Stops cleanly after
-/// any write error so late-enqueued entries do not overwrite or spam logs.
+/// any write error so late-enqueued entries are not written after it.
 fn write(store: &Store, mut files: Files) {
     let mut write_buf = Vec::new();
     let mut room = Room::new();
@@ -460,23 +450,12 @@ fn write(store: &Store, mut files: Files) {
         };
         let len = (RECORD_HEAD + entry.path.len() + entry.bytes.0.len()) as u64;
         if !room.allows(files.data_end, len, || Some(crate::modules::storage::disk_free(&dir))) {
-            if !FULL.swap(true, Relaxed) {
-                tracing::warn!(
-                    dir = %dir.display(),
-                    gb = files.data_end >> 30,
-                    keep_free_gb = KEEP_FREE >> 30,
-                    "dstorage store: its drive is nearly full; nothing more is stored"
-                );
-            }
+            FULL.store(true, Relaxed);
             continue;
         }
-        match append_entry(store, &mut files, &entry, &mut write_buf) {
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
-                stop_writing_with(store, &WRITING);
-                return;
-            }
+        if append_entry(store, &mut files, &entry, &mut write_buf).is_err() {
+            stop_writing_with(store, &WRITING);
+            return;
         }
     }
 }

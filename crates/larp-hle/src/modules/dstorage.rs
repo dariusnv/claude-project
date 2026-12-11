@@ -24,7 +24,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
@@ -65,10 +65,7 @@ pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT
         Some(&iid) if iid == FACTORY => {
             put(out, std::ptr::from_ref(&FACTORY_OBJECT).cast_mut().cast())
         }
-        iid => {
-            tracing::warn!(iid = ?iid.map(Guid::to_string), "DStorageGetFactory: unknown interface");
-            E_NOINTERFACE
-        }
+        _ => E_NOINTERFACE,
     }
 }
 
@@ -212,16 +209,6 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
         scheduler.lock().staging = effective;
     }
     S_OK
-}
-
-fn text(name: *const c_char) -> String {
-    if name.is_null() {
-        return String::new();
-    }
-    // SAFETY: a NUL-terminated name from the title.
-    unsafe { CStr::from_ptr(name) }
-        .to_string_lossy()
-        .into_owned()
 }
 
 static FACTORY_VTABLE: Methods<16> = Methods([
@@ -819,8 +806,8 @@ struct Request {
     /// Compressed size between two decompression stages; unused here.
     intermediate_size: u32,
     /// Matched by cancellation; the title leaves it 0.
-    tag: u64,
-    name: *const c_char,
+    _tag: u64,
+    _name: *const c_char,
 }
 
 impl Request {
@@ -1048,33 +1035,15 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
-/// A short actionable hint for common source-data failures. (Upstream
-/// larpcity/larp `b18ec0c4`, #4668, by hand.)
-fn failure_hint(hr: HRESULT) -> Option<&'static str> {
-    match hr {
-        INVALID_DATA => Some(
-            "the compressed source was rejected as invalid; if this repeats for one title, verify its game files",
-        ),
-        END_OF_FILE => Some(
-            "the requested range extends past the source length; check the request offset and file size",
-        ),
-        _ => None,
-    }
-}
-
-/// Says why a request failed; its result.
-fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
+/// Reports a failed request; its result.
+fn fail(request: &Request, hr: HRESULT) -> HRESULT {
     tracing::warn!(
         options = format_args!("{:#x}", request.options),
         offset = request.offset,
         source_size = request.source_size,
         destination_size = request.destination_size,
-        intermediate_size = request.intermediate_size,
-        tag = request.tag,
-        name = text(request.name),
         hr = format_args!("{:#010x}", hr as u32),
-        hint = ?failure_hint(hr),
-        "dstorage: request failed: {why}"
+        "dstorage: request failed"
     );
     hr
 }
@@ -1083,22 +1052,22 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 /// served.
 fn execute(request: &Request, into: Option<&Destination>) -> Result<(), HRESULT> {
     let options = request.options;
-    let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
+    let fail = |hr: HRESULT| fail(request, hr);
     if options & !(ZLIB | BCPACK | MEMORY_SOURCE) != 0 {
-        return Err(fail(E_NOTIMPL, "unsupported options"));
+        return Err(fail(E_NOTIMPL));
     }
     if request.source.is_null() || request.destination.is_null() {
-        return Err(fail(E_INVALIDARG, "no source or destination"));
+        return Err(fail(E_INVALIDARG));
     }
     let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
     if options & (ZLIB | BCPACK) == 0 {
         if request.source_size > request.destination_size {
-            return Err(fail(E_INVALIDARG, "source larger than destination"));
+            return Err(fail(E_INVALIDARG));
         }
         let size = request.source_size as usize;
         if !matches!(into, Some(Destination::Title | Destination::Buffer(_))) {
-            return Err(fail(E_INVALIDARG, "copying"));
+            return Err(fail(E_INVALIDARG));
         }
         // A file read into a title address is the kernel's write, and the
         // kernel does not fault into the GPU side's guard: a block guarded
@@ -1111,14 +1080,14 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<(), HRESULT>
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            Some(read_file_bytes(request).map_err(|hr| fail(hr, "reading the plain source"))?)
+            Some(read_file_bytes(request).map_err(|hr| fail(hr))?)
         } else { None };
         return into_destination(request, into, size, |out| {
             if let Some(data) = &bytes { out.copy_from_slice(data); }
             else { read_from(request, out)?; }
             Ok(size)
         })
-        .map_err(|hr| fail(hr, "copying"));
+        .map_err(|hr| fail(hr));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
@@ -1165,10 +1134,10 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
 fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
+    let source = read_source(request).map_err(|hr| fail(request, hr))?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
+        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr))?;
         packed.truncate(n);
         return Ok(Cow::Owned(packed));
     }
@@ -1181,8 +1150,8 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
     match tables {
         Some(tables) => bcpack::decode(bc, source, out, tables)
             .map(|()| out.len())
-            .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
+            .map_err(|_| fail(request, INVALID_DATA)),
+        None => inflate(source, out).map_err(|hr| fail(request, hr)),
     }
 }
 
