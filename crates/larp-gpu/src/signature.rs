@@ -3,7 +3,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::object::{
-    self, COMMAND_SIGNATURE, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid,
+    self, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid,
 };
 use crate::resource::PAGEABLE_IIDS;
 
@@ -61,7 +61,7 @@ pub(crate) extern "system" fn create(
         stride: desc.stride,
         arguments,
     });
-    object::hand_out(COMMAND_SIGNATURE, signature, iid, &SIGNATURE_IIDS, out)
+    object::hand_out(signature, iid, &SIGNATURE_IIDS, out)
 }
 
 /// A signature's record stride and arguments (type, then up to three
@@ -77,7 +77,7 @@ pub(crate) fn layout<'a>(this: This) -> Option<(u32, &'a [[u32; 4]])> {
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = object::is(iid, &SIGNATURE_IIDS).then_some(this);
-    object::answer(COMMAND_SIGNATURE, iid, found, out)
+    object::answer(found, out)
 }
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Signature>(this)

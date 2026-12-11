@@ -7,7 +7,7 @@
 //! leaves room for whatever stride a title assumes.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
+use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
@@ -1618,12 +1618,12 @@ pub(crate) extern "system" fn create_heap(
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         shader_heaps_change(|heaps| heaps.push((start, start + size, at)));
     }
-    object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
+    object::hand_out(heap, iid, &HEAP_IIDS, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = object::is(iid, &HEAP_IIDS).then_some(this);
-    object::answer(DESCRIPTOR_HEAP, iid, found, out)
+    object::answer(found, out)
 }
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Heap>(this)

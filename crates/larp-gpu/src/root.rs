@@ -10,7 +10,7 @@ use std::ffi::{CStr, c_void};
 use std::sync::OnceLock;
 
 use crate::object::{
-    self, E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, Object, ROOT_SIGNATURE, Table, This, guid,
+    self, E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, Object, Table, This, guid,
 };
 use crate::resource::PAGEABLE_IIDS;
 
@@ -177,12 +177,12 @@ pub(crate) extern "system" fn create(
         object: Object::new(&FUNCTIONS),
         blob,
     });
-    object::hand_out(ROOT_SIGNATURE, root, iid, &ROOT_SIGNATURE_IIDS, out)
+    object::hand_out(root, iid, &ROOT_SIGNATURE_IIDS, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = object::is(iid, &ROOT_SIGNATURE_IIDS).then_some(this);
-    object::answer(ROOT_SIGNATURE, iid, found, out)
+    object::answer(found, out)
 }
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<RootSignature>(this)

@@ -13,7 +13,7 @@
 use std::mem::offset_of;
 
 use crate::object::{
-    self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
+    self, E_INVALIDARG, HRESULT, Iid, Object, S_OK, Table, This, guid,
 };
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
@@ -767,7 +767,7 @@ pub(crate) extern "system" fn create_allocator(
         object: Object::new(&ALLOCATOR_FUNCTIONS),
         kind,
     });
-    object::hand_out(ALLOCATOR, allocator, iid, &ALLOCATOR_IIDS, out)
+    object::hand_out(allocator, iid, &ALLOCATOR_IIDS, out)
 }
 
 /// Lists start open, as in D3D12.
@@ -852,12 +852,12 @@ fn new_list(
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
     });
-    object::hand_out(LIST, list, iid, &LIST_IIDS, out)
+    object::hand_out(list, iid, &LIST_IIDS, out)
 }
 
 extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = object::is(iid, &ALLOCATOR_IIDS).then_some(this);
-    object::answer(ALLOCATOR, iid, found, out)
+    object::answer(found, out)
 }
 extern "system" fn allocator_release(this: This) -> u32 {
     object::release_boxed::<Allocator>(this)
@@ -868,7 +868,7 @@ extern "system" fn allocator_reset(_: This) -> HRESULT {
 }
 
 extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
+    object::answer(object::is(iid, &LIST_IIDS).then_some(this), out)
 }
 extern "system" fn list_release(this: This) -> u32 {
     object::release_boxed::<List>(this)

@@ -31,14 +31,6 @@ pub const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> Iid {
     ]
 }
 
-pub fn guid_text(g: &Iid) -> String {
-    let a = u32::from_le_bytes([g[0], g[1], g[2], g[3]]);
-    let b = u16::from_le_bytes([g[4], g[5]]);
-    let c = u16::from_le_bytes([g[6], g[7]]);
-    let d: String = g[8..].iter().map(|x| format!("{x:02x}")).collect();
-    format!("{a:08x}-{b:04x}-{c:04x}-{}-{}", &d[..4], &d[4..])
-}
-
 #[repr(C)]
 pub struct Object {
     functions: *const *const (),
@@ -85,25 +77,19 @@ pub(crate) extern "system" fn release(this: This) -> u32 {
 
 /// Answers an interface query (or any call handing out an object): a new
 /// reference to `found`, or null and `E_NOINTERFACE`.
-pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mut This) -> HRESULT {
+pub(crate) fn answer(found: Option<This>, out: *mut This) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
     }
-    let hr = match found {
-        Some(object) => {
-            add_ref(object);
-            // SAFETY: checked non-null; the title passes room for a pointer.
-            unsafe { out.write(object) };
-            return S_OK;
-        }
-        None => E_NOINTERFACE,
-    };
-    // SAFETY: the title passes an interface id (null is tolerated).
-    let iid = unsafe { iid.as_ref() }.map(guid_text).unwrap_or_default();
-    tracing::warn!(object = KINDS[kind], %iid, "interface: not known, none is given");
+    if let Some(object) = found {
+        add_ref(object);
+        // SAFETY: checked non-null; the title passes room for a pointer.
+        unsafe { out.write(object) };
+        return S_OK;
+    }
     // SAFETY: checked non-null.
     unsafe { out.write(std::ptr::null()) };
-    hr
+    E_NOINTERFACE
 }
 
 /// Whether `iid` is one of `known`.
@@ -116,20 +102,19 @@ pub(crate) fn is(iid: *const Iid, known: &[Iid]) -> bool {
 /// starts with its `Object`; its table's release slot is
 /// [`release_boxed::<T>`].
 pub(crate) fn hand_out<T>(
-    kind: usize,
     object: Box<T>,
     iid: *const Iid,
     known: &[Iid],
     out: *mut This,
 ) -> HRESULT {
     if !is(iid, known) {
-        return answer(kind, iid, None, out);
+        return answer(None, out);
     }
     if out.is_null() {
         // Asked only whether creation would succeed.
         return S_FALSE;
     }
-    answer(kind, iid, Some(Box::into_raw(object).cast()), out)
+    answer(Some(Box::into_raw(object).cast()), out)
 }
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
@@ -262,48 +247,8 @@ pub(crate) extern "system" fn set_name(_this: This, _name: *const u16) -> HRESUL
 /// the interfaces the device itself answers to.
 pub(crate) extern "system" fn parent_device(_: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let device = crate::device::device();
-    answer(
-        DEVICE,
-        iid,
-        crate::device::is_device(iid).then_some(device),
-        out,
-    )
+    answer(crate::device::is_device(iid).then_some(device), out)
 }
-
-pub(crate) const DEVICE: usize = 0;
-pub(crate) const DXGI_DEVICE: usize = 1;
-pub(crate) const ADAPTER: usize = 2;
-pub(crate) const FACTORY: usize = 3;
-pub(crate) const OUTPUT: usize = 4;
-pub(crate) const HEAP: usize = 5;
-pub(crate) const RESOURCE: usize = 6;
-pub(crate) const FENCE: usize = 7;
-pub(crate) const QUEUE: usize = 8;
-pub(crate) const ALLOCATOR: usize = 9;
-pub(crate) const LIST: usize = 10;
-pub(crate) const DESCRIPTOR_HEAP: usize = 11;
-pub(crate) const ROOT_SIGNATURE: usize = 12;
-pub(crate) const QUERY_HEAP: usize = 13;
-pub(crate) const COMMAND_SIGNATURE: usize = 14;
-pub(crate) const PIPELINE: usize = 15;
-const KINDS: [&str; 16] = [
-    "device",
-    "DXGI device",
-    "adapter",
-    "factory",
-    "output",
-    "heap",
-    "resource",
-    "fence",
-    "command queue",
-    "command allocator",
-    "command list",
-    "descriptor heap",
-    "root signature",
-    "query heap",
-    "command signature",
-    "pipeline state",
-];
 
 /// What an unwritten slot does. Wrong for a slot that returns a value
 /// instead of an `HRESULT`.

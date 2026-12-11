@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
+use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 const QUEUE_IIDS: [Iid; 4] = [
@@ -479,7 +479,7 @@ pub(crate) extern "system" fn create(
         desc,
         held: Default::default(),
     });
-    object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
+    object::hand_out(queue, iid, &QUEUE_IIDS, out)
 }
 
 /// The console's queue description: an engine or pipe and a queue on it
@@ -515,12 +515,7 @@ pub(crate) extern "system" fn create_x(
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    object::answer(
-        QUEUE,
-        iid,
-        object::is(iid, &QUEUE_IIDS).then_some(this),
-        out,
-    )
+    object::answer(object::is(iid, &QUEUE_IIDS).then_some(this), out)
 }
 /// The title's release of a queue reference. The last one frees the queue,
 /// which may still be in [`WAITING`]; whoever reads a queue through that

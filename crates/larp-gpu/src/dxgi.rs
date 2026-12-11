@@ -4,7 +4,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::object::{
-    self, ADAPTER, DXGI_DEVICE, E_INVALIDARG, FACTORY, HRESULT, Iid, MORE_DATA, NOT_FOUND, OUTPUT,
+    self, E_INVALIDARG, HRESULT, Iid, MORE_DATA, NOT_FOUND,
     Object, S_OK, Table, This, guid,
 };
 
@@ -86,35 +86,35 @@ pub(crate) fn device() -> This {
 }
 
 /// `found` if `iid` is one of `known`.
-fn query(kind: usize, iid: *const Iid, known: &[Iid], found: This, out: *mut This) -> HRESULT {
-    object::answer(kind, iid, object::is(iid, known).then_some(found), out)
+fn query(iid: *const Iid, known: &[Iid], found: This, out: *mut This) -> HRESULT {
+    object::answer(object::is(iid, known).then_some(found), out)
 }
 
 /// The DXGI device also answers for the D3D12 device.
 extern "system" fn device_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     if crate::device::is_device(iid) {
-        return object::answer(DXGI_DEVICE, iid, Some(crate::device::device()), out);
+        return object::answer(Some(crate::device::device()), out);
     }
-    query(DXGI_DEVICE, iid, &DEVICE_IIDS, this, out)
+    query(iid, &DEVICE_IIDS, this, out)
 }
 extern "system" fn device_parent(_: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    query(DXGI_DEVICE, iid, &ADAPTER_IIDS, &ADAPTER_OBJECT, out)
+    query(iid, &ADAPTER_IIDS, &ADAPTER_OBJECT, out)
 }
 extern "system" fn device_adapter(_: This, out: *mut This) -> HRESULT {
-    object::answer(DXGI_DEVICE, &ADAPTER_IIDS[0], Some(&ADAPTER_OBJECT), out)
+    object::answer(Some(&ADAPTER_OBJECT), out)
 }
 
 extern "system" fn adapter_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    query(ADAPTER, iid, &ADAPTER_IIDS, this, out)
+    query(iid, &ADAPTER_IIDS, this, out)
 }
 extern "system" fn adapter_parent(_: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    query(ADAPTER, iid, &FACTORY_IIDS, &FACTORY_OBJECT, out)
+    query(iid, &FACTORY_IIDS, &FACTORY_OBJECT, out)
 }
 extern "system" fn adapter_outputs(_: This, index: u32, out: *mut This) -> HRESULT {
     if index != 0 {
         return NOT_FOUND;
     }
-    object::answer(ADAPTER, &OUTPUT_IIDS[0], Some(&OUTPUT_OBJECT), out)
+    object::answer(Some(&OUTPUT_OBJECT), out)
 }
 
 #[repr(C)]
@@ -161,20 +161,20 @@ extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) ->
 }
 
 extern "system" fn factory_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    query(FACTORY, iid, &FACTORY_IIDS, this, out)
+    query(iid, &FACTORY_IIDS, this, out)
 }
 extern "system" fn factory_adapters(_: This, index: u32, out: *mut This) -> HRESULT {
     if index != 0 {
         return NOT_FOUND;
     }
-    object::answer(FACTORY, &ADAPTER_IIDS[0], Some(&ADAPTER_OBJECT), out)
+    object::answer(Some(&ADAPTER_OBJECT), out)
 }
 
 extern "system" fn output_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    query(OUTPUT, iid, &OUTPUT_IIDS, this, out)
+    query(iid, &OUTPUT_IIDS, this, out)
 }
 extern "system" fn output_parent(_: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    query(OUTPUT, iid, &ADAPTER_IIDS, &ADAPTER_OBJECT, out)
+    query(iid, &ADAPTER_IIDS, &ADAPTER_OBJECT, out)
 }
 
 /// IUnknown 3, object 4, device 5 + 2 + 3.

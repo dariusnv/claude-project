@@ -12,7 +12,7 @@ use std::ptr::NonNull;
 use larp_formats::texture;
 
 use crate::object::{
-    self, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK,
+    self, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HRESULT, Iid, Object, S_OK,
     Table, This, guid,
 };
 
@@ -1059,11 +1059,11 @@ pub(crate) extern "system" fn create_heap(
         desc,
         memory,
     });
-    object::hand_out(HEAP, heap, iid, &HEAP_IIDS, out)
+    object::hand_out(heap, iid, &HEAP_IIDS, out)
 }
 
 extern "system" fn heap_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    object::answer(HEAP, iid, object::is(iid, &HEAP_IIDS).then_some(this), out)
+    object::answer(object::is(iid, &HEAP_IIDS).then_some(this), out)
 }
 extern "system" fn heap_release(this: This) -> u32 {
     object::release_boxed::<Heap>(this)
@@ -2003,7 +2003,7 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
-    object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+    object::hand_out(resource, iid, &RESOURCE_IIDS, out)
 }
 
 /// A resource of the layer's, not yet in any table and not handed out.
@@ -2329,7 +2329,7 @@ fn at_handle(
     *resource.host.made.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((host, None));
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)
-    object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+    object::hand_out(resource, iid, &RESOURCE_IIDS, out)
 }
 
 /// Texture objects the title created at an address of its own
@@ -2702,12 +2702,7 @@ pub(crate) extern "system" fn create_placed(
 }
 
 extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    object::answer(
-        RESOURCE,
-        iid,
-        object::is(iid, &RESOURCE_IIDS).then_some(this),
-        out,
-    )
+    object::answer(object::is(iid, &RESOURCE_IIDS).then_some(this), out)
 }
 extern "system" fn resource_release(this: This) -> u32 {
     object::release_boxed::<Resource>(this)

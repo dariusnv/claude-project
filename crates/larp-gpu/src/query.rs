@@ -14,7 +14,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUERY_HEAP, Table, This, guid};
+use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 const HEAP_IIDS: [Iid; 4] = [
@@ -107,16 +107,11 @@ pub(crate) extern "system" fn create(
         desc,
         answers: Arc::new(Answers { words }),
     });
-    object::hand_out(QUERY_HEAP, heap, iid, &HEAP_IIDS, out)
+    object::hand_out(heap, iid, &HEAP_IIDS, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    object::answer(
-        QUERY_HEAP,
-        iid,
-        object::is(iid, &HEAP_IIDS).then_some(this),
-        out,
-    )
+    object::answer(object::is(iid, &HEAP_IIDS).then_some(this), out)
 }
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Heap>(this)

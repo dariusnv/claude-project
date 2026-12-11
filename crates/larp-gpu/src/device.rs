@@ -9,7 +9,7 @@ use std::ffi::c_void;
 
 use crate::object::{
     self, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, HRESULT, Iid, Object, S_FALSE, S_OK, Table, This,
-    guid, guid_text,
+    guid,
 };
 use crate::{
     descriptor, dxgi, fence, frame, list, pipeline, query, queue, resource, root, signature,
@@ -132,13 +132,12 @@ pub extern "system" fn create(
     // SAFETY: checked non-null; the title passes an id.
     let iid = unsafe { &*iid };
     if !is_device(iid) {
-        tracing::warn!(iid = %guid_text(iid), "device: asked for as an unknown interface; refused");
         return E_NOINTERFACE;
     }
     if out.is_null() {
         return S_FALSE;
     }
-    object::answer(object::DEVICE, iid, Some(device()), out)
+    object::answer(Some(device()), out)
 }
 
 /// The device, or its DXGI side.
@@ -150,7 +149,7 @@ extern "system" fn query_interface(this: This, iid: *const Iid, out: *mut This) 
     } else {
         None
     };
-    object::answer(object::DEVICE, iid, found, out)
+    object::answer(found, out)
 }
 
 /// What `D3D12ConfigureVirtualMemoryX` takes and fills in.

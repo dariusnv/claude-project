@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
+use crate::object::{self, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 pub(crate) const FENCE_IIDS: [Iid; 4] = [
@@ -163,7 +163,7 @@ pub(crate) extern "system" fn create(
         waiters: Mutex::new(Vec::new()),
         changed: Condvar::new(),
     });
-    object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
+    object::hand_out(fence, iid, &FENCE_IIDS, out)
 }
 
 fn set_event(event: usize) {
@@ -172,12 +172,7 @@ fn set_event(event: usize) {
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
-    object::answer(
-        FENCE,
-        iid,
-        object::is(iid, &FENCE_IIDS).then_some(this),
-        out,
-    )
+    object::answer(object::is(iid, &FENCE_IIDS).then_some(this), out)
 }
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
