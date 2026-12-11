@@ -1655,40 +1655,18 @@ pub(crate) fn recording_thread() {
 /// Ends the run on a host GPU failure: what failed and the removal reason.
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
-    let mut removed = false;
     if let Some(host) = host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            removed = true;
             text.push_str(&format!("; device removed: {e}"));
             log_removal_context();
         }
     }
     tracing::error!("{text}");
-    // vkd3d-proton marks the device removed before it writes its fault
-    // report (up to 5 s to see the loss, 1 s for the driver's report: its
-    // `device.c`, `d3d12_device_report_fault`); ending the process at once
-    // would cut the report off.
-    if removed && let Some(config) = vkd3d_reports_faults() {
-        tracing::error!("device removal: the process ends in 6 s, after vkd3d-proton's fault report (VKD3D_CONFIG={config})");
-        std::thread::sleep(std::time::Duration::from_secs(6));
-    }
     match ON_FAILURE.get() {
         Some(report) => report(&text),
         None => std::process::abort(),
     }
-}
-
-/// `VKD3D_CONFIG`, if it asks vkd3d-proton for its fault report or its
-/// breadcrumbs (`fault`, `breadcrumbs`, `breadcrumbs_sync`,
-/// `breadcrumbs_trace`: whole names between commas or semicolons, as it
-/// reads them).
-fn vkd3d_reports_faults() -> Option<String> {
-    let config = std::env::var("VKD3D_CONFIG").ok()?;
-    config
-        .split([',', ';'])
-        .any(|o| o == "fault" || o == "breadcrumbs" || o == "breadcrumbs_sync" || o == "breadcrumbs_trace")
-        .then_some(config)
 }
 
 /// The host GPU, created on first use; `None` without one (a run then
@@ -1906,12 +1884,9 @@ fn headless_adapters_are_named_by_their_description() {
 }
 
 fn create() -> windows::core::Result<Host> {
-    // Before the device: vkd3d-proton reads its options when it is made.
-    crate::pipeline::prepare_host();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         tracing::info!(build = build_name(), "LarpCity (github.com/larpcity/larp): larp build {}", build_name());
-        let native = !on_wine();
         let device = create_host_device()?;
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
@@ -1968,9 +1943,7 @@ fn create() -> windows::core::Result<Host> {
         larp_shader::emit::set_host_nvidia(
             adapter.as_ref().and_then(|a| a.GetDesc1().ok()).is_some_and(|d| d.VendorId == 0x10de),
         );
-        if native {
-            set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter)));
-        }
+        set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter)));
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -10672,43 +10645,15 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Whether we run under Wine (ntdll exports `wine_get_version`).
-pub(crate) fn on_wine() -> bool {
-    static WINE: OnceLock<bool> = OnceLock::new();
-    *WINE.get_or_init(|| {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-        // SAFETY: plain lookups in ntdll, always loaded.
-        unsafe {
-            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
-        }
-    })
-}
-
 /// Copies host memory into title memory after a submission (what shaders
 /// wrote), leaving pages that are not mapped alone.
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    // Under Wine, writes into our own process (`NtWriteVirtualMemory`,
-    // `WriteProcessMemory`) are wineserver requests, thousands a second
-    // in gameplay behind one busy server thread; a read of our own process
-    // is copied in place, and checks that its destination is writable
-    // first. So there the write is a read from the host copy into the
-    // title page.
-    let wine = on_wine();
     let write = |at: usize, n: usize| {
         let from = src.wrapping_add(at - dst as usize);
         let mut done = 0;
-        if wine {
-            // SAFETY: the source is our mapped host copy; Wine checks the
-            // destination before it copies.
-            return unsafe {
-                ReadProcessMemory(GetCurrentProcess(), from.cast(), at as _, n, &mut done) != 0
-            };
-        }
-        // Elsewhere with the kernel's own call (`NtWriteVirtualMemory`) and
-        // not `WriteProcessMemory`, which first asks what the pages are (as
+        // With the kernel's own call (`NtWriteVirtualMemory`) and not
+        // `WriteProcessMemory`, which first asks what the pages are (as
         // `VirtualQuery` does: about 2 ms a call in the title's big pools,
         // see [`copy_mapped`]): putting back what shaders wrote cost
         // 1.2-1.9 s a frame for 430-800 pieces, 2 ms each whatever their
@@ -12829,22 +12774,11 @@ impl Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
-    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
-    pub(crate) fn is_amd(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x1002)
-    }
-
-    /// Whether the active adapter is a native Windows NVIDIA Blackwell GPU
+    /// Whether the active adapter is an NVIDIA Blackwell GPU
     /// (used to scope `#249`'s `ptxas` OOM workaround away from Ada/Ampere `#1201`).
     pub(crate) fn is_nvidia_blackwell(&self) -> bool {
         static BLACKWELL: OnceLock<bool> = OnceLock::new();
         *BLACKWELL.get_or_init(|| {
-            if on_wine() {
-                return false;
-            }
             let Some(adapter) = self.adapter.as_ref() else {
                 return false;
             };
@@ -12872,14 +12806,11 @@ impl Host {
         (build % 10) * 10_000 + revision
     }
 
-    /// NVIDIA display driver version (e.g. `61664` for `616.64`) on native
-    /// Windows (`VendorId == 0x10de` and `!on_wine()`), via `IDXGIAdapter::CheckInterfaceSupport`.
+    /// NVIDIA display driver version (e.g. `61664` for `616.64`) of an NVIDIA
+    /// adapter (`VendorId == 0x10de`), via `IDXGIAdapter::CheckInterfaceSupport`.
     pub(crate) fn nvidia_driver_version(&self) -> Option<u32> {
         static VERSION: OnceLock<Option<u32>> = OnceLock::new();
         *VERSION.get_or_init(|| {
-            if on_wine() {
-                return None;
-            }
             let adapter = self.adapter.as_ref()?;
             // SAFETY: plain DXGI descriptor query on live adapter.
             let desc = unsafe { adapter.GetDesc1() }.ok()?;

@@ -129,34 +129,22 @@ pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 
-/// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
-/// pool sizes in the retail build when a custom output resolution is requested,
-/// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
-pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
+/// Patches the Series X UI memory pool size (`+0x247AD4A`) in the retail
+/// build when a custom output resolution is requested, preventing the
+/// `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
+pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, (w, h): (u32, u32)) {
     const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
-    const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
     if blake3_hex != RETAIL_BUILD {
         return;
     }
-    // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
-    if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
+    // Stock Series X @ 3840x2160 (legacy flag 0) needs no patch.
+    if (w, h) == (3840, 2160) {
         return;
     }
     let pool = ui_pool_bytes_for(w, h);
     let bytes = pool.to_le_bytes();
-    let (rva, expected, replacement) = if series_s {
-        (
-            UI_POOL_S,
-            [0xB8, 0x00, 0x00, 0x20, 0x05],
-            [0xB8, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
-    } else {
-        (
-            UI_POOL_X,
-            [0xB9, 0x00, 0x00, 0x00, 0x04],
-            [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
-    };
+    let (rva, expected, replacement) =
+        (UI_POOL_X, [0xB9, 0x00, 0x00, 0x00, 0x04], [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]]);
     // SAFETY: verified retail build hash and exact stock opcode bytes before patching.
     match unsafe { larp_loader::patch(base + rva, &expected, &replacement) } {
         Ok(()) => {
@@ -2070,29 +2058,6 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
         height.write(h);
     }
     h
-}
-
-/// Detours only `frame_upscaler_pick_mode` in the image at `base` so that
-/// Series S falls back from FidelityFX (7) to the title's own TAA2 (6)
-/// when no PC upscaler is ready.
-pub fn upscaler_mode_pick_only(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
-    if PICK_MODE.load(Ordering::Acquire) != 0 {
-        return true;
-    }
-    UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
-    let f = &mode.pick;
-    let entry = upscaler_mode_picked as *const () as usize;
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`, and no title code runs yet.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
-        Ok(()) => {
-            true
-        }
-        Err(e) => {
-            tracing::warn!("upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
-            false
-        }
-    }
 }
 
 /// Detours the title's upscaler pick in the image at `base` so that the

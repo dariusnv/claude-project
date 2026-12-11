@@ -334,13 +334,6 @@ fn clamp() -> Option<&'static Clamp> {
         .as_ref()
 }
 
-/// The clamp's pipeline: one of our own that any run can make, for what
-/// the host says of itself in a pipeline's cached blob
-/// (`crate::pipeline::blobs`).
-pub(crate) fn own_pipeline() -> Option<&'static ID3D12PipelineState> {
-    clamp().map(|c| &c.pso)
-}
-
 fn make() -> windows::core::Result<Clamp> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
     make_for(device)

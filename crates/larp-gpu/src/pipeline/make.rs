@@ -255,11 +255,6 @@ impl Pending {
         if self.made.is_some() {
             return;
         }
-        if let Some(why) = left_out(&self.shaders) {
-            tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
-            self.finish_with(None);
-            return;
-        }
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false).map(Arc::new),
             Some(base) => {
@@ -389,12 +384,6 @@ impl Pending {
 
     fn is_done(&self) -> bool {
         self.done.load(Ordering::SeqCst)
-    }
-
-    fn finish_with(&self, made: Option<Arc<HostPipeline>>) {
-        let _ = self.made.set(made);
-        self.done.store(true, Ordering::SeqCst);
-        notify_done();
     }
 
     /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
@@ -2194,24 +2183,6 @@ static WORKER_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// ends ([`progress`]).
 static HOLD_PEAK: AtomicU64 = AtomicU64::new(0);
 
-
-/// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs.
-const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
-
-fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
-}
-
-fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
-    if amd_glass_left_out(shaders) {
-        return Some("AMD amdxc64 breakable-glass prepass crash workaround");
-    }
-    None
-}
 
 #[cfg(test)]
 mod tests {

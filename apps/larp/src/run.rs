@@ -2,9 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::Console;
-
-pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[String]) -> Result<()> {
+pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     use std::sync::Arc;
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
@@ -71,13 +69,7 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
-    // The command line's console, else Series X.
-    let console = console.unwrap_or(Console::SeriesX);
-    larp_hle::console::set(match console {
-        Console::SeriesX => larp_hle::console::Console::SeriesX,
-        Console::SeriesS => larp_hle::console::Console::SeriesS,
-    });
-    println!("console        {}", larp_hle::console::current().name());
+    println!("console        {}", larp_hle::console::NAME);
     larp_hle::cardmem::ask(None);
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
@@ -131,9 +123,7 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
-        crate::hooks::ui_pool_for_resolution(&hash, image.base(), matches!(console, Console::SeriesS), res);
-    } else if matches!(console, Console::SeriesS) {
-        larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
+        crate::hooks::ui_pool_for_resolution(&hash, image.base(), res);
     }
     drop(original);
     larp_loader::report_crashes();
@@ -266,9 +256,6 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     let not_used = |why: &str| {
         println!("dlss           not used: {why}");
         dlss::not_used(why);
-        if let Some(mode) = mode {
-            crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
-        }
     };
     let Some(mode) = mode else {
         println!("dlss           not used: no hooks for this build (the upscaler's pick)");

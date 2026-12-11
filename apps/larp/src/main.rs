@@ -77,8 +77,8 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory). Without
-        /// it, the one chosen in the settings menu, else Series X.
+        /// The console model the title sees (device type, memory): Series X,
+        /// whether named or not.
         #[arg(long, value_enum)]
         console: Option<Console>,
         /// Arguments for the title, after `--` (it reads the whole command
@@ -104,7 +104,6 @@ enum Command {
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Console {
     SeriesX,
-    SeriesS,
 }
 
 fn main() -> Result<()> {
@@ -124,13 +123,13 @@ fn main() -> Result<()> {
         Command::Run {
             exe,
             execute,
-            console,
+            console: _,
             title_args,
         } => {
             if execute {
                 mods::load_mods();
             }
-            run::run(&exe, execute, console, &title_args)
+            run::run(&exe, execute, &title_args)
         }
         Command::NvProfile { mb, remove, exes } => {
             let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);

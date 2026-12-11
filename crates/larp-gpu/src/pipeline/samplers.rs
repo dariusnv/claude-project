@@ -22,19 +22,16 @@
 //! their pipelines are compiled again, once, in the same order and places.
 //! Only larp's own blob names change: the serialized root signatures stay
 //! byte for byte the same, so the driver's own shader cache still serves
-//! what it holds, and pipelines without static samplers, AMD, Intel and Wine
-//! are as before.
+//! what it holds, and pipelines without static samplers are as before.
 //!
 //! The same idea as Darner's static sampler order (TrustNo1/Darner,
-//! GPL-3.0-or-later) and its Wine version in larpcity/larp #1008.
+//! GPL-3.0-or-later).
 
 use std::sync::{Mutex, OnceLock};
 
 use larp_shader::emit::StaticSampler;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
-
 /// Filter, the three address modes, LOD bias (bits), anisotropy, comparison,
 /// border, least and greatest LOD (bits).
 type Words = [u32; 10];
@@ -103,9 +100,6 @@ static PRIMED_TITLE_OK: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
-    if crate::host::on_wine() || !nvidia(device) {
-        return;
-    }
     let seeded = TITLE.to_vec();
     let seeded_len = seeded.len();
     let mut roots = Vec::with_capacity(seeded_len);
@@ -285,16 +279,6 @@ pub(crate) fn identity() -> &'static [u8] {
 fn run() -> u128 {
     static RUN: OnceLock<u128> = OnceLock::new();
     *RUN.get_or_init(|| std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos()) ^ u128::from(std::process::id()) << 96)
-}
-
-fn nvidia(device: &ID3D12Device) -> bool {
-    // SAFETY: plain calls on live objects.
-    unsafe {
-        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
-            .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x10de)
-    }
 }
 
 fn words(s: &StaticSampler) -> Words {
@@ -499,18 +483,12 @@ mod tests {
         assert_eq!(named(&[]), super::super::blobs::name("compute", root, &[b"code"], ""));
     }
 
-    /// Needs an NVIDIA card on native Windows, where [`prime`] makes the
-    /// list: every listed sampler is accepted and has its index as its place;
-    /// one not listed gets a name of this run's own. Skipped elsewhere.
+    /// [`prime`] makes the list: every listed sampler is accepted and has its
+    /// index as its place; one not listed gets a name of this run's own.
     #[test]
-    #[ignore = "needs an NVIDIA card on native Windows"]
+    #[ignore = "needs a D3D12 device"]
     fn places_are_the_lists() {
         let device = &crate::host::host().expect("a device").device;
-        if crate::host::on_wine() || !nvidia(device) {
-            assert_eq!(identity(), b"unordered");
-            eprintln!("not NVIDIA on native Windows, static samplers are not primed; skipped");
-            return;
-        }
         assert_eq!(identity(), b"title places");
         let _ = take_run_own();
         for (i, w) in TITLE.iter().enumerate() {

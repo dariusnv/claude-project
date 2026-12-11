@@ -25,18 +25,12 @@
 //!   creation is the map of blobs still queued, held for a lookup, an
 //!   insert or a removal and never over a disk call. What the queue holds
 //!   when the process is killed is lost and compiled again by the next run.
-//! - The host refuses a blob of another adapter, driver or vkd3d-proton
-//!   build (`D3D12_ERROR_ADAPTER_NOT_FOUND`, `D3D12_ERROR_DRIVER_VERSION_MISMATCH`,
+//! - The host refuses a blob of another adapter or driver
+//!   (`D3D12_ERROR_ADAPTER_NOT_FOUND`, `D3D12_ERROR_DRIVER_VERSION_MISMATCH`,
 //!   also for a blob it finds damaged) or of another description
-//!   (`E_INVALIDARG`): vkd3d-proton's `d3d12_cached_pipeline_state_validate`.
-//!   The pipeline is then created without it, the code counted, and the
-//!   entry replaced.
-//!   Under vkd3d-proton each such host has a folder of its own
-//!   ([`vkd3d_host`]), so only a blob it finds damaged is refused there.
-//! - Under vkd3d-proton a pipeline made without a library has a
-//!   `VkPipelineCache` of its own, and its blob holds that cache's data and
-//!   the pipeline's SPIR-V, while vkd3d-proton keeps no cache of its own
-//!   ([`prepare_host`]); with its own cache a blob holds no driver data.
+//!   (`E_INVALIDARG`). The pipeline is then created without it, the code
+//!   counted, and the entry replaced. Each adapter and driver has a folder
+//!   of its own.
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
@@ -85,11 +79,6 @@ static WINDOWS_IDENTITY: OnceLock<Option<WindowsIdentity>> = OnceLock::new();
 /// Called once the native device has been selected.
 pub(crate) fn set_windows_identity(identity: Option<WindowsIdentity>) {
     let _ = WINDOWS_IDENTITY.set(identity);
-}
-
-enum Scope<'a> {
-    NativeWindows(Option<WindowsIdentity>),
-    Wine { pix: bool, vkd3d: Option<&'a str> },
 }
 
 type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
@@ -386,17 +375,11 @@ fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &
 }
 
 impl Store {
-    fn new(root: &Path, scope: Scope<'_>, retained_cap: u64) -> Self {
-        let entries = match scope {
-            Scope::NativeWindows(Some(identity)) => {
-                let adapter = blake3::Hash::from_bytes(identity.adapter);
-                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-plain", identity.driver)))
-            }
-            Scope::NativeWindows(None) => None,
-            Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
-            Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
-            Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
-        };
+    fn new(root: &Path, identity: Option<WindowsIdentity>, retained_cap: u64) -> Self {
+        let entries = identity.map(|identity| {
+            let adapter = blake3::Hash::from_bytes(identity.adapter);
+            root.join(format!("blobs-windows-v1-{adapter}-{:016x}-plain", identity.driver))
+        });
         let pack = entries.as_deref().map(Pack::open);
         Self { entries, pack, pending: Arc::default(), retained: Mutex::default(), retained_cap }
     }
@@ -417,74 +400,14 @@ impl Store {
 fn store() -> Option<&'static Store> {
     static STORE: OnceLock<Store> = OnceLock::new();
     let dir = DIR.get()?;
-    let native = if crate::host::on_wine() { None } else { Some(WINDOWS_IDENTITY.get()?) };
+    let identity = *WINDOWS_IDENTITY.get()?;
     Some(STORE.get_or_init(|| {
-        let scope = match native {
-            Some(identity) => Scope::NativeWindows(*identity),
-            None => Scope::Wine { pix: false, vkd3d: vkd3d_host() },
-        };
-        let store = Store::new(dir, scope, RETAINED_CAP);
+        let store = Store::new(dir, identity, RETAINED_CAP);
         if store.entries.is_none() {
             tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
         }
         store
     }))
-}
-
-/// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
-/// a hash of the blob header's version, vendor and device, its build, its
-/// shader interface key and the driver's cache UUID
-/// (`struct vkd3d_pipeline_blob`, `d3d12_cached_pipeline_state_validate`:
-/// a blob that differs in one of them is refused), read from the blob of
-/// a pipeline of our own (`crate::indirect::own_pipeline`). `None` on
-/// Windows, where a blob's layout is the driver's own, and if that
-/// pipeline or its blob is not to be had.
-///
-/// The entries of each such host are in a folder of their own, so a run
-/// of one neither is refused the other's nor writes its own over them:
-/// the interface key differs by `VKD3D_CONFIG` (`fault`,
-/// `descriptor_qa_checks`) and by the extensions left to vkd3d-proton
-/// (`VKD3D_DISABLE_EXTENSIONS`), the UUID by driver version. In one folder,
-/// 818 compute pipelines of one run were refused the blobs an earlier run
-/// of another interface key had written under their names, and compiled
-/// for 5 s each at the load.
-fn vkd3d_host() -> Option<&'static str> {
-    static HOST: OnceLock<Option<String>> = OnceLock::new();
-    HOST.get_or_init(|| {
-        if !crate::host::on_wine() {
-            return None;
-        }
-        let Some(pso) = crate::indirect::own_pipeline() else {
-            tracing::warn!("pipeline blobs: no pipeline of ours to read the host from, the entries are in `blobs`");
-            return None;
-        };
-        // SAFETY: a live pipeline; the header is copied out before the blob is let go.
-        let header = unsafe { pso.GetCachedBlob() }.ok().and_then(|blob| {
-            // SAFETY: the blob's own bytes, alive until it is released.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
-            // Version, vendor, device (12 bytes), a checksum of the
-            // contents (4), then build, interface key and UUID (32).
-            (bytes.len() >= 48).then(|| [&bytes[..12], &bytes[16..48]].concat())
-        });
-        let Some(header) = header else {
-            tracing::warn!("pipeline blobs: no cached blob of our own pipeline to read the host from, the entries are in `blobs`");
-            return None;
-        };
-        // FNV-1a, 64 bits.
-        let hash = header.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-        let word = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap_or_default());
-        let host = format!("{hash:016x}");
-        tracing::info!(
-            folder = %format!("blobs-{host}"),
-            build = %format!("{:x}", word(12)),
-            interface_key = %format!("{:x}", word(20)),
-            cache_uuid = %header[28..44].iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            "pipeline blobs: this host's entries (vkd3d-proton's build, its shader interface key and the driver's cache UUID)"
-        );
-        Some(host)
-    })
-    .as_deref()
 }
 
 /// Appends the title's creations the list on disk lacks
@@ -502,51 +425,6 @@ pub(crate) fn save_created() {
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
         None => {}
     }
-}
-
-/// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
-/// pipelines in the application's library.
-const APP_CACHE: &str = "pipeline_library_app_cache";
-
-/// Called before the host device is made: under Wine (vkd3d-proton), with
-/// pipelines kept on disk, asks vkd3d-proton to keep no cache of its own,
-/// so that a pipeline's cached blob holds what it is made from.
-///
-/// vkd3d-proton keeps a shader cache of its own (`vkd3d-proton.cache` in
-/// the working folder) and then gives the application a library of names
-/// only: it enforces `global_pipeline_cache` (`device_workarounds.c`,
-/// "shader_cache is used, global_pipeline_cache is enforced"), with which
-/// `CreatePipelineLibrary` stores neither the SPIR-V nor the driver's
-/// compiled pipeline (`d3d12_device_CreatePipelineLibrary`). Its own cache
-/// on an NVIDIA card holds shader module identifiers only (2,407 entries of
-/// 200 bytes in one), which answer only while the driver's cache
-/// still has the pipeline; else the DXIL is converted and compiled again.
-/// Measured offline under Proton on the RTX 5090 with the driver's cache
-/// off, 11 compute pipelines, made by one process and loaded by the next:
-/// as before, a library of 1,816 bytes and every load as slow as a compile
-/// (1.7-2.6 s for the 300 KB programs); with this option, 4.2 MB and each
-/// load 1-23 ms. A pipeline made without a library then has a
-/// `VkPipelineCache` of its own, and its cached blob holds that cache's
-/// data and the pipeline's SPIR-V (`vkd3d_serialize_pipeline_state`).
-/// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
-/// device is made, from this process's environment.
-pub(crate) fn prepare_host() {
-    if DIR.get().is_none() || !crate::host::on_wine() {
-        return;
-    }
-    let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
-    if config.split([',', ';']).any(|o| o.trim() == APP_CACHE) {
-        return;
-    }
-    let config = if config.trim().is_empty() { APP_CACHE.to_owned() } else { format!("{config},{APP_CACHE}") };
-    // SAFETY: on Windows the standard library sets the variable under its
-    // own lock with SetEnvironmentVariableW, which is safe to call while
-    // other threads run; nothing holds a pointer into the environment.
-    unsafe { std::env::set_var("VKD3D_CONFIG", &config) };
-    tracing::info!(
-        config,
-        "vkd3d-proton: keeps compiled pipelines in their cached blobs, not in a cache of its own"
-    );
 }
 
 /// Host pipelines made, and created from their blobs, since the start.

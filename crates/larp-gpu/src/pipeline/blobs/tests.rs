@@ -130,7 +130,7 @@ impl Driver {
 }
 
 fn disk(root: &Path, identity: WindowsIdentity) -> Store {
-    Store::new(root, Scope::NativeWindows(Some(identity)), RETAINED_CAP)
+    Store::new(root, Some(identity), RETAINED_CAP)
 }
 
 fn entry(store: &Store) -> PathBuf {
@@ -252,7 +252,7 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
         write(&scratch.0.join(folder), PSO, blob, false);
     }
 
-    let memory = Store::new(&scratch.0, Scope::NativeWindows(None), RETAINED_CAP);
+    let memory = Store::new(&scratch.0, None, RETAINED_CAP);
     assert!(memory.entries.is_none());
     assert!(!driver.request(&memory, BLOB_A, true));
     driver.assert_calls(&[Call::Compiled]);
@@ -261,7 +261,7 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     drop(memory);
 
-    let next_process = Store::new(&scratch.0, Scope::NativeWindows(None), RETAINED_CAP);
+    let next_process = Store::new(&scratch.0, None, RETAINED_CAP);
     assert!(!next_process.on_disk(PSO));
     assert_eq!(
         fs::read_dir(&scratch.0).unwrap().count(),
@@ -326,27 +326,6 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
     driver.request(&a, BLOB_A, false);
     driver.request(&b, BLOB_B, false);
     driver.assert_calls(&[Call::Accepted(BLOB_A), Call::Accepted(BLOB_B)]);
-}
-
-#[test]
-fn wine_preserves_existing_blob_paths_and_reads() {
-    let scratch = Scratch::new();
-    let driver = Driver::default();
-    let build = "0123456789abcdef";
-    for (pix, vkd3d, folder) in [
-        (false, None, "blobs"),
-        (false, Some(build), "blobs-0123456789abcdef"),
-        (true, Some(build), "blobs-pix"),
-    ] {
-        let legacy = scratch.0.join(folder);
-        write(&legacy, PSO, BLOB_A, false);
-        let store = Store::new(&scratch.0, Scope::Wine { pix, vkd3d }, RETAINED_CAP);
-        assert_eq!(store.entries.as_deref(), Some(legacy.as_path()));
-        assert!(driver.request(&store, BLOB_A, true));
-        driver.assert_calls(&[]);
-        driver.request(&store, BLOB_A, false);
-        driver.assert_calls(&[Call::Accepted(BLOB_A)]);
-    }
 }
 
 fn retained_names(retained: &Retained) -> Vec<&str> {
@@ -448,7 +427,7 @@ fn a_cap_of_zero_retains_nothing() {
 fn a_process_store_keeps_to_the_cap_it_is_given() {
     let scratch = Scratch::new();
     let driver = Driver::default();
-    let none = Store::new(&scratch.0, Scope::NativeWindows(None), 0);
+    let none = Store::new(&scratch.0, None, 0);
     assert!(none.entries.is_none());
     for _ in 0..2 {
         assert!(!driver.request(&none, BLOB_A, true), "nothing retained to pass over for");
@@ -457,7 +436,7 @@ fn a_process_store_keeps_to_the_cap_it_is_given() {
     }
     assert!(none.pending.lock().unwrap().is_empty());
 
-    let room = Store::new(&scratch.0, Scope::NativeWindows(None), BLOB_A.len() as u64);
+    let room = Store::new(&scratch.0, None, BLOB_A.len() as u64);
     assert!(!driver.request(&room, BLOB_A, true));
     driver.assert_calls(&[Call::Compiled]);
     assert!(room.on_disk(PSO));

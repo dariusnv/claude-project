@@ -94,7 +94,7 @@ pub use host::{
     alt_enter, hide_cursor, on_alt_enter, on_every_report,
     on_failure, on_frame_thread, on_recording_thread, on_report, set_borderless,
 };
-pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
+pub use output_mode::{set_output_sizes, set_present_size};
 pub use titleviews::title_memory_view;
 pub use watch::{
     kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped, title_memory_remapping,

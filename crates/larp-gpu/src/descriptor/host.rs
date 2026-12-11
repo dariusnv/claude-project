@@ -1719,9 +1719,7 @@ fn buffer_view_ok(
             .and_then(|end| end.checked_mul(element))
             .is_some_and(|end| end <= width)
         && (raw || stride > 0 || {
-            // VKD3D-Proton derives the typed UAV bit from storage images.
-            // Buffer UAVs use storage texel buffers, e.g. R32G32B32_FLOAT on RADV.
-            let required = if uav && !crate::host::on_wine() {
+            let required = if uav {
                 D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW
             } else {
                 D3D12_FORMAT_SUPPORT1_BUFFER
@@ -4013,9 +4011,7 @@ mod tests {
             }
             .unwrap();
             let supports_buffer = support.Support1.0 & D3D12_FORMAT_SUPPORT1_BUFFER.0 != 0;
-            if format == DXGI_FORMAT_D32_FLOAT || !crate::host::on_wine() {
-                assert!(!supports_buffer, "format {} unexpectedly supports buffers", format.0);
-            }
+            assert!(!supports_buffer, "format {} unexpectedly supports buffers", format.0);
             assert_eq!(
                 buffer_view_ok(format, 0, 16, 0, false, 4096, false),
                 supports_buffer,
@@ -4046,8 +4042,7 @@ mod tests {
         }
         .unwrap();
         assert_ne!(support.Support1.0 & D3D12_FORMAT_SUPPORT1_BUFFER.0, 0);
-        let expected_uav =
-            crate::host::on_wine() || support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
+        let expected_uav = support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
         assert!(buffer_view_ok(format, 0, 16, 0, false, 4096, false));
         assert_eq!(buffer_view_ok(format, 0, 16, 0, false, 4096, true), expected_uav);
     }

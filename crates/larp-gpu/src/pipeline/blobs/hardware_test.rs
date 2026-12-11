@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, s};
 
-use super::{RETAINED_CAP, Scope, Store, cached_blob, end, name, path_of, pipeline_in};
+use super::{RETAINED_CAP, Store, cached_blob, end, name, path_of, pipeline_in};
 use crate::host;
 
 const WORDS: usize = 64;
@@ -179,7 +179,6 @@ fn dispatch(
 #[test]
 #[ignore = "requires a native Windows D3D12 hardware adapter with persistent identity"]
 fn native_windows_compute_blob_dispatch() {
-    assert!(!host::on_wine(), "this test requires native Windows");
     // SAFETY: the default adapter selection matches the host, and the DXGI
     // lookup uses the LUID of that device.
     let (device, adapter, desc) = unsafe {
@@ -208,7 +207,7 @@ fn native_windows_compute_blob_dispatch() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target")
         .join(format!("pso-dispatch-{}-{stamp}", std::process::id()));
-    let store = Store::new(&dir, Scope::NativeWindows(Some(identity)), RETAINED_CAP);
+    let store = Store::new(&dir, Some(identity), RETAINED_CAP);
     let root = host::root_signature_from_params(
         &device,
         &[host::root_param_descriptor(
@@ -251,7 +250,7 @@ fn native_windows_compute_blob_dispatch() {
     );
     drop(store);
 
-    let store = Store::new(&dir, Scope::NativeWindows(Some(identity)), RETAINED_CAP);
+    let store = Store::new(&dir, Some(identity), RETAINED_CAP);
     let (warm, warm_attempts) = compute_pipeline(&device, &root, &code, &store, &name);
     assert_eq!(
         warm_attempts,
