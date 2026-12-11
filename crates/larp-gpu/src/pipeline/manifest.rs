@@ -307,11 +307,8 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// The settings a translation runs with, as the shader cache's identity
 /// takes them in: `build` in `crate::shader_cache` hashes the translator's
 /// sources (`larp_shader::sources`), its own source, the package version,
-/// the loop limit (`larp_shader::emit::loop_limit`), the view heap's null
-/// slot (`view_heap_limit`) and the end of the title's slots there
-/// (`view_title_limit`), whether the host runs waves of 32
-/// (`host_uses_wave32`), whether the host is NVIDIA's (`host_nvidia`), every switch a translation reads
-/// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
+/// the loop limit (`larp_shader::emit::loop_limit`) and the clean-up passes
+/// (`shader_opt`). This
 /// hashes the same settings, by the same accessors; the sources, that
 /// file and the package version are in the executable's hash
 /// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
@@ -319,14 +316,6 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 fn translation_settings() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
-    // The view heap's limits follow from the host's regions, known once
-    // they are probed (as the shader cache's identity probes them).
-    crate::descriptor::host::probe_view_limit();
-    hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-    hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-    hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
-    hash.update(&[u8::from(larp_shader::emit::host_uses_native_f16())]);
-    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     *hash.finalize().as_bytes()
 }

@@ -2275,88 +2275,22 @@ fn lane_constant_masks(st: &Structured) -> bool {
     false
 }
 
-/// The widest wave the host GPU runs (0: not known – no host-specific forms); see
-/// [`set_host_max_wave`].
-static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Whether the host GPU supports SM 6.2 native 16-bit floating-point shader ops
-/// (`D3D12_FEATURE_DATA_D3D12_OPTIONS4::Native16BitShaderOpsSupported`) on real
-/// hardware (excluding WARP, whose `fptrunc float to half` truncates toward zero
-/// and flushes subnormals).
-static HOST_NATIVE_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(test)]
-thread_local! {
-    /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
-    /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
-    pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    /// For tests on this thread: override [`host_uses_native_f16`].
-    pub(super) static TEST_HOST_NATIVE_F16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// Whether the host GPU is NVIDIA's; see [`set_host_nvidia`].
-static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: whether user-data rows add the host's zero
-    /// ([`user_zero_wanted`]), whatever the host and the stage.
+    /// ([`user_zero_wanted`]), whatever the stage.
     pub(super) static TEST_USER_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    /// For tests on this thread: whether the host is NVIDIA's for [`user_zero_wanted`], whatever
-    /// [`set_host_nvidia`] said (the stage still decides, as on a real host).
-    pub(super) static TEST_HOST_NVIDIA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether the host GPU is NVIDIA's: its graphics stages add the host's zero to their
-/// user-data rows (`super::shader::USER_ZERO` says why).
-pub fn set_host_nvidia(nvidia: bool) {
-    HOST_NVIDIA.store(nvidia, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
-pub fn host_nvidia() -> bool {
-    HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
-/// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
-/// GPUs read their rows as before.
+/// Whether a program of `stage` adds the host's zero to its user-data rows: in the stages of a
+/// graphics pipeline, for NVIDIA (`super::shader::USER_ZERO`); compute programs read their rows
+/// as before.
 fn user_zero_wanted(stage: HwStage) -> bool {
     #[cfg(test)]
     if let Some(wanted) = TEST_USER_ZERO.get() {
         return wanted;
     }
-    #[cfg(test)]
-    if let Some(nvidia) = TEST_HOST_NVIDIA.get() {
-        return user_zero_for(nvidia, stage);
-    }
-    user_zero_for(host_nvidia(), stage)
-}
-
-/// [`user_zero_wanted`] on a host that is NVIDIA's (`nvidia`) or not.
-fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
-    nvidia && stage != HwStage::Cs
-}
-
-/// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
-/// code stays inside 32-lane halves run in waves of 32 instead of being refused.
-pub fn set_host_max_wave(lanes: u32) {
-    HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Enables or disables SM 6.2 native `half` (`f16`) lowering for round-to-nearest-even
-/// 16-bit floating-point arithmetic and conversions.
-pub fn set_host_uses_native_f16(enabled: bool) {
-    HOST_NATIVE_F16.store(enabled, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether lowering emits SM 6.2 native `half` (`f16`) operations.
-pub fn host_uses_native_f16() -> bool {
-    #[cfg(test)]
-    if let Some(native) = TEST_HOST_NATIVE_F16.get() {
-        return native;
-    }
-    HOST_NATIVE_F16.load(std::sync::atomic::Ordering::Relaxed)
+    stage != HwStage::Cs
 }
 
 thread_local! {
@@ -2513,19 +2447,6 @@ fn implicit_derivatives(name: &str) -> bool {
 /// and/or/xor masks that keep a lane's quad bits (2..4) and change only the two below.
 fn quad_swizzle(offset: u32) -> bool {
     offset & 0x8000 != 0 || offset & 0x1C == 0x1C && offset & 0x380 == 0 && offset >> 10 & 0x1F < 4
-}
-
-/// Whether lowering uses the forms for an adapter limited to 32 lanes.
-pub fn host_uses_wave32() -> bool {
-    // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
-    if LANE_PAIRS.get() {
-        return false;
-    }
-    #[cfg(test)]
-    if let Some(wave32) = TEST_HOST_WAVE32.get() {
-        return wave32;
-    }
-    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -2833,8 +2754,9 @@ impl<'a> Lower<'a> {
             // each half of a wave of 64. Not when it crosses halves (`v_mbcnt`,
             // `v_readlane`, `v_writelane`, `ds_permute`, masks as numbers or lane-constant
             // masks), nor when LDS may be shared within the console wave without barriers (a
-            // group over 32 threads with LDS): those still need 64-lane waves.
-            if wave == 64 && host_uses_wave32() && (console_lanes || one_wave && s.lds_dwords > 0) {
+            // group over 32 threads with LDS): those still need 64-lane waves. (Lane pairs are
+            // lowered for waves of 64, which the pairing then makes of the host's.)
+            if wave == 64 && !LANE_PAIRS.get() && (console_lanes || one_wave && s.lds_dwords > 0) {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
@@ -3614,7 +3536,7 @@ impl<'a> Lower<'a> {
     /// ([`Self::f16_narrow`]).
     fn add_halves(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if host_uses_native_f16() && self.mode16 != Some(3) {
+        if self.mode16 != Some(3) {
             let (ha, hb) = (self.i32_to_half(a), self.i32_to_half(b));
             let r = self.s.m.bin(c, Bin::Add, ha, hb);
             return self.half_to_i32(r);
@@ -5098,7 +5020,7 @@ impl<'a> Lower<'a> {
 
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
-        if !rtz && host_uses_native_f16() {
+        if !rtz {
             self.s.flags |= flags::NATIVE_LOW_PRECISION;
             let f16t = self.s.m.half();
             let h = self.s.m.cast(c, Cast::FpTrunc, f, f16t);
@@ -8977,7 +8899,7 @@ impl<'a> Lower<'a> {
         let wave = if self.x.native.wave64 { 64 } else { 32 };
         let whole = self.whole_blocks();
         let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.group_threads() <= wave)
-            && !(self.x.native.wave64 && host_uses_wave32())
+            && !self.x.native.wave64
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
             && whole.is_some();
@@ -9585,7 +9507,7 @@ impl<'a> Lower<'a> {
     /// dword `addr / 32` of the stage's lists
     /// ([`super::shader::SLOT_TABLES`]), and an index the program computes
     /// into the view heap stops at the end of the title's slots
-    /// ([`super::shader::view_title_limit`], a null slot).
+    /// ([`super::shader::VIEW_TITLE_LIMIT`], a null slot).
     fn heap_slot(&mut self, root: RootType, addr: V, sampler: bool) -> V {
         let c = self.cur;
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
@@ -9613,14 +9535,11 @@ impl<'a> Lower<'a> {
                 let f = self.s.m.extract(c, r, 0);
                 self.as_int(f)
             }
-            RootType::ResourceHeap => match super::shader::view_title_limit() {
-                0 => index,
-                limit => {
-                    // (`dx.op.binary` UMin, as `Shader::heap_handle` clamps)
-                    let end = self.s.m.i32(limit);
-                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end])
-                }
-            },
+            RootType::ResourceHeap => {
+                // (`dx.op.binary` UMin, as `Shader::heap_handle` clamps)
+                let end = self.s.m.i32(super::shader::VIEW_TITLE_LIMIT);
+                self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end])
+            }
             _ => index,
         }
     }
@@ -10688,13 +10607,8 @@ impl<'a> Lower<'a> {
         };
         let h = self.half_src(inst, k)?;
         let f32t = self.s.t.f32;
-        let mut f = if host_uses_native_f16() {
-            let half = self.i32_to_half(h);
-            self.s.m.cast(self.cur, Cast::FpExt, half, f32t)
-        } else {
-            self.s
-                .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h])
-        };
+        let half = self.i32_to_half(h);
+        let mut f = self.s.m.cast(self.cur, Cast::FpExt, half, f32t);
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
         }
@@ -10804,7 +10718,7 @@ impl<'a> Lower<'a> {
             let h = l.f16_narrow(f);
             l.write_half(inst, h, guard)
         };
-        let native_f16 = host_uses_native_f16() && self.mode16 != Some(3);
+        let native_f16 = self.mode16 != Some(3);
         let half_result = |l: &mut Self, mut h: V| -> Result<(), Why> {
             if v.clamp {
                 h = l.unary_f16(7, h);
@@ -10944,7 +10858,6 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let native_f16 = float
-            && host_uses_native_f16()
             && self.mode16 != Some(3)
             && matches!(op, "add_f16" | "mul_f16" | "fma_f16");
         if native_f16 {
@@ -14587,9 +14500,9 @@ mod int_image_load_tests {
     }
 
     /// A pixel program that reads its four root constants (user data 0 to 3, `s0..s3`) and
-    /// writes them to its target, lowered on a host that is NVIDIA's (`nvidia`) or not: the
-    /// stage and vendor go through [`super::user_zero_wanted`] as on a real host.
-    fn lower_user_data_ps(nvidia: bool) -> super::Lowered {
+    /// writes them to its target: the stage goes through [`super::user_zero_wanted`] as in a
+    /// translation.
+    fn lower_user_data_ps() -> super::Lowered {
         // v_mov_b32 v4..v7, s0..s3; exp mrt0 v4, v5, v6, v7 done vm
         let mut words: Vec<u32> = (0..4u8).map(|i| vop1(0x001, 4 + i, i as u16)).collect();
         words.extend_from_slice(&[0xF800_180F, 0x0706_0504, S_ENDPGM]);
@@ -14631,8 +14544,7 @@ mod int_image_load_tests {
             usage: 15,
             half: false,
         };
-        super::TEST_HOST_NVIDIA.set(Some(nvidia));
-        let lowered = super::lower(&super::Parts {
+        super::lower(&super::Parts {
             native: &native,
             p: &p,
             st: &st,
@@ -14641,9 +14553,8 @@ mod int_image_load_tests {
             inputs: Vec::new(),
             outputs: vec![target],
             mesh_stride: 0,
-        });
-        super::TEST_HOST_NVIDIA.set(None);
-        lowered.expect("lower")
+        })
+        .expect("lower")
     }
 
     /// The user-data reads of `l` (its loads but the zero's own), as (row, whether the row is
@@ -14687,36 +14598,27 @@ mod int_image_load_tests {
 
     #[test]
     fn an_nvidia_pixel_program_adds_the_host_zero_to_each_row() {
-        // A graphics stage through the real predicate: on an NVIDIA host the pixel program
-        // asks for the zero once and loads each of its four root constants at `row + zero`;
-        // on another host it is translated as before, with no zero and no `add`.
+        // A graphics stage through the real predicate: the pixel program asks for the zero
+        // once and loads each of its four root constants at `row + zero`.
         let zero = RootType::Other(crate::emit::USER_ZERO);
-        let (nv, other) = (lower_user_data_ps(true), lower_user_data_ps(false));
+        let nv = lower_user_data_ps();
         assert_eq!(nv.user_data.iter().filter(|u| u.root == zero).count(), 1, "{:?}", nv.user_data);
         assert_eq!(user_reads(&nv), [(0, true); 4], "{:?}", nv.user_rows);
-        assert!(other.user_data.iter().all(|u| u.root != zero), "{:?}", other.user_data);
-        assert_eq!(user_reads(&other), [(0, false); 4], "{:?}", other.user_rows);
-        // The vendor alone does not turn it on for compute: the same NVIDIA predicate leaves
-        // a compute program as it was.
-        super::TEST_HOST_NVIDIA.set(Some(true));
+        // It is not on for compute: a compute program is left as it was.
         let cs = lower_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]);
-        super::TEST_HOST_NVIDIA.set(None);
         assert!(cs.user_data.iter().all(|u| u.root != zero), "{:?}", cs.user_data);
         assert!(cs.user_rows.iter().all(|&(_, z)| z.is_none()), "{:?}", cs.user_rows);
     }
 
     #[test]
     fn user_zero_is_for_nvidia_graphics_stages_only() {
-        for (nvidia, stage, wanted) in [
-            (true, HwStage::Ps, true),
-            (true, HwStage::Ms, true),
-            (true, HwStage::Vs, true),
-            (true, HwStage::Cs, false),
-            (false, HwStage::Ps, false),
-            (false, HwStage::Ms, false),
-            (false, HwStage::Cs, false),
+        for (stage, wanted) in [
+            (HwStage::Ps, true),
+            (HwStage::Ms, true),
+            (HwStage::Vs, true),
+            (HwStage::Cs, false),
         ] {
-            assert_eq!(super::user_zero_for(nvidia, stage), wanted, "nvidia {nvidia}, {stage:?}");
+            assert_eq!(super::user_zero_wanted(stage), wanted, "{stage:?}");
         }
     }
 
@@ -15117,16 +15019,6 @@ mod int_image_load_tests {
         ]
     }
 
-    fn with_native_f16<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
-        let prev = super::TEST_HOST_NATIVE_F16.replace(Some(enabled));
-        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-        super::TEST_HOST_NATIVE_F16.set(prev);
-        match out {
-            Ok(v) => v,
-            Err(e) => std::panic::resume_unwind(e),
-        }
-    }
-
     /// Inspects FP16/FP32 multiply and cast records plus float/half constants in emitted DXIL.
     fn inspect_f16_ops(dxil: &[u8]) -> (usize, usize, usize, Vec<u32>, Vec<u16>) {
         let mut float_ty: Option<u64> = None;
@@ -15170,7 +15062,7 @@ mod int_image_load_tests {
     fn native_f16_zero_omod_uses_native_half_mul() {
         // Positive control: v_mul_f16_e64 v0, v1, v2 with omod = 0 lowers directly in native half.
         let body = vop3_omod(0x135, 0, 256 + 1, 256 + 2, 0, 0);
-        let dxil = with_native_f16(true, || emit_image_load_cs(&body));
+        let dxil = emit_image_load_cs(&body);
         let (muls, fpexts, fptruncs, _, _) = inspect_f16_ops(&dxil);
         assert_eq!(fpexts, 0, "omod = 0 should stay in native half without fpext");
         assert_eq!(fptruncs, 0, "omod = 0 should stay in native half without fptrunc");

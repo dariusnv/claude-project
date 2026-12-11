@@ -123,11 +123,11 @@ pub const CONSTANTS_REACH: u64 = 0x7fff_0000;
 /// The view-heap slot of the raw view of the title memory the card reads
 /// in place (the title's graphics heap), which a table's constants are
 /// read through by offset ([`CONSTANTS_IN_HEAP`]): the first slot past the
-/// null slot that ends the title's slots ([`view_title_limit`]), the same
-/// in every shader translated under one limit. The host makes the view
+/// null slot that ends the title's slots ([`VIEW_TITLE_LIMIT`]), the same
+/// in every shader. The host makes the view
 /// there once and never again.
 pub fn heap_view_slot() -> u32 {
-    view_title_limit() + 1
+    VIEW_TITLE_LIMIT + 1
 }
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
@@ -246,38 +246,18 @@ pub(crate) struct Geometry {
     pub max_vertices: u32,
 }
 
-/// The null slot every host view heap keeps at its end (0: no limit). Shaders translated while
-/// it is set read that slot for any view index at or past it. A read past a heap's end is
-/// undefined: a host that caps its heap (NVIDIA at 1 000 000 views; a retail game's heap is
-/// larger) hung its GPU (GPU-based validation: "descriptor heap index out of bounds"), and AMD
-/// RDNA3 took a page fault and removed the device.
-static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
-pub fn set_view_heap_limit(null_slot: u32) {
-    VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
-pub fn view_heap_limit() -> u32 {
-    VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
-}
+/// The null slot every host view heap keeps at its end: the heaps hold 1,000,000 views,
+/// NVIDIA's limit for shader-visible view heaps (larp-gpu `descriptor/host.rs`). Shaders read
+/// that slot for any view index at or past it. A read past a heap's end is undefined: NVIDIA
+/// hung on a view index past the heap (GPU-based validation: "descriptor heap index out of
+/// bounds"; a compute program reads view slot 16,777,088, 0xffff80, on entering the world).
+pub const VIEW_HEAP_LIMIT: u32 = 999_999;
 
 /// The end of the title's slots in the host's view heap, itself a null
-/// slot (0: none). The host's own regions lie past it,
-/// so an index a program computes into the heap (root type `ResourceHeap`)
+/// slot. The host's own regions lie past it, up to [`VIEW_HEAP_LIMIT`] (larp-gpu
+/// `descriptor/host.rs`), so an index a program computes into the heap (root type `ResourceHeap`)
 /// is clamped to it; indices read from a table's list are not.
-static TITLE_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// See [`TITLE_LIMIT`].
-pub fn set_view_title_limit(null_slot: u32) {
-    TITLE_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// See [`TITLE_LIMIT`].
-pub fn view_title_limit() -> u32 {
-    TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
-}
+pub const VIEW_TITLE_LIMIT: u32 = 606_782;
 
 pub(crate) struct Shader {
     pub m: Module,
@@ -654,11 +634,10 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
-        let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+        // a view index past the host heap ([`VIEW_HEAP_LIMIT`]) reads its null slot instead
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
-        let index = if !sampler && limit != 0 {
-            let null = self.m.i32(limit);
+        let index = if !sampler {
+            let null = self.m.i32(VIEW_HEAP_LIMIT);
             let i32t = self.t.i32;
             let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
             v

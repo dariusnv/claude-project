@@ -35,17 +35,9 @@ pub fn use_shader_cache(dir: PathBuf) {
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
 /// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
-/// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
-/// end of the title's slots there, and the clean-up passes).
-fn build_hash_with(
-    limit: u32,
-    view_heap_limit: u32,
-    view_title_limit: u32,
-    wave32: bool,
-    native_f16: bool,
-    nvidia: bool,
-    shader_opt: u32,
-) -> [u8; 32] {
+/// the package version, and of the translation settings it runs with (the loop limit and the
+/// clean-up passes).
+fn build_hash_with(limit: u32, shader_opt: u32) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
         hash.update(&(source.len() as u64).to_le_bytes());
@@ -53,15 +45,6 @@ fn build_hash_with(
     }
     hash.update(env!("CARGO_PKG_VERSION").as_bytes());
     hash.update(&limit.to_le_bytes());
-    // So are the view heap's null slot (it differs by host GPU) and the
-    // null slot that ends the title's slots there (it follows from the
-    // host's own regions, `descriptor/host.rs`): a translation cached
-    // with another clamp must not be served.
-    hash.update(&view_heap_limit.to_le_bytes());
-    hash.update(&view_title_limit.to_le_bytes());
-    // And whether the host runs waves of 32 (wave64 programs are made
-    // for them then), native SM 6.2 16-bit floats and NVIDIA (`USER_ZERO`).
-    hash.update(&[u8::from(wave32), u8::from(native_f16), u8::from(nvidia)]);
     // And which clean-up passes ran over the translated code.
     hash.update(&shader_opt.to_le_bytes());
     *hash.finalize().as_bytes()
@@ -71,16 +54,7 @@ fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
         let limit = larp_shader::emit::loop_limit();
-        crate::descriptor::host::probe_view_limit();
-        build_hash_with(
-            limit,
-            larp_shader::emit::view_heap_limit(),
-            larp_shader::emit::view_title_limit(),
-            larp_shader::emit::host_uses_wave32(),
-            larp_shader::emit::host_uses_native_f16(),
-            larp_shader::emit::host_nvidia(),
-            larp_shader::emit::shader_opt(),
-        )
+        build_hash_with(limit, larp_shader::emit::shader_opt())
     })
 }
 
@@ -109,7 +83,6 @@ fn translation(
             cache,
             id,
             build(),
-            larp_shader::emit::host_uses_wave32(),
             &larp_shader::emit::rules_for(container),
             container,
             translate,
@@ -118,7 +91,7 @@ fn translation(
     }
 }
 
-/// The cache entry's converter: the build, host wave mode, rules and
+/// The cache entry's converter: the build, rules and
 /// container in ([`KEYED`] bytes before the container), the encoded
 /// translation out.
 struct Translate<F> {
@@ -141,9 +114,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
 }
 
-/// The key's bytes before the container: the build, the host wave mode and
-/// the rules.
-const KEYED: usize = 32 + 1 + 32;
+/// The key's bytes before the container: the build and the rules.
+const KEYED: usize = 32 + 32;
 
 /// `rules`: the digest of the rules by hash that apply to the
 /// container's program (`larp_shader::emit::rules_for`).
@@ -151,12 +123,11 @@ fn cached(
     cache: &Cache,
     id: &'static str,
     build: &[u8; 32],
-    wave32: bool,
     rules: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &rules[..], container].concat();
+    let input = [&build[..], &rules[..], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
         id,
@@ -387,7 +358,6 @@ fn page_boundary_shader_cache_replays_dispatch() {
             cache,
             "shader.dxil",
             build,
-            emit::host_uses_wave32(),
             &emit::rules_for(container),
             container,
             translate,

@@ -2,7 +2,7 @@
 #define LARP_VIEW_HEAP_LAYOUT_INCLUDED
 
 // The build supplies the descriptor count for each installed variant.
-// Match descriptor::host::title_end and its reserved single and staged regions.
+// Match larp_shader::emit::VIEW_TITLE_LIMIT and its reserved single and staged regions.
 #ifndef LARP_VIEW_HEAP_SIZE
 #define LARP_VIEW_HEAP_SIZE 1000000u
 #endif

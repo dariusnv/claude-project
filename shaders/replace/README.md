@@ -103,7 +103,7 @@ A dword not in the list is not filled. Constant numbers: `larp_shader::emit::USE
   index `o / 16`, so `ud[...]` divided by 16, plus the descriptor's place in the table.
 - **An index the program computes** into the view heap (a descriptor index read from memory, root type
   `ResourceHeap`) is a title slot: the translation clamps it to the end of the title's slots
-  (`view_title_limit`, a null slot) and to the heap's null slot.
+  (`larp_shader::emit::VIEW_TITLE_LIMIT`, a null slot) and to the heap's null slot.
 
 The heap has an end: index only what the console code would index (the translation clamps; a replacement
 that computes an index has no such clamp unless it writes one).

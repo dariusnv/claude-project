@@ -33,7 +33,7 @@
 //!     heap itself (root types `ResourceHeap`, `SamplerHeap`: an index the
 //!     program computes), is at the index the console address gives: the
 //!     host heaps keep the title's order for the title's own slots. A
-//!     computed view index is clamped to [`view_title_limit`], the null
+//!     computed view index is clamped to [`VIEW_TITLE_LIMIT`], the null
 //!     slot that ends the title's slots in the host heap.
 //! * **Immediate samplers** as static samplers `s<n>, space 0`, `n` the
 //!   position in [`HostShader::samplers`] (the console sampler words) and
@@ -124,12 +124,11 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_nvidia, host_uses_native_f16, host_uses_wave32, set_host_max_wave, set_host_nvidia, set_host_uses_native_f16};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_HEAP_LIMIT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_TITLE_LIMIT, heap_view_slot,
 };
 
 /// The iteration count after which a translated loop is left, per lane and
@@ -139,10 +138,6 @@ pub use shader::{
 /// (`larp-gpu`'s does).
 pub fn loop_limit() -> u32 {
     lower::LOOP_LIMIT
-}
-
-#[cfg(test)]
-thread_local! {
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -417,7 +412,6 @@ fn emit_forms(
     if by_hash::rule(c) == Some(by_hash::Rule::LocalWaves)
         && native.stage == HwStage::Cs
         && native.wave64
-        && host_uses_wave32()
         && lower::wave_local(p, st).is_ok()
     {
         let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
@@ -439,7 +433,7 @@ fn emit_forms(
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
-    if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
+    if stuck && native.stage == HwStage::Cs && native.wave64 {
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
@@ -728,7 +722,7 @@ fn widen_with(
     };
     match native.io {
         // (a program whose waves are the host's meets no one: no barrier, any group)
-        crate::native::StageIo::Cs(_) if !(native.wave64 && host_uses_wave32()) => {}
+        crate::native::StageIo::Cs(_) if !native.wave64 => {}
         crate::native::StageIo::Cs(cs) if cs.group_threads() == 64 => {}
         _ => return Err(NOT),
     }

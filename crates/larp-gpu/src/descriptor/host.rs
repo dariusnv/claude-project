@@ -238,38 +238,6 @@ fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
 /// device-removed reports: a shader indexing a heap past its end faults.
 static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
 
-/// The size of every host view heap: NVIDIA's limit for shader-visible
-/// view heaps. The last slot is the null slot every view index at or past
-/// it reads.
-const PORTABLE_VIEWS: u32 = 1_000_000;
-
-/// Picks, once, the null slot at the end of every host view heap and tells
-/// the translator now (`set_view_heap_limit`) instead of when the title's
-/// heap is made: a shader keeps the limit it was translated with, and the
-/// title makes 25 pipelines (their shaders translated at once) before it
-/// makes its view heap. Called before a shader is translated and before a
-/// view heap is made.
-///
-/// Every host clamps: NVIDIA hung on a view index past the heap (a compute
-/// program reads view slot 16,777,088, 0xffff80, on entering the world).
-pub(crate) fn probe_view_limit() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        if host().is_none() {
-            return;
-        }
-        let views = PORTABLE_VIEWS;
-        tracing::info!(
-            views,
-            "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
-             shader on"
-        );
-        larp_shader::emit::set_view_heap_limit(views - 1);
-        let end = title_end(views);
-        larp_shader::emit::set_view_title_limit(end);
-    });
-}
-
 /// The dynamic slots of a view heap: single slots a list takes for a constant view or a view that is not
 /// staged, the views of the scratch chunks that hold lists, the root
 /// UAVs' one-view tables and the runs of title memory's copies
@@ -281,14 +249,13 @@ const SINGLES: u32 = 1 << 17;
 /// (`super::stage`), past the single slots.
 const STAGED: u32 = 1 << 18;
 
-/// Where the title's slots end in a host view heap of
-/// `size` slots whose last one is null. The slot there is null too, what
-/// an index a shader computes into the heap past the title's reads
-/// (`larp_shader::emit::set_view_title_limit`); the single slots and
-/// the staged views follow it.
-pub(super) fn title_end(size: u32) -> u32 {
-    size.saturating_sub(2 + SINGLES + STAGED)
-}
+// Every host view heap holds 1,000,000 views, NVIDIA's limit for shader-visible view heaps:
+// the title's slots, the null slot that ends them, which an index a shader computes into the
+// heap past the title's reads (`larp_shader::emit::VIEW_TITLE_LIMIT`), the single slots, the
+// staged views, and the null slot every view index at or past it reads (`VIEW_HEAP_LIMIT`).
+const _: () = assert!(
+    larp_shader::emit::VIEW_TITLE_LIMIT + 1 + SINGLES + STAGED == larp_shader::emit::VIEW_HEAP_LIMIT
+);
 
 /// The most samplers a host sampler heap takes, and what shaders clamp a
 /// computed sampler index to.
@@ -314,20 +281,9 @@ impl HostHeap {
                     })
             }
         };
-        // A view heap: a null slot, the single slots and the staged views
-        // past the title's.
-        let extra = if sampler { 0 } else { 1 + SINGLES + STAGED };
         // A view heap ends at the null slot shaders clamp view indices to
-        // (`probe_view_limit`), whatever the title's own count: the title's
+        // (`larp_shader::emit::VIEW_HEAP_LIMIT`), whatever the title's own count: the title's
         // slots, then the lists' ones, then null up to and with that slot.
-        if !sampler {
-            probe_view_limit();
-        }
-        let null = if sampler {
-            0
-        } else {
-            larp_shader::emit::view_heap_limit()
-        };
         let (heap, count, size) = if sampler {
             // A sampler heap of the most a host takes, whatever the title's
             // count: shaders that pick a sampler by an index they compute
@@ -366,18 +322,10 @@ impl HostHeap {
                     return None;
                 }
             }
-        } else if null == 0 {
-            match make(count + extra) {
-                Ok(heap) => (heap, count, count + extra),
-                Err(e) => {
-                    tracing::warn!(error = %e, count, sampler, "host descriptor heap: not made");
-                    return None;
-                }
-            }
         } else {
-            let size = null + 1;
-            // The title's slots end where the translator was told.
-            let end = title_end(size);
+            let size = larp_shader::emit::VIEW_HEAP_LIMIT + 1;
+            // The title's slots end where the translator clamps a computed index.
+            let end = larp_shader::emit::VIEW_TITLE_LIMIT;
             if count > end {
                 tracing::warn!(count, end, "host view heap: title slots past {end} read a null slot");
             }
@@ -433,8 +381,7 @@ impl HostHeap {
         let (dynamic, dynamic_base) = if sampler {
             (0, count)
         } else {
-            let end = if null == 0 { count } else { title_end(size) };
-            (SINGLES, end + 1)
+            (SINGLES, larp_shader::emit::VIEW_TITLE_LIMIT + 1)
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         let h = HostHeap {
@@ -595,8 +542,8 @@ impl HostHeap {
     /// translated shader). It is made once, at the first ask after the card
     /// buffer is made, and never made again or let go: an offset a list
     /// names stands for the run. Memory outside it has no offset (none),
-    /// nor has any memory before the card buffer is made, when the heap is
-    /// not fed, or when the slot is not the one shaders know.
+    /// nor has any memory before the card buffer is made or when the heap is
+    /// not fed.
     pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let (range, tried) = &self.heap_view;
@@ -615,18 +562,6 @@ impl HostHeap {
             return None;
         }
         if self.sampler || self.dynamic == 0 {
-            return None;
-        }
-        if self.dynamic_base != larp_shader::emit::heap_view_slot() {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                tracing::warn!(
-                    "heap view: none in a view heap whose first dynamic slot {} is not the slot shaders read it at ({}), \
-                     its tables' constants are read through views made at each bind",
-                    self.dynamic_base,
-                    larp_shader::emit::heap_view_slot()
-                );
-            });
             return None;
         }
         let mut tried = tried.lock().unwrap_or_else(|e| e.into_inner());

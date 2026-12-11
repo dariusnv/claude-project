@@ -116,7 +116,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0xbb0a_7864_d480_5479,
         from: 0xcc,
         to: 0x5dc,
-        every_host: false,
         words: DEFRAG_SCAN,
     },
     // The same program in another build, 22338086ea4c5364: 2880 bytes too, and outside
@@ -130,7 +129,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0xd18d_1f34_9527_02ae,
         from: 0xcc,
         to: 0x5dc,
-        every_host: false,
         words: DEFRAG_SCAN,
     },
     // CalcChunkOffsets (the tessellation's compute pass): the mesh dispatch record it writes.
@@ -158,7 +156,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0x89a2_528d_b866_59d0,
         from: 0x1c4,
         to: 0x1cc,
-        every_host: true,
         words: &[
             0x7E0A_0281, // 1c4 v_mov_b32 v5, 1
             0x7E0C_0281, // 1c8 v_mov_b32 v6, 1
@@ -199,7 +196,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0xc0b5_fee4_8189_eac6,
         from: 0x2d3c,
         to: 0x2dc8,
-        every_host: true,
         words: POPS_NOTHING_TO_WAIT_FOR,
     },
     // The same, a76619e2dcb45652.
@@ -208,7 +204,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0x0d3d_a701_c314_2bfc,
         from: 0x2d3c,
         to: 0x2dc8,
-        every_host: true,
         words: POPS_NOTHING_TO_WAIT_FOR,
     },
     // The same, aafcf40b30b9df18.
@@ -217,7 +212,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0x9dae_2159_b3ba_f2da,
         from: 0x2d3c,
         to: 0x2dc8,
-        every_host: true,
         words: POPS_NOTHING_TO_WAIT_FOR,
     },
     // The same, c1dacd75698a5db8.
@@ -226,7 +220,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0x360c_f888_fda3_ba53,
         from: 0x2d3c,
         to: 0x2dc8,
-        every_host: true,
         words: POPS_NOTHING_TO_WAIT_FOR,
     },
     // The same, c94ff21793ffd81e.
@@ -235,7 +228,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0xb9e3_5213_7512_6957,
         from: 0x2d3c,
         to: 0x2dc8,
-        every_host: true,
         words: POPS_NOTHING_TO_WAIT_FOR,
     },
     // The same, f0296ce9fbe481cb.
@@ -244,7 +236,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0x6e52_c079_642e_05b6,
         from: 0x2d3c,
         to: 0x2dc8,
-        every_host: true,
         words: POPS_NOTHING_TO_WAIT_FOR,
     },
     // The same, 09cee52e3ebbdf51.
@@ -253,7 +244,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0xafe8_a8de_c021_bf16,
         from: 0x2f94,
         to: 0x3020,
-        every_host: true,
         words: POPS_NOTHING_TO_WAIT_FOR,
     },
     // The same, 1b1bee1ab00a82b5.
@@ -262,7 +252,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0x666d_e27d_4f9d_bbb1,
         from: 0x2f94,
         to: 0x3020,
-        every_host: true,
         words: POPS_NOTHING_TO_WAIT_FOR,
     },
     // The same, 5ac9e7769a54e90c.
@@ -271,7 +260,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0x05f9_7ee1_33cf_94b3,
         from: 0x2f94,
         to: 0x3020,
-        every_host: true,
         words: POPS_NOTHING_TO_WAIT_FOR,
     },
     // The same, bb3f113d13bd2788.
@@ -280,7 +268,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0x3865_f318_9dcb_baa7,
         from: 0x2f94,
         to: 0x3020,
-        every_host: true,
         words: POPS_NOTHING_TO_WAIT_FOR,
     },
     // PS_VoxelizeVisiblity: v56 is a park for scalars, lanes 0-4 (`v_writelane_b32` /
@@ -307,7 +294,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0xa936_ffd2_ae90_59be,
         from: 0x2df8,
         to: 0x318c,
-        every_host: true,
         words: &[
                 0xD761_0038, // 2df8 v_writelane_b32 v56, s59 (the lane in the next word)
                 0x0001_0A3B, // 2dfc the lane of v_writelane_b32 v56, s59 at 0x2df8: 5 (3 in the title's code)
@@ -573,7 +559,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0xdd96_a4a9_16a1_62b7,
         from: 0x224,
         to: 0x228,
-        every_host: true,
         words: &[
             0xBF80_0000, // 224 s_nop 0 (v_cmpx_eq_u32 exec, 0, v19 in the title's code)
         ],
@@ -592,7 +577,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0x8ea4_3934_218a_8a8f,
         from: 0x238,
         to: 0x23c,
-        every_host: true,
         words: &[
             0xBF80_0000, // 238 s_nop 0 (v_cmpx_eq_u32 exec, 0, v19 in the title's code)
         ],
@@ -622,7 +606,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0x8ea4_3934_218a_8a8f,
         from: 0x3030,
         to: 0x3044,
-        every_host: false,
         words: &[
             0xBED8_0300, // 3030 s_mov_b32 s88, s0 (v_mov_b32 v105, s0 in the title's code)
             0xBF82_0002, // 3034 s_branch 2 (to 0x3040, as in the title's code)
@@ -664,7 +647,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0x19f9_5310_bb6c_3a94,
         from: 0x1c0,
         to: 0x1c4,
-        every_host: true,
         words: &[
             0xBF80_0000, // 1c0 s_nop 0 (v_cmpx_eq_u32 exec, 0, v20 in the title's code)
         ],
@@ -675,7 +657,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0x19f9_5310_bb6c_3a94,
         from: 0x58b8,
         to: 0x58bc,
-        every_host: true,
         words: &[
             0xBF80_0000, // 58b8 s_nop 0 (v_cmpx_eq_u32 exec, 0, v20 in the title's code)
         ],
@@ -691,7 +672,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0x3167_8bb5_96b1_579e,
         from: 0x1c0,
         to: 0x1c4,
-        every_host: true,
         words: &[
             0xBF80_0000, // 1c0 s_nop 0 (v_cmpx_eq_u32 exec, 0, v19 in the title's code)
         ],
@@ -701,7 +681,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0x3167_8bb5_96b1_579e,
         from: 0x5728,
         to: 0x572c,
-        every_host: true,
         words: &[
             0xBF80_0000, // 5728 s_nop 0 (v_cmpx_eq_u32 exec, 0, v19 in the title's code)
         ],
@@ -732,7 +711,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         fnv: 0x38bf_6bf8_a176_2414,
         from: 0x1a4,
         to: 0x1dc,
-        every_host: true,
         words: &[
             0x7E0A_540F, // 1a4 v_rcp_f32 v5, s15 (the title's at 0x1a8)
             0x7E02_0D01, // 1a8 v_cvt_f32_u32 v1, v1 (0x1ac)

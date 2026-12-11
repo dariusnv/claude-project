@@ -6,8 +6,8 @@
 //! Three kinds of rule, each with the key available where it is consulted:
 //!
 //! - Replaced code ([`CODE`]): a stretch of the program's GFX10 code is swapped for other
-//!   GFX10 code before the program is decoded (a program may have several such stretches),
-//!   on a host of 32-lane waves or on every host as the rule says ([`replace_code`],
+//!   GFX10 code before the program is decoded, a program may have several such stretches
+//!   ([`replace_code`],
 //!   consulted from [`crate::native::NativeProgram::patched_code`], which every translation
 //!   path builds its IR from). What follows – IR, structurisation, lowering – then treats the
 //!   program like any other. The key is the length and FNV-1a of the code, the only bytes
@@ -44,9 +44,6 @@ pub(crate) struct Code {
     pub from: usize,
     pub to: usize,
     pub words: &'static [u32],
-    /// Whether the rule holds on every host, or only on one of 32-lane waves (code that has
-    /// no form there; a host with the console's waves runs the title's code as it is).
-    pub every_host: bool,
 }
 
 /// The table.
@@ -58,17 +55,15 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
+/// The rules of [`CODE`] for a program's GFX10 code as stored, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     CODE.iter()
-        .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
 
-/// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
-/// this host.
+/// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program.
 pub(crate) fn replace_code(code: &mut [u8]) {
     let rules: Vec<&Code> = code_rules(code).collect();
     for rule in rules {
@@ -454,17 +449,16 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let h = hash(&c);
     let mut f = Feed(blake3::Hasher::new());
     // [`CODE`], by the code of the program `translate` builds from
-    // (`NativeProgram::patched_code`), on this host
+    // (`NativeProgram::patched_code`)
     let program = super::translated_program(&c).ok();
     for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
-        let Code { len, fnv, from, to, words, every_host } = rule;
+        let Code { len, fnv, from, to, words } = rule;
         f.u64(1);
         f.usize(*len);
         f.u64(*fnv);
         f.usize(*from);
         f.usize(*to);
         f.list(words, |f, &w| f.u32(w));
-        f.bool(*every_host);
     }
     // [`TABLE`], by the code's key
     let r = rules(&c);

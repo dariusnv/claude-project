@@ -822,13 +822,11 @@ mod gpu {
 
     /// The heap handles (`(sampler, nonuniform)`) that translating `body` (a wave64 program
     /// with `wave64`) in a group of `threads` as `emit` does makes, and how many branches it
-    /// took wave-wide. `host_wave32`: on a host whose widest wave is 32 lanes.
-    fn translated(body: &[u32], threads: u32, wave64: bool, host_wave32: bool) -> (Vec<(bool, bool)>, usize) {
+    /// took wave-wide.
+    fn translated(body: &[u32], threads: u32, wave64: bool) -> (Vec<(bool, bool)>, usize) {
         super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
         super::super::WIDENED.set(0);
-        let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
         build_cs_with(body, false, [threads, 1, 1], wave64, true);
-        lower::TEST_HOST_WAVE32.set(was);
         let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
         assert!(!handles.is_empty(), "no heap handle made");
         (handles, super::super::WIDENED.get())
@@ -836,7 +834,7 @@ mod gpu {
 
     /// [`translated`] for a wave32 program in a group of 32 threads.
     fn handles_of(body: &[u32]) -> (Vec<(bool, bool)>, usize) {
-        translated(body, 32, false, false)
+        translated(body, 32, false)
     }
 
     fn all_uniform(handles: &[(bool, bool)]) -> bool {
@@ -890,40 +888,15 @@ mod gpu {
         assert!(all_uniform(&handles), "{handles:?}");
     }
 
-    /// A wave32 program on a wave32 host in a group of one wave: the console wave is the
-    /// host's, the skip is taken wave-wide.
-    #[test]
-    fn a_wave32_join_on_a_wave32_host_takes_the_skip_wave_wide() {
-        let (handles, widened) = translated(&per_lane_skip(), 32, false, true);
-        assert_eq!(widened, 1, "{handles:?}");
-        assert!(all_uniform(&handles), "{handles:?}");
-    }
-
-    /// A wave64 program on a host of 64-lane waves in a group of one wave: the console wave is
-    /// the host's, the skip is taken wave-wide.
-    #[test]
-    fn a_wave64_join_on_a_wave64_host_takes_the_skip_wave_wide() {
-        let (handles, widened) = translated(&per_lane_skip64(), 64, true, false);
-        assert_eq!(widened, 1, "{handles:?}");
-        assert!(all_uniform(&handles), "{handles:?}");
-    }
-
-    /// The same joins in groups of several console waves (four of 32 lanes, on either host;
-    /// two of 64 on a wave64 host): each wave would take the skip on its own, so it is not
-    /// taken wave-wide. Each lane keeps its own descriptor (non-uniform), nothing is asked of
-    /// the retry, and the program is still translated.
+    /// The same join in a group of several console waves (four of 32 lanes): each wave would
+    /// take the skip on its own, so it is not taken wave-wide. Each lane keeps its own
+    /// descriptor (non-uniform), nothing is asked of the retry, and the program is still
+    /// translated.
     #[test]
     fn a_join_in_a_group_of_several_waves_falls_back_to_non_uniform() {
-        for (body, threads, wave64, host_wave32) in [
-            (per_lane_skip(), 128, false, true),
-            (per_lane_skip(), 128, false, false),
-            (per_lane_skip64(), 128, true, false),
-        ] {
-            let (handles, widened) = translated(&body, threads, wave64, host_wave32);
-            let case = format!("{threads} threads, wave64 {wave64}, wave32 host {host_wave32}");
-            assert_eq!(widened, 0, "{case}: {handles:?}");
-            assert!(all_non_uniform(&handles), "{case}: {handles:?}");
-        }
+        let (handles, widened) = translated(&per_lane_skip(), 128, false);
+        assert_eq!(widened, 0, "{handles:?}");
+        assert!(all_non_uniform(&handles), "{handles:?}");
     }
 
     /// [`per_lane_skip`] with a group barrier (`s_barrier`) in the skipped region, in a group of
@@ -935,11 +908,9 @@ mod gpu {
         let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(3)];
         body.extend_from_slice(&s_load_dwordx4(8, 4));
         body.extend([S_BARRIER, s_or_exec(20)]);
-        for host_wave32 in [true, false] {
-            let (handles, widened) = translated(&body, 128, false, host_wave32);
-            assert_eq!(widened, 0, "wave32 host {host_wave32}: {handles:?}");
-            assert!(all_non_uniform(&handles), "wave32 host {host_wave32}: {handles:?}");
-        }
+        let (handles, widened) = translated(&body, 128, false);
+        assert_eq!(widened, 0, "{handles:?}");
+        assert!(all_non_uniform(&handles), "{handles:?}");
     }
 
     /// A panic inside [`lower::with_split_joins`] (caught, as a compile worker does) leaves the
@@ -1053,7 +1024,7 @@ mod gpu {
     #[test]
     fn a_wave64_join_split_across_wave32_halves_falls_back_to_non_uniform() {
         for threads in [64, 128] {
-            let (handles, widened) = translated(&per_lane_skip64(), threads, true, true);
+            let (handles, widened) = translated(&per_lane_skip64(), threads, true);
             assert_eq!(widened, 0, "{threads} threads: {handles:?}");
             assert!(all_non_uniform(&handles), "{threads} threads: {handles:?}");
         }
@@ -1066,11 +1037,9 @@ mod gpu {
         use super::super::{NO_GUESS, WIDEN_ROUNDS, WIDENED};
         [false, true].map(|no_guess| {
             let guess = NO_GUESS.replace(no_guess);
-            let host = lower::TEST_HOST_WAVE32.replace(Some(false));
             WIDENED.set(0);
             WIDEN_ROUNDS.set(0);
             let dxil = build_cs_with(body, false, [32, 1, 1], false, true).dxil;
-            lower::TEST_HOST_WAVE32.set(host);
             NO_GUESS.set(guess);
             (dxil, WIDENED.get(), WIDEN_ROUNDS.get())
         })

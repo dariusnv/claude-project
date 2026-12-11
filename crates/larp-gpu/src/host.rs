@@ -1525,9 +1525,6 @@ fn create() -> windows::core::Result<Host> {
         let device = create_host_device()?;
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
-        // The card runs waves of 32: console wave64 compute programs keep
-        // their cross-lane code in 32-lane halves.
-        larp_shader::emit::set_host_max_wave(32);
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
@@ -1549,10 +1546,6 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        // Native 16-bit shader ops, and NVIDIA's graphics stages read user
-        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
-        larp_shader::emit::set_host_uses_native_f16(true);
-        larp_shader::emit::set_host_nvidia(true);
         set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter)));
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
