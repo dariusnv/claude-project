@@ -25,8 +25,7 @@
 //! On the console a freed range stays readable. A read or write of the
 //! heap outside a live allocation (the title's after a free, or one of
 //! ours of a buffer just released) faults here; the handler commits the
-//! page and has the instruction run again, and the count is in the memory
-//! line ([`figures`]).
+//! page and has the instruction run again; the first few are logged.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -45,16 +44,8 @@ static RANGE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static PROTECT: AtomicUsize = AtomicUsize::new(0);
 /// Live allocations by address: their lengths.
 static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
-/// Bytes committed now and at most, pages committed by the handler, and
-/// commits the host refused; then, since [`figures`] last took them, the
-/// commits of [`allocated`], nanoseconds in them, the decommits of
-/// [`freeing`] and nanoseconds in them (each under the live allocations'
-/// lock, in every build).
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-const COMMITS: usize = 4;
-const COMMIT_NS: usize = 5;
-const DECOMMITS: usize = 6;
-const DECOMMIT_NS: usize = 7;
+/// Pages committed by the handler.
+static FAULTS: AtomicU64 = AtomicU64::new(0);
 
 /// The detours on the allocator's entries are in place for the allocator
 /// object at `allocator`: from now on the heap's reservation is not
@@ -97,20 +88,13 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
     let mut live = live();
     live.insert(at, len);
-    let started = std::time::Instant::now();
     // SAFETY: pages of the heap's reservation; committing a committed page
     // leaves it as it is.
     let done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
-    COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-    COUNTS[COMMITS].fetch_add(1, Relaxed);
     if done.is_null() {
         let error = std::io::Error::last_os_error();
-        COUNTS[3].fetch_add(1, Relaxed);
         tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
-        return;
     }
-    let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
-    COUNTS[1].fetch_max(now, Relaxed);
 }
 
 /// The allocator object `allocator` is about to free the allocation at
@@ -127,18 +111,11 @@ pub fn freeing(allocator: usize, at: usize) {
     let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
     let from = (at & !(PAGE - 1)).max(below.next_multiple_of(PAGE));
     let to = (at + len).next_multiple_of(PAGE).min(above & !(PAGE - 1));
-    // What the commit counted and this does not give back stays counted
-    // with the neighbours that share it: the figure is pages, not bytes
-    // asked for, and a page two allocations share was counted by each.
-    COUNTS[0].fetch_sub(((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))) as u64, Relaxed);
     if from < to {
-        let started = std::time::Instant::now();
         // SAFETY: whole pages of the heap's reservation that no live
         // allocation reaches; the allocator has not freed the range yet,
         // so none is handed it meanwhile.
         unsafe { VirtualFree(from as *mut _, to - from, MEM_DECOMMIT) };
-        COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-        COUNTS[DECOMMITS].fetch_add(1, Relaxed);
     }
 }
 
@@ -166,7 +143,7 @@ fn install() {
         if unsafe { VirtualAlloc(page as *const _, PAGE, MEM_COMMIT, PROTECT.load(Relaxed) as u32) }.is_null() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        if COUNTS[2].fetch_add(1, Relaxed) < 8 {
+        if FAULTS.fetch_add(1, Relaxed) < 8 {
             tracing::warn!(
                 at = format_args!("{at:#x}"),
                 code = format_args!("{:#x}", r.ExceptionAddress as usize),

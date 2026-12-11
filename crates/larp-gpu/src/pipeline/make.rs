@@ -332,8 +332,9 @@ impl Pending {
             || (made.is_some()
                 && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard));
         if made.is_none() || !self.release_if_unasked(keep_finished) {
-            let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
-            kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            if !compute {
+                KEPT_FOR_DRAWS.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            }
             let _ = self.made.set(made);
             self.done.store(true, Ordering::SeqCst);
         } else {
@@ -576,11 +577,9 @@ impl SystemCommit {
     }
 }
 
-/// Graphics pipelines kept for draws, including those retained at warmup, compute
-/// pipelines (all kept), and the graphics pipelines released as soon as
-/// made because nothing had asked ([`Pending::make`]).
+/// Graphics pipelines kept for draws, including those retained at warmup
+/// ([`Pending::make`]).
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
-static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
@@ -1440,7 +1439,7 @@ fn progress() {
                         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
                         translating_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[0])),
                         waiting_for_translations_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[1])),
-                        workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
+                        workers_making_s = format_args!("{:.1}", secs(&WORKER_NS)),
                         pipeline_queue_peak = HOLD_PEAK.load(Ordering::Relaxed),
                         blob_writer_queue_peak = super::blobs::queue_peak(),
                         shader_cache_hits,
@@ -1830,7 +1829,6 @@ fn workers() -> bool {
                     };
                     let mut raised: Option<bool> = None;
                     loop {
-                        let asked = Instant::now();
                         if leaves(i, steady, holding_input()) {
                             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
                             return;
@@ -1864,8 +1862,7 @@ fn workers() -> bool {
                         // back, at its next pipeline ([`after_made`]).
                         raised = after_made(lock, mark, raised);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-                        WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
-                        WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+                        WORKER_NS.fetch_add(ns(began.elapsed()), Ordering::Relaxed);
                         finished();
                     }
                 });
@@ -2109,10 +2106,8 @@ impl Drop for Making<'_> {
     }
 }
 
-/// The workers' time since the start, in ns: waiting for a pipeline to
-/// make, and making them (of which the translations' and the host's are
-/// `TRANSLATION_NS` and the blobs' counts).
-static WORKER_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The workers' time making pipelines since the start, in ns.
+static WORKER_NS: AtomicU64 = AtomicU64::new(0);
 
 /// The most pipelines waiting at once since the start; said when the hold
 /// ends ([`progress`]).

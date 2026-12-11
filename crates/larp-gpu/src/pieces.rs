@@ -535,22 +535,17 @@ impl State {
         // A large buffer is a reserved one where the host can (module
         // comment): in the common state, as a committed one is.
         let sparse = if large {
-            let sparse = crate::sparse::Sparse::new(
+            crate::sparse::Sparse::new(
                 size,
                 CHUNK,
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
-            );
-            if sparse.is_none() {
-            }
-            sparse
+            )
         } else {
             None
         };
         let resource = match &sparse {
-            Some(s) => {
-                Some(s.resource().clone())
-            }
+            Some(s) => Some(s.resource().clone()),
             None => host.uav_buffer(size),
         };
         let Some(resource) = resource else {

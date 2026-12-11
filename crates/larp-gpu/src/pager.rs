@@ -427,11 +427,7 @@ impl State {
 
     fn written_at(base: usize, page: u32, order: usize) -> bool {
         let Some(f) = IN_FLIGHT.get() else { return false };
-        let started = std::time::Instant::now();
-        let written = f(base + page as usize * PAGE, PAGE << order);
-        add(IN_FLIGHT_ASKS, 1);
-        add(IN_FLIGHT_NS, started.elapsed().as_nanos() as u64);
-        written
+        f(base + page as usize * PAGE, PAGE << order)
     }
 
     /// A block nothing holds any more, its first `committed` pages
@@ -440,7 +436,6 @@ impl State {
     fn give(&mut self, page: u32, order: usize, committed: u32) {
         if self.written(page, order) {
             self.resting.push((page, order, committed));
-            add(RESTED, 1);
         } else {
             self.let_go(page, committed);
             self.buddy.give(page, order);
@@ -461,7 +456,6 @@ impl State {
                     self.kept += 1;
                 }
             }
-            add(KEPT_GIVEN, pages as u64);
             return;
         }
         self.decommit(page, pages);
@@ -480,7 +474,6 @@ impl State {
             {
                 *word &= !(1 << b);
                 self.kept -= 1;
-                add(KEPT_TAKEN, 1);
             }
         }
     }
@@ -503,11 +496,9 @@ impl State {
     /// free ones (none of them committed); false if the host refused.
     fn commit(&mut self, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
-        let started = std::time::Instant::now();
         let (at, len) = (self.address(page), pages as usize * PAGE);
         // SAFETY: inside the arena's reservation, which is ours.
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
-        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if done.is_null() {
             tracing::error!(
                 at = format_args!("{at:#x}"),
@@ -517,7 +508,6 @@ impl State {
             );
             return false;
         }
-        add(COMMITS, 1);
         self.unkeep(page, pages);
         true
     }
@@ -532,12 +522,10 @@ impl State {
 
     fn decommit_at(base: usize, page: u32, pages: u32) {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
-        let started = std::time::Instant::now();
         let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
         // SAFETY: pages of the arena's reservation that nothing is handed
         // out in and no storage read writes (`give`, `settle`).
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
-        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if !done {
             tracing::error!(
                 at = format_args!("{at:#x}"),
@@ -545,9 +533,7 @@ impl State {
                 error = std::io::Error::last_os_error().to_string(),
                 "streamed memory: the host refused to decommit pages of the arena; they stay committed"
             );
-            return;
         }
-        add(DECOMMITS, 1);
     }
 
     /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`
@@ -651,7 +637,6 @@ impl State {
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
-        add(SMALL_PAGES, 1);
         Some(self.address(page))
     }
 
@@ -678,7 +663,6 @@ impl State {
                     self.blocks.remove(&page);
                     // Its 64 KiB stay counted, as the small page's.
                     self.set_small(page, Small { gpu, used: u16::MAX });
-                    add(MADE_SMALL, 1);
                 }
                 _ => {
                     breach(format_args!(
@@ -712,7 +696,6 @@ impl State {
         self.give(page, 0, 1);
         t.set_used(t.used().wrapping_sub(PAGE as u64));
         self.counted = self.counted.saturating_sub(PAGE as u64);
-        add(SMALL_EMPTIED, 1);
         // The title's pager unmaps it for both processors.
         let at = self.address(page);
         crate::texevents::unmapped(at, PAGE);
@@ -888,7 +871,6 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
                 let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
             }
         }
-        add(REFUSED_MAPS, 1);
         drop(g);
         drop(t);
         backoff_refusal();
@@ -896,12 +878,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     }
     for i in 0..count {
         let s = size(i);
-        let gpu = i >= virtuals;
         if s >= BIG {
             t.set_used(t.used().wrapping_add(round64k(s)));
-            add(if gpu { BLOCKS_GPU } else { BLOCKS_CPU }, 1);
-        } else {
-            add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
         }
     }
     t.peak();
@@ -960,7 +938,6 @@ pub unsafe fn free_map(map: *mut u8) {
         let gpu = i >= first_physical;
         if size < BIG {
             st.unslot(&t, at, slots_for(size), "a map's small chunk");
-            add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
         let bytes = round64k(size);
@@ -968,7 +945,6 @@ pub unsafe fn free_map(map: *mut u8) {
             continue;
         }
         t.set_used(t.used().wrapping_sub(bytes));
-        add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
         }
@@ -985,7 +961,6 @@ pub unsafe fn free_map(map: *mut u8) {
 /// the kept slots' go back (and leave the title's count), and the kept
 /// slots' last page becomes a small page whose slots past them go back.
 fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
-    add(TRIMS, 1);
     let keep = (u64::from(kept) << 12).wrapping_add(0xFFFF) & 0x1FFF_0000;
     let gone = (size.wrapping_add(4095) & !0xFFFF).wrapping_sub(keep);
     if size >= BIG {
@@ -1040,40 +1015,14 @@ fn breach(what: std::fmt::Arguments) {
     }
 }
 
-// Per-frame counts.
-const BLOCKS_CPU: usize = 0;
-const BLOCKS_GPU: usize = 1;
-const SLOTS_CPU: usize = 2;
-const SLOTS_GPU: usize = 3;
-const FREED_CPU: usize = 5;
-const FREED_GPU: usize = 6;
-const FREED_SLOTS_CPU: usize = 7;
-const FREED_SLOTS_GPU: usize = 8;
-const SMALL_PAGES: usize = 10;
-const SMALL_EMPTIED: usize = 11;
-const MADE_SMALL: usize = 12;
-const TRIMS: usize = 13;
-const REFUSED_BUDGET: usize = 14;
-const REFUSED_MAPS: usize = 15;
-const REFUSED_ROOM: usize = 16;
-const RESTED: usize = 21;
-const COMMITS: usize = 22;
-const DECOMMITS: usize = 23;
-/// Nanoseconds in the system's commits and decommits.
-const SYSTEM_NS: usize = 24;
-/// Asks whether a storage read writes a block ([`State::written`]), and
-/// the nanoseconds in them.
-const IN_FLIGHT_ASKS: usize = 25;
-const IN_FLIGHT_NS: usize = 26;
-/// The bytes asked for by the hand-outs refused for the budget and for room
-/// (a refused map's estimate; a refused chunk's blocks or slots).
-const REFUSED_BUDGET_BYTES: usize = 27;
-const REFUSED_ROOM_BYTES: usize = 28;
-/// Pages given back but left committed ([`KEEP_PAGES`]), and kept pages
-/// handed out again.
-const KEPT_GIVEN: usize = 29;
-const KEPT_TAKEN: usize = 30;
-const COUNTS: usize = 31;
+// Hand-outs refused this frame for the budget and for room, and the bytes
+// they asked for (a refused map's estimate; a refused chunk's blocks or
+// slots).
+const REFUSED_BUDGET: usize = 0;
+const REFUSED_ROOM: usize = 1;
+const REFUSED_BUDGET_BYTES: usize = 2;
+const REFUSED_ROOM_BYTES: usize = 3;
+const COUNTS: usize = 4;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
@@ -1103,8 +1052,7 @@ struct Refused {
 }
 
 /// Hand-outs refused since the last INFO line about them, so a pool held at
-/// its budget shows in the log of every build (the frame line below is DEBUG
-/// only) without a line each frame (#375).
+/// its budget shows in the log without a line each frame.
 struct Refusals {
     /// When the last line was said; `None` before the first.
     said: Option<std::time::Instant>,

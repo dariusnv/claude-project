@@ -236,8 +236,8 @@ const CARD_LEAST: u64 = 1 << 20;
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
 
-/// Bytes alive of copies' card sides, and of their "before" twins.
-static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Bytes alive of copies' card sides.
+static CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
 static RESERVED: Mutex<u64> = Mutex::new(0);
 
@@ -258,7 +258,7 @@ fn admission(size: u64, len: u64, used: u64, reserved: u64) -> Option<bool> {
 
 fn release_card(size: u64, reserved: bool) {
     let mut kept = RESERVED.lock().unwrap_or_else(|err| err.into_inner());
-    CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
     if reserved { *kept -= size; }
 }
 
@@ -312,15 +312,14 @@ fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, bool)> {
     }
     let reserved = {
         let mut kept = RESERVED.lock().unwrap_or_else(|err| err.into_inner());
-        let reserved = admission_with(card_most(), size, len, CARD_BYTES[0].load(Ordering::Relaxed), *kept)?;
-        CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+        let reserved = admission_with(card_most(), size, len, CARD_BYTES.load(Ordering::Relaxed), *kept)?;
+        CARD_BYTES.fetch_add(size, Ordering::Relaxed);
         if reserved { *kept += size; }
         reserved
     };
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
         release_card(size, reserved);
-    } else {
     }
     buffer.map(|buffer| (buffer, reserved))
 }
@@ -349,14 +348,11 @@ fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, bool)> {
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
 
-/// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
-/// windows left in the PC's memory for room, and declarations of shader
-/// writes to them (each makes the CPU read the copy over the bus).
-pub(crate) static MAPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Bytes alive of mapped windows ([`WINDOW_MAPPED_MOST`]).
+static MAPPED: AtomicU64 = AtomicU64::new(0);
 
 /// What can lose or spoil bytes shaders wrote between their submission
-/// and its landing, counted since the last frame-rate line (each also said
-/// in a warning, the first few times):
+/// and its landing, counted (each said in a warning the first few times):
 ///
 /// 0. a declared range released (no longer closed to refreshes, its
 ///    snapshot free to be given back or taken again) by a landing flight
@@ -375,7 +371,7 @@ pub(crate) static MAPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// 5. pieces a landing's merge left because title memory was not there
 ///    (for a copy in the card's memory: its CPU side took the card's bytes
 ///    and title memory did not);
-/// 6. snapshot parts taken by [`take_snapshots`] (for scale);
+/// 6. unused;
 /// 7. 4 KiB pieces of our writes into title memory
 ///    (`crate::host::write_mapped`) that failed: a page not there, or one
 ///    guarded again between its opening and the write
@@ -386,8 +382,7 @@ pub(crate) static RACE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// says it with `what`.
 pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
     let n = RACE[kind].fetch_add(1, Ordering::Relaxed);
-    static SAID: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-    if kind != 6 && SAID[kind].fetch_add(1, Ordering::Relaxed) < 8 {
+    if n < 8 {
         tracing::warn!(kind, count = n + 1, "shader-written bytes at risk: {}", what());
     }
 }
@@ -405,18 +400,15 @@ fn window_mapped_most() -> u64 {
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > window_mapped_most() {
+    if !room || MAPPED.fetch_add(size, Ordering::Relaxed) + size > window_mapped_most() {
         if room {
-            MAPPED[0].fetch_sub(size, Ordering::Relaxed);
+            MAPPED.fetch_sub(size, Ordering::Relaxed);
         }
-        MAPPED[2].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let made = host.card_mapped_buffer_as(size, true);
     if made.is_none() {
-        MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-    } else {
-        MAPPED[1].fetch_add(1, Ordering::Relaxed);
+        MAPPED.fetch_sub(size, Ordering::Relaxed);
     }
     made
 }
@@ -953,7 +945,6 @@ pub(crate) fn take_snapshots() {
     if snaps.is_empty() {
         return;
     }
-    RACE[6].fetch_add(snaps.len() as u64, Ordering::Relaxed);
     wide(copy_jobs(snaps));
 }
 
@@ -1237,75 +1228,12 @@ unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
-#[target_feature(enable = "sse2")]
-unsafe fn changed_runs_sse2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
-    use std::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8};
-
-    let n = now.len().min(was.len());
-    let now_ptr = now.as_ptr();
-    let was_ptr = was.as_ptr();
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < n {
-        // Skip equal bytes 16 at a time using SSE2 unaligned loads.
-        while i + 16 <= n {
-            // SAFETY: i + 16 <= n <= now.len(), was.len(), and _mm_loadu_si128
-            // permits arbitrary byte alignment.
-            let eq = unsafe {
-                let a = _mm_loadu_si128(now_ptr.add(i) as *const __m128i);
-                let b = _mm_loadu_si128(was_ptr.add(i) as *const __m128i);
-                _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) as u16
-            };
-            if eq == u16::MAX {
-                i += 16;
-            } else {
-                i += (!eq).trailing_zeros() as usize;
-                break;
-            }
-        }
-        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
-            i += 8;
-        }
-        while i < n && now[i] == was[i] {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let first = i;
-        // Skip differing bytes 16 at a time using SSE2 unaligned loads.
-        while i + 16 <= n {
-            // SAFETY: i + 16 <= n <= now.len(), was.len().
-            let eq = unsafe {
-                let a = _mm_loadu_si128(now_ptr.add(i) as *const __m128i);
-                let b = _mm_loadu_si128(was_ptr.add(i) as *const __m128i);
-                _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) as u16
-            };
-            if eq == 0 {
-                i += 16;
-            } else {
-                i += eq.trailing_zeros() as usize;
-                break;
-            }
-        }
-        while i < n && now[i] != was[i] {
-            i += 1;
-        }
-        runs.push((first, i - first));
-    }
-    runs
-}
-
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     {
         let n = now.len().min(was.len());
         if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: runtime AVX2 feature check succeeded above.
             return unsafe { changed_runs_avx2(now, was) };
-        }
-        if n >= 16 {
-            // SAFETY: SSE2 is guaranteed on x86_64.
-            return unsafe { changed_runs_sse2(now, was) };
         }
     }
     changed_runs_scalar(now, was)
@@ -1319,13 +1247,10 @@ impl Drop for Shadow {
             return;
         }
         if self.mapped {
-            MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
+            MAPPED.fetch_sub(self.len, Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
             release_card(card.size, card.reserved);
-            if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
-                CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
-            }
         }
     }
 }
@@ -1944,9 +1869,6 @@ impl Shadow {
     pub(crate) fn writing(&self, address: usize, len: usize) {
         if self.owned {
             return;
-        }
-        if self.mapped {
-            MAPPED[3].fetch_add(1, Ordering::Relaxed);
         }
         let range = (address, address + len);
         let mut pending = locked(&self.pending);
@@ -2667,9 +2589,6 @@ impl Shadow {
             return false;
         }
         *before = make(card.size);
-        if before.is_some() {
-            CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
-        }
         before.is_some()
     }
 
@@ -3248,7 +3167,7 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     };
     match shadow {
         Some(shadow) => {
-            owned_upload(&shadow, Upload::Written);
+            owned_upload(&shadow);
             crate::bufobj::Closed::Sent
         }
         None => crate::bufobj::Closed::BeforeUse,
@@ -3268,7 +3187,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
         .find(|e| e.taken)
         .and_then(|e| e.shadow.clone().filter(|s| s.taken));
     if let Some(shadow) = made {
-        owned_upload(&shadow, Upload::Written);
+        owned_upload(&shadow);
         return Some(true);
     }
     let shadow = {
@@ -3282,7 +3201,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
             }
         }
     };
-    owned_upload(&shadow, Upload::Written);
+    owned_upload(&shadow);
     Some(true)
 }
 
@@ -3304,7 +3223,7 @@ pub(crate) fn readback_written(start: u64) -> bool {
             }
         }
     };
-    owned_upload(&shadow, Upload::Readback);
+    owned_upload(&shadow);
     true
 }
 
@@ -3329,20 +3248,6 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
         crate::host::retire(shadow);
     }
     any
-}
-
-/// Why a taken buffer's or a buffer object's bytes go up from title
-/// memory.
-#[derive(Clone, Copy)]
-pub(crate) enum Upload {
-    /// Its initial data, or a write lock closed before its copy was made
-    /// (a buffer object: its first use).
-    First,
-    /// A write lock closed.
-    Written,
-    /// A readback object's CPU write, found at a lock's close
-    /// (`crate::copyback`, which counts it).
-    Readback,
 }
 
 /// An upload of title memory to a copy in the card's memory, waiting for
@@ -3388,11 +3293,10 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Uploads of taken buffers' bytes since the start, by [`Upload`]: count
-/// and bytes each, then those that found no upload buffer.
-pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Uploads of taken buffers' bytes that found no upload buffer (said once).
+static OWNED_UPLOADS: AtomicU64 = AtomicU64::new(0);
 
-/// [`OWNED_SENDS`] taken for a copy's first upload ([`Upload::First`]) by
+/// [`OWNED_SENDS`] taken for a copy's first upload by
 /// [`lookup`], with the piece of upload memory cut for it: under the table's
 /// write lock, before the copy is stored in the table and before that lock
 /// is let go. The caller stores the copy, lets the table go and queues the
@@ -3440,13 +3344,13 @@ fn first_sends(
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
-fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+fn owned_upload(shadow: &Arc<Shadow>) {
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
-                owned_upload_held(sends, piece, shadow, why);
+                owned_upload_held(sends, piece, shadow);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return;
@@ -3469,7 +3373,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
 /// did not go up (counted; said once).
 fn no_upload(shadow: &Shadow) {
-    if shadow.uploaded.is_none() && OWNED_UPLOADS[4].fetch_add(1, Ordering::Relaxed) == 0 {
+    if shadow.uploaded.is_none() && OWNED_UPLOADS.fetch_add(1, Ordering::Relaxed) == 0 {
         tracing::warn!(
             start = format_args!("{:#x}", shadow.start),
             len = shadow.len,
@@ -3485,7 +3389,6 @@ fn owned_upload_held(
     mut sends: std::sync::MutexGuard<'static, Sends>,
     piece: crate::staging::Piece,
     shadow: &Arc<Shadow>,
-    why: Upload,
 ) {
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
@@ -3510,11 +3413,6 @@ fn owned_upload_held(
             } else if !crate::host::read_title(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);
-            }
-            if !matches!(why, Upload::Readback) {
-                let i = why as usize * 2;
-                OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
-                OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);
             }
         }
     }
@@ -3914,7 +3812,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
+                Some((sends, piece)) => owned_upload_held(sends, piece, &copy),
                 None if first => no_upload(&copy),
                 None => {}
             }
@@ -4296,109 +4194,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn changed_runs_sse2_matches_scalar_across_edge_cases_and_fuzz() {
-        // Call changed_runs_sse2 directly so SSE2 parity is always verified
-        // even on AVX2-capable hosts where changed_runs() picks AVX2 for n >= 32.
-        let sse2 = |a: &[u8], b: &[u8]| unsafe { changed_runs_sse2(a, b) };
-
-        // Empty, short, exact-16/32 boundaries, and non-multiple tails.
-        for len in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 257] {
-            let a = vec![0x5Au8; len];
-            let b = vec![0x5Au8; len];
-            assert_eq!(sse2(&a, &b), changed_runs_scalar(&a, &b));
-
-            let c = vec![0xA5u8; len];
-            assert_eq!(sse2(&a, &c), changed_runs_scalar(&a, &c));
-        }
-
-        // Single-byte diff at every offset 0..72 and unaligned sub-slice offsets 0..32,
-        // including tail bytes after the last full 16-byte lane.
-        let base = vec![0x11u8; 104];
-        for start in 0..32 {
-            for len in [15usize, 16, 17, 23, 31, 32, 33, 72] {
-                let a = &base[start..start + len];
-                for pos in 0..len {
-                    let mut b = a.to_vec();
-                    b[pos] ^= 0xFF;
-                    assert_eq!(sse2(a, &b), changed_runs_scalar(a, &b));
-                    assert_eq!(sse2(a, &b), vec![(pos, 1)]);
-                }
-            }
-        }
-
-        // Tail-only multi-byte diffs across every tail length 1..16.
-        for tail in 1..16usize {
-            let len = 64 + tail;
-            let a = vec![0x33u8; len];
-            let mut b = a.clone();
-            for j in 64..len {
-                b[j] ^= 0x55;
-            }
-            assert_eq!(sse2(&a, &b), changed_runs_scalar(&a, &b));
-            assert_eq!(sse2(&a, &b), vec![(64, tail)]);
-        }
-
-        // Unequal slice lengths: must stop at min(now.len(), was.len()).
-        for (short_len, long_len) in [(0usize, 32usize), (15, 32), (16, 48), (29, 96)] {
-            let short = vec![1u8; short_len];
-            let long = vec![2u8; long_len];
-            assert_eq!(sse2(&short, &long), changed_runs_scalar(&short, &long));
-            assert_eq!(sse2(&long, &short), changed_runs_scalar(&long, &short));
-        }
-
-        // Deterministic fuzz across 4 KiB buffers with sparse, dense, contiguous,
-        // and identical patterns.
-        let mut seed: u64 = 0x517C_C1B7_2722_0A95;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        for case in 0..64 {
-            let len = 4096 - (case % 33);
-            let mut a = vec![0u8; len];
-            for byte in &mut a {
-                *byte = (next() & 0xFF) as u8;
-            }
-            let mut b = a.clone();
-            match case % 4 {
-                0 => {
-                    // Sparse 1..64 byte runs.
-                    for _ in 0..12 {
-                        let off = (next() as usize) % len;
-                        let run = 1 + ((next() as usize) % 64).min(len - off);
-                        for j in off..off + run {
-                            b[j] ^= 1;
-                        }
-                    }
-                }
-                1 => {
-                    // Dense alternating equal/diff every byte and every 4 bytes.
-                    let step = if case % 8 == 1 { 2 } else { 4 };
-                    for j in (0..len).step_by(step) {
-                        b[j] ^= 0x0F;
-                        if step == 4 && j + 1 < len {
-                            b[j + 1] ^= 0xF0;
-                        }
-                    }
-                }
-                2 => {
-                    // Long contiguous diff crossing multiple 16-byte boundaries.
-                    let off = 13 + (case % 29);
-                    let end = (len - 17).max(off);
-                    for j in off..end {
-                        b[j] = b[j].wrapping_add(1);
-                    }
-                }
-                _ => {
-                    // Identical buffer (hot unchanged-page fast path).
-                }
-            }
-            assert_eq!(sse2(&a, &b), changed_runs_scalar(&a, &b));
-        }
-    }
 }
 
 #[cfg(test)]
