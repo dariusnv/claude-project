@@ -735,8 +735,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     // bytes go on.
     //
     // The table is held across that wait, so a change that waits for a
-    // reader in place stops every other mapping call (and `mapped_pages`
-    // gives nothing) until the read ends. No exception handler needs the
+    // reader in place stops every other mapping call until the read ends.
+    // No exception handler needs the
     // table (`alias_pool_pages`), so a fault never waits on it. If that wait
     // ever costs, the steps that lift it: under the table, compute the range
     // and whether it is shown already; let the table go; wait for the
@@ -781,37 +781,6 @@ pub extern "system" fn XMemMapPhysicalPages(
         i += run;
     }
     address
-}
-
-/// For the alias pool's layout on the host (`larp_gpu::regions::pool_pages`):
-/// each 64 KiB page of `[from, to)` a view shows now, as its address and
-/// the physical page it shows, named by its section and its place there
-/// ([`Physical::slice`]: one place for each page, kept while the page
-/// lives). The views are what is mapped, so nothing more is kept for it.
-/// `false`, with nothing listed, while a mapping call holds the table: the
-/// askers hold locks of `larp_gpu`'s and do not wait for one (a mapping
-/// call waits for the title memory's readers under the table's lock).
-fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> bool {
-    let physical = match PHYSICAL.try_lock() {
-        Ok(physical) => physical,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return false,
-    };
-    let first = physical
-        .views
-        .range(..=from)
-        .next_back()
-        .filter(|(base, (len, _))| **base + len > from)
-        .map_or(from, |(&base, _)| base);
-    for (&base, (len, slice)) in physical.views.range(first..to) {
-        let section = Arc::as_ptr(&slice.section) as usize;
-        let mut at = if base < from { base + (from - base).next_multiple_of(PAGE) } else { base };
-        while at < (base + len).min(to) {
-            out.push((at, [section, slice.index + (at - base) / PAGE]));
-            at += PAGE;
-        }
-    }
-    true
 }
 
 /// Whether every page of `pages` is shown at `base` on, page after page, by
@@ -1315,7 +1284,6 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 }
 
 pub(crate) fn module() -> HleModule {
-    larp_gpu::regions::mapped_pages_from(mapped_pages);
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll"],

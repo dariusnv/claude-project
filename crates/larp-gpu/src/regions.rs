@@ -340,7 +340,6 @@ impl OwnedIndex {
             .map(|r| r.0)
             .collect()
     }
-
 }
 
 /// The ranges the GPU owns, by start: (end, who made it the GPU's). They do
@@ -616,9 +615,7 @@ fn wc_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
     if (kind, flags, protect) != WC_HEAP {
         return;
     }
-    if !WC_HEAPS.add(base, len) {
-        return;
-    }
+    WC_HEAPS.add(base, len);
 }
 
 /// The console's "GPU coherent" label in a reservation's protection. The
@@ -733,24 +730,6 @@ pub(crate) fn untake(start: usize) -> bool {
     }
     OWNED.fast.publish(&owned);
     true
-}
-
-/// What `larp_hle`, which maps the title's physical pages
-/// (`XMemMapPhysicalPages`), says is mapped in `[from, to)` now: for each
-/// 64 KiB page of title memory there that shows a physical page, its
-/// address and that page as two numbers, the same for one physical page
-/// at every address it is mapped at. `false`, with nothing listed, where
-/// it cannot say now without waiting.
-pub type MappedPages = fn(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> bool;
-
-/// [`MappedPages`], once `larp_hle` gives it ([`mapped_pages_from`]).
-static MAPPED_PAGES: std::sync::OnceLock<MappedPages> = std::sync::OnceLock::new();
-
-/// `larp_hle` gives the way to ask what physical pages are mapped where
-/// ([`MappedPages`]): for the alias pool's layout on the host
-/// ([`pool_pages`]).
-pub fn mapped_pages_from(pages: MappedPages) {
-    let _ = MAPPED_PAGES.set(pages);
 }
 
 /// The owned ranges as they change with a reservation of `[base, base +
@@ -1455,5 +1434,4 @@ mod tests {
         });
         assert_eq!(snap.copy_u64(), Some(vec![(0x1000, 0x2000), (0x3000, 0x4000)]));
     }
-
 }

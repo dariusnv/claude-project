@@ -10,9 +10,8 @@
 //! holds it and back in the heaps when it does not. A buffer's layout is row-major, reserved or not, so its bytes
 //! are where a whole buffer's are.
 //!
-//! Reserved resources need tiled resources tier 1 (`D3D12_FEATURE_D3D12_OPTIONS`); below it
-//! they "cannot be used, not even for buffers". There, or where the creation fails,
-//! [`Sparse::new`] makes nothing and the caller makes the buffer whole.
+//! Where the creation of a reserved buffer fails, [`Sparse::new`] makes nothing and the caller
+//! makes the buffer whole.
 //!
 //! "Mappings start off all NULL when a resource is initially created", and on tier 1 "GPU
 //! reads or writes to NULL mappings are undefined": nothing may touch a chunk that is not
@@ -52,8 +51,8 @@
 //! piece runs with the piece's chunks mapped. An unmapping needs no such wait: a chunk is
 //! unmapped only when no piece holds it, and one a piece takes after that is mapped anew, behind
 //! the unmapping on the same queue. A copy queued for a piece released since
-//! may run with its chunk unmapped, and is dropped there: such a buffer is reserved only from
-//! tier 2, where "writes to NULL mappings are discarded" and reads of them give zeros (a read
+//! may run with its chunk unmapped, and is dropped there: the card's tiled resources tier is
+//! 2 or above, where "writes to NULL mappings are discarded" and reads of them give zeros (a read
 //! rounded up past a piece's end may reach a chunk with no memory).
 //!
 //! Lock order: [`SPARSE`] is taken under any of `crate::rt`'s locks (a span dropped with a
@@ -77,16 +76,15 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
 
-/// What a buffer is for, for the counts.
+/// What a buffer is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(usize)]
 pub(crate) enum Class {
     /// The positions' pool.
-    Positions = 0,
+    Positions,
     /// The title's structure memory.
-    Structures = 1,
+    Structures,
     /// The buffers of streamed geometry's pieces.
-    Geometry = 2,
+    Geometry,
 }
 
 /// A reserved buffer, mapped where it is used. Its memory is let go when the last holder drops
@@ -183,9 +181,8 @@ fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> 
 
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
-    /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
-    /// ([`Class::tier`]) or where it cannot be made (said once): the caller makes the buffer
-    /// whole.
+    /// unordered access, nothing mapped. `None` where it cannot be made: the caller makes the
+    /// buffer whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
         if chunk == 0 || !chunk.is_multiple_of(TILE) {
@@ -199,13 +196,7 @@ impl Sparse {
         let mut made: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a buffer.
         let r = unsafe { host.device.CreateReservedResource(&desc, state, None, &mut made) };
-        let Some(resource) = r.as_ref().ok().and(made) else {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| {
-                tracing::warn!(error = ?r.err(), size, "a reserved buffer could not be made: made whole instead (said once)");
-            });
-            return None;
-        };
+        let resource = r.ok().and(made)?;
         let id = {
             let mut r = registry();
             let id = r.next;

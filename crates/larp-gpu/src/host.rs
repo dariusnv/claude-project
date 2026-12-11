@@ -7591,7 +7591,6 @@ impl Host {
                     if !seen.insert(std::sync::Arc::as_ptr(object) as usize) {
                         continue;
                     }
-                    crate::bufobj::lock_event(object);
                     crate::shadow::object_written(object);
                 }
             }

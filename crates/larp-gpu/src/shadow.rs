@@ -2977,18 +2977,6 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
     let mut told = end;
     {
         let mut map = buffers_mut();
-        // Another buffer registered over a buffer object in its class: its
-        // entry is not the object's (must not happen; said once).
-        if !uploaded
-            && crate::bufobj::any()
-            && map
-                .range(..(end, 0))
-                .rev()
-                .take(256)
-                .any(|(_, e)| e.end > start && e.object.as_ref().is_some_and(|o| o.in_class()))
-        {
-            crate::bufobj::registered_over(start as usize, len as usize);
-        }
         if take.is_some() || uploaded {
             let over: Vec<(u64, usize)> = map
                 .range(..(end, 0))
@@ -3690,9 +3678,6 @@ fn lookup(address: u64, end: u64) -> Option<Arc<Shadow>> {
             } else {
                 None
             };
-            if let Some(object) = &copy.uploaded {
-                object.first_use();
-            }
             if first && copy.uploaded.is_none() {
                 entry.upload = false;
             }
@@ -3743,7 +3728,6 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
         return Some(fed);
     }
     if crate::heapfeed::made() {
-        crate::heapfeed::beside(start, len);
         return None;
     }
     let fed = Shadow::fed_copy(from, to - from).map(Arc::new);
@@ -3754,7 +3738,7 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
     }
     let filled = crate::heapfeed::holding(start, len);
     if filled.is_none() {
-        crate::heapfeed::refused(start, len, "its card buffer, or upload memory for its first fill, could not be made");
+        crate::heapfeed::refused();
     }
     // What was made and not filled goes with the lock let go.
     drop(making);

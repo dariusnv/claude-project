@@ -83,7 +83,6 @@ pub(crate) enum Kind {
     Shared = 3,
 }
 
-
 struct Heap<H = ID3D12Heap> {
     heap: H,
     /// Free pieces: offset to length, none touching another.
@@ -155,7 +154,7 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A heap of `kind` made: the driver call, counted and noted; `None` where the host refuses. With
+/// A heap of `kind` made; `None` where the host refuses. With
 /// `latch`, the kind is committed from then on ([`refuse`]); a heap made ahead does not latch: its
 /// failure stops nothing but itself.
 fn create(device: &ID3D12Device, kind: Kind, latch: bool) -> Option<ID3D12Heap> {
@@ -191,18 +190,11 @@ fn create(device: &ID3D12Device, kind: Kind, latch: bool) -> Option<ID3D12Heap> 
 }
 
 /// A heap of `kind` the host refused to make: with `latch`, the kind is committed from then on
-/// (said once); without, said once and nothing else.
+/// (said once); without, nothing.
 fn refuse(pool: &mut Pool, kind: Kind, latch: bool) {
-    if latch {
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
-        }
-    } else {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(kind = kind as usize, "a heap made ahead could not be made: the next is made when needed (said once)")
-        });
+    if latch && !pool.refused {
+        pool.refused = true;
+        tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
     }
 }
 
@@ -358,7 +350,7 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
     match surplus {
         // After the lock.
         Some((heap, room)) => {
-            release(heap);
+            drop(heap);
             if room {
                 crate::texevents::upload_room();
             } else {
@@ -370,11 +362,6 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
         }
     }
     Step::Done
-}
-
-/// A heap of ours let go (out of `POOLS`, every piece free): dropped here.
-fn release(heap: ID3D12Heap) {
-    drop(heap);
 }
 
 /// Upload heaps handed to the thread of memory made ahead for their release, and those it is
@@ -416,7 +403,7 @@ fn hand_or_release(heap: ID3D12Heap) {
         None => {
             crate::ahead::want(crate::ahead::Job::Release);
         }
-        Some(heap) => release(heap),
+        Some(heap) => drop(heap),
     }
 }
 
@@ -438,7 +425,7 @@ pub(crate) fn release_one() -> crate::ahead::Step {
         heap
     };
     let _slot = Slot;
-    release(heap);
+    drop(heap);
     if handed().queue.is_empty() { crate::ahead::Step::Done } else { crate::ahead::Step::More }
 }
 
@@ -455,11 +442,6 @@ pub(crate) fn trim_one() -> bool {
     let Some(h) = taken else { return false };
     hand_or_release(h.heap);
     true
-}
-
-/// Gives a placed buffer's piece back ([`put_back`]).
-fn give(kind: usize, heap: usize, at: u64, len: u64) {
-    put_back(kind, heap, at, len);
 }
 
 /// Indices of extra empty system-memory heaps whose idle hold has expired,
@@ -603,9 +585,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     // Released outside the lock (the host's release of the heap waits in the
     // driver): an upload heap by the thread of memory made ahead where it runs.
     for h in released {
-        if is_card {
-            release(h.heap);
-        } else if kind == Kind::Upload as usize {
+        if kind == Kind::Upload as usize {
             hand_or_release(h.heap);
         } else {
             drop(h.heap);
@@ -666,13 +646,13 @@ impl Piece {
         if left == 0 {
             // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
-            give(piece.kind as usize, piece.heap, piece.at, piece.len);
+            put_back(piece.kind as usize, piece.heap, piece.at, piece.len);
         }
         left
     }
 }
 
-/// A buffer of `size` bytes of `kind` for `pool`, placed in a heap of ours,
+/// A buffer of `size` bytes of `kind`, placed in a heap of ours,
 /// starting in `state` with `flags`; `None` where it is too large for one
 /// or no heap can be made (the caller makes a committed one, as before).
 /// Its bytes are not zeroed.
@@ -728,17 +708,8 @@ fn place(
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
-    let Some(buffer) = placed.as_ref().ok().and(made) else {
-        give(kind as usize, number, at, len);
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                error = ?placed.err(),
-                size,
-                kind = kind as usize,
-                "a buffer could not be placed in a heap of ours: committed instead (said once)"
-            );
-        });
+    let Some(buffer) = placed.ok().and(made) else {
+        put_back(kind as usize, number, at, len);
         return Existing::Failed;
     };
     let piece = Box::into_raw(Box::new(Piece {
@@ -760,7 +731,6 @@ fn place(
         // while this buffer lives.
         std::mem::forget(unknown);
     }
-    // Counted while taken; a lost piece stays counted, as it stays taken.
     Existing::Placed(buffer)
 }
 
@@ -803,7 +773,7 @@ impl Drop for Tiles {
 }
 
 /// A piece of `len` bytes (whole 64 KiB tiles, at most the largest piece a buffer is cut from)
-/// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
+/// of a heap of `kind`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, len: u64) -> Option<Tiles> {
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {

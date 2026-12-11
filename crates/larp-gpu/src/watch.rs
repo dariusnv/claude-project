@@ -89,10 +89,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     // `writes`, which guards them.
     {
         let g = guards();
-        let before = pieces.len();
         pieces.retain(|p| !known_view(&g, p.0));
-        for _ in pieces.len()..before {
-        }
     }
     if pieces.len() < 2 {
         return;
@@ -259,13 +256,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     ask_once_uncovered(
         &mut ahead,
         ranges,
-        |first| {
-            if known_view(&guards(), first) {
-                true
-            } else {
-                false
-            }
-        },
+        |first| known_view(&guards(), first),
         |first, last| ask_kernel(j, first, last),
     );
     j.ahead = ahead;
@@ -451,8 +442,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
             }
         }
     }
-    let guarded = guard(first * PAGE, last * PAGE);
-    let guarded = guarded?;
+    let guarded = guard(first * PAGE, last * PAGE)?;
     // Re-acquire `JOURNAL.write()` briefly to publish newly guarded dirty pages.
     let mut j = journal_write();
     j.asked += 1;
@@ -599,7 +589,7 @@ fn known_view(g: &Guards, block: usize) -> bool {
 }
 
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
-    locked(&GUARDS)
+    GUARDS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The write-watch journal, shared read lock taken.
@@ -610,12 +600,6 @@ fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
 /// The write-watch journal, exclusive write lock taken.
 fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
     JOURNAL.write().unwrap_or_else(|e| e.into_inner())
-}
-
-/// `lock`'s guard, the wait noted for the stall observer (`which`: 0 the
-/// guards, 1 the journal) when it is not free at once.
-fn locked<T>(lock: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
-    lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// First block in `[first, last)` absent from `set`, or `last` if every block
@@ -1031,7 +1015,7 @@ pub(crate) fn opening(ranges: impl Iterator<Item = (usize, usize)>) {
 }
 
 /// [`open`]'s notes; the blocks to give write access back to are put in
-/// `to_open` if `later`, else opened here one by one.
+/// `to_open`.
 fn open_into(g: &mut Guards, start: usize, end: usize, to_open: &mut Vec<usize>) -> bool {
     if start >= end || (g.protected.is_empty() && g.alias.is_empty()) {
         return false;
@@ -1570,9 +1554,6 @@ fn install() {
         // (then it is ours again, not read-only for some other reason).
         let mut g = guards();
         if open(&mut g, at, at + 1) {
-            // The writer log takes the locks of the title's events: not
-            // under the guards'.
-            drop(g);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if writable(at) {

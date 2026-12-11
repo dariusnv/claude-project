@@ -521,9 +521,6 @@ pub(crate) struct Read {
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
-    /// Texture entries whose texture has no host texture (the host refused
-    /// it): not passed.
-    refused: u32,
 }
 
 /// The groups of a title call `(count, groups)`, read into `read` (emptied
@@ -536,7 +533,6 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.copies.clear();
     read.says.clear();
     read.twins.clear();
-    read.refused = 0;
     if groups.is_null() || count > MOST_GROUPS {
         read.kept.push(FULL);
     } else {
@@ -624,7 +620,6 @@ impl Read {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
         let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
-            self.refused += 1;
             return;
         };
         // A texture of the layer's own (an object at a loaded handle,
@@ -715,7 +710,6 @@ impl Wait {
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
         }
     }
-
 }
 
 /// Records a targeted `D3D12_BARRIER_TYPE_BUFFER` barrier for `wait` scoped

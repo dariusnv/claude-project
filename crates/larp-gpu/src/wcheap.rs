@@ -61,7 +61,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 
 use crate::finals::Class;
@@ -88,9 +88,6 @@ struct Creating {
     registered: Option<(usize, usize, bool)>,
     /// Taken as a readback object (`crate::copyback::readbacks`).
     readback: bool,
-    /// The class's rule for it (`crate::bufobj`), once its memory is
-    /// known (the heap, or why it is left out).
-    decided: Option<Result<crate::bufobj::Heap, crate::bufobj::Out>>,
 }
 
 thread_local! {
@@ -167,7 +164,6 @@ pub fn creating(bind: u16, mem_flags: u16, allocates: bool, initial_data: bool) 
             object_ring,
             registered: None,
             readback: false,
-            decided: None,
         }))
     });
     OBJECT.with(|o| o.borrow_mut().take());
@@ -200,7 +196,6 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
         if (coherent || crate::regions::in_wc_heap(start, len)) && crate::regions::take(start, len) {
             c.registered = Some((start, len, true));
             c.readback = true;
-            c.decided = Some(Err(crate::bufobj::Out::ReadbackObject));
             CREATING.with(|cell| cell.set(Some(c)));
             crate::copyback::readbacks::created(start, len);
             return Registered::Taken(true);
@@ -222,12 +217,10 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     // registration). A taken buffer is left out of that class for its
     // GPU-write bind.
     let object = if taken {
-        c.decided = Some(Err(crate::bufobj::Out::GpuWrite));
         None
     } else if c.allocates && len > 0 && c.mem_flags & 0x1F80 != 0x980 {
-        let decided = crate::bufobj::decide(class_bind(&c), c.mem_flags, start, len);
-        c.decided = Some(decided);
-        decided.ok().map(|heap| crate::bufobj::Object::new(start, len, heap, false))
+        crate::bufobj::decide(class_bind(&c), c.mem_flags, start, len)
+            .map(|heap| crate::bufobj::Object::new(start, len, heap, false))
     } else {
         None
     };
@@ -246,26 +239,11 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
 /// still registered over its memory whose release was not seen are let
 /// go. Whether it is of the class and at the buffer's memory.
 fn object_created(resource: &Resource) -> bool {
-    let Some(mut c) = CREATING.with(Cell::get) else { return false };
+    let Some(c) = CREATING.with(Cell::get) else { return false };
     let object = match OBJECT.with(|o| o.borrow_mut().take()) {
-        Some(object) => {
-            if object.start != resource.memory {
-                static SAID: std::sync::Once = std::sync::Once::new();
-                SAID.call_once(|| {
-                    tracing::warn!(
-                        registered = format_args!("{:#x}", object.start),
-                        memory = format_args!("{:#x}", resource.memory),
-                        "buffer objects: the resource registered inside a creation is not at the buffer's memory (said once)"
-                    );
-                });
-            }
-            Some(object)
-        }
+        Some(object) => Some(object),
         None if c.registered.is_none() && resource.memory != 0 && resource.len > 0 && !resource.texture() => {
-            let decided = crate::bufobj::decide(class_bind(&c), c.mem_flags, resource.memory, resource.len);
-            c.decided = Some(decided);
-            CREATING.with(|cell| cell.set(Some(c)));
-            decided.ok().map(|heap| {
+            crate::bufobj::decide(class_bind(&c), c.mem_flags, resource.memory, resource.len).map(|heap| {
                 let object =
                     crate::bufobj::Object::new(resource.memory, resource.len, heap, false);
                 crate::shadow::register_object(object.clone());
@@ -314,7 +292,6 @@ pub fn create_ended(ok: bool) {
 /// the class it is registered at the return with count x stride, and its
 /// release is seen at `gbuf_release` ([`buffer_releasing`]).
 pub fn created_borrowed(resource: Resource) {
-    use crate::bufobj::Out;
     if !BORROWED_RELEASES.load(Relaxed)
         || resource.memory == 0
         || resource.len == 0
@@ -327,22 +304,16 @@ pub fn created_borrowed(resource: Resource) {
         return;
     }
     let Some(c) = CREATING.with(Cell::get) else { return };
-    let decided = if c.registered.is_some() {
-        Err(Out::Api)
-    } else {
-        crate::bufobj::decide(class_bind(&c), c.mem_flags, start, len).and_then(|heap| {
-            if crate::shadow::meets_registered(start, len) || crate::bufobj::meets(start, len) {
-                Err(Out::Over)
-            } else {
-                Ok(heap)
-            }
-        })
-    };
-    let object = decided.ok().map(|heap| crate::bufobj::Object::new(start, len, heap, true));
-    if let Some(object) = &object
-        && crate::bufobj::created_borrowed(object)
-    {
-        crate::shadow::register_object(object.clone());
+    if c.registered.is_some() {
+        return;
+    }
+    let Some(heap) = crate::bufobj::decide(class_bind(&c), c.mem_flags, start, len) else { return };
+    if crate::shadow::meets_registered(start, len) || crate::bufobj::meets(start, len) {
+        return;
+    }
+    let object = crate::bufobj::Object::new(start, len, heap, true);
+    if crate::bufobj::created_borrowed(&object) {
+        crate::shadow::register_object(object);
     }
 }
 
@@ -374,14 +345,6 @@ fn is_taken(resource: &Resource) -> bool {
         && crate::regions::in_taken(resource.memory, resource.len)
 }
 
-/// Read locks on taken buffers since the start (must be 0).
-static READ_LOCKS_TAKEN: AtomicU64 = AtomicU64::new(0);
-
-
-/// Creations over a taken buffer whose release was not seen, since the
-/// start (must be 0): [`created`] gives the old one back.
-static STALE_TAKES: AtomicU64 = AtomicU64::new(0);
-
 // ----- The title's buffers -----
 
 /// A title resource as its object says (`rage_gpu_buffer`: mem_flags at
@@ -390,8 +353,7 @@ static STALE_TAKES: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, Debug)]
 pub struct Resource {
     pub mem_flags: u16,
-    /// The bind flags (0x80: unordered access, written by shaders), said in
-    /// the warnings.
+    /// The bind flags (0x80: unordered access, written by shaders).
     pub bind: u16,
     pub memory: usize,
     /// count * stride: the buffer's bytes.
@@ -460,22 +422,8 @@ pub fn locked(lock: Lock) {
         }
         return;
     }
-    // A read lock on a buffer the GPU owns: the title reads GPU output
-    // there, which title memory does not hold (must be 0).
+    // A read lock ends nothing.
     if lock.mode == 1 {
-        if let Some(resource) = lock.resource
-            && is_taken(&resource)
-        {
-            if READ_LOCKS_TAKEN.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(
-                    memory = format_args!("{:#x}", resource.memory),
-                    len = resource.len,
-                    bind = format_args!("{:#x}", resource.bind),
-                    "a read lock on a buffer the GPU owns: the title reads GPU output that \
-                     title memory does not hold (said once; counted)"
-                );
-            }
-        }
         return;
     }
     let Some(end) = lock.ptr.checked_add(lock.size) else { return };
@@ -519,8 +467,7 @@ pub fn unlocking(lock: Lock) {
         && let Some(object) = lock_object(&lock)
     {
         crate::bufobj::lock_closing(&object);
-        let how = crate::shadow::object_written(&object);
-        crate::bufobj::closed(how);
+        crate::shadow::object_written(&object);
         return;
     }
     let Some(resource) = lock.resource else { return };
@@ -628,7 +575,7 @@ pub fn released(memory: usize, cpu_kind: u8) {
 /// memory only from memory no live buffer holds; so another take still
 /// standing over memory just allocated is one whose release was not seen:
 /// the title has handed its memory out again, and it is given back
-/// (counted; must not happen). A creation that did not allocate may lie
+/// (must not happen). A creation that did not allocate may lie
 /// over a take rightly (its memory is the caller's), and is left alone.
 fn stale_takes(resource: &Resource) -> Option<usize> {
     let mine = CREATING.with(Cell::get).and_then(|c| c.registered).filter(|r| r.2).map(|r| r.0);
@@ -643,16 +590,6 @@ fn stale_takes(resource: &Resource) -> Option<usize> {
         crate::copyback::readbacks::released(start);
         crate::regions::untake(start);
         crate::shadow::let_go_taken(start as u64);
-        if STALE_TAKES.fetch_add(1, Relaxed) == 0 {
-            tracing::warn!(
-                taken = format_args!("{start:#x}"),
-                memory = format_args!("{:#x}", resource.memory),
-                len = resource.len,
-                bind = format_args!("{:#x}", resource.bind),
-                "a buffer was created over a buffer the GPU owns whose release was not seen: the old one is given \
-                 back (said once; counted)"
-            );
-        }
     }
     mine
 }

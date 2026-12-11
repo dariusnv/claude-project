@@ -57,8 +57,7 @@
 //! page adds 64 KiB, a small page emptied takes it back. A map whose
 //! estimate does not fit under `g_mem_stream_pool_budget` is refused and
 //! sets `g_mem_stream_starved`; a new small page is refused when the
-//! counter stands at the budget. The peak is kept. This module keeps its
-//! own count from what it holds.
+//! counter stands at the budget. The peak is kept.
 //!
 //! **The GPU side.** Nothing of the arena is on the card: a buffer whose
 //! memory lies in it has a piece of the layer's buffers (`crate::pieces`),
@@ -83,8 +82,7 @@
 //! **Checks.** A wrong hand-out corrupts memory silently. Every hand-out is
 //! taken from free space only, so two live ones cannot overlap; every
 //! release is checked against what is live there (a block of that shape, or
-//! slots all handed out), and one that does not match is refused and said
-//! loudly ([`breach`]).
+//! slots all handed out), and one that does not match is refused.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
@@ -350,9 +348,6 @@ struct State {
     /// page, order and committed pages): free again once it does not
     /// ([`State::settle`]).
     resting: Vec<(u32, usize, u32)>,
-    /// What is handed out, by the allocator's own count: blocks of chunks
-    /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
-    counted: u64,
     /// The pages given back but left committed ([`KEEP_PAGES`]), a bit
     /// each, and how many.
     kept_bits: Vec<u64>,
@@ -398,7 +393,6 @@ impl State {
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
-            counted: 0,
             kept_bits: vec![0; (pages as usize).div_ceil(64)],
             kept: 0,
         }
@@ -417,7 +411,7 @@ impl State {
 
     /// Whether a storage read still writes the block of 2^`order` pages at
     /// `page`. Asks the scheduler's destination index with the allocator's
-    /// lock held: counted, with its time.
+    /// lock held.
     fn written(&self, page: u32, order: usize) -> bool {
         Self::written_at(self.base, page, order)
     }
@@ -533,8 +527,8 @@ impl State {
         }
     }
 
-    /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`
-    /// (a multiple of 64 KiB).
+    /// A block that holds `bytes` (a multiple of 64 KiB), handed out as
+    /// `kind`.
     fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
         let order = order_for(bytes);
         self.settle();
@@ -547,30 +541,19 @@ impl State {
             return None;
         }
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
-        self.counted += round64k(bytes);
         Some(self.address(page))
     }
 
     /// Gives back the block at `address` that was handed out as `kind` for
-    /// `bytes`: its bytes counted, or None (said) if no such block is live.
-    fn unblock(&mut self, address: usize, bytes: u64, kind: Kind, what: &str) -> Option<Block> {
+    /// `bytes`: the block, or None if no such block is live.
+    fn unblock(&mut self, address: usize, bytes: u64, kind: Kind) -> Option<Block> {
         let page = self.page_of(address).filter(|&p| self.address(p) == address);
-        let Some((page, b)) = page.and_then(|p| Some((p, *self.blocks.get(&p)?))) else {
-            breach(format_args!("{what}: {address:#x}+{bytes:#x} is no block handed out; nothing is given back"));
-            return None;
-        };
+        let (page, b) = page.and_then(|p| Some((p, *self.blocks.get(&p)?)))?;
         if b.kind != kind || (PAGE << b.order) < round64k(bytes) as usize {
-            breach(format_args!(
-                "{what}: {address:#x}+{bytes:#x} does not match the block handed out there ({:?}, {:#x} bytes); \
-                 nothing is given back",
-                b.kind,
-                PAGE << b.order
-            ));
             return None;
         }
         self.blocks.remove(&page);
         self.give(page, b.order as usize, b.committed);
-        self.counted = self.counted.saturating_sub(round64k(bytes));
         // The buffers whose memory lies in it have their pieces released, and the
         // ray-tracing structures named in it end.
         crate::pieces::released(address, PAGE << b.order);
@@ -626,7 +609,6 @@ impl State {
             return None;
         }
         t.set_used(t.used() + PAGE as u64);
-        self.counted += PAGE as u64;
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
         Some(self.address(page))
     }
@@ -635,16 +617,12 @@ impl State {
     /// `xmem_pager_free_small`): a page handed out as a one-page block
     /// becomes a small page first, all of its slots handed out; a small page
     /// emptied goes back, and takes 64 KiB from the title's count.
-    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) {
+    fn unslot(&mut self, t: &Locked, address: usize, n: u32) {
         let Some(page) = self.page_of(address) else {
-            breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
             return;
         };
         let slot = ((address - self.address(page)) / SLOT) as u32;
         if n == 0 || slot + n > 16 || address % SLOT != 0 {
-            breach(format_args!(
-                "{what}: {n} slots from {address:#x} do not lie in one small page; nothing is given back"
-            ));
             return;
         }
         if !self.small.contains_key(&page) {
@@ -656,9 +634,6 @@ impl State {
                     self.set_small(page, Small { gpu, used: u16::MAX });
                 }
                 _ => {
-                    breach(format_args!(
-                        "{what}: {n} slots from {address:#x}, a page that is no small page; nothing is given back"
-                    ));
                     return;
                 }
             }
@@ -666,11 +641,6 @@ impl State {
         let mut s = self.small[&page];
         let mask = (((1u32 << n) - 1) as u16) << slot;
         if s.used & mask != mask {
-            breach(format_args!(
-                "{what}: {n} slots from {address:#x}, of which some were not handed out (page {:#06x}); nothing is \
-                 given back",
-                s.used
-            ));
             return;
         }
         s.used &= !mask;
@@ -686,7 +656,6 @@ impl State {
         self.small.remove(&page);
         self.give(page, 0, 1);
         t.set_used(t.used().wrapping_sub(PAGE as u64));
-        self.counted = self.counted.saturating_sub(PAGE as u64);
         // The title's pager unmaps it for both processors.
         let at = self.address(page);
         crate::texevents::unmapped(at, PAGE);
@@ -830,7 +799,6 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     }
     let mut g = state();
     let Some(st) = g.as_mut() else {
-        breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
         return false;
     };
     let mut done = 0;
@@ -855,10 +823,10 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
+                st.unslot(&t, at, slots_for(s));
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
-                let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
+                let _ = st.unblock(at, round64k(s), kind);
             }
         }
         drop(g);
@@ -904,7 +872,6 @@ pub unsafe fn free_map(map: *mut u8) {
     let field = |i: usize, f: usize| unsafe { chunk(map, i).add(f).read_unaligned() };
     let mut g = state();
     let Some(st) = g.as_mut() else {
-        breach(format_args!("a resource map's release before the arena was opened; nothing is given back"));
         return;
     };
     // The first physical chunk, as the header says.
@@ -914,24 +881,16 @@ pub unsafe fn free_map(map: *mut u8) {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         trim(st, &t, at, size, kept);
         virtuals -= 1;
-    } else if kept != 0 {
-        breach(format_args!("a map with a page count and no virtual chunk; the count is not read"));
-    }
-    if kept != 0 && physicals != 0 {
-        breach(format_args!(
-            "a map with a page count and {physicals} physical chunks: the title's release walks its chunks from the \
-             first to one before the last, as here"
-        ));
     }
     for i in 0..virtuals + physicals {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            st.unslot(&t, at, slots_for(size), "a map's small chunk");
+            st.unslot(&t, at, slots_for(size));
             continue;
         }
         let bytes = round64k(size);
-        if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk").is_none() {
+        if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }).is_none() {
             continue;
         }
         t.set_used(t.used().wrapping_sub(bytes));
@@ -955,25 +914,18 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
     let gone = (size.wrapping_add(4095) & !0xFFFF).wrapping_sub(keep);
     if size >= BIG {
         let Some(page) = st.page_of(at).filter(|&p| st.address(p) == at) else {
-            breach(format_args!("a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"));
             return;
         };
         let Some(b) = st.blocks.get(&page).copied() else {
-            breach(format_args!("a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"));
             return;
         };
         if b.order != 0 || gone != 0 {
             // The title's trim writer trims chunks of at most 64 KiB, which
-            // are one page.
-            breach(format_args!(
-                "a trim of {at:#x}+{size:#x} to {kept} slots, a block of {} pages: not a shape the title makes; the \
-                 chunk is kept whole",
-                1u32 << b.order
-            ));
+            // are one page: any other shape is kept whole.
             return;
         }
         if kept & 0xF != 0 {
-            st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim");
+            st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF));
         }
         return;
     }
@@ -981,32 +933,11 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
     // bytes the title's own arithmetic would also give back a range of
     // pages that is not there (its 64 KiB rounding of the size is 0 and of
     // the kept slots is not).
-    if gone != 0 {
-        breach(format_args!(
-            "a trim of the small chunk {at:#x}+{size:#x} to {kept} slots, which the title's release would mishandle; \
-             its slots past those go back"
-        ));
-    }
     let n = slots_for(size);
     if u32::from(kept) < n {
-        st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk");
+        st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept));
     }
 }
-
-/// Something the allocator was asked that does not match what it holds:
-/// said loudly (the first [`SAID`] of them) and counted.
-fn breach(what: std::fmt::Arguments) {
-    const SAID: u64 = 64;
-    let n = BREACHES.fetch_add(1, Relaxed);
-    if n < SAID {
-        tracing::error!("streamed memory: {what} (an invariant of the allocator broken; {} so far)", n + 1);
-    } else if n == SAID {
-        tracing::error!("streamed memory: further broken invariants are not said");
-    }
-}
-
-static BREACHES: AtomicU64 = AtomicU64::new(0);
-
 
 #[cfg(test)]
 mod tests {

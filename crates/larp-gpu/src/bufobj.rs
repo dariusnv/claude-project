@@ -44,9 +44,8 @@
 //! neither title memory nor that mirrored copy.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}, fence};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}, fence};
 use std::sync::{Arc, RwLock};
-
 
 /// The heap an object of the class lies in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -54,28 +53,6 @@ use std::sync::{Arc, RwLock};
 pub(crate) enum Heap {
     WcHeap = 0,
     Coherent = 1,
-}
-
-/// Why a candidate (a creation that allocated its memory, or one on
-/// borrowed memory in the two heaps) is not in the class.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub(crate) enum Out {
-    /// A GPU-write bind (0x80, 0x104, 0x108).
-    GpuWrite = 0,
-    /// Marked "the CPU reads this" (a readback ring).
-    Readback = 1,
-    /// Memory outside the two heaps, or partly outside.
-    Elsewhere = 2,
-    /// Borrowed memory another registered buffer or object holds (an
-    /// alias: the bytes are that one's, its events say when they change).
-    Over = 3,
-    /// Borrowed memory the API made a resource for inside the creation
-    /// (registered as a mirrored buffer, as before).
-    Api = 4,
-    /// A readback object (`crate::copyback::readbacks`): the readback mark
-    /// and a GPU-write bind, the GPU's from its creation.
-    ReadbackObject = 5,
 }
 
 /// Why an object left the class.
@@ -103,21 +80,15 @@ pub(crate) struct Object {
     left: AtomicU8,
     /// Write locks open on it now.
     open: AtomicU32,
-    /// Lock openings, closes and uploads so far.
-    events: AtomicU64,
     /// Its memory is the caller's (the creation's memory field), not
     /// allocated by the creation: its release is seen at `gbuf_release`,
     /// which names it, not at `gbuf_release_parts`.
     borrowed: bool,
-    /// Its copy was made (its first use).
-    used: AtomicBool,
 }
 
 impl Object {
-    /// A new object over `[start, start + len)` of `heap`, with the
-    /// creator's bind and mem_flags; `by_api`: the API's creation inside
-    /// the title's call registers it; `borrowed`: its memory is the
-    /// caller's.
+    /// A new object over `[start, start + len)` of `heap`; `borrowed`: its
+    /// memory is the caller's.
     pub(crate) fn new(
         start: usize,
         len: usize,
@@ -130,9 +101,7 @@ impl Object {
             heap,
             left: AtomicU8::new(0),
             open: AtomicU32::new(0),
-            events: AtomicU64::new(0),
             borrowed,
-            used: AtomicBool::new(false),
         })
     }
 
@@ -155,11 +124,6 @@ impl Object {
             return;
         }
         crate::descriptor::stage::changed(self.start as u64, (self.start + self.len) as u64);
-    }
-
-    /// Its copy is made: the first use.
-    pub(crate) fn first_use(&self) {
-        self.used.store(true, Relaxed);
     }
 }
 
@@ -616,29 +580,6 @@ impl ObjectIndex {
 
 /// The objects by start; they do not overlap.
 static OBJECTS: ObjectIndex = ObjectIndex::new();
-/// Whether any object was registered (asked first by the hot paths).
-static ANY: AtomicBool = AtomicBool::new(false);
-
-/// Whether any object was registered.
-#[inline]
-pub(crate) fn any() -> bool {
-    ANY.load(Relaxed)
-}
-
-/// Another title buffer is registered over `[start, start + len)`, which
-/// an object of the class's entry covers: two entries answer for its bytes
-/// (must not happen; said once).
-pub(crate) fn registered_over(start: usize, len: usize) {
-    static SAID: AtomicBool = AtomicBool::new(false);
-    if !SAID.swap(true, Relaxed) {
-        tracing::warn!(
-            start = format_args!("{start:#x}"),
-            len,
-            "buffer objects: another buffer was registered over an object of the class, whose copy is not its own \
-             (said once)"
-        );
-    }
-}
 
 /// The objects of `map` sharing a byte with `[at, end)`.
 fn meeting(map: &BTreeMap<usize, Arc<Object>>, at: usize, end: usize) -> impl Iterator<Item = &Arc<Object>> {
@@ -646,21 +587,21 @@ fn meeting(map: &BTreeMap<usize, Arc<Object>>, at: usize, end: usize) -> impl It
 }
 
 /// The class's rule for a creation that allocated `[start, start + len)`
-/// with these bind flags and mem_flags: the heap it lies in, or why it is
-/// left out.
-pub(crate) fn decide(bind: u16, mem_flags: u16, start: usize, len: usize) -> Result<Heap, Out> {
+/// with these bind flags and mem_flags: the heap it lies in, if it is of
+/// the class.
+pub(crate) fn decide(bind: u16, mem_flags: u16, start: usize, len: usize) -> Option<Heap> {
     if bind & 0x80 != 0 || bind == 0x104 || bind == 0x108 {
-        return Err(Out::GpuWrite);
+        return None;
     }
     if (mem_flags >> 3) & 2 != 0 {
-        return Err(Out::Readback);
+        return None;
     }
     if crate::regions::in_wc_heap(start, len) {
-        Ok(Heap::WcHeap)
+        Some(Heap::WcHeap)
     } else if crate::regions::in_coherent(start, len) {
-        Ok(Heap::Coherent)
+        Some(Heap::Coherent)
     } else {
-        Err(Out::Elsewhere)
+        None
     }
 }
 
@@ -669,17 +610,14 @@ pub(crate) fn decide(bind: u16, mem_flags: u16, start: usize, len: usize) -> Res
 /// release was not seen), which are returned for the caller to let their
 /// entries go.
 pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
-    let stale = OBJECTS.insert_replacing(object);
-    ANY.store(true, Release);
-    stale
+    OBJECTS.insert_replacing(object)
 }
 
 /// Another creation that allocated `[start, start + len)` and is not of the
 /// class: objects still registered over it (releases not seen) are taken
 /// out and returned.
 pub(crate) fn allocated_over(start: usize, len: usize) -> Vec<Arc<Object>> {
-    let stale = OBJECTS.allocated_over(start, len);
-    stale
+    OBJECTS.allocated_over(start, len)
 }
 
 /// Whether a registered object, in the class or not, shares a byte with
@@ -693,27 +631,21 @@ pub(crate) fn meets(start: usize, len: usize) -> bool {
 /// in the registry from now on, unless another object holds a byte of its
 /// memory (false: nothing is let go, the memory has a live owner).
 pub(crate) fn created_borrowed(object: &Arc<Object>) -> bool {
-    if !OBJECTS.insert_borrowed(object) {
-        return false;
-    }
-    ANY.store(true, Release);
-    true
+    OBJECTS.insert_borrowed(object)
 }
 
 /// The release of the object at `start` (`gbuf_release_parts`, memory the
 /// buffer owned): out of the registry (returned). An object on borrowed
 /// memory there stays (its own release is [`released_borrowed`]).
 pub(crate) fn released(start: usize) -> Option<Arc<Object>> {
-    let gone = OBJECTS.remove_key(start, false)?;
-    Some(gone)
+    OBJECTS.remove_key(start, false)
 }
 
 /// The release of a buffer on borrowed memory at `start` (`gbuf_release`):
 /// the object on borrowed memory there, if any, out of the registry
 /// (returned).
 pub(crate) fn released_borrowed(start: usize) -> Option<Arc<Object>> {
-    let gone = OBJECTS.remove_key(start, true)?;
-    Some(gone)
+    OBJECTS.remove_key(start, true)
 }
 
 /// The object at `start`, in the class or not.
@@ -767,7 +699,6 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn lock_opened(object: &Object) {
     object.open.fetch_add(1, Relaxed);
     OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
-    object.events.fetch_add(1, Relaxed);
 }
 
 /// Write locks opened on objects so far. Read before an object's
@@ -781,12 +712,9 @@ pub(crate) fn opened() -> u64 {
     OPENED.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// A write lock on `object` closes (`tex_unlock` at entry): whether one
-/// was seen open.
-pub(crate) fn lock_closing(object: &Object) -> bool {
-    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
-    object.events.fetch_add(1, Relaxed);
-    seen
+/// A write lock on `object` closes (`tex_unlock` at entry).
+pub(crate) fn lock_closing(object: &Object) {
+    let _ = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1));
 }
 
 /// What a close of a write lock did with the object's bytes.
@@ -798,23 +726,10 @@ pub(crate) enum Closed {
     BeforeUse,
 }
 
-/// A close of a write lock on `object` was handled.
-pub(crate) fn closed(how: Closed) {
-    match how {
-        Closed::Sent => {}
-        Closed::BeforeUse => {
-        }
-    }
-}
-
-/// An upload of `object` at a submission is an event of its bytes.
-pub(crate) fn lock_event(object: &Object) {
-    object.events.fetch_add(1, Relaxed);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     fn make_obj(start: usize, len: usize, heap: Heap, borrowed: bool) -> Arc<Object> {
         Object::new(start, len, heap, borrowed)

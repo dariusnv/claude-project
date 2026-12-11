@@ -161,16 +161,6 @@ pub fn filled(windows: Windows, memory: usize, len: usize) {
     crate::pieces::filled(memory, len);
 }
 
-/// Which of the title's releases a [`released`] is.
-#[derive(Clone, Copy, Debug)]
-pub enum Release {
-    /// `xmem_stream_free_single_chunk_q` of a physical chunk.
-    Chunk,
-    /// A physical chunk of a map `xmem_resource_map_release_q` releases
-    /// other than through that function.
-    InMap,
-}
-
 /// The title gives the physical chunk at `title` (window A), `size` bytes,
 /// back to the pager: what is final there stops being so. Called before
 /// the title's function runs, so before the range can be handed out again.

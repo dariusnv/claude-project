@@ -239,8 +239,6 @@ impl Drop for Reservation {
     }
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;

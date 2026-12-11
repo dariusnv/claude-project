@@ -189,8 +189,8 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
 }
 
 /// Copies `len` bytes of title memory at `src` to `dst` in place; false if
-/// it did not (the source is not known readable, the runtime is changing
-/// the range's mapping, or reads in place are off): the caller then reads
+/// it did not (the source is not known readable, or the runtime is changing
+/// the range's mapping): the caller then reads
 /// through the kernel. `dst` is mapped writable memory of ours of `len`
 /// bytes.
 ///

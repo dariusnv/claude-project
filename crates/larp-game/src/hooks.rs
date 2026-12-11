@@ -884,10 +884,6 @@ pub struct FrameHeapGlobals {
     /// Heap 5 (R3) the CPU writes: the instance lists of [`ViewItems`].
     pub written_back: [usize; 3],
     pub cards: [usize; 1],
-    /// The gpupool region (in R4): its address and its size in bytes (u64
-    /// each), which the write-back job writes back whole.
-    pub gpupool: usize,
-    pub gpupool_size: usize,
 }
 
 /// The transient pool (R2) and what the enqueues read of its pages.
@@ -1691,8 +1687,6 @@ const HOOKS: &[Hooks] = &[Hooks {
             counts: 0x77A_E280,
             written_back: [1, 2, 3],
             cards: [4],
-            gpupool: 0x77A_E390,
-            gpupool_size: 0x77A_E398,
         },
         transient: TransientPages {
             pool_base: 0x75D_F1B8,

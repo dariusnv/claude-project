@@ -101,14 +101,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                 })()
             };
             match made {
-                Ok(allocator) => {
-                    tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
-                    );
-                    Some(allocator)
-                }
+                Ok(allocator) => Some(allocator),
                 Err(e) => {
                     tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
                     None
@@ -158,13 +151,6 @@ pub(crate) fn texture(
         });
         return None;
     }
-    match how & 3 {
-        1 => {
-        }
-        2 => {
-        }
-        _ => {}
-    }
     // SAFETY: a reference the call gave us.
     Some(unsafe { ID3D12Resource::from_raw(texture) })
 }
@@ -200,12 +186,6 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
     Some([heaps, taken])
 }
-
-/// Per pool (textures that are no targets, targets, textures on 4 KiB): its
-/// heaps and their bytes; `None` before the first texture (the allocator is
-/// never made for this). A pass over each pool's heaps under its lock: for
-/// a sample off the threads that place textures (`crate::ahead`), not for a
-/// frame.
 
 #[cfg(test)]
 mod search_tests {

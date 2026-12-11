@@ -14,7 +14,7 @@
 //! is taken out of the working set once, at the first look that finds it,
 //! and never again: what the start-up read and nothing used since leaves,
 //! and every page the driver reads after that stays where it is. A thread of
-//! its own looks [`LOOKS`] times, [`every`] seconds apart (the driver maps
+//! its own looks [`LOOKS`] times, `every` seconds apart (the driver maps
 //! one of its files only once loading is under way), then ends.
 //! `VirtualUnlock` on memory that is not locked takes the pages out. They are
 //! clean pages of a file, never in the page file: they go to the standby
@@ -50,7 +50,6 @@ fn is_driver_cache(path: &str) -> bool {
 pub(crate) fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        tracing::info!("driver shader cache: its views taken out of the working set, looks {EVERY} s apart");
         let _ = std::thread::Builder::new()
             .name("larp driver cache trim".into())
             .spawn(move || run(EVERY));
@@ -65,20 +64,10 @@ fn run(every: u64) {
         if views.is_empty() {
             continue;
         }
-        let before = working_set();
         for &(base, len) in &views {
             take_out(base, len, Duration::from_millis(2));
         }
-        let after = working_set();
         done.extend(views.iter().map(|v| v.0));
-        let mb = |b: u64| b >> 20;
-        tracing::info!(
-            "driver shader cache: {} views of {} MB taken out of the working set once; the working set {} -> {} MB",
-            views.len(),
-            mb(views.iter().map(|v| v.1 as u64).sum()),
-            mb(before),
-            mb(after),
-        );
     }
 }
 
@@ -157,21 +146,6 @@ fn take_out(base: usize, len: usize, pause: Duration) {
         at += n;
         std::thread::sleep(pause);
     }
-}
-
-/// The process's working set in bytes.
-fn working_set() -> u64 {
-    use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut c = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    c.WorkingSetSize as u64
 }
 
 #[cfg(test)]

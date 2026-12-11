@@ -251,8 +251,8 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// The format of a texture the host GPU renders to or writes as unordered
 /// access, for the title's `format`. The console's GPU does both with the
 /// 16-bit colour formats B5G5R5A1 (86) and B4G4R4A4 (115), and
-/// the title has full-screen targets in both; a host that refuses either use
-/// (NVIDIA) refused the whole texture, so every pass that wrote it drew
+/// the title has full-screen targets in both; the host (NVIDIA) refuses
+/// one use or both, and refused the whole texture, so every pass that wrote it drew
 /// nothing. There 8-bit RGBA stands in: the same channels in the same
 /// order, every 4-bit level exact and every 5-bit level within 1/510.
 /// The console also renders to and writes R9G9B9E5 (67): the output of
@@ -267,39 +267,11 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// itself in the 16-bit format are skipped ([`stands_in`]); convert them
 /// if a pass turns out to need one.
 pub(crate) fn target_format(format: u32) -> u32 {
-    const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
-    let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
-        return format;
-    };
-    use windows::Win32::Graphics::Direct3D12::*;
-    static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
-    let refused = REFUSED.get_or_init(|| {
-        STAND_INS.map(|(f, _)| {
-            let Some(host) = crate::host::host() else {
-                return false;
-            };
-            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32),
-                ..Default::default()
-            };
-            // SAFETY: a plain query into our own structure.
-            let asked = unsafe {
-                host.device.CheckFeatureSupport(
-                    D3D12_FEATURE_FORMAT_SUPPORT,
-                    (&raw mut support).cast(),
-                    size_of_val(&support) as u32,
-                )
-            };
-            let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0
-                | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
-            let refused = asked.is_err() || support.Support1.0 & both != both;
-            refused
-        })
-    });
-    if refused[i] {
-        return STAND_INS[i].1;
+    match format {
+        86 | 115 => 28,
+        67 => 10,
+        other => other,
     }
-    format
 }
 
 /// Whether the host copy of the title texture `this` is in a stand-in
@@ -1590,9 +1562,6 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             return None;
         };
         let twin = twin_texture(&r.desc, &texture);
-        // One line per depth texture with unordered access: its address is
-        // the one target dumps and the captured frame's list of commands
-        // name.
         let mut host = HostTexture::new(texture, layout);
         host.filled = fills(&r.desc);
         if !casts.is_empty() {
@@ -1953,16 +1922,6 @@ fn host_texture(
     };
     let mut made = make(&casts);
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                error = ?made.as_ref().err(),
-                desc = ?d,
-                ?casts,
-                "format views: the host refused a castable texture; made without the list, its views in another \
-                 format copied into (said once; counted)"
-            );
-        });
         casts.clear();
         made = make(&casts);
     }
@@ -2856,8 +2815,7 @@ extern "system" fn gpu_address(this: This) -> u64 {
     // (An object at a loaded handle answers with the handle: no title code
     // left standing asks a loaded texture's object for it, and one not found
     // faults on the value.)
-    let at = r.data() as u64;
-    at
+    r.data() as u64
 }
 extern "system" fn heap_properties(
     this: This,

@@ -1,7 +1,7 @@
 //! WDDM video-memory residency priorities (`ID3D12Device1::SetResidencyPriority`).
 //!
 //! By default every D3D12 heap and committed resource receives
-//! `D3D12_RESIDENCY_PRIORITY_NORMAL`. On 6–12 GiB GPUs under memory pressure,
+//! `D3D12_RESIDENCY_PRIORITY_NORMAL`. Under memory pressure,
 //! WDDM's video memory manager (`VidMm`) treats render targets, depth-stencil
 //! buffers, frame-generation surfaces, and GPU work heaps the same as cold
 //! streamed textures or system-memory staging buffers, causing eviction stalls

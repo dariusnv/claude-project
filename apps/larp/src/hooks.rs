@@ -1549,7 +1549,7 @@ static OBJECT_RINGS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
 
 /// A title buffer's fields the write-combined heap's events need, as
 /// `larp_game::hooks::WcHeapWrites` lays them out, and its bind flags
-/// (+0xE, two bytes) for the warnings.
+/// (+0xE, two bytes).
 ///
 /// # Safety
 /// `resource` is a resource object the title passed to one of its

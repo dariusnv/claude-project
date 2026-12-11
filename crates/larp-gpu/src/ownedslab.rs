@@ -290,7 +290,7 @@ fn slabs() -> std::sync::MutexGuard<'static, Slabs<ID3D12Heap>> {
 /// copy to commit on its own.
 pub(crate) fn place(size: u64, kind: CopyKind) -> Option<(ID3D12Heap, u64, Placed)> {
     let ahead = crate::ahead::running();
-    let p = slabs().place(size, kind, make_inline, ahead);
+    let p = slabs().place(size, kind, make, ahead);
     // After the lock: asking takes no lock, and the heap let go may be
     // released here.
     match p.ask {
@@ -399,11 +399,6 @@ pub(crate) fn make_ahead() -> crate::ahead::Step {
     Step::Done
 }
 
-/// [`make`] on the placing thread (without `crate::ahead`'s thread).
-fn make_inline() -> Option<ID3D12Heap> {
-    make()
-}
-
 fn make() -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let desc = D3D12_HEAP_DESC {
@@ -429,25 +424,17 @@ fn make() -> Option<ID3D12Heap> {
     Some(heap)
 }
 
-
 /// The private data under which a placed copy holds its heap ([`hold`]).
 // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
 const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
 
 /// `resource`, placed in `heap`, holds it until the host destroys it.
-/// `false` where it cannot be made to (said once): the caller lets the
-/// resource go and makes the copy on its own.
+/// `false` where it cannot be made to: the caller lets the resource go and
+/// makes the copy on its own.
 pub(crate) fn hold(resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, heap: &ID3D12Heap) -> bool {
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
-    match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
-        Ok(()) => true,
-        Err(e) => {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::warn!(error = %e, "owned copies: a copy placed in a shared heap could not be made to hold the heap: made on its own (said once)"));
-            false
-        }
-    }
+    unsafe { resource.SetPrivateDataInterface(&KEY, heap) }.is_ok()
 }
 
 #[cfg(test)]

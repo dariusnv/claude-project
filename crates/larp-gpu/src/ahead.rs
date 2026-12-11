@@ -1,7 +1,7 @@
 //! One thread, `larp-gpu-ahead`, that makes GPU memory before a thread that
 //! must not wait needs it, lets go of memory whose release waits in the
-//! driver, and samples figures whose reading takes locks the presenting
-//! thread must not wait on.
+//! driver, and samples the host's RAM off the threads that hold the
+//! layer's locks.
 //!
 //! A caller only asks ([`want`]): it notes the time of its ask and unparks
 //! the thread. No lock is taken and no thread is spawned, so it may ask under
@@ -30,8 +30,7 @@ pub(crate) enum Job {
     UploadHeap = 2,
     /// An emptied upload heap released (`crate::heaps`), one a pass.
     Release = 3,
-    /// Sample the figures the line says, and the host's RAM state (and trim kept upload heaps
-    /// below its floor).
+    /// Sample the host's RAM state (and trim kept upload heaps below its floor).
     Stats = 4,
 }
 
@@ -260,12 +259,8 @@ fn sample_ram() -> bool {
     !RAM_OK.swap(ok, Relaxed) && ok
 }
 
-
-
-
-/// `Job::Stats`: the figures whose reading takes locks (D3D12 Memory
-/// Allocator's pools, the card's budget), taken here so that the presenting
-/// thread's line only reads them.
+/// `Job::Stats`: the host's RAM state, read here so that no thread holding
+/// a lock makes the system call.
 fn sample() -> Step {
     // RAM found again: an arena waiting for an upload heap the floor held back asks again.
     if sample_ram() && crate::texevents::arena_waiting() {

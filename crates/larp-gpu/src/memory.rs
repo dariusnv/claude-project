@@ -130,8 +130,6 @@ struct HeapRun {
 /// a fault, and it gets a number again).
 const IDLE_FRAMES: u64 = 8;
 
-
-
 // SAFETY: the mappings are of buffers the struct owns; all access is under
 // the mutex.
 unsafe impl Send for Memory {}
@@ -167,22 +165,16 @@ impl Memory {
             Some((buffer, data.cast::<u32>(), gpu))
         };
         let dwords = u64::from(MEMORY_PAGES) * 2;
-        // The directory is in the card's memory where the host can map it
+        // The directory is in the card's memory, which the host maps
         // there: every access of a shader that walks a structure reads it
         // first, and the next node's address waits for the read. In the
         // PC's memory each was a trip over the bus.
-        let directory = match host.card_mapped_buffer(dwords * 4) {
-            Some((buffer, data)) => {
-                // SAFETY: a fresh mapping of that many bytes.
-                unsafe { std::ptr::write_bytes(data, 0, (dwords * 4) as usize) };
-                // SAFETY: a live buffer.
-                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-                (buffer, data.cast::<u32>(), gpu)
-            }
-            None => {
-                make(dwords)?
-            }
-        };
+        let (buffer, data) = host.card_mapped_buffer(dwords * 4)?;
+        // SAFETY: a fresh mapping of that many bytes.
+        unsafe { std::ptr::write_bytes(data, 0, (dwords * 4) as usize) };
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let directory = (buffer, data.cast::<u32>(), gpu);
         // The faults: in the PC's memory. Shaders store to them only for a
         // page that has no copy, and the host reads them once a frame (16
         // KiB; from the card's write-combined memory that is a read over the
@@ -205,31 +197,30 @@ impl Memory {
     }
 
     /// Gives the page of `address` its copy, if it has none and the memory
-    /// is the title's; why not, if it has none after. A page that has one is
-    /// noted used this frame.
-    fn map(&mut self, address: u64) -> Result<(), &'static str> {
+    /// is the title's. A page that has one is noted used this frame.
+    fn map(&mut self, address: u64) {
         let page = address / PAGE;
         // The last entry stays empty: addresses past the directory read it.
         if page >= u64::from(MEMORY_PAGES) - 1 {
-            return Err("past the directory");
+            return;
         }
         let n = self.copy_number(page);
         if n != 0 {
             if let Some(Some(c)) = self.copies.get(usize::from(n) - 1) {
                 c_used(c, self.now);
             }
-            return Ok(());
+            return;
         }
         let start = page * PAGE;
         // A shader's pointer, or a constant taken for an address, may be
         // anything: only memory the title has.
         if self.refused.contains(&page) {
-            return Err("not the title's memory");
+            return;
         }
         // A piece's address is no memory of the process's (`crate::pieces`).
         if !crate::pieces::holds(start) && !crate::texture::committed(start as *const u8, PAGE as usize) {
             self.refused.insert(page);
-            return Err("not the title's memory");
+            return;
         }
         // The copy a root view at that address would get; a buffer that
         // ends inside the page is passed over for what holds all of it.
@@ -238,12 +229,12 @@ impl Memory {
             .filter(whole)
             .or_else(|| crate::shadow::find(start, PAGE).filter(whole))
         else {
-            return Err("no copy holds the page");
+            return;
         };
         // SAFETY: a live buffer.
         let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
-            return Err("its copy cannot be written by shaders");
+            return;
         }
         // A buffer of pieces: the section around the page.
         let section = shadow.pieces_buffer().then(|| {
@@ -264,7 +255,7 @@ impl Memory {
                              numbered copy was named in the last frames); its pages read zeros"
                         )
                     });
-                    return Err("no number left for another copy");
+                    return;
                 };
                 self.handed += 1;
                 self.by_shadow.insert(
@@ -309,14 +300,7 @@ impl Memory {
         let offset = shadow.offset_in(start).unwrap_or(0) - section.map_or(0, |s| s.0);
         if self.copy_number(page) == 0 {
             let Some(off) = directory_offset(offset) else {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| {
-                    tracing::warn!(
-                        offset,
-                        "title memory by address: a page past the directory's 32-bit offsets is left unmapped"
-                    )
-                });
-                return Err("past the directory's 32-bit offsets");
+                return;
             };
             self.fill(
                 page,
@@ -330,7 +314,6 @@ impl Memory {
         if let Some(Some(c)) = self.copies.get(n) {
             c_used(c, self.now);
         }
-        Ok(())
     }
 
     /// Copy number for a directory page (0: no copy).
@@ -433,27 +416,16 @@ impl Memory {
                 unsafe { at.write_volatile(0) };
             }
         }
-        if !pages.is_empty() {
-            // Each is an access that read 0 or was dropped.
-            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 50 {
-                tracing::warn!(
-                    pages = pages.len(),
-                    first = format_args!("{:#x}", u64::from(pages[0]) * PAGE),
-                    "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); the copies are made now"
-                );
-            }
-        }
         for page in pages {
-            let _ = self.map(u64::from(page) * PAGE);
+            self.map(u64::from(page) * PAGE);
         }
     }
 
     /// What a dispatch names: the copy around `address` and the 4 MiB
     /// after it.
     fn name(&mut self, address: u64) {
-        let _ = self.map(address);
-        let _ = self.map((address & !(CELL - 1)) + CELL);
+        self.map(address);
+        self.map((address & !(CELL - 1)) + CELL);
     }
 }
 
