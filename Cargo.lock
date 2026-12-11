@@ -223,9 +223,7 @@ dependencies = [
 name = "larp-game"
 version = "0.1.0"
 dependencies = [
- "larp-loader",
  "memchr",
- "tracing",
  "zlib-rs",
 ]
 
@@ -251,7 +249,6 @@ name = "larp-hle"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "larp-core",
  "larp-formats",
  "larp-game",
  "larp-gpu",
@@ -293,7 +290,6 @@ dependencies = [
  "anyhow",
  "blake3",
  "larp-core",
- "tracing",
 ]
 
 [[package]]
