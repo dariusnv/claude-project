@@ -79,7 +79,7 @@ impl Opt {
                 When::Start("no hook of the condition of the settings manager's update")
             }
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
-                When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
+                When::Start("DLSS is not there, or no hook of the title's frame reset")
             }
             w => w,
         }
@@ -223,14 +223,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::Upscaler => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
-            "2" => Some(2.0),
-            "3" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
-        },
-        // A strength from 0 to 1, or off.
-        Target::Sharpening => match text.trim() {
-            t if t.eq_ignore_ascii_case("off") => Some(0.0),
-            t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
         Target::Exposure => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
@@ -278,7 +271,6 @@ fn ours(target: Target, value: Option<f64>) {
         }),
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
-        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
@@ -706,7 +698,6 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
-            | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -749,7 +740,6 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
-            | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure

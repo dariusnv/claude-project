@@ -1678,11 +1678,6 @@ fn thread_hidden_by_hwnd() -> usize {
     THREAD_HIDDEN_BY_HWND.with(std::cell::Cell::get)
 }
 
-#[cfg(test)]
-fn set_thread_hidden_by_hwnd_for_test(hwnd: usize) {
-    THREAD_HIDDEN_BY_HWND.with(|cell| cell.set(hwnd));
-}
-
 fn is_captured() -> bool {
     CAPTURED.load(Ordering::Acquire)
 }
@@ -3991,35 +3986,6 @@ mod tests {
                 thread_cursor_counts: HashMap::new(),
             });
             Self
-        }
-
-        fn set_register_result(ok: bool) {
-            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(mock) = guard.as_mut() {
-                mock.register_result = ok;
-            }
-        }
-
-        fn set_register_hook(hook: Option<RegisterHook>) {
-            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(mock) = guard.as_mut() {
-                mock.register_hook = hook;
-            }
-        }
-
-        fn set_raw_mouse_delta(delta: Option<(i32, i32)>) {
-            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(mock) = guard.as_mut() {
-                mock.raw_mouse_delta = delta;
-            }
-        }
-
-        fn take_ops() -> Vec<MockOsOp> {
-            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .as_mut()
-                .map(|mock| std::mem::take(&mut mock.ops))
-                .unwrap_or_default()
         }
 
         fn thread_cursor_counts(tid: std::thread::ThreadId) -> (usize, usize) {

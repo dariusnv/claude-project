@@ -1077,16 +1077,6 @@ fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub:
     });
 }
 
-/// A legacy transition of the title's (`ResourceBarrier`) of title texture
-/// `resource` from state `before` to `after`, of one subresource or all
-/// (`u32::MAX`): the texture barrier between the layouts the specification
-/// gives the two states, with every access either holds, recorded as a
-/// title entry is ([`title_groups`]). A title texture is driven by
-/// enhanced barriers alone.
-pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    title_transitions(list, &[Transition { resource, subresource, before, after }])
-}
-
 pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
     thread_local! {
         static SCRATCH: std::cell::RefCell<(Vec<TextureRecord>, crate::host::FastSet<usize>)> =

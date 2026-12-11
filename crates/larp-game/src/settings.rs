@@ -27,18 +27,15 @@ pub enum Kind {
 pub enum Target {
     /// A field of the title's settings block, at this offset.
     Field { at: usize, kind: Kind },
-    /// The render size while an upscaler of ours answers the title's, as
-    /// a part of the output size (`apps/larp` `fsr_render_size`).
+    /// The render size while DLSS answers the title's upscaler, as a part
+    /// of the output size (`apps/larp` `fsr_render_size`).
     UpscalerScale,
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
-    /// title's own, 1 DLSS, 2 FSR.
+    /// title's own, 1 DLSS.
     Upscaler,
-    /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
-    /// to 1.
-    Sharpening,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
     HudPlacement,
@@ -65,9 +62,8 @@ impl Target {
     pub const fn layer_default(self) -> Option<&'static str> {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
-            Target::Upscaler => Some("DLSS where the card has it, else FSR"),
+            Target::Upscaler => Some("dlss"),
             Target::UpscalerScale => Some("performance"),
-            Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
@@ -86,7 +82,6 @@ impl Target {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
-            | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -275,17 +270,17 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS in place of the title's own, which renders at its render scale.",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
     },
     Setting {
         key: "upscaler_mode",
         page: Page::Picture,
-        label: "Upscaler mode",
-        about: "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        label: "DLSS mode",
+        about: "Render size while DLSS upscales, each side as a part of the output's: native 1 (DLAA, anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -297,28 +292,6 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: Some("LARP_UPSCALER_SCALE"),
-    },
-    Setting {
-        key: "upscaler_sharpening",
-        page: Page::Picture,
-        label: "Upscaler sharpening",
-        about: "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
-        target: Target::Sharpening,
-        choices: &[
-            c("off", 0.0),
-            c("0.1", 0.1),
-            c("0.2", 0.2),
-            c("0.3", 0.3),
-            c("0.4", 0.4),
-            c("0.5", 0.5),
-            c("0.6", 0.6),
-            c("0.7", 0.7),
-            c("0.8", 0.8),
-            c("0.9", 0.9),
-            c("1", 1.0),
-        ],
-        when: When::Now,
-        env: Some("LARP_SHARPENING"),
     },
     Setting {
         key: "hud_placement",
