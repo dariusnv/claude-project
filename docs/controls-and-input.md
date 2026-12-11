@@ -57,7 +57,7 @@ upscaler_mode = native
 frame_rate = 60
 ```
 
-`default` (or a missing line) keeps the game's own value, or larp's own default for the upscaler, the DLSS mode and Reflex. The menu changes only the line of the option it sets, and keeps your comments. Unknown keys and values are reported in the log and ignored. A few untested options were renamed. A file with an old key still loads, and the line is saved again under the new key.
+`default` (or a missing line) keeps the game's own value, or larp's own default for the upscaler, the DLSS mode and Reflex. The menu changes only the line of the option it sets, and keeps your comments. Unknown keys and values are reported in the log and ignored.
 
 ## 3. Mods
 

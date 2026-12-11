@@ -253,25 +253,6 @@ fn hook(hwnd: HWND) {
                 .insert(hwnd as usize, replaced);
         }
     }
-    detach_ime(hwnd);
-}
-
-/// Detaches the Windows IME from `hwnd` so CJK input methods (MS Pinyin,
-/// Sogou, etc.) never pop up candidate boxes or intercept WASD/Shift keys
-/// during gameplay.
-fn detach_ime(hwnd: HWND) {
-    if hwnd.is_null() {
-        return;
-    }
-    #[link(name = "imm32")]
-    unsafe extern "system" {
-        fn ImmAssociateContextEx(hwnd: HWND, himc: *mut c_void, flags: u32) -> i32;
-    }
-    // SAFETY: `hwnd` is a valid window handle on this thread; passing a null
-    // HIMC with flags=0 detaches the IME only from this window.
-    unsafe {
-        let _ = ImmAssociateContextEx(hwnd, std::ptr::null_mut(), 0);
-    }
 }
 
 extern "system" fn window_proc(
@@ -294,9 +275,6 @@ extern "system" fn window_proc(
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
-    }
-    if message == wm::WM_SETFOCUS {
-        detach_ime(hwnd);
     }
     // The layer's own message: the window the picture is shown in becomes
     // a borderless one over its monitor.

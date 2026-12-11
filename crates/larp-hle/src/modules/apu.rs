@@ -204,12 +204,6 @@ pub extern "system" fn XApuConnect(
         std::ptr::null_mut()
     };
     let streams = input.streams as usize;
-    tracing::info!(
-        streams,
-        memory = input.memory,
-        options = input.options,
-        "audio decoder connected"
-    );
     let connection = Box::new(Connection {
         memory,
         layout,
@@ -328,7 +322,6 @@ pub extern "system" fn XApuEnqueueCommand(
         }
         _ => return INVALID_COMMAND,
     }
-    report(&id, connection.process, &result);
     state.queued[stream] += 1;
     state.commands = state.commands.wrapping_add(1);
     state.results.push_back(result);
@@ -341,41 +334,6 @@ pub extern "system" fn XApuEnqueueCommand(
         unsafe { SetEvent(connection.event) };
     }
     S_OK
-}
-
-/// The first commands of each outcome are logged (CodeFloe #243: music silent while voices and
-/// effects play, with nothing in the log): the first packet decoded, and the first 16 refused
-/// with what they were.
-fn report(id: &CommandId, process: u32, result: &ApuResult) {
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    static DECODED: AtomicBool = AtomicBool::new(false);
-    static REFUSED: AtomicU32 = AtomicU32::new(0);
-    let (kind, stream, error) = (id.kind, id.stream, result.error);
-    let (frames, bytes, input) = (result.frames, result.input_length, result.input);
-    if error == S_OK {
-        if kind == PROCESS && frames > 0 && !DECODED.swap(true, Ordering::Relaxed) {
-            tracing::info!(process, frames, bytes, "audio decoder: first packet decoded");
-        }
-        return;
-    }
-    if REFUSED.fetch_add(1, Ordering::Relaxed) >= 16 {
-        return;
-    }
-    let head: Vec<u8> = if input.is_null() || bytes == 0 {
-        Vec::new()
-    } else {
-        // SAFETY: the title's input in its connection memory, as decoded above.
-        unsafe { std::slice::from_raw_parts(input, (bytes as usize).min(8)) }.to_vec()
-    };
-    tracing::warn!(
-        kind,
-        stream,
-        process,
-        error = format_args!("{error:#x}"),
-        bytes,
-        head = format_args!("{head:02x?}"),
-        "audio decoder: command refused (the first 16 are logged)"
-    );
 }
 
 /// An active stream: its Opus decoder (decoding kinds) and its converter

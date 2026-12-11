@@ -148,9 +148,8 @@ extern "system" fn open_file(_: Factory, path: *const u16, _iid: *const Guid, ou
     }
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let seeks = seek_penalty(&file);
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id));
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id));
     put(out, file)
 }
 
@@ -252,9 +251,9 @@ struct File {
     /// back after each read. A synchronous handle runs one read at a time,
     /// so workers sharing `file` would wait for each other's reads.
     readers: Mutex<Vec<std::fs::File>>,
-    /// No more handles are opened: `file` is on a drive that seeks (or one
-    /// the host can't tell), or the host refused to reopen it. Reads that
-    /// find `readers` empty go through `file`, one at a time as before.
+    /// No more handles are opened: the host refused to reopen `file`.
+    /// Reads that find `readers` empty go through `file`, one at a time as
+    /// before.
     no_readers: AtomicBool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
@@ -262,10 +261,8 @@ struct File {
 }
 
 impl File {
-    /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
-    /// host can't tell). Reads go side by side only where it's known not to.
-    fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
-        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
+    fn new(file: std::fs::File, id: Option<store::FileId>) -> Self {
+        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(false), id }
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -289,67 +286,6 @@ impl File {
         // SAFETY: a handle we just opened and nobody else owns.
         Some(unsafe { std::fs::File::from_raw_handle(handle) })
     }
-}
-
-/// Whether the drive under `file` pays for seeks (a spinning disk), where
-/// reads side by side could cost more seeks than they save. `None` if the
-/// host can't tell.
-fn seek_penalty(file: &std::fs::File) -> Option<bool> {
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_GUID,
-    };
-    use windows_sys::Win32::System::IO::DeviceIoControl;
-    use windows_sys::Win32::System::Ioctl::{
-        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
-        StorageDeviceSeekPenaltyProperty,
-    };
-    // `\\?\Volume{...}\the\path`: the volume is the part before the 4th `\`.
-    let mut path = vec![0u16; 512];
-    loop {
-        // SAFETY: `path` holds `path.len()` characters.
-        let n = unsafe {
-            GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, VOLUME_NAME_GUID)
-        } as usize;
-        match n {
-            0 => return None,
-            n if n >= path.len() => path.resize(n + 1, 0),
-            n => break path.truncate(n),
-        }
-    }
-    let end = path.iter().enumerate().filter(|&(_, &c)| c == u16::from(b'\\')).nth(3)?.0;
-    path.truncate(end);
-    path.push(0);
-    // SAFETY: a NUL-terminated path; no access is asked, only queries.
-    let handle = unsafe {
-        CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    // SAFETY: a handle we just opened and nobody else owns; closed on drop.
-    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
-    let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageDeviceSeekPenaltyProperty,
-        QueryType: PropertyStandardQuery,
-        AdditionalParameters: [0],
-    };
-    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
-    let mut size = 0u32;
-    // SAFETY: both buffers are the sizes passed; the call is synchronous.
-    let ok = unsafe {
-        DeviceIoControl(
-            volume.as_raw_handle(),
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            (&raw const query).cast(),
-            size_of_val(&query) as u32,
-            (&raw mut answer).cast(),
-            size_of_val(&answer) as u32,
-            &mut size,
-            std::ptr::null_mut(),
-        )
-    };
-    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -499,52 +435,13 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
-fn total_ram_gib() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut mem = MEMORYSTATUSEX {
-        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `dwLength` is initialized to the struct size and Windows fills the buffer.
-    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullTotalPhys >> 30)
-}
-
-/// Physical-RAM worker tiers matching `larp_gpu::pipeline::make::memory_cap`.
-///
-/// Decompression shares system RAM with concurrent host
-/// D3D12 pipeline compilation (~400–600 MiB working set per compile worker,
-/// capped by the same tiers) and DirectStorage staging (`STAGING` = 32 MiB
-/// default, plus per-worker decode allocations and thread stacks). Bounding
-/// default decompression workers to `memory_cap(ram_gib)` (4 at <=16 GiB,
-/// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
-/// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
-/// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
-/// on high-core-count, 16–32 GiB PCs while workers run at
-/// `THREAD_PRIORITY_BELOW_NORMAL`.
-fn memory_cap(ram_gib: Option<u64>) -> usize {
-    match ram_gib {
-        Some(gb) if gb <= 16 => 4,
-        Some(gb) if gb <= 24 => 6,
-        Some(gb) if gb <= 32 => 12,
-        Some(gb) if gb <= 64 => 16,
-        Some(_) => 24,
-        None => 8,
-    }
-}
-
-fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
-    if parallelism <= 6 && ram_gib.is_some_and(|gb| gb <= 16) {
-        return parallelism.clamp(1, 2);
-    }
-    parallelism.max(1).min(memory_cap(ram_gib))
-}
-
-fn dstorage_normal_workers(workers: usize) -> usize {
-    // Keep a small share (2..=8) at normal priority when workers share cores
-    // with frame threads so write-watch/guard locks are not preempted during
-    // camera turns.
-    (workers / 4).clamp(2, 8).min(workers)
-}
+/// Decompression workers: this machine's (16 threads, 32 GB), as many as
+/// the host's pipeline compilation leaves memory for.
+const WORKERS: usize = 12;
+/// Workers at normal priority, the rest below normal: a small share, as
+/// workers share cores with frame threads, so write-watch/guard locks are
+/// not preempted during camera turns.
+const NORMAL_WORKERS: usize = 3;
 
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
@@ -574,12 +471,9 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let workers = dstorage_workers_for(total_ram_gib(), parallelism);
-        let normal_workers = dstorage_normal_workers(workers);
-        let started = (0..workers)
+        let started = (0..WORKERS)
             .filter(|&i| {
-                let normal = i < normal_workers;
+                let normal = i < NORMAL_WORKERS;
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(move || work(scheduler, normal))
@@ -613,7 +507,7 @@ pub fn use_cache(dir: std::path::PathBuf) {
 fn work(scheduler: &'static Scheduler, normal_priority: bool) {
     if !normal_priority {
         // SAFETY: pseudo-handle is valid for the current thread; keep excess
-        // decompression workers below title threads while normal_workers avoid lock inversion.
+        // decompression workers below title threads while the `NORMAL_WORKERS` avoid lock inversion.
         unsafe {
             windows_sys::Win32::System::Threading::SetThreadPriority(
                 windows_sys::Win32::System::Threading::GetCurrentThread(),
@@ -1002,8 +896,8 @@ const ZLIB: u64 = 1;
 const BCPACK: u64 = 0xf << 1;
 /// The destination is physical pages: the title's streaming pager's pool
 /// named its pages so, and it does not run (`larp_gpu::pager`), so every
-/// read names its destination by address. A request with it fails, said
-/// once ([`execute`]).
+/// read names its destination by address. A request with it fails
+/// ([`execute`]).
 const PAGE_DESTINATION: u64 = 1 << 21;
 const MEMORY_SOURCE: u64 = 1 << 22;
 // Bits 5-20 select a further transform, bit 23 a source in physical pages;
@@ -1190,19 +1084,6 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 fn execute(request: &Request, into: Option<&Destination>) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
-    if options & PAGE_DESTINATION != 0 {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::error!(
-                options = format_args!("{options:#x}"),
-                destination_size = request.destination_size,
-                name = text(request.name),
-                "dstorage: requests that name their destination by physical pages are not supported: they fail \
-                 with their destinations unwritten"
-            );
-        });
-        return Err(E_NOTIMPL);
-    }
     if options & !(ZLIB | BCPACK | MEMORY_SOURCE) != 0 {
         return Err(fail(E_NOTIMPL, "unsupported options"));
     }
@@ -1234,7 +1115,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<(), HRESULT>
         } else { None };
         return into_destination(request, into, size, |out| {
             if let Some(data) = &bytes { out.copy_from_slice(data); }
-            else { read_into(request, out)?; }
+            else { read_from(request, out)?; }
             Ok(size)
         })
         .map_err(|hr| fail(hr, "copying"));
@@ -1309,10 +1190,6 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    inflate_into(source, out)
-}
-
-fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1355,26 +1232,11 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     })
 }
 
-/// The BCPack format's constant tables, parsed once for the process. If
-/// they do not parse every BCPack request fails: one warning, then debug.
+/// The BCPack format's constant tables (the built-in ones), parsed once
+/// for the process. If they do not parse every BCPack request fails.
 fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
-    static TABLES: OnceLock<Result<Tables, String>> = OnceLock::new();
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    match TABLES.get_or_init(load_bcpack_tables) {
-        Ok(tables) => Ok(tables),
-        Err(why) if !WARNED.swap(true, Ordering::Relaxed) => {
-            tracing::warn!("dstorage: BCPack requests fail: {why}");
-            Err(E_NOTIMPL)
-        }
-        Err(_) => {
-            Err(E_NOTIMPL)
-        }
-    }
-}
-
-/// The tables larp ships with.
-fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+    static TABLES: OnceLock<Option<Tables>> = OnceLock::new();
+    TABLES.get_or_init(|| Tables::builtin().ok()).as_ref().ok_or(E_NOTIMPL)
 }
 
 /// Reads `request.source_size` bytes from `request.source` (`File`) after checking
@@ -1399,7 +1261,7 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
         return Err(END_OF_FILE);
     }
     let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
+    read_from(request, &mut bytes)?;
     Ok(bytes)
 }
 
@@ -1416,10 +1278,6 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
-fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
-    read_from(request, out)
-}
-
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
@@ -1604,45 +1462,6 @@ mod queue_tests {
         std::fs::remove_file(&path).unwrap();
     }
 
-    /// Only a drive known not to seek reads side by side: one that seeks,
-    /// or one the host can't tell, keeps reading through its one handle.
-    #[test]
-    fn only_a_drive_known_not_to_seek_reads_side_by_side() {
-        let path = std::env::temp_dir().join(format!("larp-dstorage-seeks-{}", std::process::id()));
-        let bytes: Vec<u8> = (0..64u8).collect();
-        std::fs::write(&path, &bytes).unwrap();
-        for (seeks, side_by_side) in [(Some(false), true), (Some(true), false), (None, false)] {
-            let state = File::new(std::fs::File::open(&path).unwrap(), seeks, None);
-            assert_eq!(state.reader().is_some(), side_by_side, "{seeks:?}");
-            let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
-            let request = Request {
-                options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
-                source: file.cast_const(), offset: 8, source_size: 16, intermediate_size: 0, tag: 0,
-                name: std::ptr::null(),
-            };
-            let mut out = [0u8; 16];
-            assert_eq!(read_from(&request, &mut out), Ok(()));
-            assert_eq!(out[..], bytes[8..24]);
-            // A reopened handle is kept for the next read; none is opened otherwise.
-            // SAFETY: created above and not shared.
-            let kept = unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len();
-            assert_eq!(kept, usize::from(side_by_side), "{seeks:?}");
-            release::<File>(file.cast());
-        }
-
-        // The real query, through `open_file`: the file starts the way
-        // `File::new` says for whatever this drive answers.
-        use std::os::windows::ffi::OsStrExt;
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        let mut raw = std::ptr::null_mut();
-        assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw), 0);
-        // SAFETY: just created and not shared.
-        let state = &unsafe { &*raw.cast::<Instance<File>>() }.state;
-        assert_eq!(state.no_readers.load(Ordering::Relaxed), seek_penalty(&state.file) != Some(false));
-        release::<File>(raw.cast());
-        std::fs::remove_file(&path).unwrap();
-    }
-
     /// A file the host refuses to reopen (here: held without sharing)
     /// stops trying and reads through its own handle, to the end and past.
     #[test]
@@ -1718,30 +1537,6 @@ mod queue_tests {
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
-    }
-
-    #[test]
-    fn dstorage_workers_are_capped_by_installed_memory() {
-        assert_eq!(dstorage_workers_for(Some(15), 16), 4);
-        assert_eq!(dstorage_workers_for(Some(16), 16), 4);
-        assert_eq!(dstorage_workers_for(Some(17), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(23), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(24), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(25), 16), 12);
-        assert_eq!(dstorage_workers_for(Some(31), 24), 12);
-        assert_eq!(dstorage_workers_for(Some(32), 16), 12);
-        assert_eq!(dstorage_workers_for(Some(33), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(63), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(64), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(65), 32), 24);
-        assert_eq!(dstorage_workers_for(Some(128), 32), 24);
-        assert_eq!(dstorage_workers_for(None, 12), 8);
-        assert_eq!(dstorage_workers_for(Some(32), 4), 4);
-        assert_eq!(dstorage_workers_for(Some(16), 0), 1);
-        assert_eq!(dstorage_normal_workers(12), 3);
-        assert_eq!(dstorage_normal_workers(4), 2);
-        assert_eq!(dstorage_normal_workers(1), 1);
-        assert_eq!(dstorage_normal_workers(64), 8);
     }
 
     #[test]
@@ -2247,7 +2042,7 @@ mod queue_tests {
         let std_file = std::fs::File::open(&path).unwrap();
         let file = Instance::create(
             Object::new("dstorage file", &FILE_VTABLE),
-            File::new(std_file, None, None),
+            File::new(std_file, None),
         );
         let req = Request {
             options: 0,

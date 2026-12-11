@@ -77,31 +77,19 @@ mod tests {
         assert!(!idx.meets(0, 1));
     }
 
-    fn replay(count: usize, probes: usize, timing: bool) {
-        use std::hint::black_box;
-        use std::time::Instant;
+    fn replay(count: usize, probes: usize) {
         let mut rng = 0x1254_ed99u32;
         let mut next = || { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; rng as usize };
         let mut index = Destinations::default();
         let live: Vec<_> = (0..count).map(|_| (next() % (192 << 20), 4096 << (next() % 7))).collect();
         for &dest in &live { index.add(Some(dest)); }
         let queries: Vec<_> = (0..probes).map(|_| ((next() % 8192) << 16, 65536 << (next() % 3))).collect();
-        let run = |indexed: bool| {
-            let start = Instant::now();
-            let results: Vec<_> = queries.iter().map(|&(a,n)| if indexed { black_box(&index).meets(a,n) }
-                else { scan(black_box(&live), a,n) }).collect();
-            (results, start.elapsed())
-        };
-        let (baseline, _) = run(false);
-        for indexed in if timing { &[false, true, true, false][..] } else { &[true][..] } {
-            let (result, elapsed) = run(*indexed);
-            assert_eq!(baseline, result);
-            if timing { println!("requests={count} probes={probes} indexed={indexed} intersect={} ms={:.3}",
-                result.iter().filter(|&&v| v).count(), elapsed.as_secs_f64() * 1000.0); }
+        for &(a, n) in &queries {
+            assert_eq!(index.meets(a, n), scan(&live, a, n));
         }
     }
 
     #[test]
-    fn indexed_pager_queries_match_scanning_a_mixed_storage_batch() { replay(500, 2048, false); }
+    fn indexed_pager_queries_match_scanning_a_mixed_storage_batch() { replay(500, 2048); }
 
 }

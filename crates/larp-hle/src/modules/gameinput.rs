@@ -22,7 +22,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 /// Stops the rumble motors of the connected pads. Safe to call from any
-/// exit path (`lifecycle::end`, `kernel::exit`, crashes).
+/// exit path (`lifecycle::end`, `kernel::exit`, a host GPU failure).
 pub fn shutdown() {
     host::stop_xinput_rumble();
 }

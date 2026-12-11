@@ -458,7 +458,7 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
     // Opened before the read; the consumers of the bytes are told once they
     // are in, whether the read succeeded or failed (part may be written).
     larp_gpu::kernel_write_begins(buffer as usize, len as usize);
@@ -477,20 +477,6 @@ pub extern "system" fn ReadFile(
     };
     // An overlapped read still under way gets its bytes later, and nothing
     // here sees it end: its consumers are told now, before the bytes are in.
-    // The title's callers read synchronously, so any such read says that
-    // premise is wrong (said with their count, at each power of two).
-    if done == 0 && error == ERROR_IO_PENDING {
-        static PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = PENDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if n.is_power_of_two() {
-            tracing::warn!(
-                n,
-                len,
-                buffer = format_args!("{:#x}", buffer as usize),
-                "ReadFile: an overlapped read into title memory completes later; its consumers are told before its bytes are in"
-            );
-        }
-    }
     larp_gpu::kernel_wrote(buffer as usize, len as usize);
     // The title reads the read's own error, not one of the telling's.
     // SAFETY: plain call.

@@ -312,16 +312,10 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         read_all_at(file, &mut found, 0).is_ok() && found == header
     };
     if !(ours(&data) && ours(&index)) {
-        let had = data.metadata()?.len();
         data.set_len(0)?;
         index.set_len(0)?;
         write_all_at(&data, &header, 0)?;
         write_all_at(&index, &header, 0)?;
-        tracing::info!(
-            dir = %dir.display(),
-            emptied_mb = had >> 20,
-            "dstorage store: new (another decoder, format or none before)"
-        );
         return Ok(Files {
             data,
             index,
@@ -333,7 +327,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let index_len = index.metadata()?.len();
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
     let mut map = IndexMap::with_capacity_and_hasher(whole, Default::default());
-    let (mut data_end, mut bad) = (HEADER, 0u64);
+    let mut data_end = HEADER;
     let mut chunk = vec![0u8; INDEX_CHUNK_RECORDS.min(whole.max(1)) * INDEX_RECORD];
     let mut remaining = whole;
     let mut at = HEADER;
@@ -354,7 +348,6 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
                 || loc.offset < HEADER
                 || loc.offset.saturating_add(loc.record_len()) > data_len
             {
-                bad += 1;
                 continue;
             }
             let key = Key(record[..KEY].try_into().unwrap_or([0; KEY]));
@@ -372,16 +365,6 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     if data_len > data_end {
         data.set_len(data_end)?;
     }
-    tracing::info!(
-        dir = %dir.display(),
-        entries = map.len(),
-        mb = data_end >> 20,
-        cap_gb = store.cap >> 30,
-        bad_records = bad,
-        torn_index_bytes = index_len - index_end,
-        unindexed_data_bytes = data_len - data_end,
-        "dstorage store: read"
-    );
     *store.index.write().unwrap_or_else(|e| e.into_inner()) = map;
     Ok(Files {
         data,

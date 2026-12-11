@@ -165,9 +165,6 @@ pub extern "system" fn XMemVirtualAlloc(
             %error,
             "XMemVirtualAlloc: failed"
         );
-        if base.is_null() && flags & ADDRESS_32BIT != 0 {
-            log_low4g_map();
-        }
     }
     if !at.is_null() {
         larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
@@ -181,52 +178,6 @@ pub extern "system" fn XMemVirtualAlloc(
         physical().reservations.insert(at as usize, size);
     }
     at
-}
-
-/// Logs the largest free gap and large occupied regions (>= 32 MiB) below 4 GiB
-/// when a 32-bit `XMemVirtualAlloc` fails.
-fn log_low4g_map() {
-    use windows_sys::Win32::System::Memory::MEM_FREE;
-    let mut addr: usize = 0;
-    let limit: usize = 1usize << 32;
-    let mut max_free: usize = 0;
-    let mut total_free: usize = 0;
-    let mut busy = Vec::new();
-    while addr < limit {
-        let mut info = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: querying our own process.
-        let got = unsafe {
-            VirtualQueryEx(
-                GetCurrentProcess(),
-                addr as *const c_void,
-                &mut info,
-                size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        };
-        if got == 0 || info.RegionSize == 0 {
-            break;
-        }
-        let end = addr.saturating_add(info.RegionSize).min(limit);
-        let span = end.saturating_sub(addr);
-        if info.State == MEM_FREE {
-            max_free = max_free.max(span);
-            total_free += span;
-        } else if span >= 32 * MIB {
-            busy.push(format!(
-                "{addr:#x}..{end:#x} ({} MiB, state={:#x}, type={:#x})",
-                span / MIB,
-                info.State,
-                info.Type
-            ));
-        }
-        addr = end;
-    }
-    tracing::warn!(
-        max_free_mb = max_free / MIB,
-        total_free_mb = total_free / MIB,
-        large_regions = ?busy,
-        "XMemVirtualAlloc: low 4 GiB address space map"
-    );
 }
 
 /// `MEMORY_BASIC_INFORMATION` (the console's first 0x30 bytes are the
@@ -416,8 +367,6 @@ struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>
 /// The count of pages the title asks for its alias pool, 0 when not known
 /// ([`alias_pool_pages`]).
 static ALIAS_POOL_PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Pages of the alias pool committed for an access of title memory there.
-static ALIAS_POOL_TOUCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The title's alias pool is the allocation of `count` physical pages (the
 /// count the build's hooks gave the title in place of the console's). The
@@ -425,8 +374,8 @@ static ALIAS_POOL_TOUCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// nor the layer reads or writes their bytes in title memory
 /// (`larp_gpu::regions`), so its pages are a reserved section whose
 /// views stay uncommitted: addresses for the title to place resources at,
-/// and no memory. An access there all the same commits its page, with a
-/// warning that counts them. Call before the title runs.
+/// and no memory. An access there all the same commits its page. Call
+/// before the title runs.
 pub fn alias_pool_pages(count: usize) {
     ALIAS_POOL_PAGES.store(count, std::sync::atomic::Ordering::Relaxed);
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
@@ -449,8 +398,7 @@ pub fn alias_pool_pages(count: usize) {
         // - only this module of the layer makes sections
         //   (`XMemAllocatePhysicalPages`), so a mapped view of ours is a
         //   view of physical pages (a reserved page of a mapped view made
-        //   by another library in the process is committed as well, and
-        //   warned of below as the pool's: the address it names tells);
+        //   by another library in the process is committed as well);
         // - a section committed whole has no reserved page;
         // - a section made reserved because it could not be committed whole
         //   has every page of a view committed (`commit`) before the change
@@ -477,16 +425,6 @@ pub fn alias_pool_pages(count: usize) {
         // for a later `commit` to trust.
         if unsafe { VirtualAlloc(page as *const c_void, 0x1000, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
             return EXCEPTION_CONTINUE_SEARCH;
-        }
-        let n = ALIAS_POOL_TOUCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if n <= 8 || n.is_power_of_two() {
-            tracing::warn!(
-                n,
-                at = format_args!("{at:#x}"),
-                code = format_args!("{:#x}", r.ExceptionAddress as usize),
-                write = r.ExceptionInformation[0] == 1,
-                "alias pool: the title accessed its memory, the page committed"
-            );
         }
         EXCEPTION_CONTINUE_EXECUTION
     }
@@ -1350,10 +1288,6 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // "Used" was all the process has committed, the layer's own memory and
     // the card's included: a title that budgets its streaming from these
     // two figures believes it is far over its limit.
-    // What the title is told, logged at the first asking and at every 1,024th.
-    static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let asked = ASKED.fetch_add(1, Ordering::Relaxed);
-    let logged = asked.is_multiple_of(1024);
     let process = counters.PagefileUsage;
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
@@ -1361,16 +1295,6 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
-    if logged {
-        tracing::info!(
-            asked = asked + 1,
-            which = _which,
-            limit_mb = stats.title_limit >> 20,
-            told_mb = stats.title_used >> 20,
-            process_mb = process >> 20,
-            "title memory: the title asked how much it uses"
-        );
-    }
     // SAFETY: checked non-null; the title passes room for the structure.
     unsafe { out.write(stats) };
     1

@@ -225,16 +225,16 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 }
 
 /// The CRT's `exit`, through which the title's entry point returns: logs
-/// the code and the caller, then exits on the host.
+/// the code, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
-    tracing::info!(code, from = %host::callers(), "title: exits");
+    tracing::info!(code, "title: exits");
     super::gameinput::shutdown();
     host::exit(code)
 }
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
 pub extern "C" fn abort() -> ! {
-    tracing::error!(from = %host::callers(), "title: aborts");
+    tracing::error!("title: aborts");
     super::gameinput::shutdown();
     host::abort()
 }
@@ -242,14 +242,14 @@ pub extern "C" fn abort() -> ! {
 /// The CRT's `terminate` and the STL's invalid-argument exit: logged, then
 /// the host's `abort`.
 pub extern "C" fn terminate() -> ! {
-    tracing::error!(from = %host::callers(), "title: calls terminate");
+    tracing::error!("title: calls terminate");
     super::gameinput::shutdown();
     host::abort()
 }
 
 /// See [`terminate`].
 pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
-    tracing::error!(from = %host::callers(), "title: passed an invalid parameter");
+    tracing::error!("title: passed an invalid parameter");
     host::abort()
 }
 
@@ -277,7 +277,7 @@ extern "system" fn title_unhandled(info: *const c_void) -> i32 {
 /// See [`exit`]; only the current process is logged.
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
-        tracing::info!(code, from = %host::callers(), "title: terminates the process");
+        tracing::info!(code, "title: terminates the process");
         super::gameinput::shutdown();
     }
     host::terminate_process(process, code)
@@ -435,7 +435,6 @@ mod host {
     use std::ffi::c_void;
 
     use windows_sys::Win32::Foundation::{FreeLibrary, SetLastError};
-    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
     use windows_sys::Win32::System::LibraryLoader::{
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
@@ -534,24 +533,5 @@ mod host {
                 >(filter),
             )
         };
-    }
-
-    /// Our caller's callers, as `module+rva`.
-    pub(super) fn callers() -> String {
-        let mut frames = [std::ptr::null_mut(); 12];
-        // SAFETY: fills at most `frames.len()` return addresses.
-        let n = unsafe {
-            RtlCaptureStackBackTrace(
-                2,
-                frames.len() as u32,
-                frames.as_mut_ptr(),
-                std::ptr::null_mut(),
-            )
-        };
-        let names: Vec<_> = frames[..usize::from(n)]
-            .iter()
-            .map(|&f| larp_loader::locate(f as usize))
-            .collect();
-        names.join(" < ")
     }
 }

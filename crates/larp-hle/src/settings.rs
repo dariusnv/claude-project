@@ -133,38 +133,16 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn output_size_alias(text: &str) -> &str {
-    let t = text.trim();
-    if t.eq_ignore_ascii_case("4k") || t.eq_ignore_ascii_case("2160p") {
-        "3840x2160"
-    } else if t.eq_ignore_ascii_case("1440p") {
-        "2560x1440"
-    } else if t.eq_ignore_ascii_case("1080p") {
-        "1920x1080"
-    } else if t.eq_ignore_ascii_case("936p") {
-        "1664x936"
-    } else if t.eq_ignore_ascii_case("720p") {
-        "1280x720"
-    } else {
-        t
-    }
-}
-
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is; `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if value.eq_ignore_ascii_case("default") {
         return Some(None);
     }
-    let lookup = if matches!(s.target, Target::OutputSize { .. }) {
-        output_size_alias(value)
-    } else {
-        value
-    };
     if let Some(i) = s
         .choices
         .iter()
-        .position(|c| c.text.eq_ignore_ascii_case(lookup))
+        .position(|c| c.text.eq_ignore_ascii_case(value))
     {
         return Some(Some(i));
     }
@@ -188,59 +166,6 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
-    }
-}
-
-/// A settings file's text: UTF-16 by its byte order mark, else UTF-8 with
-/// any byte that is not (a code page's accented letter in a comment)
-/// replaced, and without a leading byte order mark. Read as strict UTF-8,
-/// such a file was refused whole: none of its values was used, and the
-/// menu's next change wrote it anew from what it had, nothing.
-fn read_text(path: &Path) -> std::io::Result<String> {
-    let bytes = std::fs::read(path)?;
-    let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
-        let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
-        char::decode_utf16(words).map(|c| c.unwrap_or('\u{FFFD}')).collect()
-    };
-    let text: String = match bytes.as_slice() {
-        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
-        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
-        bytes => String::from_utf8_lossy(bytes).into_owned(),
-    };
-    Ok(match text.strip_prefix('\u{FEFF}') {
-        Some(rest) => rest.to_owned(),
-        None => text,
-    })
-}
-
-#[cfg(test)]
-mod text_tests {
-    use super::read_text;
-
-    /// A settings file saved as UTF-16 (PowerShell 5's `>` and `Out-File`,
-    /// Notepad's "Unicode") or with one code-page byte (an accented comment
-    /// saved as ANSI) is read.
-    #[test]
-    fn a_settings_file_that_is_not_utf8_is_read() {
-        let dir = std::env::temp_dir().join(format!("larp-settings-text-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch folder");
-        let settings = dir.join("settings.ini");
-        let utf16 = |text: &str| {
-            let mut bytes = vec![0xFF, 0xFE];
-            bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-            bytes
-        };
-
-        let text = "\u{FEFF}reflex = on\r\ngamma = 15\r\n";
-        std::fs::write(&settings, utf16(text)).unwrap();
-        let from_utf16 = read_text(&settings).unwrap();
-
-        std::fs::write(&settings, b"; r\xE9glages\nreflex = on\n").unwrap();
-        let beside_a_code_page_comment = read_text(&settings).unwrap();
-
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(from_utf16, "reflex = on\r\ngamma = 15\r\n");
-        assert_eq!(beside_a_code_page_comment, "; r\u{FFFD}glages\nreflex = on\n");
     }
 }
 
@@ -270,7 +195,7 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 pub fn load(path: PathBuf) {
-    let text = match read_text(&path) {
+    let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
@@ -294,17 +219,6 @@ pub fn load(path: PathBuf) {
             String::new()
         }
     };
-    // Read lossily: a menu change saves the file as UTF-8, and such a byte
-    // stays U+FFFD from then on, so say where it is while it can be fixed.
-    for (i, line) in text.lines().enumerate() {
-        if line.contains('\u{FFFD}') {
-            tracing::warn!(
-                "settings: {} line {}: a byte that is not text in UTF-8 or UTF-16, read as U+FFFD (a change in the menu saves it that way)",
-                path.display(),
-                i + 1
-            );
-        }
-    }
     let file = file::File::parse(&text);
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
@@ -713,7 +627,7 @@ mod tests {
     };
 
     #[test]
-    fn output_size_parses_exact_and_shorthand_presets() {
+    fn output_size_parses_exact_presets() {
         let res = SETTINGS
             .iter()
             .find(|s| matches!(s.target, Target::OutputSize { .. }))
@@ -724,12 +638,6 @@ mod tests {
                 .map(|idx| size_of(res.choices[idx].value))
         };
         assert_eq!(parsed_dims("2560x1440"), Some((2560, 1440)));
-        assert_eq!(parsed_dims("1440p"), Some((2560, 1440)));
-        assert_eq!(parsed_dims("1080P"), Some((1920, 1080)));
-        assert_eq!(parsed_dims("936p"), Some((1664, 936)));
-        assert_eq!(parsed_dims("720p"), Some((1280, 720)));
-        assert_eq!(parsed_dims("4k"), Some((3840, 2160)));
-        assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
         assert_eq!(parse(res, "default"), Some(None));
         assert_eq!(parse(res, "800x600"), None);
     }
