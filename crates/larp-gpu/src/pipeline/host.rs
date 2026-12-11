@@ -544,7 +544,6 @@ pub(crate) struct HostPipeline {
 }
 
 /// How [`with_rect_fallback`] ended.
-#[derive(Debug)]
 enum Fallback<T> {
     /// Made, with the rectangle geometry stage if the `bool`.
     Made(T, bool),

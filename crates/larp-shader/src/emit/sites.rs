@@ -164,7 +164,6 @@ impl Field {
 /// A candidate body: the title code the walk runs for a non-opaque candidate,
 /// kept as it is inside a per-lane `Proceed` loop. Offsets are of instructions; a block is
 /// split where one falls inside it.
-#[derive(Debug)]
 pub(crate) struct Body {
     /// The body's first instruction.
     pub c: usize,
@@ -200,7 +199,6 @@ pub(crate) enum Tmin {
 }
 
 /// One query site of a program.
-#[derive(Debug)]
 pub(crate) struct Site {
     pub entry: usize,
     pub exit: usize,
@@ -624,7 +622,6 @@ impl Synthetic {
 }
 
 /// One site as [`plan`] verified it.
-#[derive(Debug)]
 struct Planned {
     ordinal: u32,
     site: &'static Site,
@@ -648,7 +645,6 @@ impl Planned {
 }
 
 /// What [`plan`] verified: the sites to substitute.
-#[derive(Debug)]
 pub(crate) struct Plan {
     sites: Vec<Planned>,
 }

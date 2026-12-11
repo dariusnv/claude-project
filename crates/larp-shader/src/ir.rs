@@ -587,7 +587,6 @@ type Park = (bool, u8, u8, u32);
 /// A pair of scalars saved into two lanes at some sites and restored from them at others,
 /// and nothing else of those lanes' content touches (see [`site_pairs`]). Its sites, as
 /// instruction indices: each save or restore of the first lane with the one of the second.
-#[derive(Debug)]
 struct WebPair {
     saves: Vec<(usize, usize)>,
     restores: Vec<(usize, usize)>,

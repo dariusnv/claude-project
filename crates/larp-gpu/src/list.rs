@@ -786,7 +786,6 @@ pub(crate) extern "system" fn create_list(
 /// The console's list creation: type, flags, node mask and barrier batch
 /// size in a description.
 #[repr(C)]
-#[derive(Debug)]
 pub(crate) struct ListDesc {
     kind: u32,
     flags: u32,

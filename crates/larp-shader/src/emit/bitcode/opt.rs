@@ -96,7 +96,6 @@ pub(crate) struct Usage {
 const EMPTY_SLOT: u32 = u32::MAX;
 
 /// Result of looking up (and inserting on miss) an instruction in [`InstSet`].
-#[derive(Debug)]
 enum Lookup {
     /// Identical earlier instruction already present in the set.
     Hit(V),

@@ -13,7 +13,6 @@ pub struct HleExport {
 }
 
 /// A group of implementations and the DLL names they answer for.
-#[derive(Debug)]
 pub struct HleModule {
     /// Lower-case DLL names served. A trailing `*` matches a prefix, which
     /// covers versioned API sets (`api-ms-win-core-libraryloader-l1-2-0.dll`).

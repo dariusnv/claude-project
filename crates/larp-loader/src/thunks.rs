@@ -19,7 +19,6 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// Identifies one unresolved import. Leaked: lives as long as the process.
-#[derive(Debug)]
 pub struct ImportSite {
     pub dll: String,
     pub symbol: String,

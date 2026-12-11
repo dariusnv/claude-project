@@ -99,7 +99,6 @@ impl Heap {
 }
 
 /// Why the APU heap could not give a block.
-#[derive(Debug)]
 enum HeapRefusal {
     /// No free device-address range fits the request.
     NoDeviceRange { size: usize, align: usize },
