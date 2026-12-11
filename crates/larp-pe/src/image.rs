@@ -1,7 +1,7 @@
 use object::LittleEndian as LE;
 use object::pe::{self, ImageNtHeaders64};
 use object::read::pe::{
-    ExportTarget, ImageNtHeaders, ImageOptionalHeader, Import, ImportTable, ImportThunkList,
+    ImageNtHeaders, ImageOptionalHeader, Import, ImportTable, ImportThunkList,
     PeFile64,
 };
 
@@ -22,7 +22,6 @@ pub struct ImageInfo {
     pub sections: Vec<SectionInfo>,
     pub imports: Vec<ImportModule>,
     pub delay_imports: Vec<ImportModule>,
-    pub exports: Vec<ExportInfo>,
     pub tls: Option<TlsInfo>,
     pub has_relocations: bool,
 }
@@ -65,16 +64,6 @@ impl std::fmt::Display for ImportSymbol {
             ImportSymbol::Ordinal(o) => write!(f, "#{o}"),
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct ExportInfo {
-    pub name: Option<String>,
-    pub ordinal: u16,
-    /// `None` for forwarded exports.
-    pub rva: Option<u32>,
-    /// `"dll.name"` or `"dll.#ordinal"` for forwarded exports.
-    pub forward: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -137,7 +126,6 @@ impl ImageInfo {
             None => Vec::new(),
         };
         let delay_imports = parse_delay_imports(&file, size_of_image)?;
-        let exports = parse_exports(&file)?;
         let tls = parse_tls(&file, data, opt.image_base(), size_of_image)?;
 
         Ok(ImageInfo {
@@ -150,7 +138,6 @@ impl ImageInfo {
             sections,
             imports,
             delay_imports,
-            exports,
             tls,
             has_relocations: dir_present(dir::BASERELOC)
                 && !has_flag(
@@ -296,36 +283,6 @@ fn entries<'data>(
         });
     }
     Ok(entries)
-}
-
-fn parse_exports(file: &PeFile64<'_>) -> Result<Vec<ExportInfo>, PeError> {
-    let Some(table) = file.export_table()? else {
-        return Ok(Vec::new());
-    };
-    Ok(table
-        .exports()?
-        .into_iter()
-        // An address of 0 marks an unused slot in the address table (a gap
-        // in the ordinals), not an export at the image base.
-        .filter(|e| !matches!(e.target, ExportTarget::Address(0)))
-        .map(|e| {
-            let (rva, forward) = match e.target {
-                ExportTarget::Address(rva) => (Some(rva), None),
-                ExportTarget::ForwardByName(d, n) => {
-                    (None, Some(format!("{}.{}", utf8(d), utf8(n))))
-                }
-                ExportTarget::ForwardByOrdinal(d, o) => {
-                    (None, Some(format!("{}.#{}", utf8(d), o.0)))
-                }
-            };
-            ExportInfo {
-                name: e.name.map(utf8),
-                ordinal: e.ordinal.0,
-                rva,
-                forward,
-            }
-        })
-        .collect())
 }
 
 fn parse_tls(

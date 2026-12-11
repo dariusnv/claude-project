@@ -59,11 +59,6 @@ impl Default for HostPolicy {
 }
 
 impl HostPolicy {
-    /// No pass-through at all: shows the full surface a title needs.
-    pub fn none() -> Self {
-        HostPolicy { allow: Vec::new() }
-    }
-
     pub fn allows(&self, dll: &str) -> bool {
         let dll = dll.to_ascii_lowercase();
         self.allow

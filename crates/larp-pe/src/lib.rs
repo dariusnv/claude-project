@@ -1,4 +1,4 @@
-//! Read-only analysis of PE32+ (x86-64) images and COFF import libraries.
+//! Read-only analysis of PE32+ (x86-64) images.
 //!
 //! Xbox Series X|S titles are ordinary x86-64 PE32+ images (the console CPU
 //! is a Zen 2), so the same parser serves titles, console system DLLs and
@@ -6,15 +6,14 @@
 //! `larp-loader`, which uses the raw offsets exported from [`layout`].
 
 mod image;
-pub mod implib;
 pub mod layout;
 
 pub use image::{
-    ExportInfo, ImageInfo, ImportEntry, ImportModule, ImportSymbol, SectionInfo,
+    ImageInfo, ImportEntry, ImportModule, ImportSymbol, SectionInfo,
     TlsInfo,
 };
 
-/// Errors produced while parsing an image or import library.
+/// Errors produced while parsing an image.
 #[derive(Debug, thiserror::Error)]
 pub enum PeError {
     /// The file is a valid PE but not one we handle (e.g. 32-bit or ARM64).

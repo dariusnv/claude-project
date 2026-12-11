@@ -214,44 +214,10 @@ pub(crate) fn start() {
                 if (said == 0 && s >= AFTER_S) || (said == 1 && s >= 3 * AFTER_S) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
-                    // Every thread's stack at the first report, not only at
-                    // the second: a stall that ends before three times
-                    // [`AFTER_S`] (a tester's 20.7 s gap on a 20 s
-                    // threshold, whose submitting thread sat between
-                    // submissions while a DirectStorage thread held the
-                    // guards' lock) is the one whose waiter needs naming,
-                    // and the stacks name it. Once per run either way
-                    // ([`stacks`]).
-                    if said <= 2 {
-                        stacks(if said == 1 { "no frame for a while" } else { "still no frame" });
-                    }
                 }
             }
         });
     });
-}
-
-/// What prints every thread's stack (`larp_loader::dump_stacks`,
-/// [`stacks_with`]).
-static STACKS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
-
-/// Keeps `dump` for [`stacks`].
-pub(crate) fn stacks_with(dump: fn()) {
-    let _ = STACKS.set(dump);
-}
-
-/// Every thread's stack, once per run: where each thread waits during a
-/// stall (at a lock of ours, the title's, or in the system). At the second
-/// report of a stall, three times [`AFTER_S`] without a frame: a
-/// title that has stopped for good says nothing else.
-fn stacks(why: &str) {
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let Some(dump) = STACKS.get() else { return };
-    if DONE.swap(true, Relaxed) {
-        return;
-    }
-    tracing::warn!("stall: {why}; every thread's stack follows (said once)");
-    dump();
 }
 
 /// The name a thread was given (`SetThreadDescription`), if any.

@@ -101,10 +101,6 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     }
 
     larp_hle::modules::gameinput::stop_rumble_on_console_close();
-    // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
-    // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
-    // heap reservation always fits.
-    larp_hle::modules::xmem::reserve_low4g_cushion();
     // Stop pad rumble if `run` returns
     // normally or unwinds after startup.
     struct PadReleaseGuard;
@@ -124,8 +120,6 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
-    // Every thread's stack when the title stops for good (the stall observer).
-    larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;

@@ -253,7 +253,6 @@ fn hook(hwnd: HWND) {
                 .insert(hwnd as usize, replaced);
         }
     }
-    super::theme::apply(hwnd);
     detach_ime(hwnd);
 }
 
@@ -295,9 +294,6 @@ extern "system" fn window_proc(
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
-    }
-    if message == wm::WM_SETTINGCHANGE {
-        super::theme::apply_for_setting(hwnd, lparam);
     }
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);

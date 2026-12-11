@@ -566,7 +566,7 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let mut ours = Vec::new();
     for o in &mut s.opts {
-        if o.def.key == "lod_scale" {
+        if o.def.key == "object_detail_distance" {
             lod_want(o.written());
         }
         // SAFETY: the caller's block.

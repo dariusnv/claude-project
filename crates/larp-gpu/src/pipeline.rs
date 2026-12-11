@@ -749,13 +749,6 @@ pub(crate) fn removal_note() -> String {
     blobs::removal_note()
 }
 
-/// `dump` prints every thread's stack (`larp_loader::dump_stacks`); the
-/// stall observer calls it once a run, at its second report of a stall
-/// (`crate::stall`).
-pub fn stacks_at_stall(dump: fn()) {
-    crate::stall::stacks_with(dump);
-}
-
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.

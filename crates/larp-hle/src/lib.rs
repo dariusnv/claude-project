@@ -71,14 +71,6 @@ impl HleResolver {
     pub fn new(host: HostPolicy) -> Self {
         HleResolver { host }
     }
-
-    /// Where an import would come from, without binding anything.
-    pub fn classify(&self, dll: &str, symbol: &ImportSymbol) -> Option<Provenance> {
-        match self.resolve(dll, symbol) {
-            Resolution::Found { provenance, .. } => Some(provenance),
-            Resolution::Missing => None,
-        }
-    }
 }
 
 impl ImportResolver for HleResolver {

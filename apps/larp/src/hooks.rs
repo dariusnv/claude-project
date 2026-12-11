@@ -1949,13 +1949,7 @@ static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 /// Maps the title's native upscaler mode pick using its capability byte and whether
 /// a PC upscaler (DLSS/FSR) is answering in this run.
 fn map_upscaler_mode(picked: u32, caps: u8, pc_upscaler_answers: bool) -> u32 {
-    if pc_upscaler_answers {
-        if picked == 6 && caps & 0x40 != 0 { 7 } else { picked }
-    } else if picked == 7 {
-        6
-    } else {
-        picked
-    }
+    if pc_upscaler_answers && picked == 6 && caps & 0x40 != 0 { 7 } else { picked }
 }
 
 /// In place of `frame_upscaler_pick_mode() -> u32`: the function itself,
@@ -1964,9 +1958,6 @@ fn map_upscaler_mode(picked: u32, caps: u8, pc_upscaler_answers: bool) -> u32 {
 /// its Series S branch (0x40), read after the call (it fills them on first
 /// use), while the settings have DLSS or FSR as the title last took them
 /// (`larp_gpu::dlss` `answers`). FidelityFX is then answered by that.
-/// When no PC upscaler answers (or the settings chose the title's own),
-/// a native Series S FidelityFX pick (7) falls back to the title's own
-/// TAA2 (6) so the console's un-translatable FSR4 shaders are not invoked.
 extern "system" fn upscaler_mode_picked() -> u32 {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns the mode in eax.
@@ -1974,8 +1965,7 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = map_upscaler_mode(picked, caps, larp_hle::dlss::answers());
-    answered
+    map_upscaler_mode(picked, caps, larp_hle::dlss::answers())
 }
 
 /// The calling thread's block of the title's static thread-local data.
@@ -2515,10 +2505,8 @@ mod tests {
     use super::map_upscaler_mode;
 
     #[test]
-    fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {
-        // Without a PC upscaler answering, Series S native mode 7 falls back to TAA2 (6).
-        assert_eq!(map_upscaler_mode(7, 0x40, false), 6);
-        assert_eq!(map_upscaler_mode(7, 0x00, false), 6);
+    fn map_upscaler_mode_answers_the_pc_upscaler() {
+        // Without a PC upscaler answering, the pick stands.
         assert_eq!(map_upscaler_mode(6, 0x40, false), 6);
 
         // With a ready PC upscaler answering, mode 6 with cap bit 0x40 maps to 7,
