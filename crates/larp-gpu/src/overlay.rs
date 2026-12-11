@@ -271,8 +271,6 @@ fn raster(panel: &Panel, scale: f32) -> Picture {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Texel {
     Rgba8,
-    Bgra8,
-    Rgb10a2,
     /// Four half floats; the colours are made linear.
     Rgba16f,
 }
@@ -297,9 +295,9 @@ fn half(v: f32) -> u16 {
 }
 
 /// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
-/// The colours are display values: stored as they are in the eight- and
-/// ten-bit formats (which the title's frame fills with display values),
-/// made linear for the float one.
+/// The colours are display values: stored as they are in the eight-bit
+/// format (which the title's frame fills with display values), made linear
+/// for the float one.
 ///
 /// # Safety
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
@@ -325,15 +323,6 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         .add(4 * x)
                         .cast::<[u8; 4]>()
                         .write_unaligned([r, g, b, 255]),
-                    Texel::Bgra8 => out
-                        .add(4 * x)
-                        .cast::<[u8; 4]>()
-                        .write_unaligned([b, g, r, 255]),
-                    Texel::Rgb10a2 => {
-                        let ten = |v: u8| u32::from(v) * 1023 / 255;
-                        let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
-                        out.add(4 * x).cast::<u32>().write_unaligned(v);
-                    }
                     Texel::Rgba16f => {
                         let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
                         out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
@@ -386,8 +375,6 @@ mod copy {
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
             DXGI_FORMAT_R8G8B8A8_UNORM => Texel::Rgba8,
-            DXGI_FORMAT_B8G8R8A8_UNORM => Texel::Bgra8,
-            DXGI_FORMAT_R10G10B10A2_UNORM => Texel::Rgb10a2,
             DXGI_FORMAT_R16G16B16A16_FLOAT => Texel::Rgba16f,
             _ => return None,
         })

@@ -36,7 +36,6 @@ Use `--mb 1024` on cards with 8 to 10 GB. `larp.exe nv-profile` without `--mb` s
 At start the log has a line beginning with `dlss`. If it goes on with `DLSS: ...`, DLSS is in use. If it says `not used: <reason>`, the game runs its own upscaler instead. Common reasons:
 
 - `DLSS is not there: ... no NGX core`: the NVIDIA driver's DLSS part was not found. Update or reinstall the NVIDIA driver.
-- `DLSS needs a newer driver`: update the NVIDIA driver.
 - `DLSS is not available (...; model folder none: LARP_DLSS_PATH unset)` or a wrong folder: put `nvngx_dlss.dll` in `bin\dlss\`. The launcher points `LARP_DLSS_PATH` there.
 - `no hooks for this build`: the game executable is not the build larp knows. The `build` line at start says `unknown`.
 

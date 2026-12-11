@@ -36,7 +36,7 @@
 //! NGX is called by function pointer from the driver's core library
 //! (`_nvngx.dll`), not linked: nothing of NVIDIA's is part of this program.
 //! Its parameter maps are a C++ interface, called through its table of
-//! virtual functions, whose layout is checked at start ([`Layout`]).
+//! virtual functions ([`Map`]).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -86,13 +86,6 @@ fn ready(upscaler: u32) -> bool {
     match upscaler {
         DLSS => NGX.get().is_some(),
         _ => true,
-    }
-}
-
-fn name(upscaler: u32) -> &'static str {
-    match upscaler {
-        DLSS => "DLSS",
-        _ => "the title's own",
     }
 }
 
@@ -181,15 +174,7 @@ pub fn render_frame_begins() {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
-    let asked = asked_for();
-    let was = TAKEN.swap(asked, Relaxed);
-    if was != asked {
-        tracing::info!(
-            upscaler = name(upscaler_of(asked)),
-            scale = f32::from_bits(asked as u32),
-            "upscaler: the settings' choice taken at the title's frame reset"
-        );
-    }
+    TAKEN.store(asked_for(), Relaxed);
 }
 
 /// DLSS answers in place of the title's own upscaler (for the detour of its
@@ -242,218 +227,12 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested.
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
     result & 0xFFF0_0000 != 0xBAD0_0000
-}
-
-/// What NGX's header says of a failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ResultName {
-    /// The header's name for it, without the `NVSDK_NGX_Result_` or
-    /// `NVSDK_NGX_Result_FAIL_` before it.
-    pub name: &'static str,
-    /// The header's comment on it, in short.
-    pub meaning: &'static str,
-}
-
-/// The name and meaning NGX's header gives a failure (`NVSDK_NGX_Result`).
-/// None: a success, or a failure the header has no name for.
-///
-/// From `include/nvsdk_ngx_defs.h` of NVIDIA/DLSS (commit 9981c63), lines
-/// 96 to 178; each arm names the line of its value.
-pub(crate) fn result_name(result: u32) -> Option<ResultName> {
-    let (name, meaning) = match result {
-        // Line 102.
-        0xBAD0_0000 => ("Fail", "a failure of no named kind"),
-        // Line 106.
-        0xBAD0_0001 => (
-            "FeatureNotSupported",
-            "not supported by this system, card or graphics API",
-        ),
-        // Line 113.
-        0xBAD0_0002 => (
-            "PlatformError",
-            "an error in the graphics API, the operating system or a library NGX uses, such as NvAPI",
-        ),
-        // Line 118.
-        0xBAD0_0003 => (
-            "FeatureAlreadyExists",
-            "a feature with the same parameters exists already",
-        ),
-        // Line 121.
-        0xBAD0_0004 => ("FeatureNotFound", "no feature of this handle was found"),
-        // Line 125.
-        0xBAD0_0005 => (
-            "InvalidParameter",
-            "a parameter had the wrong value or type, or a required one was missing",
-        ),
-        // Line 130.
-        0xBAD0_0006 => (
-            "ScratchBufferTooSmall",
-            "a scratch buffer was needed, and none or too small a one was given",
-        ),
-        // Line 134.
-        0xBAD0_0007 => ("NotInitialized", "NGX was not initialised"),
-        // Line 138.
-        0xBAD0_0008 => (
-            "UnsupportedInputFormat",
-            "an input buffer has a format that is not supported",
-        ),
-        // Line 143.
-        0xBAD0_0009 => (
-            "RWFlagMissing",
-            "an output buffer does not allow unordered access",
-        ),
-        // Line 146.
-        0xBAD0_000A => ("MissingInput", "a required input was not given"),
-        // Line 150.
-        0xBAD0_000B => (
-            "UnableToInitializeFeature",
-            "the feature could not be initialised, likely because its library was not found",
-        ),
-        // Line 154.
-        0xBAD0_000C => ("OutOfDate", "a newer driver or feature library is needed"),
-        // Line 158.
-        0xBAD0_000D => ("OutOfGPUMemory", "not enough GPU memory"),
-        // Line 161.
-        0xBAD0_000E => (
-            "UnsupportedFormat",
-            "a buffer has a format that is not supported",
-        ),
-        // Line 165.
-        0xBAD0_000F => (
-            "UnableToWriteToAppDataPath",
-            "NGX has no permission to write to its data folder",
-        ),
-        // Line 169.
-        0xBAD0_0010 => (
-            "UnsupportedParameter",
-            "a parameter or its value is not supported by this version",
-        ),
-        // Line 173.
-        0xBAD0_0011 => (
-            "Denied",
-            "NVIDIA has restricted the feature for this application",
-        ),
-        // Line 177.
-        0xBAD0_0012 => (
-            "NotImplemented",
-            "not implemented in this version of NGX, the driver or the feature library",
-        ),
-        _ => return None,
-    };
-    Some(ResultName { name, meaning })
-}
-
-/// A result code as a message shows it: the number, and where the header
-/// names it ([`result_name`]) the name and meaning, as in
-/// `0xbad00005 (InvalidParameter: a parameter had the wrong value ...)`.
-pub(crate) fn result_text(result: u32) -> String {
-    match result_name(result) {
-        Some(ResultName { name, meaning }) => format!("{result:#x} ({name}: {meaning})"),
-        None => format!("{result:#x}"),
-    }
-}
-
-/// A feature's `FeatureInitResult` capability parameter as a message shows
-/// it: a result code ([`result_text`]) NGX gives as a signed integer, or
-/// that NGX gave none.
-pub(crate) fn init_result_text(init_result: Option<i32>) -> String {
-    init_result.map_or("not given".to_owned(), |result| result_text(result as u32))
-}
-
-#[cfg(test)]
-mod result_tests {
-    use super::{init_result_text, result_name, result_text, succeeded};
-
-    /// Every failure of the header's `NVSDK_NGX_Result`, in its order.
-    const NAMES: [(u32, &str); 19] = [
-        (0xBAD0_0000, "Fail"),
-        (0xBAD0_0001, "FeatureNotSupported"),
-        (0xBAD0_0002, "PlatformError"),
-        (0xBAD0_0003, "FeatureAlreadyExists"),
-        (0xBAD0_0004, "FeatureNotFound"),
-        (0xBAD0_0005, "InvalidParameter"),
-        (0xBAD0_0006, "ScratchBufferTooSmall"),
-        (0xBAD0_0007, "NotInitialized"),
-        (0xBAD0_0008, "UnsupportedInputFormat"),
-        (0xBAD0_0009, "RWFlagMissing"),
-        (0xBAD0_000A, "MissingInput"),
-        (0xBAD0_000B, "UnableToInitializeFeature"),
-        (0xBAD0_000C, "OutOfDate"),
-        (0xBAD0_000D, "OutOfGPUMemory"),
-        (0xBAD0_000E, "UnsupportedFormat"),
-        (0xBAD0_000F, "UnableToWriteToAppDataPath"),
-        (0xBAD0_0010, "UnsupportedParameter"),
-        (0xBAD0_0011, "Denied"),
-        (0xBAD0_0012, "NotImplemented"),
-    ];
-
-    #[test]
-    fn every_failure_of_the_header_has_its_name() {
-        for (at, (result, name)) in NAMES.into_iter().enumerate() {
-            assert_eq!(result, 0xBAD0_0000 + at as u32, "{name}");
-            assert!(!succeeded(result), "{name}");
-            assert_eq!(
-                result_name(result).map(|named| named.name),
-                Some(name),
-                "{result:#x}"
-            );
-        }
-    }
-
-    #[test]
-    fn every_name_has_a_meaning_of_its_own() {
-        let meanings: std::collections::BTreeSet<&str> = NAMES
-            .iter()
-            .filter_map(|&(result, _)| result_name(result))
-            .map(|named| named.meaning)
-            .collect();
-        assert_eq!(meanings.len(), NAMES.len(), "{meanings:?}");
-        assert!(meanings.iter().all(|meaning| !meaning.is_empty()));
-    }
-
-    #[test]
-    fn a_result_the_header_names_is_shown_with_its_name_and_meaning() {
-        assert_eq!(
-            result_text(0xBAD0_0005),
-            "0xbad00005 (InvalidParameter: a parameter had the wrong value or type, or a required one was missing)"
-        );
-        assert_eq!(
-            result_text(0xBAD0_0000),
-            "0xbad00000 (Fail: a failure of no named kind)"
-        );
-        assert!(result_text(0xBAD0_0012).starts_with("0xbad00012 (NotImplemented: "));
-    }
-
-    #[test]
-    fn a_result_the_header_does_not_name_is_shown_as_its_number() {
-        // One past the header's last, a success and a number of another library's.
-        for (result, shown) in [
-            (0xBAD0_0013, "0xbad00013"),
-            (1, "0x1"),
-            (0x8007_000E, "0x8007000e"),
-        ] {
-            assert_eq!(result_name(result), None, "{shown}");
-            assert_eq!(result_text(result), shown);
-        }
-    }
-
-    #[test]
-    fn a_feature_init_result_is_shown_as_the_result_code_it_is() {
-        // 0xBAD0000B as NGX gives it, in a signed integer.
-        let shown = init_result_text(Some(0xBAD0_000B_u32 as i32));
-        assert!(
-            shown.starts_with("0xbad0000b (UnableToInitializeFeature: "),
-            "{shown}"
-        );
-        assert_eq!(init_result_text(Some(1)), "0x1");
-        assert_eq!(init_result_text(None), "not given");
-    }
 }
 
 // The core's exports (`nvsdk_ngx.h`; `__cdecl`, the Win64 convention).
@@ -492,51 +271,20 @@ pub(crate) struct Params {
     vtable: *const usize,
 }
 
-/// Where each `Set` and `Get` overload of `NVSDK_NGX_Parameter` is in its
-/// table. Declared: `Set` for u64, f32, f64, u32, i32, D3D11, D3D12,
-/// pointer, the same eight `Get`, then `Reset`. MSVC places the overloads
-/// of one name in reverse order of declaration; which layout the core has
-/// is found at start ([`probe`]).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Layout {
-    set_u32: usize,
-    set_i32: usize,
-    set_f32: usize,
-    set_d3d12: usize,
-    get_u32: usize,
-    get_i32: usize,
-    get_f32: usize,
-    name: &'static str,
-}
+// Where each `Set` and `Get` overload of `NVSDK_NGX_Parameter` is in its
+// table. Declared: `Set` for u64, f32, f64, u32, i32, D3D11, D3D12,
+// pointer, the same eight `Get`, then `Reset`. MSVC places the overloads
+// of one name in reverse order of declaration.
+const SET_U32: usize = 4;
+const SET_I32: usize = 3;
+const SET_F32: usize = 6;
+const SET_D3D12: usize = 1;
+const GET_I32: usize = 11;
 
-const LAYOUTS: [Layout; 2] = [
-    Layout {
-        set_u32: 4,
-        set_i32: 3,
-        set_f32: 6,
-        set_d3d12: 1,
-        get_u32: 12,
-        get_i32: 11,
-        get_f32: 14,
-        name: "overloads in reverse order",
-    },
-    Layout {
-        set_u32: 3,
-        set_i32: 4,
-        set_f32: 1,
-        set_d3d12: 6,
-        get_u32: 11,
-        get_i32: 12,
-        get_f32: 9,
-        name: "overloads in declared order",
-    },
-];
-
-/// A parameter map of NGX's and the layout of its table.
+/// A parameter map of NGX's.
 #[derive(Clone, Copy)]
 pub(crate) struct Map {
     pub(crate) params: *mut Params,
-    pub(crate) layout: Layout,
 }
 
 impl Map {
@@ -547,9 +295,9 @@ impl Map {
     }
 
     pub(crate) fn set_u32(&self, name: &std::ffi::CStr, value: u32) {
-        // SAFETY: the table's entry for this overload ([`Layout`]).
+        // SAFETY: the table's entry for this overload ([`SET_U32`]).
         let f: unsafe extern "C" fn(*mut Params, *const u8, u32) =
-            unsafe { std::mem::transmute(self.slot(self.layout.set_u32)) };
+            unsafe { std::mem::transmute(self.slot(SET_U32)) };
         // SAFETY: a live map and a terminated name.
         unsafe { f(self.params, name.as_ptr().cast(), value) };
     }
@@ -557,7 +305,7 @@ impl Map {
     pub(crate) fn set_i32(&self, name: &std::ffi::CStr, value: i32) {
         // SAFETY: as `set_u32`.
         let f: unsafe extern "C" fn(*mut Params, *const u8, i32) =
-            unsafe { std::mem::transmute(self.slot(self.layout.set_i32)) };
+            unsafe { std::mem::transmute(self.slot(SET_I32)) };
         // SAFETY: as `set_u32`.
         unsafe { f(self.params, name.as_ptr().cast(), value) };
     }
@@ -565,7 +313,7 @@ impl Map {
     pub(crate) fn set_f32(&self, name: &std::ffi::CStr, value: f32) {
         // SAFETY: as `set_u32`.
         let f: unsafe extern "C" fn(*mut Params, *const u8, f32) =
-            unsafe { std::mem::transmute(self.slot(self.layout.set_f32)) };
+            unsafe { std::mem::transmute(self.slot(SET_F32)) };
         // SAFETY: as `set_u32`.
         unsafe { f(self.params, name.as_ptr().cast(), value) };
     }
@@ -573,7 +321,7 @@ impl Map {
     pub(crate) fn set_resource(&self, name: &std::ffi::CStr, value: *mut c_void) {
         // SAFETY: as `set_u32`.
         let f: unsafe extern "C" fn(*mut Params, *const u8, *mut c_void) =
-            unsafe { std::mem::transmute(self.slot(self.layout.set_d3d12)) };
+            unsafe { std::mem::transmute(self.slot(SET_D3D12)) };
         // SAFETY: as `set_u32`; NGX holds no reference to the resource.
         unsafe { f(self.params, name.as_ptr().cast(), value) };
     }
@@ -591,11 +339,7 @@ impl Map {
     }
 
     pub(crate) fn get_i32(&self, name: &std::ffi::CStr) -> Option<i32> {
-        self.get(self.layout.get_i32, name).map(|v| v as u32 as i32)
-    }
-
-    pub(crate) fn get_u32(&self, name: &std::ffi::CStr) -> Option<u32> {
-        self.get(self.layout.get_u32, name).map(|v| v as u32)
+        self.get(GET_I32, name).map(|v| v as u32 as i32)
     }
 }
 
@@ -606,11 +350,9 @@ pub(crate) struct Ngx {
     pub(crate) create: CreateFeature,
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
-    pub(crate) layout: Layout,
-    preset: u32,
 }
 
-// SAFETY: function pointers into the core, and plain values.
+// SAFETY: function pointers into the core.
 unsafe impl Send for Ngx {}
 // SAFETY: as above; calls into NGX go under [`LOCK`].
 unsafe impl Sync for Ngx {}
@@ -627,22 +369,6 @@ pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
 /// A UTF-16 string, terminated.
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
-}
-
-/// The folders the registry names for NGX's core, in the order NVIDIA's
-/// own loader reads them (`nvsdk_ngx_loader.h`): the driver's keys (a
-/// driver installed into the driver store), then the older location. The
-/// loader's first source, a query of the adapter for the same path, is not
-/// made.
-fn core_folders() -> Vec<String> {
-    [
-        (r"SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\NGXCore", "NGXPath"),
-        (r"SYSTEM\CurrentControlSet\Services\nvlddmkm\NGXCore", "NGXPath"),
-        (r"SOFTWARE\NVIDIA Corporation\Global\NGXCore", "FullPath"),
-    ]
-    .into_iter()
-    .filter_map(|(key, value)| registry_text(key, value))
-    .collect()
 }
 
 /// A text value under `HKEY_LOCAL_MACHINE`.
@@ -671,21 +397,20 @@ fn registry_text(key: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
-/// Loads NGX's core: from the registry's folders, else by name.
+/// Loads NGX's core from the folder the driver's key names (the driver
+/// store's, as NVIDIA's own loader reads it first: `nvsdk_ngx_loader.h`).
 fn load_core() -> Result<(usize, String), String> {
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
-    let mut tried = Vec::new();
-    let named = core_folders().into_iter().map(|folder| format!(r"{}\_nvngx.dll", folder.trim_end_matches('\\')));
-    for path in named.chain(["_nvngx.dll".to_owned(), "nvngx.dll".to_owned()]) {
-        let w = wide(&path);
-        // SAFETY: a terminated path.
-        let module = unsafe { LoadLibraryW(w.as_ptr()) };
-        if !module.is_null() {
-            return Ok((module as usize, path));
-        }
-        tried.push(path);
+    let folder = registry_text(r"SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\NGXCore", "NGXPath")
+        .ok_or("no NGX core: the driver names no NGXPath")?;
+    let path = format!(r"{}\_nvngx.dll", folder.trim_end_matches('\\'));
+    let w = wide(&path);
+    // SAFETY: a terminated path.
+    let module = unsafe { LoadLibraryW(w.as_ptr()) };
+    if module.is_null() {
+        return Err(format!("no NGX core ({path})"));
     }
-    Err(format!("no NGX core ({})", tried.join(", ")))
+    Ok((module as usize, path))
 }
 
 fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
@@ -725,40 +450,9 @@ fn a_variable_that_is_unset_empty_or_blank_names_no_folder() {
     assert_eq!(folder_of(named.clone()), named);
 }
 
-/// Which layout the core's parameter maps have: an integer and a float set
-/// and read back on a map of its own. None if neither layout reads them.
-fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
-    for layout in LAYOUTS {
-        let mut params = std::ptr::null_mut();
-        // SAFETY: the core's export; it writes the map's pointer.
-        if !succeeded(unsafe { allocate(&mut params) }) || params.is_null() {
-            return None;
-        }
-        let map = Map { params, layout };
-        map.set_u32(c"larp.probe.u32", 0x1234_5678);
-        map.set_f32(c"larp.probe.f32", 2.5);
-        let whole = map.get_u32(c"larp.probe.u32") == Some(0x1234_5678)
-            && map.get(layout.get_f32, c"larp.probe.f32").map(|v| v as u32) == Some(2.5f32.to_bits());
-        // SAFETY: a map from `allocate`.
-        unsafe { destroy(params) };
-        if whole {
-            return Some(layout);
-        }
-    }
-    None
-}
-
-fn preset_name(preset: u32) -> String {
-    match preset {
-        1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
-        n => n.to_string(),
-    }
-}
-
 /// Makes NGX ready on the host device, before the title runs: loads the
-/// core, initialises it with a project identifier, asks whether DLSS is
-/// there and checks the parameter maps' layout. Ok: the line to print;
-/// Err: why DLSS is not used.
+/// core, initialises it with a project identifier and asks whether DLSS is
+/// there. Ok: the line to print; Err: why DLSS is not used.
 pub fn prepare() -> Result<String, String> {
     let host = crate::host::host().ok_or("no host D3D12 device")?;
     let (module, core) = load_core()?;
@@ -822,52 +516,39 @@ pub fn prepare() -> Result<String, String> {
     };
     if !succeeded(result) {
         return Err(format!(
-            "NGX init refused ({}; core {core})",
-            result_text(result)
+            "NGX init refused ({result:#x}; core {core})"
         ));
     }
-    let layout = probe(allocate, destroy).ok_or("NGX's parameter maps have neither known layout")?;
     let mut caps = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { get_capability(&mut caps) };
     if !succeeded(result) || caps.is_null() {
         return Err(format!(
-            "NGX gave no capability parameters ({})",
-            result_text(result)
+            "NGX gave no capability parameters ({result:#x})"
         ));
     }
-    let map = Map { params: caps, layout };
+    let map = Map { params: caps };
     let available = map.get_i32(c"SuperSampling.Available");
-    let old_driver = map.get_i32(c"SuperSampling.NeedsUpdatedDriver");
     let init_result = map.get_i32(c"SuperSampling.FeatureInitResult");
     // SAFETY: a map from `get_capability`, which the caller destroys.
     unsafe { destroy(caps) };
-    if old_driver.is_some_and(|v| v != 0) {
-        return Err("DLSS needs a newer driver".to_owned());
-    }
     if available != Some(1) {
         return Err(format!(
-            "DLSS is not available (SuperSampling.Available {available:?}, FeatureInitResult {}; \
+            "DLSS is not available (SuperSampling.Available {available:?}, FeatureInitResult {init_result:x?}; \
              model folder {})",
-            init_result_text(init_result),
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
-    let preset = PRESET_M;
     let _ = NGX.set(Ngx {
         allocate,
         destroy,
         create,
         evaluate,
         release,
-        layout,
-        preset,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}",
+        "NGX core {core}, model folder {}, preset M",
         model.as_deref().unwrap_or("none (the program's own)"),
-        preset_name(preset),
-        layout.name,
     ))
 }
 
@@ -900,13 +581,6 @@ impl History {
         title_reset || self.next_dispatch.load(Relaxed) != dispatch
     }
 
-    /// Whether the feature has a history that `dispatch` does not follow:
-    /// one or more dispatches since its last evaluation never reached NGX.
-    fn skipped(&self, dispatch: u64) -> bool {
-        let next = self.next_dispatch.load(Relaxed);
-        next != 0 && next != dispatch
-    }
-
     fn evaluated(&self, dispatch: u64, result: u32) {
         self.next_dispatch.store(if succeeded(result) { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
     }
@@ -921,7 +595,7 @@ impl Drop for Feature {
         unsafe {
             let result = (ngx.release)(self.handle as *mut c_void);
             if !succeeded(result) {
-                tracing::warn!(result = %result_text(result), "DLSS: a feature could not be released");
+                tracing::warn!(result = format_args!("{result:#x}"), "DLSS: a feature could not be released");
             }
             (ngx.destroy)(self.params as *mut Params);
         }
@@ -932,7 +606,6 @@ impl Drop for Feature {
 struct Context {
     flags: u32,
     max_render: [u32; 2],
-    max_upscale: [u32; 2],
     feature: Mutex<Option<Arc<Feature>>>,
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
@@ -941,9 +614,6 @@ struct Context {
     /// title asks the same.
     refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
 }
-
-/// The jitter passed: x and y, least and most.
-static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 
 fn header_type(desc: *const u8) -> u64 {
     // SAFETY: the title passes a description, its type first.
@@ -962,26 +632,15 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         return FFX_PARAMETER;
     }
     if header_type(desc) != CREATE_UPSCALE {
-        once_unknown("create", header_type(desc));
         return FFX_UNKNOWN_DESCTYPE;
     }
     let ctx = Context {
         flags: read(desc, 0x10),
         max_render: [read(desc, 0x14), read(desc, 0x18)],
-        max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
         feature: Mutex::new(None),
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
     };
-    tracing::info!(
-        flags = format_args!("{:#x}", ctx.flags),
-        hdr = ctx.flags & FFX_HDR != 0,
-        depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0,
-        auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0,
-        max_render = format_args!("{}x{}", ctx.max_render[0], ctx.max_render[1]),
-        max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
-        "upscaler: the title made its FidelityFX context"
-    );
     // SAFETY: the title's slot for the context.
     unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
     FFX_OK
@@ -1063,17 +722,7 @@ pub extern "system" fn query(_context: *mut *mut c_void, desc: *mut u8) -> u32 {
             }
             FFX_OK
         }
-        other => {
-            once_unknown("query", other);
-            FFX_UNKNOWN_DESCTYPE
-        }
-    }
-}
-
-fn once_unknown(call: &str, kind: u64) {
-    static SAID: AtomicBool = AtomicBool::new(false);
-    if !SAID.swap(true, Relaxed) {
-        tracing::warn!(call, kind = format_args!("{kind:#x}"), "DLSS: a FidelityFX description of a kind not answered (said once)");
+        _ => FFX_UNKNOWN_DESCTYPE,
     }
 }
 
@@ -1082,8 +731,8 @@ fn once_failed(what: &str, result: u32) {
     if !SAID.swap(true, Relaxed) {
         tracing::error!(
             what,
-            result = %result_text(result),
-            "DLSS: a call failed; the title's upscaled picture is not written (said once; counted)"
+            result = format_args!("{result:#x}"),
+            "DLSS: a call failed; the title's upscaled picture is not written (said once)"
         );
     }
 }
@@ -1118,7 +767,7 @@ fn make_feature(
         once_failed("allocating a parameter map", result);
         return None;
     }
-    let map = Map { params, layout: ngx.layout };
+    let map = Map { params };
     let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
     let mut flags = 0;
     if ctx.flags & FFX_HDR != 0 {
@@ -1154,7 +803,7 @@ fn make_feature(
         c"DLSS.Hint.Render.Preset.UltraPerformance",
         c"DLSS.Hint.Render.Preset.UltraQuality",
     ] {
-        map.set_u32(hint, ngx.preset);
+        map.set_u32(hint, PRESET_M);
     }
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open host list, a map of the core's and its out pointer.
@@ -1165,14 +814,6 @@ fn make_feature(
         once_failed("creating the feature", result);
         return None;
     }
-    tracing::info!(
-        render = format_args!("{}x{}", render[0], render[1]),
-        output = format_args!("{}x{}", output[0], output[1]),
-        perf_quality = quality,
-        preset = preset_name(ngx.preset),
-        flags = format_args!("{flags:#x}"),
-        "DLSS: feature made"
-    );
     Some(Feature {
         handle: handle as usize,
         params: params as usize,
@@ -1216,7 +857,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return FFX_PARAMETER;
     }
     if header_type(desc) != DISPATCH_UPSCALE {
-        once_unknown("dispatch", header_type(desc));
         return FFX_UNKNOWN_DESCTYPE;
     }
     // SAFETY: the title's slot, holding what `create_context` wrote.
@@ -1238,37 +878,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
-    let dispatch_flags: u32 = read(desc, 0x1AC);
-    if dispatch_flags != 0 {
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-            tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
-        }
-    }
-    {
-        let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
-        let j = j.get_or_insert([f32::MAX, f32::MIN, f32::MAX, f32::MIN]);
-        *j = [j[0].min(jitter[0]), j[1].max(jitter[0]), j[2].min(jitter[1]), j[3].max(jitter[1])];
-    }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
-    let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
-        ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
+        // A resource the title named has no host copy: nothing is recorded,
+        // and the output keeps what it had.
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Relaxed) {
-                tracing::warn!(
-                    colour = found.0.is_some(),
-                    depth = found.1.is_some(),
-                    motion_vectors = found.2.is_some(),
-                    output = found.3.is_some(),
-                    "DLSS: a dispatch recorded nothing; a resource the title named has no host copy (false), and the \
-                     output keeps what it had (said once; counted)"
-                );
-            }
             return;
         };
         let exposure = input(list, exposure);
@@ -1316,19 +933,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
-        let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-        let (result, _) = {
+        let map = Map { params: feature.params as *mut Params };
+        let result = {
             let _held = lock();
-            if feature.history.skipped(dispatch) && !reset {
-                // Said for the first few: a release build counts resets nowhere else.
-                static SAID: AtomicU64 = AtomicU64::new(0);
-                if SAID.fetch_add(1, Relaxed) < 3 {
-                    tracing::info!(
-                        dispatch,
-                        "DLSS: history restarted, the upscaler did not get the dispatch before this one (said 3 times at most)"
-                    );
-                }
-            }
             let reset = feature.history.needs_reset(dispatch, reset);
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);
@@ -1349,7 +956,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
             feature.history.evaluated(dispatch, result);
-            (result, reset)
+            result
         };
         // NGX left the list in a state of its own.
         state.after_foreign(list);
@@ -1361,16 +968,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             once_failed("evaluating", result);
         }
     });
-    if !ran {
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-            tracing::warn!(
-                list = format_args!("{:#x}", title_list as usize),
-                "DLSS: a dispatch recorded nothing; the list the title named has no host list, and the output keeps \
-                 what it had (said once; counted)"
-            );
-        }
-    }
     code
 }
 
@@ -1413,18 +1010,6 @@ mod tests {
         history.evaluated(4, NGX_SUCCESS);
         assert!(!history.needs_reset(5, false));
         assert!(History::default().needs_reset(5, false));
-    }
-
-    #[test]
-    fn only_a_history_a_dispatch_does_not_follow_counts_as_skipped() {
-        let history = History::default();
-        // A new feature and one whose evaluation failed have no history to skip from.
-        assert!(!history.skipped(1));
-        history.evaluated(1, NGX_SUCCESS);
-        assert!(!history.skipped(2));
-        assert!(history.skipped(3));
-        history.evaluated(3, NGX_FAIL);
-        assert!(!history.skipped(4));
     }
 
 }

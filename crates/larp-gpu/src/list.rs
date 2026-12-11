@@ -2151,7 +2151,7 @@ extern "system" fn resolve_queries(
 
 /// IUnknown 3, object 4, device child 1, allocator 2.
 static ALLOCATOR_FUNCTIONS: Table<24> = {
-    let mut f = object::d3d12_object(object::missing_table::<ALLOCATOR, 24>());
+    let mut f = object::d3d12_object(object::missing_table::<24>());
     f[0] = allocator_query as *const ();
     f[2] = allocator_release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
@@ -2902,7 +2902,7 @@ const NEWER_METHODS: [(usize, *const ()); 5] = [
 ];
 
 const fn list_table(newer: bool) -> [*const (); 160] {
-    let mut f = object::d3d12_object(object::missing_table::<LIST, 160>());
+    let mut f = object::d3d12_object(object::missing_table::<160>());
     let mut i = 0;
     while i < METHODS.len() + MORE_METHODS.len() {
         let (slot, method) = if i < METHODS.len() {

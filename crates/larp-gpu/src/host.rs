@@ -9980,26 +9980,6 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 /// The swap chain's back buffers.
 const BUFFERS: u32 = 2;
 
-/// Whether the swap chain was made to present without waiting for the
-/// screen's refresh and with tearing allowed (the system says it can:
-/// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
-/// screen when it is made, which a screen of variable refresh follows
-/// (G-SYNC, FreeSync); one that does not is held to the fixed refresh, in a
-/// window as on the whole screen. Set where the swap chain is made.
-static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The swap chain's flags, at its making and at every resize (which must
-/// name them again).
-fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
-}
-
-/// The flags of a present at interval 0 ([`TEARING`]).
-pub(crate) fn present_flags() -> DXGI_PRESENT {
-    if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
-}
-
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -11216,19 +11196,14 @@ impl Host {
             return None;
         };
         // The planes laid over the first, each with the format it is read
-        // in: its own as the window has it.
+        // in: its own as the window has it; a plane of another format is
+        // not shown.
         let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
             .iter()
             .filter_map(|plane| {
                 // SAFETY: a live resource.
                 let of = unsafe { plane.texture.GetDesc() };
-                let Some(viewed) = swap_format(of.Format) else {
-                    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                    if !ONCE.swap(true, Ordering::Relaxed) {
-                        tracing::warn!(format = of.Format.0, "present: a plane of this format is not shown (said once)");
-                    }
-                    return None;
-                };
+                let viewed = swap_format(of.Format)?;
                 Some((&**plane, viewed, of.Width as u32, of.Height))
             })
             .collect();
@@ -11273,18 +11248,11 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)
             };
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
-                    tracing::info!(
-                        width,
-                        height,
-                        format = format.0,
-                        frame,
-                        "swap chain: buffers made again for another size or format"
-                    );
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, width, height, "swap chain: not resized");
@@ -11367,7 +11335,7 @@ impl Host {
                 // Until the list that copies from it has run.
                 retire(panel);
             }
-            presented(p.swap_chain.Present(0, present_flags()));
+            presented(p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING));
             let now = std::time::Instant::now();
             if now.saturating_duration_since(p.sampled) >= std::time::Duration::from_secs(5) {
                 p.sampled = now;
@@ -11391,56 +11359,10 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            // Presents that the screen's refresh does not hold, where the
-            // system has them ([`TEARING`]).
-            let mut tearing = windows::core::BOOL(0);
-            let asked = factory.cast::<IDXGIFactory5>().and_then(|f| {
-                f.CheckFeatureSupport(
-                    DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-                    std::ptr::from_mut(&mut tearing).cast(),
-                    std::mem::size_of::<windows::core::BOOL>() as u32,
-                )
-            });
-            // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
-            // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
-            let oversized = {
-                use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-                #[link(name = "user32")]
-                unsafe extern "system" {
-                    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-                }
-                /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-                const PER_MONITOR: isize = -4;
-                // The monitor in its own pixels, as the swap chain's are, whatever
-                // the process declared of itself (one that declared nothing is told
-                // a monitor scaled by its DPI).
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-                let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
-                if was != 0 {
-                    SetThreadDpiAwarenessContext(was);
-                }
-                if known {
-                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
-                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
-                    tracing::info!(
-                        "swap chain {width}x{height} on a {mw}x{mh} monitor{}",
-                        if width > mw || height > mh {
-                            " (larger than the monitor: scaled down to show)"
-                        } else {
-                            ""
-                        }
-                    );
-                    width > mw || height > mh
-                } else {
-                    false
-                }
-            };
-            OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
-            TEARING.store(
-                !oversized && asked.is_ok() && tearing.as_bool(),
-                Ordering::Relaxed,
-            );
+            // Tearing allowed (named again at every resize), and presents at
+            // interval 0 name it: one goes to the screen when it is made, which
+            // a screen of variable refresh follows (G-SYNC), and is not held to
+            // the fixed refresh.
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -11452,7 +11374,7 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                Flags: swap_chain_flags().0 as u32,
+                Flags: DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32,
                 ..Default::default()
             };
             let swap_chain = factory
@@ -11481,13 +11403,6 @@ impl Host {
             );
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(
-                width,
-                height,
-                format = format.0,
-                tearing = TEARING.load(Ordering::Relaxed),
-                "swap chain: presenting to a window"
-            );
             crate::drivercache::start();
             Ok(Presenter {
                 swap_chain,
@@ -11967,7 +11882,7 @@ fn handle_presenter_window_proc(
     if message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU as usize {
         return true;
     }
-    if window_message(hwnd, message, wparam) {
+    if window_message(hwnd, message) {
         return true;
     }
     hide_cursor(hwnd, message, lparam)
@@ -11990,34 +11905,13 @@ extern "system" fn window_proc(
 /// borderless over its monitor, on the window's own message-loop thread.
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
 
-/// Whether the shown window is a pixel short of its monitor and so held
-/// topmost while it is active ([`make_borderless`]).
-static TOPMOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// For the procedure of a window (the title's, through `larp-hle`, or
 /// ours), before anything else sees `message`: true if it is the layer's
-/// [`WM_APP_BORDERLESS`], which then goes no further. A window held topmost
-/// leaves the topmost band while it is not active (Alt+Tab).
-pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize) -> bool {
+/// [`WM_APP_BORDERLESS`], which then goes no further.
+pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32) -> bool {
     if message == WM_APP_BORDERLESS {
         make_borderless(HWND(hwnd));
         return true;
-    }
-    if message == WM_ACTIVATE && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) && TOPMOST.load(Ordering::Relaxed) {
-        let active = (wparam & 0xFFFF) != WA_INACTIVE as usize;
-        let z_after = if active { HWND_TOPMOST } else { HWND_NOTOPMOST };
-        // SAFETY: the shown window on its own thread; Z-order update only.
-        unsafe {
-            let _ = SetWindowPos(
-                HWND(hwnd),
-                Some(z_after),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            );
-        }
     }
     false
 }
@@ -12040,29 +11934,15 @@ fn make_borderless(hwnd: HWND) {
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
-        // Only trim 1px off borderless height when the swap chain exceeds the monitor's
-        // dimensions, keeping full monitor height for normal native-resolution / G-SYNC setups
-        // (avoids Windows 11 taskbar auto-hide regressions).
-        let short = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed);
-        let borderless_h = if short {
-            (m.bottom - m.top).saturating_sub(1)
-        } else {
-            m.bottom - m.top
-        };
-        // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
-        // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
-        // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
-        let z_after = if short { HWND_TOPMOST } else { HWND_TOP };
         let _ = SetWindowPos(
             hwnd,
-            Some(z_after),
+            Some(HWND_TOP),
             m.left,
             m.top,
             m.right - m.left,
-            borderless_h,
+            m.bottom - m.top,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
-        TOPMOST.store(short, Ordering::Relaxed);
     }
 }
 

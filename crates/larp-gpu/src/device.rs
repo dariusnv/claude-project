@@ -358,7 +358,7 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
 /// `ID3D12Device9` to `ID3D12Device11`, whose console layout is unknown.
 /// Every slot exists so that a call to one we have not written logs it.
 static FUNCTIONS: Table<160> = {
-    let mut f = object::d3d12_object(object::missing_table::<{ object::DEVICE }, 160>());
+    let mut f = object::d3d12_object(object::missing_table::<160>());
     f[0] = query_interface as *const (); // 0x00
     f[7] = node_count as *const (); // 0x38
     f[8] = queue::create as *const (); // 0x40

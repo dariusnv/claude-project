@@ -179,7 +179,7 @@ extern "system" fn output_parent(_: This, iid: *const Iid, out: *mut This) -> HR
 
 /// IUnknown 3, object 4, device 5 + 2 + 3.
 static DEVICE_FUNCTIONS: Table<32> = {
-    let mut f = object::missing_table::<DXGI_DEVICE, 32>();
+    let mut f = object::missing_table::<32>();
     f[0] = device_query as *const ();
     f[6] = device_parent as *const (); // 0x30
     f[7] = device_adapter as *const (); // 0x38
@@ -188,7 +188,7 @@ static DEVICE_FUNCTIONS: Table<32> = {
 
 /// IUnknown 3, object 4, adapter 3 + 1 + 1.
 static ADAPTER_FUNCTIONS: Table<24> = {
-    let mut f = object::missing_table::<ADAPTER, 24>();
+    let mut f = object::missing_table::<24>();
     f[0] = adapter_query as *const ();
     f[6] = adapter_parent as *const (); // 0x30
     f[7] = adapter_outputs as *const (); // 0x38
@@ -198,7 +198,7 @@ static ADAPTER_FUNCTIONS: Table<24> = {
 
 /// IUnknown 3, object 4, factory 5 + 2 + 11.
 static FACTORY_FUNCTIONS: Table<32> = {
-    let mut f = object::missing_table::<FACTORY, 32>();
+    let mut f = object::missing_table::<32>();
     f[0] = factory_query as *const ();
     f[7] = factory_adapters as *const (); // 0x38
     f[12] = factory_adapters as *const (); // 0x60, the same for version 1
@@ -257,7 +257,7 @@ extern "system" fn modes(
 
 /// IUnknown 3, object 4, output 15 (12 as on PC, then 3 console ones).
 static OUTPUT_FUNCTIONS: Table<32> = {
-    let mut f = object::missing_table::<OUTPUT, 32>();
+    let mut f = object::missing_table::<32>();
     f[0] = output_query as *const ();
     f[6] = output_parent as *const (); // 0x30
     f[21] = modes as *const (); // 0xa8

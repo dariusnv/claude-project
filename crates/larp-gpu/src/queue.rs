@@ -943,7 +943,7 @@ const NEWER_METHODS: [(usize, *const ()); 2] = [
 /// The table has the newer queues' length, 38 methods (to 0x128): a call of
 /// one we do not have is answered and said, not a jump past the table.
 const fn queue_table(newer: bool) -> [*const (); 38] {
-    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 38>());
+    let mut f = object::d3d12_object(object::missing_table::<38>());
     let mut i = 0;
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];

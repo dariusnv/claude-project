@@ -300,7 +300,7 @@ extern "system" fn window_proc(
     }
     // The layer's own message: the window the picture is shown in becomes
     // a borderless one over its monitor.
-    if larp_gpu::window_message(hwnd, message, wparam) {
+    if larp_gpu::window_message(hwnd, message) {
         return 0;
     }
     if larp_gpu::hide_cursor(hwnd, message, lparam) {

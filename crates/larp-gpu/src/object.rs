@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
@@ -305,55 +305,10 @@ const KINDS: [&str; 16] = [
     "pipeline state",
 ];
 
-const MAX_SLOTS: usize = 160;
-
-/// Which unwritten slots have been reported; each is logged once.
-static REPORTED: [[AtomicBool; MAX_SLOTS]; KINDS.len()] =
-    [const { [const { AtomicBool::new(false) }; MAX_SLOTS] }; KINDS.len()];
-
-/// Logged once per slot, with the caller's offset in its module (the title
-/// image for title calls). Wrong for a slot that returns a value instead of
-/// an `HRESULT`.
-extern "system" fn missing<const KIND: usize, const SLOT: usize>() -> HRESULT {
-    if !REPORTED[KIND][SLOT].swap(true, Ordering::Relaxed) {
-        tracing::warn!(
-            object = KINDS[KIND],
-            slot = format_args!("{:#x}", SLOT * 8),
-            caller = caller(),
-            "method: not implemented"
-        );
-    }
+/// What an unwritten slot does. Wrong for a slot that returns a value
+/// instead of an `HRESULT`.
+extern "system" fn missing() -> HRESULT {
     E_NOTIMPL
-}
-
-/// The return address of whoever called our caller, as `+offset` into its
-/// module.
-#[inline(never)]
-fn caller() -> String {
-    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
-    use windows_sys::Win32::System::LibraryLoader::{
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        GetModuleHandleExW,
-    };
-    let mut frame = std::ptr::null_mut();
-    // SAFETY: room for one frame; skips this function and its caller.
-    if unsafe { RtlCaptureStackBackTrace(2, 1, &mut frame, std::ptr::null_mut()) } == 1 {
-        let mut module = std::ptr::null_mut();
-        // SAFETY: looks up the module holding the address, no reference.
-        let found = unsafe {
-            GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                frame as *const u16,
-                &mut module,
-            )
-        };
-        if found != 0 {
-            return format!("+{:#x}", frame as usize - module as usize);
-        }
-        return format!("{frame:?}");
-    }
-    String::new()
 }
 
 /// Accepts and ignores (debug-only settings).
@@ -361,30 +316,11 @@ pub(crate) extern "system" fn ignore() -> HRESULT {
     S_OK
 }
 
-macro_rules! missing {
-    ($kind:ident; $($slot:literal)*) => { [$(missing::<$kind, $slot> as *const ()),*] };
-}
-
-/// A table of `N` slots that log and fail; callers fill in what they have.
+/// A table of `N` slots that fail; callers fill in what they have.
 /// Tables are made longer than the interfaces we know, so that a method a
-/// newer title adds logs instead of jumping into whatever follows the table.
-pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*const (); N] {
-    let all = missing!(KIND;
-        0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
-        32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60
-        61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89
-        90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113
-        114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135
-        136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157
-        158 159
-    );
-    assert!(N <= all.len());
-    let mut table = [std::ptr::null(); N];
-    let mut i = 0;
-    while i < N {
-        table[i] = all[i];
-        i += 1;
-    }
+/// newer title adds fails instead of jumping into whatever follows the table.
+pub(crate) const fn missing_table<const N: usize>() -> [*const (); N] {
+    let mut table = [missing as *const (); N];
     table[1] = add_ref as *const ();
     table[2] = release as *const ();
     table
