@@ -190,13 +190,6 @@ pub struct HostShader {
     /// host shows a 16-bit float or signed buffer view at these places as
     /// the unsigned format of the same layout.
     pub half_views: Vec<(u8, u32)>,
-    /// The accesses lowered so, for the log.
-    pub half_accesses: u32,
-    /// A console wave64 compute program run as two host waves of 32 that meet at a group
-    /// barrier around its LDS accesses (`lower::Lower::split_lds`): the meetings made, and
-    /// those left out where no LDS write can lie since the halves last met
-    /// (`lower::lds_left_out`). Zero for every other program.
-    pub lds_meetings: [u32; 2],
     /// The tables' constant views the program reads, each one it loads from
     /// a fixed place in a table ([`SLOT_TABLES`]): root parameter, dword of
     /// the view in its table, the end of the bytes it reads there at
@@ -307,10 +300,8 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         half_views: Vec::new(),
-        half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
-        lds_meetings: [0; 2],
     })
 }
 
@@ -1034,8 +1025,6 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         half_views: l.half_views,
-        half_accesses: l.half_accesses,
-        lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
     };

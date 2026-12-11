@@ -65,14 +65,10 @@ pub(crate) struct Lowered {
     pub root_uavs: Vec<u8>,
     /// See [`super::HostShader::half_views`].
     pub half_views: Vec<(u8, u32)>,
-    /// See [`super::HostShader::half_accesses`].
-    pub half_accesses: u32,
     /// See [`super::HostShader::constant_reads`].
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// See [`super::HostShader::slot_views`].
     pub slot_views: Vec<(u8, u32)>,
-    /// See [`super::HostShader::lds_meetings`].
-    pub lds_meetings: [u32; 2],
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -491,10 +487,8 @@ struct Lower<'a> {
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
     /// Table places the code moves halves through
-    /// ([`super::HostShader::half_views`]), as lowered so far, and the
-    /// accesses lowered so.
+    /// ([`super::HostShader::half_views`]), as lowered so far.
     half_views: std::collections::BTreeSet<(u8, u32)>,
-    half_accesses: u32,
     /// Tables' constant views read, by table place
     /// ([`super::HostShader::constant_reads`]): the end of the bytes read
     /// at fixed offsets, and the reads at computed ones.
@@ -550,8 +544,6 @@ struct Lower<'a> {
     /// With `split_lds`: the meetings left out where no LDS write can lie since the halves last
     /// met ([`lds_left_out`]).
     lds_left: LdsLeft,
-    /// With `split_lds`: the LDS meetings made and those left out, for the log.
-    lds_counts: [u32; 2],
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -2936,7 +2928,6 @@ impl<'a> Lower<'a> {
             user_data: None,
             user_reads: BTreeMap::new(),
             half_views: Default::default(),
-            half_accesses: 0,
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
             halves_only: Default::default(),
@@ -2959,7 +2950,6 @@ impl<'a> Lower<'a> {
             split_lds,
             lds_meet,
             lds_left,
-            lds_counts: [0; 2],
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -3668,7 +3658,6 @@ impl<'a> Lower<'a> {
             }
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].start) {
                 let left = self.lds_left.start.get(b).copied().unwrap_or(false);
-                self.lds_counts[usize::from(left)] += 1;
                 if !left {
                     self.lds_meeting();
                 }
@@ -3693,7 +3682,6 @@ impl<'a> Lower<'a> {
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].exit) {
                 let left = self.lds_left.exit.get(b).copied().unwrap_or(false);
-                self.lds_counts[usize::from(left)] += 1;
                 if !left {
                     self.lds_meeting();
                 }
@@ -3733,8 +3721,6 @@ impl<'a> Lower<'a> {
             root_srvs,
             root_uavs,
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
-            half_accesses: self.half_accesses,
-            lds_meetings: self.lds_counts,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             dxil,
@@ -7207,7 +7193,6 @@ impl<'a> Lower<'a> {
         if lds_barrier {
             // (not before a read where no write lies since they met, `lds_left_out`)
             let left = self.lds_left.reads.contains(&(b, i));
-            self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
         if live.is_none() || lds_barrier {
@@ -13010,7 +12995,6 @@ impl<'a> Lower<'a> {
                 } else if let Some(place) = half {
                     // Four unsigned integers.
                     self.half_views.insert(place);
-                    self.half_accesses += 1;
                     args.push(self.handle(src, false, (10 | u, 0x405))?);
                     args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                     args.extend(vals);
@@ -13119,7 +13103,6 @@ impl<'a> Lower<'a> {
             if scalar_uint || halves {
                 if let Some(place) = half {
                     self.half_views.insert(place);
-                    self.half_accesses += 1;
                 }
                 let kind = if scalar_uint { 0x105 } else { 0x405 };
                 let h = self.handle(src, false, (10 | u, kind))?;

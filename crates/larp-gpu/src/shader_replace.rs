@@ -756,7 +756,6 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // The replacement's own code says how it reads its views: no place is
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();
-    host.half_accesses = 0;
     // And it takes every entry of its tables as a view's slot alone: none
     // is named by its bytes' place for it
     // (`larp_shader::emit::BYTES_IN_HEAP`).
@@ -768,8 +767,6 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    // (nor are the translation's meetings its)
-    host.lds_meetings = [0; 2];
     if file.heap {
         let hash = ReplacementHash::parse(hash).expect("entry validated the replacement hash");
         record_heap_in(&HEAP_NONEMPTY, &HEAP, hash);
@@ -831,8 +828,6 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         half_views: Vec::new(),
-        half_accesses: 0,
-        lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
     };
