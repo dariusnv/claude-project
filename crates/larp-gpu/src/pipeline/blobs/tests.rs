@@ -130,11 +130,7 @@ impl Driver {
 }
 
 fn disk(root: &Path, identity: WindowsIdentity) -> Store {
-    Store::new(root, Some(identity), RETAINED_CAP)
-}
-
-fn entry(store: &Store) -> PathBuf {
-    path_of(store.entries.as_deref().unwrap(), PSO)
+    Store::new(root, identity)
 }
 
 /// How long the writer may take to finish a store's entries before the
@@ -148,7 +144,7 @@ const HANG_GUARD: Duration = Duration::from_secs(120);
 /// (it takes each off `store.pending` once written, or once its write
 /// failed), then asserts that the entry on disk is `blob`.
 fn await_persistence(store: &Store, blob: &[u8]) {
-    let path = entry(store);
+    let path = &store.pack.dir;
     let began = Instant::now();
     while !store.pending.lock().unwrap().is_empty() {
         assert!(
@@ -157,9 +153,7 @@ fn await_persistence(store: &Store, blob: &[u8]) {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    if let Some(pack) = &store.pack {
-        pack.flush_index();
-    }
+    store.pack.flush_index();
     match read(store, PSO) {
         Found::Blob(actual) if actual.as_ref() == blob => {}
         _ => panic!("entry did not reach disk: {path:?}"),
@@ -241,44 +235,26 @@ fn driver_change_preserves_both_blob_sets() {
 }
 
 #[test]
-fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory() {
+fn legacy_windows_blobs_are_ignored() {
     let scratch = Scratch::new();
     let driver = Driver::default();
     let legacy_blobs = [
         ("blobs", b"legacy default blob".as_slice()),
         ("blobs-pix", b"legacy PIX blob".as_slice()),
     ];
+    let legacy = |folder: &str| scratch.0.join(folder).join(&PSO[..2]).join(&PSO[2..]);
     for (folder, blob) in legacy_blobs {
-        write(&scratch.0.join(folder), PSO, blob, false);
+        fs::create_dir_all(legacy(folder).parent().unwrap()).unwrap();
+        fs::write(legacy(folder), [header(blob).as_slice(), blob].concat()).unwrap();
     }
 
-    let memory = Store::new(&scratch.0, None, RETAINED_CAP);
-    assert!(memory.entries.is_none());
-    assert!(!driver.request(&memory, BLOB_A, true));
-    driver.assert_calls(&[Call::Compiled]);
-    assert!(driver.request(&memory, BLOB_A, true));
-    assert!(!driver.request(&memory, BLOB_A, false));
-    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
-    drop(memory);
-
-    let next_process = Store::new(&scratch.0, None, RETAINED_CAP);
-    assert!(!next_process.on_disk(PSO));
-    assert_eq!(
-        fs::read_dir(&scratch.0).unwrap().count(),
-        legacy_blobs.len()
-    );
-    assert!(!driver.request(&next_process, BLOB_B, false));
-    driver.assert_calls(&[Call::Compiled]);
-
     let store = disk(&scratch.0, A);
+    assert!(!store.on_disk(PSO));
     assert!(!driver.request(&store, BLOB_A, true));
     driver.assert_calls(&[Call::Compiled]);
     await_persistence(&store, BLOB_A);
     for (folder, blob) in legacy_blobs {
-        assert_eq!(
-            fs::read(path_of(&scratch.0.join(folder), PSO)).unwrap(),
-            [header(blob).as_slice(), blob].concat()
-        );
+        assert_eq!(fs::read(legacy(folder)).unwrap(), [header(blob).as_slice(), blob].concat());
     }
 }
 
@@ -296,8 +272,8 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
 
     let a = disk(&scratch.0, A);
     let key = parse_name_key(PSO).unwrap();
-    let loc = *a.pack.as_ref().unwrap().state.read().unwrap().known.get(&key).unwrap();
-    let shard = shard_path(a.entries.as_deref().unwrap(), loc.shard);
+    let loc = *a.pack.state.read().unwrap().known.get(&key).unwrap();
+    let shard = shard_path(&a.pack.dir, loc.shard);
     let mut broken = fs::read(&shard).unwrap();
     broken[loc.offset as usize] ^= 1;
     fs::write(&shard, broken).unwrap();
@@ -315,7 +291,7 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
 
     let incompatible = b"intact blob the test driver will reject";
-    assert!(a.pack.as_ref().unwrap().append(PSO, incompatible, true));
+    assert!(a.pack.append(PSO, incompatible, true));
     driver.request(&a, BLOB_A, false);
     driver.assert_calls(&[Call::Rejected(incompatible), Call::Compiled]);
     await_persistence(&a, BLOB_A);
@@ -326,123 +302,6 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
     driver.request(&a, BLOB_A, false);
     driver.request(&b, BLOB_B, false);
     driver.assert_calls(&[Call::Accepted(BLOB_A), Call::Accepted(BLOB_B)]);
-}
-
-fn retained_names(retained: &Retained) -> Vec<&str> {
-    retained.order.iter().map(|(name, _)| name.as_str()).collect()
-}
-
-/// The ledger matches the map: the same names, and bytes the sum of both.
-fn assert_ledger(map: &HashMap<String, Arc<[u8]>>, retained: &Retained) {
-    let mut names = retained_names(retained);
-    names.sort_unstable();
-    let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
-    keys.sort_unstable();
-    assert_eq!(names, keys);
-    let ledger: u64 = retained.order.iter().map(|(_, len)| *len as u64).sum();
-    let held: u64 = map.values().map(|blob| blob.len() as u64).sum();
-    assert_eq!(retained.bytes, ledger);
-    assert_eq!(retained.bytes, held);
-}
-
-fn blob(len: usize) -> Arc<[u8]> {
-    vec![0xAB; len].into()
-}
-
-#[test]
-fn retained_blobs_evict_oldest_first_within_the_cap() {
-    let (mut map, mut retained) = (HashMap::new(), Retained::default());
-    retain(&mut map, &mut retained, "a", blob(4), 10);
-    retain(&mut map, &mut retained, "b", blob(4), 10);
-    assert_eq!(retained_names(&retained), ["a", "b"]);
-    assert_eq!(retained.bytes, 8);
-    retain(&mut map, &mut retained, "c", blob(4), 10);
-    assert_eq!(retained_names(&retained), ["b", "c"]);
-    assert!(!map.contains_key("a"));
-    assert_ledger(&map, &retained);
-    // Exactly at the cap stays.
-    retain(&mut map, &mut retained, "d", blob(2), 10);
-    assert_eq!(retained_names(&retained), ["b", "c", "d"]);
-    assert_eq!(retained.bytes, 10);
-    // One that needs two evicted.
-    retain(&mut map, &mut retained, "e", blob(7), 10);
-    assert_eq!(retained_names(&retained), ["d", "e"]);
-    assert_eq!(retained.bytes, 9);
-    assert_ledger(&map, &retained);
-}
-
-#[test]
-fn a_retained_blob_replaced_is_counted_once_and_as_the_newest() {
-    let (mut map, mut retained) = (HashMap::new(), Retained::default());
-    retain(&mut map, &mut retained, "a", blob(4), 10);
-    retain(&mut map, &mut retained, "b", blob(4), 10);
-    let replacement = blob(3);
-    retain(&mut map, &mut retained, "a", replacement.clone(), 10);
-    assert_eq!(retained_names(&retained), ["b", "a"]);
-    assert_eq!(retained.bytes, 7);
-    assert!(Arc::ptr_eq(&map["a"], &replacement));
-    assert_ledger(&map, &retained);
-    // The oldest is now "b", not the replaced "a".
-    retain(&mut map, &mut retained, "c", blob(4), 10);
-    assert_eq!(retained_names(&retained), ["a", "c"]);
-    assert_ledger(&map, &retained);
-    // The same name again and again never drifts.
-    for len in [1, 5, 2, 6] {
-        retain(&mut map, &mut retained, "c", blob(len), 10);
-        assert_ledger(&map, &retained);
-    }
-    assert_eq!(retained_names(&retained), ["a", "c"]);
-    assert_eq!(retained.bytes, 9);
-}
-
-#[test]
-fn a_blob_over_the_cap_is_not_retained_and_drops_the_one_it_replaces() {
-    let (mut map, mut retained) = (HashMap::new(), Retained::default());
-    retain(&mut map, &mut retained, "a", blob(4), 10);
-    retain(&mut map, &mut retained, "big", blob(11), 10);
-    assert_eq!(retained_names(&retained), ["a"]);
-    assert!(!map.contains_key("big"));
-    // A refused blob's replacement too large: the refused one goes as well.
-    retain(&mut map, &mut retained, "a", blob(11), 10);
-    assert!(map.is_empty());
-    assert_eq!(retained.bytes, 0);
-    assert_ledger(&map, &retained);
-}
-
-#[test]
-fn a_cap_of_zero_retains_nothing() {
-    let (mut map, mut retained) = (HashMap::new(), Retained::default());
-    retain(&mut map, &mut retained, "a", blob(4), 0);
-    retain(&mut map, &mut retained, "empty", blob(0), 0);
-    assert!(map.is_empty());
-    assert!(retained.order.is_empty());
-    assert_eq!(retained.bytes, 0);
-}
-
-/// The cap a store is given is the one it keeps to, whatever the
-/// environment says (`retained_cap_now` is read only for the run's store):
-/// with 0, a store without a folder reuses nothing, and with room, the same
-/// store reuses its blob.
-#[test]
-fn a_process_store_keeps_to_the_cap_it_is_given() {
-    let scratch = Scratch::new();
-    let driver = Driver::default();
-    let none = Store::new(&scratch.0, None, 0);
-    assert!(none.entries.is_none());
-    for _ in 0..2 {
-        assert!(!driver.request(&none, BLOB_A, true), "nothing retained to pass over for");
-        driver.assert_calls(&[Call::Compiled]);
-        assert!(!none.on_disk(PSO));
-    }
-    assert!(none.pending.lock().unwrap().is_empty());
-
-    let room = Store::new(&scratch.0, None, BLOB_A.len() as u64);
-    assert!(!driver.request(&room, BLOB_A, true));
-    driver.assert_calls(&[Call::Compiled]);
-    assert!(room.on_disk(PSO));
-    assert!(driver.request(&room, BLOB_A, true), "retained: passed over");
-    assert!(!driver.request(&room, BLOB_A, false));
-    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
 }
 
 /// The only user of [`in_play`] among the tests, so no other test writes
@@ -483,7 +342,7 @@ fn skip_if_on_disk_sets_passed_over_only_when_warming_and_present() {
     assert!(!passed);
 
     // Populate entry on disk.
-    write(store.entries.as_deref().unwrap(), PSO, BLOB_A, false);
+    assert!(store.pack.append(PSO, BLOB_A, false));
 
     // Not warming (a draw requested it): must not skip.
     let (skipped, passed) = unless_on_disk(false, || skip_if_on_disk_in(Some(&store), PSO));
@@ -503,13 +362,13 @@ fn skip_if_on_disk_sets_passed_over_only_when_warming_and_present() {
 
 #[test]
 fn skip_if_all_on_disk_requires_every_variant_on_disk() {
-    const GS_PSO: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const FALLBACK_PSO: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const GS_PSO: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const FALLBACK_PSO: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     // Mixed state 1: GS blob cached, non-GS fallback missing -> must NOT early-skip.
     let scratch_gs_only = Scratch::new();
     let store_gs_only = disk(&scratch_gs_only.0, A);
-    write(store_gs_only.entries.as_deref().unwrap(), GS_PSO, BLOB_A, false);
+    assert!(store_gs_only.pack.append(GS_PSO, BLOB_A, false));
     let _ = take_last_name();
     let (skipped, passed) =
         unless_on_disk(true, || skip_if_all_on_disk_in(Some(&store_gs_only), &[GS_PSO, FALLBACK_PSO]));
@@ -520,7 +379,7 @@ fn skip_if_all_on_disk_requires_every_variant_on_disk() {
     // Mixed state 2 (inverse): non-GS fallback cached, GS blob missing -> must NOT early-skip.
     let scratch_fb_only = Scratch::new();
     let store_fb_only = disk(&scratch_fb_only.0, A);
-    write(store_fb_only.entries.as_deref().unwrap(), FALLBACK_PSO, BLOB_A, false);
+    assert!(store_fb_only.pack.append(FALLBACK_PSO, BLOB_A, false));
     let _ = take_last_name();
     let (skipped, passed) =
         unless_on_disk(true, || skip_if_all_on_disk_in(Some(&store_fb_only), &[GS_PSO, FALLBACK_PSO]));
@@ -530,7 +389,7 @@ fn skip_if_all_on_disk_requires_every_variant_on_disk() {
 
     // Both variants present on disk: skips only while warming, records primary GS name,
     // and leaves PASSED_OVER accounting to `make`.
-    write(store_gs_only.entries.as_deref().unwrap(), FALLBACK_PSO, BLOB_A, false);
+    assert!(store_gs_only.pack.append(FALLBACK_PSO, BLOB_A, false));
     let _ = take_last_name();
     let (skipped, passed) =
         unless_on_disk(false, || skip_if_all_on_disk_in(Some(&store_gs_only), &[GS_PSO, FALLBACK_PSO]));

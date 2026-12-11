@@ -13,15 +13,15 @@
 //! it had compiled (two runs compiled the same 2,500 one after
 //! the other).
 //!
-//! - An entry's name is split into its first two hex digits and the rest.
-//!   A directory for the adapter and driver holds them, or, if that
-//!   identity is unavailable, the process keeps them in memory.
-//!   Each file has a header of ours (a tag, the blob's length and a hash
-//!   of it), then the host's blob. A file that is short, of another tag or
-//!   whose hash does not match is taken as absent.
+//! - A directory for the adapter and driver holds them in 16 packs, by the
+//!   name's first byte, with an index of where each entry is; without that
+//!   identity none is kept. Each entry has a header of ours (a tag, the
+//!   blob's length and a hash of it), then the host's blob. One that cannot
+//!   be read whole or whose hash does not match the index is damaged.
 //! - Entries are written once, by one writer thread below normal priority
-//!   fed by a channel, to a temporary name and renamed when complete: a
-//!   file under an entry's name is always whole. The one lock shared with
+//!   fed by a channel, appended to their pack; the index is written whole,
+//!   to a temporary name renamed over it, and names only entries appended
+//!   whole. The one lock shared with
 //!   creation is the map of blobs still queued, held for a lookup, an
 //!   insert or a removal and never over a disk call. What the queue holds
 //!   when the process is killed is lost and compiled again by the next run.
@@ -34,7 +34,7 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
@@ -312,102 +312,41 @@ impl Pack {
 }
 
 struct Store {
-    entries: Option<PathBuf>,
-    pack: Option<Arc<Pack>>,
-    /// Entries awaiting the writer, or retained for this process when the
-    /// native device's identity could not be established.
+    pack: Arc<Pack>,
+    /// Entries awaiting the writer.
     pending: Arc<Pending>,
-    /// What `pending` retains for this process, with no `entries`
-    /// ([`retain`]): untouched while there is a writer. Always locked after
-    /// `pending`.
-    retained: Mutex<Retained>,
-    /// The most bytes `retained` holds ([`retain`]): [`retained_cap_now`]
-    /// for the run's store, given outright by tests so that none of them
-    /// depends on `LARP_PIPELINE_BLOBS_MEMORY_MB` in the environment.
-    retained_cap: u64,
 }
 
 impl Drop for Store {
     fn drop(&mut self) {
-        if let Some(pack) = &self.pack {
-            pack.flush_index();
-        }
-    }
-}
-
-/// The blobs retained in process with no folder for them ([`retain`]):
-/// their names oldest first with their sizes, and the sum of those.
-#[derive(Default)]
-struct Retained {
-    order: VecDeque<(String, usize)>,
-    bytes: u64,
-}
-
-/// What the blobs [`retain`] holds in process may take, in bytes. Unbounded,
-/// a run of 94,000 pipelines kept 4.9 GB of blobs it would mostly never
-/// read again.
-const RETAINED_CAP: u64 = 1024 << 20;
-
-/// Retains `blob` under `name` in `map` for this process, the oldest
-/// evicted first to keep at most `cap` bytes of blobs; one already under
-/// `name` (a refused blob replaced) leaves first, so each name is counted
-/// once. A blob larger than `cap` is not retained (and with `cap` 0 none
-/// is): it is made again when asked for.
-fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &str, blob: Arc<[u8]>, cap: u64) {
-    if map.remove(name).is_some()
-        && let Some(at) = retained.order.iter().position(|(n, _)| n == name)
-        && let Some((_, len)) = retained.order.remove(at)
-    {
-        retained.bytes -= len as u64;
-    }
-    let len = blob.len();
-    if cap == 0 || len as u64 > cap {
-        return;
-    }
-    map.insert(name.to_owned(), blob);
-    retained.order.push_back((name.to_owned(), len));
-    retained.bytes += len as u64;
-    while retained.bytes > cap {
-        let Some((oldest, len)) = retained.order.pop_front() else { break };
-        map.remove(&oldest);
-        retained.bytes -= len as u64;
+        self.pack.flush_index();
     }
 }
 
 impl Store {
-    fn new(root: &Path, identity: Option<WindowsIdentity>, retained_cap: u64) -> Self {
-        let entries = identity.map(|identity| {
-            let adapter = blake3::Hash::from_bytes(identity.adapter);
-            root.join(format!("blobs-windows-v1-{adapter}-{:016x}-plain", identity.driver))
-        });
-        let pack = entries.as_deref().map(Pack::open);
-        Self { entries, pack, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+    fn new(root: &Path, identity: WindowsIdentity) -> Self {
+        let adapter = blake3::Hash::from_bytes(identity.adapter);
+        let dir = root.join(format!("blobs-windows-v1-{adapter}-{:016x}-plain", identity.driver));
+        Self { pack: Pack::open(&dir), pending: Arc::default() }
     }
 
     fn on_disk(&self, name: &str) -> bool {
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
-            return true;
-        }
-        if self.pack.as_ref().is_some_and(|p| p.contains(name)) {
-            return true;
-        }
-        self.entries.as_ref().is_some_and(|dir| {
-            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
-        })
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) || self.pack.contains(name)
     }
 }
 
 fn store() -> Option<&'static Store> {
-    static STORE: OnceLock<Store> = OnceLock::new();
+    static STORE: OnceLock<Option<Store>> = OnceLock::new();
     let dir = DIR.get()?;
     let identity = *WINDOWS_IDENTITY.get()?;
-    Some(STORE.get_or_init(|| {
-        let store = Store::new(dir, identity, RETAINED_CAP);
-        if store.entries.is_none() {
-            tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
-        }
-        store
-    }))
+    STORE
+        .get_or_init(|| {
+            if identity.is_none() {
+                tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, none is kept");
+            }
+            identity.map(|identity| Store::new(dir, identity))
+        })
+        .as_ref()
 }
 
 /// Appends the title's creations the list on disk lacks
@@ -504,13 +443,6 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
     h.finalize().to_hex()[..32].to_owned()
 }
 
-/// The entry's file for the pipeline named `name` ([`name`], 32 hex
-/// digits).
-fn path_of(dir: &Path, name: &str) -> PathBuf {
-    let split = name.len().min(2);
-    dir.join(&name[..split]).join(&name[split..])
-}
-
 /// An entry's header: [`TAG`], the blob's length (u64, little-endian) and
 /// the first 16 bytes of its blake3 hash; the blob follows.
 const TAG: &[u8; 8] = b"VICBLOB1";
@@ -543,10 +475,10 @@ pub(crate) fn take_last_name() -> Option<String> {
     LAST_NAME.with(|name| name.borrow_mut().take())
 }
 
-/// The folder this run's blobs are kept in: `None` with the blobs off
-/// ([`blobs_on`]), without a cache folder, or with blobs kept in process.
+/// The folder this run's blobs are kept in: `None` without a cache folder
+/// or the device's identity.
 pub(crate) fn entries_dir() -> Option<&'static Path> {
-    store()?.entries.as_deref()
+    Some(&store()?.pack.dir)
 }
 
 /// Whether the blob named `name` is queued for the writer or on disk
@@ -645,7 +577,7 @@ enum Found {
     Blob(Arc<[u8]>),
     /// No entry.
     Absent,
-    /// An entry that is short, of another tag or whose hash does not match.
+    /// An entry that cannot be read whole or whose hash does not match.
     Damaged,
 }
 
@@ -654,37 +586,7 @@ fn read(store: &Store, name: &str) -> Found {
     if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
         return Found::Blob(blob.clone());
     }
-    let Some(dir) = &store.entries else { return Found::Absent };
-    if let Some(pack) = &store.pack
-        && let Some(found) = pack.read_blob(name)
-    {
-        return found;
-    }
-    let bytes = std::fs::read(path_of(dir, name));
-    let found = match bytes {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
-        Err(_) => Found::Damaged,
-        Ok(bytes) => {
-            let whole = bytes.len() > HEADER
-                && &bytes[..8] == TAG
-                && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
-                && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole {
-                let blob: Arc<[u8]> = Arc::from(&bytes[HEADER..]);
-                if let Some(pack) = &store.pack {
-                    let _ = send(Job::PackMigrate {
-                        pack: pack.clone(),
-                        name: name.to_owned(),
-                        blob: blob.clone(),
-                    });
-                }
-                Found::Blob(blob)
-            } else {
-                Found::Damaged
-            }
-        }
-    };
-    found
+    store.pack.read_blob(name).unwrap_or(Found::Absent)
 }
 
 /// A time measured many times: how many, the total and the longest, in
@@ -856,28 +758,19 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pack: Option<Arc<Pack>>, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
-    /// Migrates a legacy loose blob into the indexed shard pack in the background.
-    PackMigrate { pack: Arc<Pack>, name: String, blob: Arc<[u8]> },
+    Entry { pack: Arc<Pack>, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
     /// Flushes the pack index to disk.
     FlushIndex(Arc<Pack>),
     /// The list of the title's creations.
     Created,
 }
 
-/// Publishes the blob for this process and, when scoped, for later runs;
-/// with no folder for them, retained in process within a cap ([`retain`]).
+/// Publishes the blob for this process and later runs.
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(dir) = &store.entries else {
-        let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
-        retain(&mut pending, &mut retained, name, blob, store.retained_cap);
-        return;
-    };
     pending.insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
-        dir: dir.clone(),
         pack: store.pack.clone(),
         pending: store.pending.clone(),
         name: name.to_owned(),
@@ -918,27 +811,16 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Entry { dir, pack, pending, name, blob, replace } => {
-                        if let Some(pack) = pack {
-                            if !pack.append(&name, &blob, replace) {
-                                write(&dir, &name, &blob, replace);
-                            }
-                        } else {
-                            write(&dir, &name, &blob, replace);
-                        }
+                    Job::Entry { pack, pending, name, blob, replace } => {
+                        pack.append(&name, &blob, replace);
                         forget(&pending, &name, &blob);
-                    }
-                    Job::PackMigrate { pack, name, blob } => {
-                        let _ = pack.append(&name, &blob, false);
                     }
                     Job::FlushIndex(pack) => {
                         pack.flush_index();
                     }
                     Job::Created => {
-                        if let Some(store) = store()
-                            && let Some(pack) = &store.pack
-                        {
-                            pack.flush_index();
+                        if let Some(store) = store() {
+                            store.pack.flush_index();
                         }
                         save_created();
                     }
@@ -956,37 +838,6 @@ fn send(job: Job) -> bool {
     writer
         .as_ref()
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
-}
-
-/// Writes the entry named `name` (the writer's thread): to a temporary
-/// name beside it, renamed over it when whole.
-fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
-    let path = path_of(dir, name);
-    if !replace && path.is_file() {
-        return;
-    }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(&header(blob))?;
-            file.write_all(blob)
-        })
-        .and_then(|()| std::fs::rename(&tmp, &path));
-    match written {
-        Ok(()) => {
-            COUNTS.written.fetch_add(1, Relaxed);
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
-            }
-        }
-    }
 }
 
 /// Called once a second by the host's sweep: at most
@@ -1012,19 +863,15 @@ pub(crate) fn save_soon() {
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written.
 pub(crate) fn end() {
-    if let Some(store) = store()
-        && let Some(pack) = &store.pack
-    {
-        let _ = send(Job::FlushIndex(pack.clone()));
+    if let Some(store) = store() {
+        let _ = send(Job::FlushIndex(store.pack.clone()));
     }
     let began = Instant::now();
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
-    if let Some(store) = store()
-        && let Some(pack) = &store.pack
-    {
-        pack.flush_index();
+    if let Some(store) = store() {
+        store.pack.flush_index();
     }
 }
 
