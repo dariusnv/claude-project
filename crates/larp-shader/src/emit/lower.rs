@@ -129,8 +129,6 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
     loop {
-        // The kills are counted for the attempt that stands, not for each one tried.
-        LIVE_QUADS.set([0; 2]);
         match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise).run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
@@ -715,10 +713,8 @@ struct Lower<'a> {
     gone_own: Option<V>,
     /// Per IR block: every lane runs it ([`all_lane_blocks`]); with `left` only.
     every: &'a Option<Vec<bool>>,
-    /// Each [`Atom::QuadLive`] as its kill's branch takes it ([`Self::quad_live`]), and
-    /// those taken as true there.
+    /// Each [`Atom::QuadLive`] as its kill's branch takes it ([`Self::quad_live`]).
     quad_live: HashMap<Value, V>,
-    quad_live_on: HashSet<Value>,
     /// [`quad_blocks`], made at the first kill.
     quad_whole: Option<Option<Vec<bool>>>,
     /// A pixel lane's position in its quad, once asked ([`Self::quad_position`]).
@@ -1254,18 +1250,6 @@ pub(super) fn with_split_joins<T>(f: impl FnOnce() -> T) -> T {
 /// (its "... where not every lane runs" refusals), which it forgets.
 pub(super) fn take_needs() -> Vec<usize> {
     NEEDS.take()
-}
-
-thread_local! {
-    /// [`take_live_quads`].
-    static LIVE_QUADS: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
-}
-
-/// The kills of the lowerings on this thread since the last call whose branch a lane takes
-/// by its quad ([`Lower::quad_live`]): those whose quads with no live lane leave there, and
-/// those whose lanes all go on (the kill sits where a quad's lanes may be apart).
-pub(super) fn take_live_quads() -> [u32; 2] {
-    LIVE_QUADS.take()
 }
 
 fn need(block: usize) {
@@ -2531,29 +2515,6 @@ fn quad_swizzle(offset: u32) -> bool {
     offset & 0x8000 != 0 || offset & 0x1C == 0x1C && offset & 0x380 == 0 && offset >> 10 & 0x1F < 4
 }
 
-/// The instructions of `p` (a program of `stage`) that read other lanes as the console's
-/// lanes, by kind: a pixel program's reads within its quads (`ds_swizzle` and DPP quad
-/// permutations: [`Lower::quad_read`]); a compute program's samples with implicit derivatives
-/// ([`Lower::quad_lanes`]); its `ds_bpermute_b32` in a wave of 64 (each half on its own).
-pub(super) fn lane_reads(p: &Program, stage: HwStage, wave64: bool) -> [usize; 3] {
-    let mut n = [0; 3];
-    for inst in p.blocks.iter().flat_map(|b| &b.insts) {
-        let name = inst.name();
-        match (stage, &inst.fields) {
-            (HwStage::Ps, Fields::Ds { offset0, offset1, .. }) if name == "ds_swizzle_b32" => {
-                n[0] += usize::from(quad_swizzle(u32::from(*offset0) | u32::from(*offset1) << 8));
-            }
-            (HwStage::Ps, Fields::Valu(v)) => {
-                n[0] += usize::from(matches!(v.dpp, Some(Dpp::Row { ctrl: 0..=0xFF, .. })));
-            }
-            (HwStage::Cs, _) if implicit_derivatives(name) => n[1] += 1,
-            (HwStage::Cs, _) if wave64 && name == "ds_bpermute_b32" => n[2] += 1,
-            _ => {}
-        }
-    }
-    n
-}
-
 /// Whether lowering uses the forms for an adapter limited to 32 lanes.
 pub fn host_uses_wave32() -> bool {
     // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
@@ -3171,7 +3132,6 @@ impl<'a> Lower<'a> {
             meets: Vec::new(),
             every: &fixed.every,
             quad_live: HashMap::new(),
-            quad_live_on: HashSet::new(),
             quad_whole: None,
             quad_pos: None,
             quad_every: None,
@@ -6697,9 +6657,6 @@ impl<'a> Lower<'a> {
         let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st));
         let live = self.x.st.masks.get(&v).copied();
         let (true, Some(live)) = (whole.as_ref().is_some_and(|w| w[self.cur_ir]), live) else {
-            if self.quad_live_on.insert(v) {
-                LIVE_QUADS.with(|n| n.set([n.get()[0], n.get()[1] + 1]));
-            }
             return Ok(t);
         };
         let c = self.cur;
@@ -6717,7 +6674,6 @@ impl<'a> Lower<'a> {
         }
         let z = self.s.m.i32(0);
         let q = self.s.m.cmp(c, pred::NE, any, z);
-        LIVE_QUADS.with(|n| n.set([n.get()[0] + 1, n.get()[1]]));
         self.quad_live.insert(v, q);
         Ok(q)
     }

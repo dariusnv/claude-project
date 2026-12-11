@@ -12,9 +12,7 @@ mod mods;
 mod nvprofile;
 mod pieces;
 mod run;
-mod shader;
 mod subrender;
-mod translate;
 
 use std::path::PathBuf;
 
@@ -53,24 +51,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run every shader found (containers, SGD5 files) through the
-    /// translator and report what it cannot handle yet.
-    Translate {
-        paths: Vec<PathBuf>,
-        /// Check emitted DXIL with dxil.dll's validator (the newest
-        /// Windows SDK's).
-        #[arg(long)]
-        validate: bool,
-        /// Also create a host D3D12 pipeline for each emitted shader.
-        #[arg(long)]
-        pipelines: bool,
-        /// Print one line per program and outcome.
-        #[arg(long)]
-        list: bool,
-        /// Worker threads (default: every logical core).
-        #[arg(long)]
-        jobs: Option<std::num::NonZeroUsize>,
-    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -111,15 +91,6 @@ fn main() -> Result<()> {
     larp_core::logging::init();
     let cli = Cli::parse();
     match cli.command {
-        Command::Translate {
-            paths,
-            validate,
-            pipelines,
-            list,
-            jobs,
-        } => {
-            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
-        }
         Command::Run {
             exe,
             execute,
@@ -166,38 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn translate_requires_a_positive_worker_count() {
-        let zero = Cli::try_parse_from(["larp", "translate", "--jobs", "0"]);
-        assert_eq!(zero.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
-        assert!(Cli::try_parse_from(["larp", "translate", "--jobs", "1"]).is_ok());
-        assert!(Cli::try_parse_from(["larp", "translate"]).is_ok());
-    }
-
-    #[test]
     fn the_launchers_run_command_parses() {
         assert!(Cli::try_parse_from(["larp", "run", "game.exe", "--console", "series-x", "--execute"]).is_ok());
     }
 }
-
-/// The paths given on the command line, each checked to be there.
-pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    use anyhow::Context;
-
-    anyhow::ensure!(!paths.is_empty(), "no paths given");
-    for root in &paths {
-        std::fs::metadata(root).with_context(|| format!("opening scan root {}", root.display()))?;
-    }
-    Ok(paths)
-}
-
-#[cfg(test)]
-#[test]
-fn scans_report_a_missing_root_even_when_another_exists() {
-    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-    let missing = file.join("missing");
-    assert!(default_paths(vec![file.clone()]).is_ok());
-    let err = default_paths(vec![file, missing.clone()]).unwrap_err();
-    assert!(err.to_string().contains(&*missing.to_string_lossy()));
-}
-
-

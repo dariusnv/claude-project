@@ -51,7 +51,7 @@ use larp_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
     USER_GROUP_BASE, UserData,
 };
-use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
+use larp_shader::{Container, DxilProgram, FourCC, NativeProgram, ResourceType, RootType, ShaderKind};
 
 /// The stages a replacement can be for, as the layer names them.
 const STAGES: [(&str, ShaderKind); 4] = [
@@ -60,17 +60,6 @@ const STAGES: [(&str, ShaderKind); 4] = [
     ("compute", ShaderKind::Compute),
     ("mesh", ShaderKind::Mesh),
 ];
-
-/// The layer's name of a translated program's stage.
-pub fn stage_name(stage: HwStage) -> Option<&'static str> {
-    match stage {
-        HwStage::Vs => Some("vertex"),
-        HwStage::Ps => Some("pixel"),
-        HwStage::Cs => Some("compute"),
-        HwStage::Ms => Some("mesh"),
-        _ => None,
-    }
-}
 
 /// A resource bound by register, as `PSV0` lists it.
 #[derive(Debug, Clone, Copy)]

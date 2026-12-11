@@ -115,6 +115,7 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+#[cfg(test)]
 pub mod validator;
 mod wave;
 
@@ -363,49 +364,6 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
 }
 
 
-/// The kills of the last emission on this thread ([`emit`]) whose branch a lane takes by its
-/// quad ([`structure::live_quad_sources`]): those where a quad with no live lane leaves, and
-/// those where every lane goes on (the kill sits where a quad's lanes may be apart).
-pub fn live_quads_lowered() -> [u32; 2] {
-    lower::take_live_quads()
-}
-
-/// The kills of `container`'s pixel program whose killed lanes go on with their quad
-/// ([`structure::live_quad_sources`]): mask operations whose result an `s_wqm` reads and whose
-/// SCC a branch reads. Zero for any other program, and for one that does not build.
-pub fn live_quad_kills(container: &[u8]) -> usize {
-    let Ok(c) = Container::parse(container) else { return 0 };
-    let Ok(native) = translated_program(&c) else { return 0 };
-    if native.stage != HwStage::Ps {
-        return 0;
-    }
-    let Ok(p) = crate::spill::build(&native) else { return 0 };
-    let sources = structure::live_quad_sources(&p);
-    let read: std::collections::HashSet<_> = p
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .filter(|i| i.name().starts_with("s_cbranch_scc"))
-        .filter_map(|i| i.read(ir::Reg::Scc))
-        .collect();
-    p.blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .filter(|i| i.write(ir::Reg::Scc).is_some_and(|s| read.contains(&s)))
-        .filter(|i| i.writes.iter().any(|&(r, v)| matches!(r, ir::Reg::S(_)) && sources.contains(&v)))
-        .count()
-}
-
-/// The instructions of `container`'s program that read other lanes as the console's lanes:
-/// [pixel reads within a quad, compute samples with implicit derivatives, `ds_bpermute_b32` in a
-/// compute wave of 64] ([`lower::lane_reads`]). Zeros for a program that does not build.
-pub fn lane_reads(container: &[u8]) -> [usize; 3] {
-    let Ok(c) = Container::parse(container) else { return [0; 3] };
-    let Ok(native) = translated_program(&c) else { return [0; 3] };
-    let Ok(p) = crate::spill::build(&native) else { return [0; 3] };
-    lower::lane_reads(&p, native.stage, native.wave64)
-}
-
 /// [`translate_built`] of one structurisation.
 fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
@@ -449,7 +407,6 @@ fn emit_forms(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
-    lower::take_live_quads();
     // the rules of this one program, for every form of it tried below
     let _rules = by_hash::enter(by_hash::rules(c));
     let _hash = by_hash::enter_hash(by_hash::hash(c));

@@ -79,12 +79,6 @@ impl Record<'_> {
     }
 }
 
-/// An SGD5 file, or a file holding one (an archive: records are found by
-/// their marker, so no index is needed).
-pub fn is_sgd5(file: &[u8]) -> bool {
-    memchr::memmem::find(file, MAGIC).is_some()
-}
-
 /// Every record in an SGD5 file, in file order.
 pub fn records(file: &[u8]) -> impl Iterator<Item = Record<'_>> {
     memchr::memmem::find_iter(file, &MARKER).filter_map(|at| record(file, at))
