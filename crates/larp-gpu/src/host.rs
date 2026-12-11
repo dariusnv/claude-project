@@ -1535,7 +1535,7 @@ fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
 fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
-        tracing::info!(build = build_name(), "LarpCity (github.com/larpcity/larp): larp build {}", build_name());
+        tracing::info!("LarpCity (github.com/larpcity/larp): larp build dev");
         let device = create_host_device()?;
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
@@ -10031,146 +10031,8 @@ struct Presenter {
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
-    meter: Meter,
-}
-
-/// The frame rate of the logged line, summed over every second since it
-/// was last logged ([`Meter::frame`]), so the line is of all those seconds
-/// and not of the last one alone.
-#[derive(Default, Clone, Copy, Debug, PartialEq)]
-struct Headline {
-    secs: f64,
-    frames: f64,
-}
-
-impl Headline {
-    /// A second `secs` long of `frames` frames.
-    fn add(&mut self, secs: f64, frames: f64) {
-        self.secs += secs;
-        self.frames += frames;
-    }
-
-    /// Over all its seconds: frames a second and ms a frame.
-    fn figures(&self) -> (f64, f64) {
-        let fps = if self.secs > 0.0 { self.frames / self.secs } else { 0.0 };
-        (fps, self.secs * 1000.0 / self.frames.max(1.0))
-    }
-}
-
-/// The frame rate, shown in the window's caption every second and logged
-/// every few seconds.
-struct Meter {
-    since: std::time::Instant,
-    frames: u32,
-    /// The logged line's frames and seconds since it was last logged.
-    headline: Headline,
-    logged: std::time::Instant,
-    /// The caption the window had, once read.
-    caption: Option<Vec<u16>>,
-}
-
-impl Meter {
-    fn new() -> Self {
-        let now = std::time::Instant::now();
-        Meter {
-            since: now,
-            frames: 0,
-            headline: Headline::default(),
-            logged: now,
-            caption: None,
-        }
-    }
-
-    /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
-        let now = std::time::Instant::now();
-        self.frames += 1;
-        let elapsed = now.saturating_duration_since(self.since);
-        if elapsed < std::time::Duration::from_secs(1) {
-            return;
-        }
-        let frames = f64::from(self.frames);
-        let fps = frames / elapsed.as_secs_f64();
-        let ms = elapsed.as_secs_f64() * 1000.0 / frames;
-        (self.since, self.frames) = (now, 0);
-        self.headline.add(elapsed.as_secs_f64(), frames);
-        crate::drivercache::second();
-        crate::pager::line();
-        crate::mips::line();
-        if now.saturating_duration_since(self.logged) >= std::time::Duration::from_secs(5) {
-            self.logged = now;
-            // The memory worker's figures, sampled off this thread.
-            crate::ahead::sample_soon();
-            let (fps, ms) = std::mem::take(&mut self.headline).figures();
-            tracing::info!("{fps:.1} fps, {ms:.1} ms/frame");
-        }
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
-        }
-        let Some(caption) = &self.caption else { return };
-        let text = format!(" | LarpCity {} {fps:.0} fps {ms:.1} ms/frame", build_name());
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
-        text.push(0);
-        // Setting the text waits for the window's thread (a title thread,
-        // which may not pump for a while), so a thread of ours does it and
-        // presenting never waits; it takes the newest text when free.
-        static PENDING: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
-        static SETTER: std::sync::Once = std::sync::Once::new();
-        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
-        SETTER.call_once(|| {
-            let _ = std::thread::Builder::new()
-                .name("larp-caption".into())
-                .spawn(|| {
-                    loop {
-                        let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        match next {
-                            // SAFETY: a window handle and a NUL-terminated text.
-                            Some((hwnd, text)) => unsafe {
-                                let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
-                            },
-                            None => std::thread::sleep(std::time::Duration::from_millis(100)),
-                        }
-                    }
-                });
-        });
-    }
-}
-
-/// The release this executable was built as, for the window's caption and the log.
-pub fn build_name() -> &'static str {
-    "dev"
-}
-
-#[cfg(test)]
-mod headline_tests {
-    use super::*;
-
-    #[test]
-    fn the_build_name_is_never_empty() {
-        let name = super::build_name();
-        assert!(!name.is_empty());
-        assert_eq!(name, name.trim());
-    }
-
-    #[test]
-    fn the_logged_line_is_of_every_second_since_the_last_and_not_the_last_alone() {
-        // Four seconds in the world at ~31.5 ms, then one second of 59
-        // frames (a load screen).
-        let mut h = Headline::default();
-        for _ in 0..4 {
-            h.add(1.0, 32.0);
-        }
-        h.add(1.0, 59.0);
-        let (fps, ms) = h.figures();
-        assert!((fps - 187.0 / 5.0).abs() < 1e-9);
-        assert!((ms - 5000.0 / 187.0).abs() < 1e-9);
-        assert_eq!(Headline::default().figures().0, 0.0);
-    }
+    /// When the memory worker was last asked for its figures.
+    sampled: std::time::Instant,
 }
 
 /// Computes the swap-chain back buffer's end-of-present transitions around
@@ -11526,7 +11388,12 @@ impl Host {
                 retire(panel);
             }
             presented(p.swap_chain.Present(0, present_flags()));
-            p.meter.frame(p.hwnd);
+            let now = std::time::Instant::now();
+            if now.saturating_duration_since(p.sampled) >= std::time::Duration::from_secs(5) {
+                p.sampled = now;
+                // The memory worker's figures, sampled off this thread.
+                crate::ahead::sample_soon();
+            }
             Some(())
         }
     }
@@ -11641,6 +11508,7 @@ impl Host {
                 tearing = TEARING.load(Ordering::Relaxed),
                 "swap chain: presenting to a window"
             );
+            crate::drivercache::start();
             Ok(Presenter {
                 swap_chain,
                 width,
@@ -11649,7 +11517,7 @@ impl Host {
                 copy,
                 ahead: Vec::new(),
                 hwnd,
-                meter: Meter::new(),
+                sampled: std::time::Instant::now(),
             })
         }
     }

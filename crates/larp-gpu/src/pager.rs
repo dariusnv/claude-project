@@ -87,7 +87,7 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -541,13 +541,11 @@ impl State {
         let order = order_for(bytes);
         self.settle();
         let Some(page) = self.buddy.take(order) else {
-            refuse(REFUSED_ROOM, round64k(bytes));
             return None;
         };
         let committed = (round64k(bytes) / PAGE as u64) as u32;
         if !self.commit(page, committed) {
             self.buddy.give(page, order);
-            refuse(REFUSED_ROOM, round64k(bytes));
             return None;
         }
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
@@ -618,19 +616,15 @@ impl State {
                 return Some(self.address(page) + slot as usize * SLOT);
             }
         }
-        let asked = u64::from(n) * SLOT as u64;
         if t.used() == t.budget() {
-            refuse(REFUSED_BUDGET, asked);
             return None;
         }
         self.settle();
         let Some(page) = self.buddy.take(0) else {
-            refuse(REFUSED_ROOM, asked);
             return None;
         };
         if !self.commit(page, 1) {
             self.buddy.give(page, 0);
-            refuse(REFUSED_ROOM, asked);
             return None;
         }
         t.set_used(t.used() + PAGE as u64);
@@ -832,7 +826,6 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
     if t.used().wrapping_add(total) > t.budget() {
         t.starve();
-        refuse(REFUSED_BUDGET, total);
         drop(t);
         backoff_refusal();
         return false;
@@ -1010,174 +1003,17 @@ fn breach(what: std::fmt::Arguments) {
     if n < SAID {
         tracing::error!("streamed memory: {what} (an invariant of the allocator broken; {} so far)", n + 1);
     } else if n == SAID {
-        tracing::error!("streamed memory: further broken invariants are counted in the report only");
+        tracing::error!("streamed memory: further broken invariants are not said");
     }
 }
 
-// Hand-outs refused this frame for the budget and for room, and the bytes
-// they asked for (a refused map's estimate; a refused chunk's blocks or
-// slots).
-const REFUSED_BUDGET: usize = 0;
-const REFUSED_ROOM: usize = 1;
-const REFUSED_BUDGET_BYTES: usize = 2;
-const REFUSED_ROOM_BYTES: usize = 3;
-const COUNTS: usize = 4;
-
-static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
 
-fn add(i: usize, n: u64) {
-    FRAME[i].fetch_add(n, Relaxed);
-}
-
-/// A hand-out of `bytes` refused for the reason `i` ([`REFUSED_BUDGET`] or
-/// [`REFUSED_ROOM`]): counted, and its bytes summed.
-fn refuse(i: usize, bytes: u64) {
-    add(i, 1);
-    add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
-}
-
-/// The shortest time between two INFO lines of refused hand-outs.
-const REFUSALS_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Hand-outs refused for the title's budget and for room in the arena: how
-/// many, and the bytes they asked for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Refused {
-    budget: u64,
-    budget_bytes: u64,
-    room: u64,
-    room_bytes: u64,
-}
-
-/// Hand-outs refused since the last INFO line about them, so a pool held at
-/// its budget shows in the log without a line each frame.
-struct Refusals {
-    /// When the last line was said; `None` before the first.
-    said: Option<std::time::Instant>,
-    sum: Refused,
-}
-
-impl Refusals {
-    const fn new() -> Self {
-        Self {
-            said: None,
-            sum: Refused { budget: 0, budget_bytes: 0, room: 0, room_bytes: 0 },
-        }
-    }
-
-    /// Adds the refusals of one report. Returns the refusals to say now and
-    /// the time since the last line (`None` for the first), at most once a
-    /// [`REFUSALS_EVERY`]; the sums start again from zero once said.
-    fn note(
-        &mut self,
-        now: std::time::Instant,
-        r: Refused,
-    ) -> Option<(Refused, Option<std::time::Duration>)> {
-        let sum = &mut self.sum;
-        // Saturating: a garbage estimate must not panic a debug build.
-        sum.budget = sum.budget.saturating_add(r.budget);
-        sum.budget_bytes = sum.budget_bytes.saturating_add(r.budget_bytes);
-        sum.room = sum.room.saturating_add(r.room);
-        sum.room_bytes = sum.room_bytes.saturating_add(r.room_bytes);
-        if sum.budget == 0 && sum.room == 0 {
-            return None;
-        }
-        let since = self.said.map(|s| now.saturating_duration_since(s));
-        if since.is_some_and(|d| d < REFUSALS_EVERY) {
-            return None;
-        }
-        self.said = Some(now);
-        Some((std::mem::take(&mut self.sum), since))
-    }
-
-    /// Whether refusals are summed but not said yet.
-    fn held(&self) -> bool {
-        self.sum != Refused::default()
-    }
-}
-
-/// Whether a report must take [`REFUSALS`]' lock: it has refusals (or their
-/// bytes) to add, or some are held for a later line.
-fn must_note(r: Refused, held: bool) -> bool {
-    held || r != Refused::default()
-}
-
-/// The INFO line of the refusals `r` said `since` the last (`None`: since
-/// the start), with the title's pool's use and budget in bytes.
-fn refusals_line(r: Refused, since: Option<std::time::Duration>, used: u64, budget: u64) -> String {
-    let mb = |b: u64| b as f64 / (1 << 20) as f64;
-    let since = since.map_or_else(
-        || "since the start".to_owned(),
-        |d| format!("in the last {} s", d.as_secs()),
-    );
-    let refusals = if r.budget == 1 { "refusal" } else { "refusals" };
-    format!(
-        "streamed memory: {} {refusals} of {:.1} MB in all for the title's budget and {} of {:.1} MB \
-         for room in the arena {since} (in use {:.1} MB of a {:.1} MB budget); while \
-         refused, the title may show lower-detail or missing streamed models and textures",
-        r.budget,
-        mb(r.budget_bytes),
-        r.room,
-        mb(r.room_bytes),
-        mb(used),
-        mb(budget),
-    )
-}
-
-static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
-/// [`Refusals::held`] as of the last report, so a report with nothing
-/// refused and nothing held skips the lock.
-static REFUSALS_HELD: AtomicBool = AtomicBool::new(false);
-
-/// The title's streamed pool's use and budget, in bytes.
-fn title_use() -> (u64, u64) {
-    let t = title();
-    // SAFETY: the title's counters, eight bytes each in its image; read
-    // without its lock, for the log.
-    unsafe {
-        (
-            (t.used as *const u64).read_volatile(),
-            (t.budget as *const u64).read_volatile(),
-        )
-    }
-}
-
-/// The allocator's frame line, in every build, beside the line of changes
-/// of title memory's mapping (`crate::host`).
-pub(crate) fn line() {
-    if ARENA[1].load(Relaxed) == 0 {
-        return;
-    }
-    let n: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
-    let refused = Refused {
-        budget: n[REFUSED_BUDGET],
-        budget_bytes: n[REFUSED_BUDGET_BYTES],
-        room: n[REFUSED_ROOM],
-        room_bytes: n[REFUSED_ROOM_BYTES],
-    };
-    let said = if must_note(refused, REFUSALS_HELD.load(Relaxed)) {
-        let mut r = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
-        let said = r.note(std::time::Instant::now(), refused);
-        REFUSALS_HELD.store(r.held(), Relaxed);
-        said
-    } else {
-        None
-    };
-    if let Some((r, since)) = said {
-        let (used, budget) = title_use();
-        tracing::info!("{}", refusals_line(r, since, used, budget));
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
-
-    fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
-        Refused { budget, budget_bytes, room, room_bytes }
-    }
 
     #[test]
     fn settling_resting_entries_reuses_capacity_while_reads_remain_in_flight() {
@@ -1210,98 +1046,6 @@ mod tests {
             );
             assert_eq!(resting.capacity(), capacity);
         }
-    }
-
-    #[test]
-    fn refusals_quiet_until_a_hand_out_is_refused() {
-        let mut r = Refusals::new();
-        let t0 = Instant::now();
-        assert_eq!(r.note(t0, Refused::default()), None);
-        assert_eq!(r.note(t0 + Duration::from_secs(600), Refused::default()), None);
-    }
-
-    #[test]
-    fn first_refusal_said_at_once_then_at_most_once_a_period() {
-        let mut r = Refusals::new();
-        let t0 = Instant::now();
-        assert_eq!(
-            r.note(t0, refused(3, 3 << 20, 1, 64 << 10)),
-            Some((refused(3, 3 << 20, 1, 64 << 10), None))
-        );
-        // Within the period: counted and summed, not said.
-        assert_eq!(
-            r.note(t0 + Duration::from_secs(1), refused(5, 5 << 20, 0, 0)),
-            None
-        );
-        assert_eq!(
-            r.note(
-                t0 + REFUSALS_EVERY - Duration::from_millis(1),
-                refused(2, 8 << 10, 4, 4 << 20)
-            ),
-            None
-        );
-        // At the period: the sums since the last line, per reason, and the time since it.
-        assert_eq!(
-            r.note(t0 + REFUSALS_EVERY, Refused::default()),
-            Some((refused(7, (5 << 20) + (8 << 10), 4, 4 << 20), Some(REFUSALS_EVERY)))
-        );
-        // Counts and bytes start again from zero.
-        assert_eq!(r.note(t0 + 3 * REFUSALS_EVERY, Refused::default()), None);
-        assert_eq!(
-            r.note(t0 + 3 * REFUSALS_EVERY, refused(0, 0, 2, 128 << 10)),
-            Some((refused(0, 0, 2, 128 << 10), Some(2 * REFUSALS_EVERY)))
-        );
-    }
-
-    #[test]
-    fn refusals_line_says_the_bytes_refused_per_reason() {
-        let line = refusals_line(
-            refused(12, 48 << 20, 3, 1_258_291),
-            Some(REFUSALS_EVERY),
-            1998 << 20,
-            2000 << 20,
-        );
-        assert_eq!(
-            line,
-            "streamed memory: 12 refusals of 48.0 MB in all for the title's budget and 3 of 1.2 MB \
-             for room in the arena in the last 60 s (in use 1998.0 MB of a 2000.0 MB budget); while \
-             refused, the title may show lower-detail or missing streamed models and textures"
-        );
-        let first = refusals_line(refused(1, 64 << 10, 0, 0), None, 0, 0);
-        assert!(first.contains(
-            "1 refusal of 0.1 MB in all for the title's budget and 0 of 0.0 MB for room in the \
-             arena since the start (in use 0.0 MB of a 0.0 MB budget)"
-        ));
-    }
-
-    #[test]
-    fn the_lock_is_taken_only_with_refusals_new_or_held() {
-        assert!(!must_note(Refused::default(), false));
-        assert!(must_note(Refused::default(), true));
-        assert!(must_note(refused(0, 0, 1, 0), false));
-        // Bytes swapped in the report after their count still go in.
-        assert!(must_note(refused(0, 64 << 10, 0, 0), false));
-        let mut r = Refusals::new();
-        let t0 = Instant::now();
-        assert!(!r.held());
-        assert!(r.note(t0, refused(1, 1, 0, 0)).is_some());
-        assert!(!r.held());
-        assert_eq!(r.note(t0, refused(0, 0, 1, 1)), None);
-        assert!(r.held());
-        assert!(r.note(t0 + REFUSALS_EVERY, Refused::default()).is_some());
-        assert!(!r.held());
-    }
-
-    #[test]
-    fn refusal_sums_saturate() {
-        let mut r = Refusals::new();
-        let t0 = Instant::now();
-        assert!(r.note(t0, refused(1, 1, 0, 0)).is_some());
-        assert_eq!(r.note(t0, refused(1, u64::MAX, 0, 0)), None);
-        assert_eq!(
-            r.note(t0 + REFUSALS_EVERY, Refused::default()),
-            Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
-        );
     }
 
     #[test]

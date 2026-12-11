@@ -3587,19 +3587,3 @@ fn premise(kind: usize, what: impl FnOnce() -> String) {
     }
 }
 
-
-/// The periodic line, beside the allocator's (`crate::host`): the premises
-/// found wrong since the start, when one of the counts moved since the line
-/// last said them.
-pub(crate) fn line() {
-    // Said when a count moved since the line last said them: the counts
-    // only rise, so their sum tells.
-    static SAID: AtomicU64 = AtomicU64::new(0);
-    let wrong: [u64; PREMISES] = std::array::from_fn(|i| WRONG[i].load(Relaxed));
-    let sum: u64 = wrong.iter().sum();
-    if sum != SAID.swap(sum, Relaxed) {
-        let all: Vec<String> =
-            wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
-        tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
-    }
-}

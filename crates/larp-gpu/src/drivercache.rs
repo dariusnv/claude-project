@@ -46,8 +46,8 @@ fn is_driver_cache(path: &str) -> bool {
     path.to_ascii_lowercase().contains("\\nvidia\\dxcache\\")
 }
 
-/// Starts the thread once (the frame line's second calls this).
-pub(crate) fn second() {
+/// Starts the thread once (each presenter's creation calls this).
+pub(crate) fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         tracing::info!("driver shader cache: its views taken out of the working set, looks {EVERY} s apart");
