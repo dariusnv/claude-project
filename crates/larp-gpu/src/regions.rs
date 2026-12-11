@@ -6,77 +6,10 @@
 //! (none, read-only, read-write), write-combining and coherence. The host has
 //! no such bits and `larp_hle` drops them when it makes the reservation;
 //! this table keeps them, by address.
-//!
-//! In diagnostics builds it also counts, per reservation, what this crate
-//! does with the memory: the refreshes asked of its host copies of buffers,
-//! the bytes read from it into them, the bytes read from it for any purpose
-//! (textures, compares and diagnostics too), and the bytes fetched back and
-//! compared after submissions. That is the title's own classification of memory set against
-//! our copying, logged with the copy statistics.
-
-// Only diagnostics builds count and log.
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}, fence};
-
-/// What is counted per reservation.
-#[derive(Clone, Copy)]
-enum Count {
-    /// Refreshes of a host copy whose range starts here.
-    Refreshes,
-    /// The bytes those refreshes were asked about.
-    Asked,
-    /// Their time in microseconds.
-    RefreshUs,
-    /// Reads of title memory into a buffer's host copy that start here.
-    Reads,
-    /// Bytes read from here into buffers' host copies.
-    Read,
-    /// Reads of title memory for any purpose that start here.
-    AllReads,
-    /// Bytes read from here for any purpose.
-    AllRead,
-    /// Ranges compared after a submission that start here.
-    Compares,
-    /// Bytes of here compared after submissions.
-    Compared,
-    /// Bytes of those written back into title memory.
-    WrittenBack,
-    /// Microseconds refreshes that start here spent asking the write watch
-    /// or the guards which pages were written.
-    AskUs,
-    /// Bytes read into buffers' host copies, by [`Why`] ([`WHYS`] counts).
-    Why,
-    /// In memory the GPU owns ([`owned`]): refreshes of
-    /// its host copies asked for and not made, and their bytes.
-    Kept = 16,
-    KeptBytes,
-    /// Shader writes declared on its host copies and not compared or put
-    /// back, and their bytes.
-    Unbacked,
-    UnbackedBytes,
-    /// The title's GPU copies with a side here, done on the card between
-    /// host copies instead of in title memory, and their bytes.
-    OnCard,
-    OnCardBytes,
-    /// Bytes written into title memory here by copies done in title memory
-    /// (`crate::host::copy_mapped`), counted only in memory the GPU owns
-    /// (copy-backs are [`Count::WrittenBack`]).
-    Into,
-}
-
-const COUNTS: usize = 23;
-
-/// Why a buffer's host copy read title memory.
-#[derive(Clone, Copy)]
-pub(crate) enum Why {
-    /// A root view read by the engine's size: copied whole, nothing asked.
-    BySize,
-    /// A final range, copied once per generation (`crate::finals`).
-    Final,
-}
-
 
 struct Region {
     base: usize,
@@ -86,12 +19,9 @@ struct Region {
     kind: u32,
     flags: u64,
     protect: u32,
-    counts: [AtomicU64; COUNTS],
 }
 
 static REGIONS: RwLock<Vec<Region>> = RwLock::new(Vec::new());
-/// The same counts for memory in no reservation.
-static OUTSIDE: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 /// The title's alias pool is owned by the GPU: its host copies are the
 /// only holders of its bytes.
@@ -1074,7 +1004,6 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
             kind,
             flags,
             protect,
-            counts: [const { AtomicU64::new(0) }; COUNTS],
         });
     }
     publish_exec_read(&EXEC_READ_FAST, &regions);
@@ -1083,18 +1012,6 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
     regions.iter().filter(|r| r.base <= at && at - r.base < r.len).min_by_key(|r| r.len)
-}
-
-/// The counters of the reservation `at` lies in, and where the next border
-/// of any reservation above `at` is.
-fn counters(regions: &[Region], at: usize) -> (&[AtomicU64; COUNTS], usize) {
-    let border = regions
-        .iter()
-        .flat_map(|r| [r.base, r.base + r.len])
-        .filter(|&b| b > at)
-        .min()
-        .unwrap_or(usize::MAX);
-    (smallest(regions, at).map_or(&OUTSIDE, |r| &r.counts), border)
 }
 
 /// The console's "GPU execute-read" label in a reservation's protection:
@@ -1123,20 +1040,6 @@ fn in_execute_read_slow(regions: &[Region], at: usize, end: usize) -> bool {
     holder.protect & GPU_EXECUTE_READ != 0
         && end <= holder.base.saturating_add(holder.len)
         && !regions.iter().any(|r| r.base > at && r.base < end && r.len < holder.len)
-}
-
-/// Title memory `[from, to)` is read into a buffer's host copy for this
-/// reason (counted beside [`read`]; what no caller gives a reason for shows
-/// as the difference).
-pub(crate) fn why(from: usize, to: usize, why: Why) {
-    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    let mut at = from;
-    while at < to {
-        let (c, border) = counters(&regions, at);
-        let upto = border.min(to);
-        c[Count::Why as usize + why as usize].fetch_add((upto - at) as u64, Relaxed);
-        at = upto;
-    }
 }
 
 /// Reservations told since the start ([`reserved`]): what a list taken
@@ -1713,7 +1616,6 @@ mod tests {
             kind: 0,
             flags,
             protect,
-            counts: [const { AtomicU64::new(0) }; COUNTS],
         };
 
         // Case 1: unshadowed execute-read reservation nested inside a larger outer graphics-heap placeholder.

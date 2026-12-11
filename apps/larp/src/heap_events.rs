@@ -289,7 +289,6 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
     if pool != 0 && bytes != 0 {
         parts.push(heapfeed::Region { name: "the gpupool region", from: pool, to: pool + bytes });
     }
-    heapfeed::regions(&parts);
     let tp = &t.transient;
     // SAFETY: by the contract.
     let (pool, bytes) = unsafe { (global::<usize>(image + tp.pool_base), global::<u64>(image + tp.pool_size) as usize) };

@@ -50,7 +50,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use crate::finals::{Class, Ended};
+use crate::finals::Class;
 
 /// The pager's windows, as the title's globals hold them at a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,7 +132,7 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     for &(title, size) in &chunks {
         let start = windows.bound(title);
         let Some(end) = start.checked_add(size) else { continue };
-        crate::finals::make(Class::Streamed, start, end, title, "a placement");
+        crate::finals::make(Class::Streamed, start, end, title);
     }
     give_up(&given);
 }
@@ -197,7 +197,7 @@ pub enum Release {
 /// The title gives the physical chunk at `title` (window A), `size` bytes,
 /// back to the pager: what is final there stops being so. Called before
 /// the title's function runs, so before the range can be handed out again.
-pub fn released(windows: Windows, title: usize, size: usize, how: Release) {
+pub fn released(windows: Windows, title: usize, size: usize) {
     // Textures the title placed there leave `crate::texevents`.
     crate::texevents::released(windows.bound(title), size.max(1));
     note_windows(windows);
@@ -205,10 +205,6 @@ pub fn released(windows: Windows, title: usize, size: usize, how: Release) {
     crate::finals::end(
         start,
         start.saturating_add(size.max(1)),
-        match how {
-            Release::Chunk => Ended::Released,
-            Release::InMap => Ended::ReleasedInMap,
-        },
     );
 }
 

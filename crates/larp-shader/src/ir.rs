@@ -407,11 +407,10 @@ fn unspill(
         written.push(codes);
         read.push(from);
     }
-    for (i, park) in parks.iter_mut().enumerate() {
+    for park in parks.iter_mut() {
         if park.is_some_and(|p| other[usize::from(p.1)]) {
             *park = None;
         }
-        let _ = i;
     }
     if parks.iter().all(Option::is_none) {
         return Vec::new();

@@ -615,16 +615,11 @@ impl Bools {
 /// parent for each nested guard and each test of one. In this order the nested guard is
 /// a node on the new atom whose other branch is the parent's guard itself, and its code
 /// is the parent's and one instruction. A reduced ordered decision diagram is the
-/// function under any variable order, so a guard imported here holds in the same lanes
-/// (in diagnostics builds, [`Self::import`] imports each result back and checks that it
-/// is the node it came from).
+/// function under any variable order, so a guard imported here holds in the same lanes.
 pub(crate) struct Reordered {
     b: Bools,
     /// The nodes of the structurisation's table imported so far, and theirs here.
     from: Map<Bool, Bool>,
-    /// Diagnostics builds: a table with the structurisation's nodes, and the nodes of
-    /// this one imported back into it.
-    back: Option<(Bools, Map<Bool, Bool>)>,
 }
 
 impl Reordered {
@@ -633,7 +628,6 @@ impl Reordered {
         Reordered {
             b: of.reversed(),
             from: Map::default(),
-            back: None,
         }
     }
 

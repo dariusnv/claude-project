@@ -258,7 +258,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
     let mut ahead = std::mem::take(&mut j.ahead);
-    let added = ask_once_uncovered(
+    ask_once_uncovered(
         &mut ahead,
         ranges,
         |first| {
@@ -271,7 +271,6 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         |first, last| ask_kernel(j, first, last),
     );
     j.ahead = ahead;
-    let _ = added;
     j.kept = !j.ahead.is_empty();
     KEPT.store(j.kept, Ordering::Release);
 }
@@ -337,19 +336,16 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     j.found.resize(count.max(j.found.len()), 0);
     let mut granularity = 0;
     // SAFETY: the answer buffer holds `count` entries.
-    let failed = crate::vmcalls::timed(
-        || unsafe {
-            GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
-                (first * PAGE) as *const _,
-                (last - first) * PAGE,
-                j.found.as_mut_ptr().cast(),
-                &mut count,
-                &mut granularity,
-            )
-        },
-        |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
-    ) != 0;
+    let failed = unsafe {
+        GetWriteWatch(
+            WRITE_WATCH_FLAG_RESET,
+            (first * PAGE) as *const _,
+            (last - first) * PAGE,
+            j.found.as_mut_ptr().cast(),
+            &mut count,
+            &mut granularity,
+        )
+    } != 0;
     if failed {
         return false;
     }
@@ -426,19 +422,16 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
             j.found.resize(count.max(j.found.len()), 0);
             let mut granularity = 0;
             // SAFETY: the answer buffer holds `count` entries.
-            let failed = crate::vmcalls::timed(
-                || unsafe {
-                    GetWriteWatch(
-                        WRITE_WATCH_FLAG_RESET,
-                        (first * PAGE) as *const _,
-                        (last - first) * PAGE,
-                        j.found.as_mut_ptr().cast(),
-                        &mut count,
-                        &mut granularity,
-                    )
-                },
-                |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
-            ) != 0;
+            let failed = unsafe {
+                GetWriteWatch(
+                    WRITE_WATCH_FLAG_RESET,
+                    (first * PAGE) as *const _,
+                    (last - first) * PAGE,
+                    j.found.as_mut_ptr().cast(),
+                    &mut count,
+                    &mut granularity,
+                )
+            } != 0;
             if !failed {
                 j.asked += 1;
                 let now = j.asked;
@@ -941,10 +934,7 @@ fn is_view(start: usize, end: usize) -> bool {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
-        let n = crate::vmcalls::timed(
-            || unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) },
-            |_| crate::vmcalls::Vm::Query,
-        );
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
         if n == 0 {
             return false;
         }
@@ -972,12 +962,7 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
     let set = |from: usize, to: usize| {
         let mut old = 0;
         // SAFETY: title view memory; only its protection changes.
-        crate::vmcalls::timed(
-            || unsafe {
-                VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READONLY, &mut old)
-            },
-            |_| crate::vmcalls::Vm::Protect,
-        ) != 0
+        unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READONLY, &mut old) != 0 }
     };
     let now = hot().map(|_| std::time::Instant::now());
     let note = |g: &mut Guards, from: usize, to: usize| {
@@ -1074,10 +1059,7 @@ fn set_block(block: usize, protection: u32) -> bool {
     use windows_sys::Win32::System::Memory::VirtualProtect;
     let mut old = 0;
     // SAFETY: title view memory; only its protection changes.
-    crate::vmcalls::timed(
-        || unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, protection, &mut old) },
-        |_| crate::vmcalls::Vm::Protect,
-    ) != 0
+    unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, protection, &mut old) != 0 }
 }
 
 /// Makes the other addresses of the guarded blocks among `[from, to)`
@@ -1143,10 +1125,7 @@ fn uncommitted_end(block: usize) -> usize {
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
-    let n = crate::vmcalls::timed(
-        || unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) },
-        |_| crate::vmcalls::Vm::Query,
-    );
+    let n = unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) };
     if n != 0 && matches!(info.State, MEM_RESERVE | MEM_FREE) {
         (info.BaseAddress as usize).saturating_add(info.RegionSize) / BLOCK
     } else {
@@ -1193,7 +1172,7 @@ pub(crate) fn opening(ranges: impl Iterator<Item = (usize, usize)>) {
     // (`crate::finals`).
     let ranges: Vec<(usize, usize)> = ranges.collect();
     for &(at, len) in &ranges {
-        crate::finals::written(at, len, true);
+        crate::finals::written(at, len);
     }
     let ranges = ranges.into_iter();
     // The byte ranges whose guarded blocks are opened.
@@ -1287,10 +1266,7 @@ fn set_blocks(from: usize, to: usize, protection: u32) -> bool {
     use windows_sys::Win32::System::Memory::VirtualProtect;
     let mut old = 0;
     // SAFETY: title view memory; only its protection changes.
-    crate::vmcalls::timed(
-        || unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, protection, &mut old) },
-        |_| crate::vmcalls::Vm::Protect,
-    ) != 0
+    unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, protection, &mut old) != 0 }
 }
 
 /// Before our own write into title memory `[at, at + len)` through the
@@ -1320,7 +1296,7 @@ impl Drop for Writing {
 /// in.
 fn write_begins(at: usize, len: usize) {
     // Not final any longer (`crate::finals`): the guards see this write.
-    crate::finals::written(at, len, false);
+    crate::finals::written(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let end = at.saturating_add(len);
     let mut g = guards();
@@ -1370,7 +1346,7 @@ impl Drop for ActiveWriteGuard {
 pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> R {
     // What shaders wrote, put back: not final any longer
     // (`crate::finals`; a title copy done here was told so already).
-    crate::finals::written(at, len, true);
+    crate::finals::written(at, len);
     // Buffer objects of `crate::bufobj`'s class there leave it.
     crate::bufobj::layer_writes(at, len);
     // Textures of the title's events (`crate::texevents`) there: what the
@@ -1725,7 +1701,6 @@ pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
-    crate::finals::remapped(at, len);
     unguarded(at, len);
 }
 

@@ -327,18 +327,10 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
 /// description) for the periodic line, and the first [`SAID`] since the
 /// start or the title's last frame reset ([`frame_reset`]) said with `how`
 /// (who made it null). What it showed, if it was so counted.
-pub(crate) fn nulled(handle: u64, buffer: bool, what: impl FnOnce() -> String, how: impl FnOnce() -> String) -> Option<String> {
+pub(crate) fn nulled() -> Option<String> {
     None
 }
 
-
-/// The periodic line (diagnostics builds): per frame, the frees held back
-/// and the slots pushed, how long they waited, those pushed early for the
-/// limit (must be 0), and the host slots made null while they waited
-/// ([`nulled`]), then those of texture and other views by what they showed.
-pub(crate) fn line(frames: f64) {
-    let _ = frames;
-}
 
 #[cfg(test)]
 mod tests {

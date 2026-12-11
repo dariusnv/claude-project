@@ -138,8 +138,6 @@ impl Object {
     pub(crate) fn new(
         start: usize,
         len: usize,
-        bind: u16,
-        mem_flags: u16,
         heap: Heap,
         by_api: bool,
         borrowed: bool,
@@ -847,14 +845,13 @@ pub(crate) enum Closed {
 }
 
 /// A close of a write lock on `object` was handled.
-pub(crate) fn closed(object: &Object, how: Closed) {
+pub(crate) fn closed(how: Closed) {
     match how {
         Closed::Sent => {}
         Closed::BeforeUse => {
             add(CLOSES_BEFORE_USE, 1);
         }
     }
-    let _ = object;
 }
 
 /// Why an object's bytes went up.
@@ -868,14 +865,13 @@ pub(crate) enum Sent {
 
 /// `object`'s bytes, `bytes` (read from title memory now), go up to its
 /// copy for `why` (counted; the check takes their hash).
-pub(crate) fn sent(object: &Object, why: Sent, bytes: &[u8]) {
+pub(crate) fn sent(why: Sent, bytes: &[u8]) {
     let (n, b) = match why {
         Sent::First => (FIRST_USES, FIRST_BYTES),
         Sent::Close => (CLOSES, CLOSE_BYTES),
     };
     add(n, 1);
     add(b, bytes.len() as u64);
-    let _ = object;
 }
 
 /// A list of a program that stores by address declared every copy in the
@@ -980,7 +976,7 @@ mod tests {
     use super::*;
 
     fn make_obj(start: usize, len: usize, heap: Heap, borrowed: bool) -> Arc<Object> {
-        Object::new(start, len, 0, 0, heap, false, borrowed)
+        Object::new(start, len, heap, false, borrowed)
     }
 
     #[test]

@@ -497,7 +497,6 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                             }
                             host.execute_late(lists, order, hq, after);
                         } else {
-                            let _ = after;
                             let ran = {
                                 let runs: Vec<&crate::host::HostList> =
                                     order.iter().map(|&i| lists[i].host()).collect();
@@ -787,7 +786,6 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
-    let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
@@ -813,7 +811,6 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         release_held(false, Releaser::Queue);
         return;
     }
-    let _ = this;
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
         tracing::warn!(count, "queues: command lists submitted with no host device to run them");
@@ -958,7 +955,6 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
-    let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
@@ -968,7 +964,6 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if crate::host::late_signal(fence, value) {
         return S_OK;
     }
-    let _ = this;
     crate::fence::signal(fence, value)
 }
 /// From here on the queue runs nothing it is given until `fence` reaches
@@ -982,7 +977,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
-    let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
@@ -1022,7 +1016,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             release_held(false, Releaser::Queue);
         }
     }
-    let _ = (this, value);
     S_OK
 }
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
@@ -1123,11 +1116,6 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// pad state to the presents after it).
 static ON_PRESENT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
-/// Sets what runs after each present.
-pub fn on_present(hook: fn()) {
-    let _ = ON_PRESENT.set(hook);
-}
-
 /// Frames presented so far ([`FRAMES`]).
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
@@ -1167,7 +1155,6 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
-    let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     // The present is sent ahead too: what waits for a value a flight will
     // write runs behind that flight, and nothing is settled here; what a
     // queue holds runs in its own order before anything is forced. Both the
@@ -1229,9 +1216,8 @@ extern "system" fn present(
             .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
         let reflex = crate::reflex::present_begin();
-        let shown = host.present(&texture, &over, frame);
+        host.present(&texture, &over, frame);
         crate::reflex::present_end(reflex);
-        let _ = shown;
     }
     if let Some(hook) = ON_PRESENT.get() {
         hook();

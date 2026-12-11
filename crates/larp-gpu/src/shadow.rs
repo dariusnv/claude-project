@@ -1043,13 +1043,12 @@ pub(crate) fn take_snapshots() {
 
 /// `m` locked; with diagnostics, the time spent waiting for it (only when
 /// it was held) counted in [`SNAP_STATS`]'s slot `slot`.
-fn locked<T>(m: &Mutex<T>, slot: usize) -> std::sync::MutexGuard<'_, T> {
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     match m.try_lock() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let g = m.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = slot;
             g
         }
     }
@@ -1758,14 +1757,13 @@ impl Shadow {
     /// ([`Shadow::used_again`]) and, for a buffer object's copy, the list's
     /// use of it while a write lock on it is open (a lock may open between
     /// two uses).
-    pub(crate) fn used_by(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+    pub(crate) fn used_by(self: &Arc<Self>, list: &HostList) {
         self.used_again();
         if let Some(object) = &self.uploaded
             && object.lock_open()
-            && list.note_open_use(object)
         {
+            list.note_open_use(object);
         }
-        let _ = (address, len, ask);
     }
 
     /// Offset of a title address from the buffer's start.
@@ -1776,14 +1774,14 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset. `ask`: who asks,
     /// and what the title declared (diagnostics, `crate::askwhy`).
-    pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+    pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // The layer's card buffer: only held.
         if self.owned {
-            self.owned_use(list, address, len, ask);
+            self.owned_use(list);
             return;
         }
         let len = len.min(self.start + self.len - address);
-        list.defer_refresh(self, address as usize, len as usize, ask);
+        list.defer_refresh(self, address as usize, len as usize);
     }
 
     /// Whether the copy's card buffer is the layer's own (memory the GPU
@@ -1814,17 +1812,16 @@ impl Shadow {
     /// if a write lock on the object is open now: a list's read of it under
     /// an open lock is asked here, or follows an ask in the same list made
     /// while that lock was open (`crate::bufobj::opened`).
-    pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
-        let len = asked.min(self.start + self.len - address);
+    pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList) -> bool {
         let first = list.hold_copy(self);
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
         // noted (the open-lock count), and the first use of each list said
         // to the open-lock diagnostic of the two watched rings.
         if let Some(object) = &self.uploaded {
-            if object.lock_open() && list.note_open_use(object) {
+            if object.lock_open() {
+                list.note_open_use(object);
             }
-            let _ = (address, len, asked, ask);
             return first;
         }
         // The fed heap: its truth is title memory, not the GPU's. With the
@@ -1832,7 +1829,6 @@ impl Shadow {
         if self.fed {
             return first;
         }
-        let _ = (address, len);
         first
     }
 
@@ -1841,13 +1837,13 @@ impl Shadow {
     /// guards or the write watch ([`Shadow::take_exact`]): a root view read
     /// by the engine's size (`crate::rootsize`). Keeps the copy alive until
     /// the list is reset.
-    pub(crate) fn refresh_exact(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+    pub(crate) fn refresh_exact(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         if self.owned {
-            self.owned_use(list, address, len, ask);
+            self.owned_use(list);
             return;
         }
         let len = len.min(self.start + self.len - address);
-        list.defer_exact(self, address as usize, len as usize, ask);
+        list.defer_exact(self, address as usize, len as usize);
     }
 
     /// The host buffer's bytes and its creation flags: what every buffer
@@ -2028,12 +2024,6 @@ impl Shadow {
         Some(shadow)
     }
 
-    /// Whether the copy's bytes can be had in a buffer on another element
-    /// grid ([`Shadow::on_element`]): the fed heap.
-    pub(crate) fn has_grids(&self) -> bool {
-        self.lines.is_some()
-    }
-
     /// A host buffer showing the copy's bytes in which title address
     /// `address` lies a whole number of `element`s from the buffer's first
     /// byte: the buffer, the offset of `address` in it, and its bytes.
@@ -2211,7 +2201,7 @@ impl Shadow {
         // readback object it is copied back behind the submission.
         if self.owned {
             if self.pieces {
-                crate::pieces::gpu_written(address, len);
+                crate::pieces::gpu_written(address);
             }
             list.hold_copy(self);
             if self.readback.is_some() {
@@ -2267,11 +2257,11 @@ impl Shadow {
             MAPPED[3].fetch_add(1, Ordering::Relaxed);
         }
         let range = (address, address + len);
-        let mut pending = locked(&self.pending, 2);
+        let mut pending = locked(&self.pending);
         // Counted for this submission (once), whether or not an earlier one
         // still holds the range (the copy-back runs on its own thread).
         {
-            let mut flights = locked(&self.flights, 3);
+            let mut flights = locked(&self.flights);
             flights.declare(range, PREPARED.load(Ordering::Relaxed));
         }
         // Dispatches declare the same ranges thousands of times. A range
@@ -2323,7 +2313,7 @@ impl Shadow {
             mapped_read(0, taken);
         }
         let total = self.len as usize;
-        let mut before = locked(&self.before, 4);
+        let mut before = locked(&self.before);
         let snapshot = before.get_or_insert_with(|| {
             pooled(total)
         });
@@ -2759,7 +2749,7 @@ impl Shadow {
             let once = |a: usize, b: usize| {
                 self.copy(a, b)
             };
-            match crate::finals::refresh(&self.held, from, to, crate::finals::Path::Refresh, once) {
+            match crate::finals::refresh(&self.held, from, to, once) {
                 Some((plain, copied)) => {
                     any = true;
                     bytes += copied;
@@ -2942,11 +2932,8 @@ impl Shadow {
         for &(lo, hi) in &free {
             // Final ranges there (`crate::finals`): taken once per
             // generation, then left alone.
-            let once = |a: usize, b: usize| {
-                crate::regions::why(a, b, crate::regions::Why::Final);
-                self.copy(a, b)
-            };
-            let plain = match crate::finals::refresh(&self.held, lo, hi, crate::finals::Path::BySize, once) {
+            let once = |a: usize, b: usize| self.copy(a, b);
+            let plain = match crate::finals::refresh(&self.held, lo, hi, once) {
                 Some((plain, bytes)) => {
                     copied += bytes;
                     plain
@@ -2954,7 +2941,6 @@ impl Shadow {
                 None => vec![(lo, hi)],
             };
             for (a, b) in plain {
-                crate::regions::why(a, b, crate::regions::Why::BySize);
                 copied += self.copy(a, b);
             }
         }
@@ -3537,9 +3523,6 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
                     crate::descriptor::stage::changed(key.0, entry.end);
                 }
                 let gone = gone.and_then(|e| e.shadow);
-                if take.is_some() {
-                    crate::wcheap::stale_entry(gone.is_some());
-                }
                 stale.extend(gone);
             }
         }
@@ -3859,7 +3842,7 @@ fn owned_upload_held(
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
     match &shadow.uploaded {
-        Some(object) => {
+        Some(_) => {
             let why = match why {
                 Upload::First => crate::bufobj::Sent::First,
                 Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
@@ -3867,7 +3850,7 @@ fn owned_upload_held(
             if !crate::host::read_title(shadow.start as *const u8, into) {
                 into.fill(0);
             }
-            crate::bufobj::sent(object, why, into);
+            crate::bufobj::sent(why, into);
         }
         None => {
             // A readback object: what goes up is what the layer left on the
@@ -3941,7 +3924,7 @@ pub(crate) fn has_registered(address: u64, len: u64) -> bool {
     let Some(end) = address.checked_add(len.max(1)) else {
         return false;
     };
-    if crate::pieces::holds(address, len) {
+    if crate::pieces::holds(address) {
         return true;
     }
     let map = buffers();
@@ -3954,7 +3937,7 @@ pub(crate) fn has_registered(address: u64, len: u64) -> bool {
 pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     let end = address.checked_add(len.max(1))?;
     // A piece's address (`crate::pieces`): its buffer's host copy object.
-    if crate::pieces::holds(address, len) {
+    if crate::pieces::holds(address) {
         return crate::pieces::answer(address).map(Found::Shared);
     }
     // The fed heap, asked about by the thread before, the table as it was
@@ -4294,9 +4277,6 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             };
             if let Some(object) = &copy.uploaded {
                 object.first_use();
-            }
-            if let Some(rb) = &copy.readback {
-                rb.copy_made(&copy);
             }
             if first && copy.uploaded.is_none() {
                 entry.upload = false;
@@ -5163,6 +5143,7 @@ mod let_go_idle_tests {
     }
 }
 
+#[cfg(test)]
 mod buffer_index_tests {
     use super::{BufferIndex, Entry};
     use std::collections::BTreeMap;

@@ -151,11 +151,6 @@ impl OpenEvents {
     }
 }
 
-impl Drop for List {
-    fn drop(&mut self) {
-    }
-}
-
 /// One part of a title list cut at its waits: the waits the queue stands
 /// at, then the host list that runs once they are met.
 struct Part {
@@ -377,8 +372,6 @@ fn keep_spare_states(states: impl IntoIterator<Item = crate::draw::State>) {
             }
         }
     }
-    if !rejected.is_empty() {
-    }
     drop(rejected);
 }
 
@@ -461,7 +454,6 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
                     idle.0.push(Idle(host, bytes));
                     idle.1 += bytes;
-                } else {
                 }
             }
         }
@@ -489,7 +481,6 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
-        } else {
         }
     }
 }
@@ -637,7 +628,6 @@ fn end_at_write_with(
     forward_pix: bool,
     make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
 ) {
-    use crate::queues::{WRITE_ENDED, WRITE_JOINED, WRITE_NO_LIST, write};
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -650,7 +640,6 @@ fn end_at_write_with(
         && last.host.ends_at_write()
     {
         defer_write_on(&last.host, address, what, bytes);
-        write(WRITE_JOINED);
         return;
     }
     defer_write_on(current, address, what, bytes);
@@ -662,7 +651,6 @@ fn end_at_write_with(
                  (said once)"
             )
         });
-        write(WRITE_NO_LIST);
         return;
     };
     // The title's queries open here go on in the next part.
@@ -690,7 +678,6 @@ fn end_at_write_with(
         crate::query::take_over(host, open);
         replay_open_pix_if(list, host, forward_pix);
     }
-    write(WRITE_ENDED);
 }
 
 /// Whether title list `list` recorded a wait for a memory value: then a
@@ -1374,8 +1361,8 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         || crate::regions::owned(src as usize, n)
         || crate::heapfeed::holds(dst, len)
         || crate::heapfeed::holds(src, len)
-        || crate::pieces::holds(dst, len)
-        || crate::pieces::holds(src, len);
+        || crate::pieces::holds(dst)
+        || crate::pieces::holds(src);
     if len == 0 || !(owned_side || crate::bufobj::in_one(src as usize, n)) {
         // Partly over a taken buffer (`crate::wcheap`): made in title
         // memory, whose bytes there are not the GPU's (counted).
@@ -1402,8 +1389,8 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
         return true;
     }
-    from.refresh(list, src, len, crate::askwhy::Ask::sized(crate::askwhy::Who::CopySource, len));
-    to.refresh(list, dst, len, crate::askwhy::Ask::sized(crate::askwhy::Who::CopyDest, len));
+    from.refresh(list, src, len);
+    to.refresh(list, dst, len);
     to.gpu_writes(list, dst, len);
     let (at, into) = (from.offset(src), to.offset(dst));
     crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyBefore, &[&from.buffer, &to.buffer]);
@@ -1449,7 +1436,7 @@ extern "system" fn copy_buffer_region(
         && !crate::rt::size_copied(list, to as usize, from as usize, len)
         && !copy_owned(list, to as u64, from as u64, len)
     {
-        list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
+        list.defer_copy(to, from, len as usize);
     }
 }
 
@@ -1489,7 +1476,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::resource::buffer_bytes(src),
     ) && !copy_owned(list, to as u64, from as u64, a.min(b))
     {
-        list.defer_copy(to, from, a.min(b) as usize, crate::host::StepFrom::CopyResource);
+        list.defer_copy(to, from, a.min(b) as usize);
     }
 }
 
@@ -1585,7 +1572,7 @@ extern "system" fn copy_texture_region(
             };
             // The list owns this mapped D3D12 upload buffer. Wine can report
             // its address as MEM_FREE, so use the host-upload path.
-            list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            list.defer_fill(staging, data, bytes as usize, false);
             (buffer, 0)
         };
         from.resource = buffer.as_raw().cast_const().cast();
@@ -1643,7 +1630,7 @@ fn owned_footprint_source(
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
     };
-    shadow.refresh(list, data, bytes, crate::askwhy::Ask::sized(crate::askwhy::Who::CopySource, bytes));
+    shadow.refresh(list, data, bytes);
     let at = shadow.offset(data);
     crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyBefore, &[&shadow.buffer]);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
@@ -1711,7 +1698,7 @@ fn read_back(
             crate::regions::refused(crate::regions::Refused::ReadBack, data as usize, bytes as usize);
             return Err("into memory the GPU owns, with rows or an offset the host cannot copy to");
         };
-        copy.refresh(list, data as u64, bytes, crate::askwhy::Ask::sized(crate::askwhy::Who::CopyDest, bytes as u64));
+        copy.refresh(list, data as u64, bytes);
         copy.gpu_writes(list, data as u64, bytes);
         title.offset = copy.offset(data as u64);
         Some((copy.buffer.clone(), title))
@@ -2012,7 +1999,7 @@ fn note_uav_clear_use(
             list.holds_twin(&twin);
         }
     } else if let Some((shadow, addr, len)) = crate::descriptor::host::buffer_copy(view) {
-        shadow.refresh(list, addr, len, crate::askwhy::Ask::sized(crate::askwhy::Who::TableUav, len));
+        shadow.refresh(list, addr, len);
         shadow.gpu_writes(list, addr, len);
     }
     list.keep(host_res);
@@ -2426,13 +2413,12 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// The title orders no shader write before a read with a sync (it
 /// uses barriers). The cache action records nothing (the host's barriers
 /// make memory visible).
-extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
-    let _ = (this, flags, control);
+extern "system" fn sync_cache(_this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
 }
 
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
-extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+extern "system" fn sync_wait(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2440,7 +2426,6 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
     if let Some(list) = host_list(this) {
         crate::barriers::sync_wait(list);
     }
-    let _ = (this, flags, control);
 }
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
@@ -2585,27 +2570,27 @@ mod state {
     /// use it. Diagnostics: the bind is counted, and with
     /// `LARP_WRITERS=1` its binder noted, apart if the hooks are in and
     /// gave no size.
-    fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
-        let size = crate::rootsize::bound(compute, uav, slot, address);
+    fn root_size(compute: bool, uav: bool, address: u64) -> u64 {
+        let size = crate::rootsize::bound(compute, uav, address);
         size.unwrap_or(0)
     }
     /// Root shader resource and unordered access views have entries of
     /// their own: bound as the views above, with the size the engine has
     /// for a shader resource view (`crate::rootsize`).
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
-        let size = root_size(true, false, slot, address);
+        let size = root_size(true, false, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
-        let size = root_size(false, false, slot, address);
+        let size = root_size(false, false, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
-        let size = root_size(true, true, slot, address);
+        let size = root_size(true, true, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
-        let size = root_size(false, true, slot, address);
+        let size = root_size(false, true, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
@@ -2813,7 +2798,6 @@ extern "system" fn execute_indirect(
                 s.queried(list, ran);
             }
         });
-    } else {
     }
     if ran {
         return;
@@ -2984,8 +2968,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// (the clocks a few frames later for its frame statistics, the
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
-    crate::queues::write(crate::queues::WRITE_VALUE32);
-    value_written(this, address, u64::from(value));
+    value_written(this, address);
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
@@ -2996,13 +2979,8 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
         SYSTEM_TIMESTAMP => Written::SystemTimestamp,
         _ => Written::Value(value),
     };
-    crate::queues::write(match what {
-        Written::GpuTimestamp => crate::queues::WRITE_GPU_CLOCK,
-        Written::SystemTimestamp => crate::queues::WRITE_SYSTEM_CLOCK,
-        _ => crate::queues::WRITE_VALUE64,
-    });
-    if let Written::Value(value) = what {
-        value_written(this, address, value);
+    if matches!(what, Written::Value(_)) {
+        value_written(this, address);
         write_value(this, address, what, 8);
     } else {
         defer_write(this, address, what, 8);
@@ -3015,7 +2993,6 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
 /// runs at once has nothing in the air for a queue to wait behind.
 fn write_value(this: This, address: u64, what: Written, bytes: usize) {
     if address != 0 && crate::host::late() && host_list(this).is_some() && waited(address, bytes) {
-        crate::queues::write(crate::queues::WRITE_WAITED);
         end_at_write(this, address, what, bytes);
         return;
     }
@@ -3024,11 +3001,10 @@ fn write_value(this: This, address: u64, what: Written, bytes: usize) {
 
 /// The title wrote a value at the bottom of the pipe (not a timestamp, not
 /// a query result): listed (diagnostics).
-fn value_written(this: This, address: u64, value: u64) {
+fn value_written(this: This, address: u64) {
     if address == 0 || this.is_null() {
         return;
     }
-    let _ = value;
 }
 
 fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
@@ -3039,7 +3015,6 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
         defer_write_on(list, address, what, bytes);
         return;
     }
-    let _ = this;
     // Without a host GPU nothing runs later: write now.
     what.write(address as *mut u8, bytes);
 }
@@ -3047,7 +3022,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 /// [`defer_write`] into host list `list`.
 fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, bytes: usize) {
     // At a piece's address (`crate::pieces`): not memory; refused (counted).
-    if crate::pieces::holds(address, bytes as u64) {
+    if crate::pieces::holds(address) {
         crate::pieces::refused(crate::pieces::Refused::ListWrite, address, bytes as u64);
         return;
     }
@@ -3806,6 +3781,7 @@ mod spec_guard_tests {
 
     }
 }
+#[cfg(test)]
 mod spare_state_pool_tests {
     use super::*;
 

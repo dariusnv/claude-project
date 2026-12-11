@@ -1126,7 +1126,6 @@ impl Fold<'_> {
             }
             _ => unreachable!(),
         }
-        let _ = n;
         Ok(())
     }
 

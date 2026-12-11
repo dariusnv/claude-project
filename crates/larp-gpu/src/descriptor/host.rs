@@ -1183,7 +1183,6 @@ impl HostHeap {
                 Some(&desc),
                 self.cpu(index),
             );
-            crate::shows::wrote(self.cpu(index), Some(buffer), "as a root view's raw buffer view")
         };
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
@@ -1215,7 +1214,6 @@ impl HostHeap {
                 self.cpu(index),
             )
         };
-        crate::shows::wrote(self.cpu(index), None, "null");
     }
 
     /// The shader-visible handle of slot `index`.
@@ -1298,7 +1296,7 @@ impl HostHeap {
         // by `crate::slotfree`). Asked only of a making that would change
         // the slot.
         let current = if view.is_some() { key } else { 0 };
-        if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
+        if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref()) {
             return view;
         }
         // Keep freed buffer and non-registry slots showing their valid host
@@ -1355,7 +1353,7 @@ impl HostHeap {
             // the slot is made of it.)
             let mut judged = None;
             if event {
-                match crate::texevents::hold(handle, key, &view, for_draw) {
+                match crate::texevents::hold(handle, key, &view) {
                     crate::texevents::Hold::Keep => {
                         // Made again and kept: the slot shows what it was
                         // made of from this record, which names another
@@ -1900,45 +1898,6 @@ fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
     }
 }
 
-/// Why a buffer view's host slot reads nothing, as `crate::nullviews`
-/// counts it (its names there): no host copy of its memory; a typed view
-/// not on an element of its copy, the copy a buffer of its own; the same
-/// in the fed heap, with no buffer of those bytes on the
-/// element's grid (`crate::shadow::Shadow::on_element`); a typeless typed view of channels under
-/// 32 bits; no element; no element inside the copy; a raw view the host
-/// refuses; another view the host refuses (format, stride); unordered
-/// access to a copy shaders cannot write. Then two that are not made by
-/// [`make`]: a structured view made structured as its bytes do not start
-/// on 16 of its copy, which is not null but read through raw handles
-/// (`crate::nullviews::MISMATCH`); a root view not on 16 bytes whose
-/// program adds no bias to its offsets (`crate::draw`, root SRVs).
-pub(crate) mod buffer_null {
-    pub(crate) const OFF_ELEMENT: u8 = 11;
-    pub(crate) const OFF_ELEMENT_NO_ALIAS: u8 = 12;
-    pub(crate) const TYPELESS: u8 = 13;
-    pub(crate) const NO_ELEMENTS: u8 = 14;
-    pub(crate) const PAST_END: u8 = 15;
-    pub(crate) const RAW_REFUSED: u8 = 16;
-    pub(crate) const REFUSED: u8 = 17;
-}
-
-/// Diagnostics: which refusal of [`buffer_view_ok`] a view met.
-fn refusal(format: DXGI_FORMAT, first: u64, count: u32, raw: bool, unit: u64, width: u64) -> u8 {
-    use buffer_null as w;
-    let f = format.0 as u32;
-    if count == 0 {
-        w::NO_ELEMENTS
-    } else if first.saturating_mul(unit.max(1)) >= width {
-        w::PAST_END
-    } else if raw {
-        w::RAW_REFUSED
-    } else if f != 0 && crate::resource::family(f) == f && crate::resource::family(f + 1) == f {
-        w::TYPELESS
-    } else {
-        w::REFUSED
-    }
-}
-
 /// The typed format a typed shader view of a typeless format is made in,
 /// for the typeless formats of 32-bit channels (R32G32B32A32, R32G32B32,
 /// R32G32, R32): its float one. The host takes no typeless typed view;
@@ -2180,18 +2139,8 @@ fn buffer_srv(
     }) else {
         return None;
     };
-    let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
+    let (on_grid, shift) = buffer_srv_on(&shadow, address, desc, at)?;
     Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
-}
-
-/// Why a placed shader view of a buffer has no [`fed_bytes`].
-pub(super) enum NotFed {
-    /// Typed: the title gave it a format.
-    Typed,
-    /// The buffer it is of, or the bytes it reads, not wholly in the fed
-    /// heap (or no heap fed, or before its card buffer is made);
-    /// or it reads no bytes.
-    Outside,
 }
 
 /// The bytes the view `resource`, `desc` reads (a placed shader view of a
@@ -2215,7 +2164,7 @@ pub(super) enum NotFed {
 /// handle. The views the title makes at every draw are the raw ones of a
 /// table's fill; its
 /// address binders' are raw, structured or typed as their caller says.
-pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, u32), NotFed> {
+pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Option<(u64, u32)> {
     let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
     let desc_host = srv_desc(words);
     // SAFETY: a buffer view's union member.
@@ -2224,7 +2173,7 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
     let raw = desc_host.Format == DXGI_FORMAT_R32_TYPELESS && b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     let structured = desc_host.Format == DXGI_FORMAT_UNKNOWN && b.StructureByteStride > 0;
     if !raw && !structured {
-        return Err(NotFed::Typed);
+        return None;
     }
     let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
@@ -2237,9 +2186,9 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
                 && crate::heapfeed::copy_holding(base, width.max(1)).is_some()
                 && crate::heapfeed::holds(read, bytes) =>
         {
-            Ok((read, len))
+            Some((read, len))
         }
-        _ => Err(NotFed::Outside),
+        _ => None,
     }
 }
 
@@ -2251,11 +2200,9 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
 fn buffer_srv_on(
     shadow: &crate::shadow::Shadow,
     address: u64,
-    len: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Option<ID3D12Resource>, u32)> {
-    use buffer_null as w;
     let offset = shadow.offset(address);
     // A structured view, or the title's raw view, as a raw view from the
     // 16 bytes at or below its bytes (see `raw_window`).
@@ -2306,11 +2253,6 @@ fn buffer_srv_on(
                     element,
                     "buffer view: not on an element of its host copy, left null"
                 );
-                let why = match () {
-                    () if element == 0 => w::REFUSED,
-                    () if shadow.has_grids() => w::OFF_ELEMENT_NO_ALIAS,
-                    () => w::OFF_ELEMENT,
-                };
                 return None;
             };
             start = at;
@@ -2335,7 +2277,6 @@ fn buffer_srv_on(
     }
     if !buffer_srv_view_ok(desc.Format, buffer, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let why = refusal(desc.Format, first, count, raw, unit, width);
         once!(
             format = desc.Format.0,
             first,
@@ -2373,9 +2314,7 @@ fn buffer_uav(
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    track_shows: bool,
 ) -> Option<(Kept, u32)> {
-    use buffer_null as w;
     let Some(shadow) = (if copy_memo() {
         find_in_list(address, len).map(crate::shadow::Found::Shared)
     } else {
@@ -2444,7 +2383,6 @@ fn buffer_uav(
     }
     if !buffer_uav_view_ok(desc.Format, buffer, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let why = refusal(desc.Format, first, count, raw, unit, width);
         once!(
             format = desc.Format.0,
             first,
@@ -2462,9 +2400,6 @@ fn buffer_uav(
         host.device
             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
     };
-    if track_shows {
-        crate::shows::wrote(at, Some(&shadow.buffer), "as an unordered buffer view");
-    }
     Some((Some(shadow.buffer.clone()), shift))
 }
 
@@ -2776,7 +2711,6 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
             };
             // SAFETY: a slot of our heap; the range lies in the host copy.
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
-            crate::shows::wrote(at, Some(&shadow.buffer), "as a constant view");
             Some((Some(shadow.buffer.clone()), 0))
         }
         View::Shader(resource, desc) => {
@@ -2800,7 +2734,6 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
                         at,
                     )
                 };
-                crate::shows::wrote(at, Some(texture), "as a shader view of an object");
                 Some((Some(texture.clone()), 0))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
@@ -2815,7 +2748,7 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, track_shows)
+                        buffer_uav(data as u64, len, uav_desc(desc), at)
                     }
                     _ => None,
                 };
@@ -2868,9 +2801,6 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
                     at,
                 )
             };
-            if track_shows {
-                crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
-            }
             Some((Some(texture.clone()), 0))
         }
         View::Sampler(words) => {
@@ -2908,7 +2838,7 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
             let (address, len) = buffer_extent(view)?;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at, track_shows)
+                buffer_uav(address, len, uav_desc(words), at)
             } else {
                 buffer_srv(address, len, srv_desc(words), at)
             }
@@ -2952,7 +2882,6 @@ fn make_event_found(
     }
     // SAFETY: a live texture and a slot of our heap.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
-    crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
     Some((Some(texture.clone()), hosted))
 }
 
@@ -3189,7 +3118,7 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
             // SAFETY: a slot of our heap; a zero location makes a null view.
             unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
-            return crate::shows::wrote(at, None, "null");
+            return;
         }
         _ => return null_view(at),
     };
@@ -3207,7 +3136,6 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             at,
         )
     };
-    crate::shows::wrote(at, None, "null");
 }
 
 /// How a shader takes the channels of a view's format.
@@ -3371,7 +3299,6 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         host.device
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
-    crate::shows::wrote(at, None, "null");
 }
 
 /// [`null_buffer_view`]'s description.
@@ -3402,7 +3329,6 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         host.device
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
-    crate::shows::wrote(at, None, "null");
 }
 
 /// [`null_like`]'s description; `None` if `words` names no texture
@@ -3440,7 +3366,6 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         host.device
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
-    crate::shows::wrote(at, None, "null");
 }
 
 /// [`null_view`]'s description.
@@ -3573,10 +3498,6 @@ mod tests {
         let (first, count) = (10891968, 0);
         assert_eq!(raw_window(0, first, count, 4), Some((first, 0, 0)));
         assert_eq!(elements_inside(first, count, 4, 182452224), 0);
-        assert_eq!(
-            refusal(DXGI_FORMAT_R32_TYPELESS, first, count, true, 4, 182452224),
-            buffer_null::NO_ELEMENTS
-        );
         // Clipping to the copy never makes a view empty: one past the end
         // keeps the title's count (and is refused as past the end).
         assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224), 16);

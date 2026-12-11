@@ -3664,7 +3664,7 @@ impl<'a> Lower<'a> {
             if let Some(bias) = self.root_bias(a.param) {
                 off = self.s.m.bin(c, Bin::Add, off, bias);
             }
-            Some(self.handle((b, i), &src, false, (11, 0))?)
+            Some(self.handle(&src, false, (11, 0))?)
         };
         let dword = |l: &mut Self, byte: V| -> Result<V, Why> {
             match h {
@@ -6076,9 +6076,8 @@ impl<'a> Lower<'a> {
         if let Some(v) = self.clane {
             return v;
         }
-        let (e, i32t) = (self.s.entry, self.s.t.i32);
+        let e = self.s.entry;
         let f = self.console_thread();
-        let _ = i32t;
         let k63 = self.s.m.i32(63);
         let cl = self.s.m.bin(e, Bin::And, f, k63);
         self.s.flags |= flags::WAVE_OPS;
@@ -8645,8 +8644,6 @@ impl<'a> Lower<'a> {
                 _ => Err(name),
             };
         }
-        let m = &mut self.s.m;
-        let _ = m;
         let (r, carry): (V, Option<V>) = match name {
             "s_mov_b32" => (src32(self, 0)?, None),
             "s_movk_i32" => (sext16(self), None),
@@ -8985,7 +8982,7 @@ impl<'a> Lower<'a> {
             let not_cbv = self.s.m.cmp(self.cur, pred::NE, stride, cbv);
             let is_buffer = self.s.m.bin(self.cur, Bin::And, nonzero, not_cbv);
             let at = self.begin_guarded(Some(is_buffer));
-            let h = self.handle(site, src, false, (11, 0))?;
+            let h = self.handle(src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let mut raw = Vec::new();
@@ -9014,7 +9011,7 @@ impl<'a> Lower<'a> {
             let raw = self.end_guarded(at, &raw);
             let is_cbv = self.s.m.cmp(self.cur, pred::EQ, stride, cbv);
             let at = self.begin_guarded(Some(is_cbv));
-            let h = self.handle(site, src, false, (13, 0x1_0000))?;
+            let h = self.handle(src, false, (13, 0x1_0000))?;
             let mut both = Vec::new();
             for (k, &r) in raw.iter().enumerate() {
                 let b = self.cur;
@@ -9030,7 +9027,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
-            let h = self.handle(site, src, false, (11, 0))?;
+            let h = self.handle(src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             for k in 0..count {
@@ -9094,7 +9091,7 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        let h = self.handle(site, src, false, (13, 0x1_0000))?;
+        let h = self.handle(src, false, (13, 0x1_0000))?;
         let mut rows: HashMap<u32, V> = HashMap::new();
         for k in 0..count {
             let x = match constant {
@@ -9882,7 +9879,7 @@ impl<'a> Lower<'a> {
         buffer: bool,
     ) -> Result<V, Why> {
         if !buffer || self.x.res.waterfall.loads.contains(&site) {
-            return self.handle(site, src, false, props);
+            return self.handle(src, false, props);
         }
         let index = self.heap_index(site, first, false)?;
         let index = self.listed(src, index, false, props);
@@ -9892,7 +9889,6 @@ impl<'a> Lower<'a> {
     /// A handle for the descriptor `src` read at `site`.
     fn handle(
         &mut self,
-        site: Site,
         src: &Source,
         sampler: bool,
         props: (u32, u32),
@@ -9978,7 +9974,6 @@ impl<'a> Lower<'a> {
                 }
             }
             Source::Phi { block, args } => {
-                let _ = site;
                 let per_lane = self.split_join(src)?;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let phi = self.listed(src, phi, sampler, props);
@@ -10403,7 +10398,6 @@ impl<'a> Lower<'a> {
     /// [`Self::descriptor_phi`]. `None` for any other sampler, or with the list off.
     fn chosen_samplers(
         &mut self,
-        site: Site,
         src: &Source,
         props: (u32, u32),
     ) -> Result<Option<(Vec<V>, V)>, Why> {
@@ -10429,7 +10423,7 @@ impl<'a> Lower<'a> {
             let n = match kinds.iter().position(|k| *k == arg) {
                 Some(n) => n,
                 None => {
-                    handles.push(self.handle(site, arg, true, props)?);
+                    handles.push(self.handle(arg, true, props)?);
                     kinds.push(arg);
                     kinds.len() - 1
                 }
@@ -13800,7 +13794,7 @@ impl<'a> Lower<'a> {
             } else {
                 original
             };
-            let h = self.handle(site, src, false, (kind | 0x1000, component))?;
+            let h = self.handle(src, false, (kind | 0x1000, component))?;
             let mut args = vec![h];
             let (intrinsic, opcode) = if compare {
                 let comparand = if wide {
@@ -13882,7 +13876,7 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
-            let h = self.handle(site, src, false, props)?;
+            let h = self.handle(src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
             args.extend(cs);
@@ -13920,7 +13914,7 @@ impl<'a> Lower<'a> {
             // Width, height, depth or layers, levels (per dmask) of the level
             // in the first address: DXIL's dimensions; a channel DXIL leaves
             // out reads 1 (UAVs: one level).
-            let h = self.handle(site, src, false, props)?;
+            let h = self.handle(src, false, props)?;
             let mip = if uav {
                 self.s.m.undef(self.s.t.i32)
             } else {
@@ -13959,7 +13953,7 @@ impl<'a> Lower<'a> {
         } else {
             props
         };
-        let h = self.handle(site, src, false, load_props)?;
+        let h = self.handle(src, false, load_props)?;
         let fu = self.s.m.undef(self.s.t.f32);
         let iu = self.s.m.undef(self.s.t.i32);
         // A gather at a named level, done as four texel reads (below).
@@ -13980,12 +13974,12 @@ impl<'a> Lower<'a> {
                 return Err("a comparison sample of 16-bit coordinates or several channels");
             }
             let sprops = (14 | if cmp { 0x8000 } else { 0 }, 0);
-            let shs = match self.chosen_samplers(site, ss, sprops)? {
+            let shs = match self.chosen_samplers(ss, sprops)? {
                 Some((handles, edge)) => {
                     chosen = Some(edge);
                     handles
                 }
-                None => vec![self.handle(site, ss, true, sprops)?],
+                None => vec![self.handle(ss, true, sprops)?],
             };
             let sh = shs[0];
             // Texel offsets (`_o`) come first: x in bits 0-5, y in 8-13,
@@ -14830,7 +14824,7 @@ impl<'a> Lower<'a> {
             }
             let h = match placed {
                 Some((h, _)) => h,
-                None => self.handle(site, src, false, (13, 0x1_0000))?,
+                None => self.handle(src, false, (13, 0x1_0000))?,
             };
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
@@ -14910,7 +14904,7 @@ impl<'a> Lower<'a> {
                     None
                 };
                 let at = self.begin_guarded(load_guard);
-                let h = self.handle(site, src, false, (11 | u, 0))?;
+                let h = self.handle(src, false, (11 | u, 0))?;
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
                 let dword = |l: &mut Self, at: V| {
@@ -14948,7 +14942,7 @@ impl<'a> Lower<'a> {
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
-            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let h = self.handle(src, false, (11 | u, 0))?;
             let d = data.as_ref().ok_or("buffer store data")?;
             let v = self.vgprs(inst, d, 1)?[0];
             let v = self.s.m.bin(c, Bin::And, v, ones);
@@ -14983,7 +14977,7 @@ impl<'a> Lower<'a> {
             let vals = self.vgprs(inst, d, if op == u32::MAX { 2 } else { 1 })?;
             let (h, coords) = match index {
                 Some(_) => return Err("a structured buffer of unknown stride"),
-                None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
+                None => (self.handle(src, false, (11 | u, 0))?, [off, iu, iu]),
             };
             let Operand::Vector { reg, .. } = *d else {
                 return Err("buffer atomic data");
@@ -15026,7 +15020,7 @@ impl<'a> Lower<'a> {
                     let mut ends = Vec::new();
                     for (block, component) in [(on_uint, 0x105), (on_sint, 0x104)] {
                         self.cur = block;
-                        let th = self.handle(site, src, false, (10 | 0x1000, component))?;
+                        let th = self.handle(src, false, (10 | 0x1000, component))?;
                         let r = self.buffer_atomic(op, th, [element, iu, iu], &vals);
                         ends.push((r, self.cur));
                         self.s.m.terminate(self.cur, Term::Br(join));
@@ -15104,7 +15098,7 @@ impl<'a> Lower<'a> {
                 }
                 if scalar_uint {
                     // DXIL requires a full typed-store mask even for a scalar UAV.
-                    args.push(self.handle(site, src, false, (10 | u, 0x105))?);
+                    args.push(self.handle(src, false, (10 | u, 0x105))?);
                     args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                     args.extend(vals);
                     (69, "bufferStore.i32")
@@ -15112,12 +15106,12 @@ impl<'a> Lower<'a> {
                     // Four unsigned integers.
                     self.half_views.insert(place);
                     self.half_accesses += 1;
-                    args.push(self.handle(site, src, false, (10 | u, 0x405))?);
+                    args.push(self.handle(src, false, (10 | u, 0x405))?);
                     args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                     args.extend(vals);
                     (69, "bufferStore.i32")
                 } else {
-                    args.push(self.handle(site, src, false, (10 | u, 0x409))?);
+                    args.push(self.handle(src, false, (10 | u, 0x409))?);
                     args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                     for x in vals {
                         args.push(self.as_float(x));
@@ -15128,7 +15122,7 @@ impl<'a> Lower<'a> {
                 match index {
                     Some(_) => return Err("a structured buffer of unknown stride"),
                     None => {
-                        args.push(self.handle(site, src, false, (11 | u, 0))?);
+                        args.push(self.handle(src, false, (11 | u, 0))?);
                         args.extend([off, iu]);
                     }
                 }
@@ -15150,7 +15144,7 @@ impl<'a> Lower<'a> {
             if index.is_some() {
                 return Err("a typed-format load by index");
             }
-            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let h = self.handle(src, false, (11 | u, 0))?;
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
@@ -15185,7 +15179,7 @@ impl<'a> Lower<'a> {
                 None => is_buffer,
             };
             let at = self.begin_guarded(Some(load_guard));
-            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let h = self.handle(src, false, (11 | u, 0))?;
             let mask = self.s.m.i8((1u8 << count) - 1);
             let align = self.s.m.i32(4);
             let b = self.cur;
@@ -15223,12 +15217,12 @@ impl<'a> Lower<'a> {
                     self.half_accesses += 1;
                 }
                 let kind = if scalar_uint { 0x105 } else { 0x405 };
-                let h = self.handle(site, src, false, (10 | u, kind))?;
+                let h = self.handle(src, false, (10 | u, kind))?;
                 let i32t = self.s.t.i32;
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
                 self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu])
             } else {
-                let h = self.handle(site, src, false, (10 | u, 0x409))?;
+                let h = self.handle(src, false, (10 | u, 0x409))?;
                 self.s.op(
                     c,
                     "bufferLoad.f32",
@@ -15244,7 +15238,7 @@ impl<'a> Lower<'a> {
             match index {
                 Some(_) => return Err("a structured buffer of unknown stride"),
                 None => {
-                    let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let h = self.handle(src, false, (11 | u, 0))?;
                     self.s.op(
                         c,
                         "rawBufferLoad.f32",

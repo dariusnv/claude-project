@@ -35,10 +35,8 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
-mod stats;
 mod store;
 
-use stats::{Phase, Served, Stamp};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
@@ -508,10 +506,10 @@ struct Lane {
     clock: u64,
     /// Enqueued, not yet submitted.
     unsubmitted: Vec<Command>,
-    /// Submitted, by sequence number: reads not started (with when they
-    /// were submitted, and their destination: [`Command::Read`]), status
+    /// Submitted, by sequence number: reads not started (with their
+    /// destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
+    reads: VecDeque<(u64, QueuedRequest, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -533,7 +531,6 @@ struct Job {
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
     staging: u64,
-    queued: Stamp,
 }
 
 // SAFETY: as for `Lane`.
@@ -676,7 +673,6 @@ fn work(scheduler: &'static Scheduler, normal_priority: bool) {
             continue;
         };
         drop(lanes);
-        stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
@@ -696,7 +692,6 @@ fn work(scheduler: &'static Scheduler, normal_priority: bool) {
         if let Some(into) = job.into.take() {
             larp_gpu::mips::landed(into, result.is_ok());
         }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion.
         job.request.release_file();
@@ -739,7 +734,7 @@ impl Lanes {
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
+                let (seq, req, _) = l.reads.front()?;
                 Some((key(l, *seq), id, *seq, staging_bytes(req)))
             })
             .min_by_key(|&(k, _, _, _)| k)?;
@@ -762,21 +757,19 @@ impl Lanes {
             }
             if bypasses >= MAX_HOL_BYPASS {
                 self.starved = true;
-                stats::refused();
                 return None;
             }
             let Some(bypass_id) = self
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
+                    let (seq, req, _) = l.reads.front()?;
                     fits(staging_bytes(req)).then_some((key(l, *seq), id))
                 })
                 .min_by_key(|&(k, _)| k)
                 .map(|(_, id)| id)
             else {
                 self.starved = true;
-                stats::refused();
                 return None;
             };
             if let Some(blocked) = &mut self.blocked {
@@ -786,7 +779,7 @@ impl Lanes {
         };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let (seq, request, into) = lane.reads.pop_front()?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -801,7 +794,6 @@ impl Lanes {
             request,
             into,
             staging,
-            queued,
         })
     }
 
@@ -841,20 +833,15 @@ impl Lanes {
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
-        let now = Stamp::now();
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
-                Command::Status(mut status) => {
-                    status.submitted = now;
-                    lane.statuses.push_back((seq, status));
-                }
+                Command::Read(request, into) => lane.reads.push_back((seq, request, into)),
+                Command::Status(status) => lane.statuses.push_back((seq, status)),
             }
         }
         lane.flush();
-        stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
     }
 }
 
@@ -941,7 +928,7 @@ fn close_lane(id: u64) {
             }
         }
     }
-    for (_, r, _, into) in lane.reads.drain(..) {
+    for (_, r, into) in lane.reads.drain(..) {
         destinations.remove(r.address_destination());
         dropped_requests.push(r);
         if let Some(into) = into {
@@ -1083,8 +1070,6 @@ enum Command {
 struct Status {
     array: Array,
     index: u32,
-    /// When the title submitted it.
-    submitted: Stamp,
 }
 
 impl Drop for Status {
@@ -1127,7 +1112,6 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
         Command::Status(Status {
             array,
             index,
-            submitted: Stamp::now(),
         }),
     );
 }
@@ -1250,7 +1234,7 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
-fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+fn execute(request: &Request, into: Option<&Destination>) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
     if options & PAGE_DESTINATION != 0 {
@@ -1295,42 +1279,35 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         let bytes = if options & MEMORY_SOURCE == 0 {
             Some(read_file_bytes(request).map_err(|hr| fail(hr, "reading the plain source"))?)
         } else { None };
-        return stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                if let Some(data) = &bytes { out.copy_from_slice(data); }
-                else { read_into(request, out)?; }
-                Ok(size)
-            })
+        return into_destination(request, into, size, |out| {
+            if let Some(data) = &bytes { out.copy_from_slice(data); }
+            else { read_into(request, out)?; }
+            Ok(size)
         })
-        .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
-    if let (Some(wanted), Some(stored)) = (&wanted, stored) {
+    let stored = wanted.as_ref().and_then(|w| w.get());
+    if let Some(stored) = stored {
         let bytes = stored.bytes();
         let n = bytes.len().min(size);
-        stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                out[..n].copy_from_slice(&bytes[..n]);
-                Ok(n)
-            })
+        into_destination(request, into, size, |out| {
+            out[..n].copy_from_slice(&bytes[..n]);
+            Ok(n)
         })?;
-        return Ok(Served::Stored);
+        return Ok(());
     }
     let source = unpacked_source(request, bc)?;
     let mut kept = None;
-    stats::timed(Phase::Write, || {
-        into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
-            if let Some(wanted) = &wanted {
-                kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
-            }
-            Ok(n)
-        })
+    into_destination(request, into, size, |out| {
+        let n = unpack(request, bc, tables, &source, out)?;
+        if let Some(wanted) = &wanted {
+            kept = wanted.keep(&out[..n]);
+        }
+        Ok(n)
     })?;
     if let (Some(wanted), Some(kept)) = (wanted, kept) {
         wanted.put(kept);
@@ -1341,7 +1318,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         size,
         "dstorage: request done"
     );
-    Ok(Served::Decoded)
+    Ok(())
 }
 
 /// The store's name for a request's file (none for a memory source).
@@ -1374,7 +1351,7 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
 /// `tables`, else zlib. Returns the bytes it produced.
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
+        Some(tables) => bcpack::decode(bc, source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
@@ -1385,7 +1362,7 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    stats::timed(Phase::Inflate, || inflate_into(source, out))
+    inflate_into(source, out)
 }
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
@@ -1495,7 +1472,7 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
 
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
-    stats::timed(Phase::Read, || read_from(request, out))
+    read_from(request, out)
 }
 
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
@@ -1901,7 +1878,7 @@ mod queue_tests {
         }
         assert_eq!(lanes.next_seq, 12);
         let mut reads: Vec<_> = lanes.lanes.values().flat_map(|lane| {
-            lane.reads.iter().map(|(seq, request, _, _)| (*seq, request.tag))
+            lane.reads.iter().map(|(seq, request, _)| (*seq, request.tag))
         }).collect();
         reads.sort_unstable();
         assert_eq!(reads, (0..12).map(|n| (n, n)).collect::<Vec<_>>());
@@ -1919,7 +1896,7 @@ mod queue_tests {
     fn test_status(array: Array, index: u32) -> Command {
         add_ref_instance(array);
         unsafe { &*array }.state.entries[index as usize].store(E_PENDING, Ordering::Release);
-        Command::Status(Status { array, index, submitted: Stamp::now() })
+        Command::Status(Status { array, index })
     }
 
     #[test]

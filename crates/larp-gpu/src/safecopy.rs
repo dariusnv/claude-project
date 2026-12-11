@@ -234,54 +234,6 @@ pub(crate) fn not_in_place(why: usize, len: usize) {
     NOT_IN_PLACE[why][1].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// How a copy or fill step's first read of title memory went
-/// ([`step`]); the index of a row of [`STEPS`].
-pub(crate) mod how {
-    /// In place: views the runtime mapped show every byte ([`super::read`]).
-    pub(crate) const VIEWS: u8 = 0;
-    /// In place by the guards' rule (blocks read-only by our hand).
-    pub(crate) const GUARDS: u8 = 1;
-    /// Through the kernel: the destination is title memory (a title buffer
-    /// copy on the CPU), which is only written through it.
-    pub(crate) const TITLE_DST: u8 = 3;
-    /// Through the kernel: views do not show every byte and the guards'
-    /// rule says no.
-    pub(crate) const NOT_SHOWN: u8 = 4;
-    /// Through the kernel: the runtime was changing the range's mapping.
-    pub(crate) const CHANGING: u8 = 5;
-    /// Through the kernel: the copy in place faulted (expected never).
-    pub(crate) const FAULTED: u8 = 6;
-    /// In place: the source lies whole in a heap of the title's committed
-    /// at its reservation, for the run ([`super::read`]).
-    pub(crate) const HEAPS: u8 = 7;
-}
-
-/// While it lives, reads of title memory on this thread are a copy or
-/// fill step's ([`step`]).
-pub(crate) struct Step(());
-
-impl Step {
-}
-
-impl Drop for Step {
-    #[inline]
-    fn drop(&mut self) {
-    }
-}
-
-/// Reads of title memory on this thread are a copy or fill step's until
-/// what it returns is dropped.
-#[inline]
-pub(crate) fn step() -> Step {
-    Step(())
-}
-
-/// Notes how a read went, if it is a step's first.
-#[inline]
-pub(crate) fn step_read(how: u8) {
-    let _ = how;
-}
-
 /// Copies `len` bytes of title memory at `src` to `dst` with the routine's
 /// one instruction and nothing asked first: for a source the caller knows
 /// committed (the fed heap's memory, `crate::heapfeed`, shown whole by the
@@ -332,45 +284,30 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; the source is committed readable memory of the
         // title's for the run (a fault goes to the failure return).
-        let done = crate::vmcalls::timed(
-            || unsafe { copy_in_place(dst, src, len) } == 0,
-            |_| crate::vmcalls::Vm::ReadInPlace,
-        );
-        step_read(if done { how::HEAPS } else { how::FAULTED });
-        return done;
+        return unsafe { copy_in_place(dst, src, len) } == 0;
     }
     // While the runtime cannot change what the range shows; if it is
     // changing it now, the kernel reads it (and waits for it there).
     let Some(_held) = crate::watch::title_memory_reading_now(src as usize, len) else {
         not_in_place(2, len);
-        step_read(how::CHANGING);
         return false;
     };
     // A source that views the runtime mapped show whole, asked while
     // the mapping holds still: a step's or any other reader's.
     let shown = crate::titleviews::shown(src as usize, len);
-    let taken = if shown {
-        how::VIEWS
-    } else {
+    if !shown {
         // Known readable, asked while the mapping holds still.
         let why = crate::watch::read_only_why(src as usize, len);
         if why != 0 {
             not_in_place(2 + usize::from(why), len);
-            step_read(how::NOT_SHOWN);
             return false;
         }
-        how::GUARDS
-    };
+    }
     // SAFETY: `dst` is the caller's mapped writable memory of `len`
     // bytes; the source's pages are committed and read-only by our
     // hand, or shown by views the runtime mapped committed, and stay
     // committed while `_held` is held.
-    let done = crate::vmcalls::timed(
-        || unsafe { copy_in_place(dst, src, len) } == 0,
-        |_| crate::vmcalls::Vm::ReadInPlace,
-    );
-    step_read(if done { taken } else { how::FAULTED });
-    done
+    unsafe { copy_in_place(dst, src, len) == 0 }
 }
 
 #[cfg(test)]

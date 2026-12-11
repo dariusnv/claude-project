@@ -214,7 +214,6 @@ pub fn run(
             };
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
-            let named = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
                     s.spawn(|| {

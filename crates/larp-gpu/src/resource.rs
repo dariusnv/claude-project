@@ -1405,9 +1405,6 @@ pub(crate) enum Creation {
 }
 
 impl Creation {
-    pub(crate) fn index(self) -> usize {
-        self as usize
-    }
 }
 
 /// How `this` (a texture) came to be.
@@ -1896,11 +1893,6 @@ impl HostTexture {
         self.flags
     }
 
-    /// Whether its contents go up at the title's events ([`HostTexture::fed`]).
-    pub(crate) fn fed(&self) -> bool {
-        self.fed.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
     /// Its contents go up at the title's events from now on; whether they
     /// did before.
     pub(crate) fn feed(&self) -> bool {
@@ -2329,7 +2321,7 @@ fn hand_out_resource(
     }
     // A buffer at a piece's address (`crate::pieces`) is no title buffer:
     // binds there are the piece's buffer's.
-    if desc.dimension == BUFFER && !crate::pieces::holds(resource.data() as u64, desc.width) {
+    if desc.dimension == BUFFER && !crate::pieces::holds(resource.data() as u64) {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
@@ -3196,8 +3188,8 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
     if !out.is_null() {
         // A buffer at a piece's address (`crate::pieces`): its system copy.
         let data = resource(this).data();
-        let data = if resource(this).desc.dimension == BUFFER && crate::pieces::holds(data as u64, 1) {
-            crate::pieces::readable(data as u64, resource(this).desc.width, crate::pieces::Reader::Map) as *mut u8
+        let data = if resource(this).desc.dimension == BUFFER && crate::pieces::holds(data as u64) {
+            crate::pieces::readable(data as u64) as *mut u8
         } else {
             data
         };

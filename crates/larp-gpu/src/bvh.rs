@@ -53,7 +53,7 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
-    let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
+    let ib = crate::pieces::readable(ib);
     let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
         return 0;
     };
@@ -139,8 +139,8 @@ pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *cons
 /// list, count, descs, cpu addresses of the sources)`: the host structures alone. The DLL's
 /// call is an HRESULT (E_INVALIDARG for a source that is not dehydrated); the host
 /// build does not read the source, and answers S_OK.
-pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
-    crate::rt::rehydrated(list, count, descs, cpu);
+pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *const u8, _cpu: *const u64) -> i32 {
+    crate::rt::rehydrated(list, count, descs);
     0
 }
 

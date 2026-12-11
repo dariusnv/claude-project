@@ -105,7 +105,6 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR, s};
 
-use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
@@ -1148,8 +1147,7 @@ pub(crate) fn released(at: usize, len: usize) {
 /// Beside it, from the same look-up, the address of that top level's instance array
 /// ([`SLOT_INSTANCES`]): for the empty top level, or one with no instances, the pool's start
 /// (a top level with no instances has no hit, so it is not read).
-pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u32) -> Option<(u64, u64)> {
-    let _ = view;
+pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str) -> Option<(u64, u64)> {
     let ready = made();
     let Some(ready) = ready else {
         count(hash, P_DROPPED);
@@ -1674,7 +1672,6 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     let host = host()?;
     // SAFETY: a slot of our heap; a structure view names no resource.
     unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
-    crate::shows::wrote(at, None, "as a structure's view");
     let resource = shown.resource.clone();
     // What it showed before goes once the submissions running now have finished.
     if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
@@ -2065,10 +2062,9 @@ fn post_asks(d: u64) -> Vec<u64> {
 /// In place of the DLL's `RehydrateRaytracingAccelerationStructureBatched2X(list, count, descs,
 /// cpu)`: full builds from the descriptions' inputs. Diagnostics builds also count the opaque
 /// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
-pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
+pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
-    let _ = cpu;
     let mut jobs = Vec::new();
     // (the description's index, its address, its destination)
     let dests: Vec<(u64, u64, u64)> = (0..u64::from(count.min(4096)))
@@ -2081,8 +2077,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     // resource is loaded (or names one where its memory was not seen taken back).
     let over = map_read().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
-    for (i, d, dest) in dests {
-        let _ = i;
+    for (_, d, dest) in dests {
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !0x20;
             size_job(ready, &mut job);
@@ -2610,10 +2605,8 @@ fn geometry(
             let header = vb.checked_sub(HEADER).ok_or(Refusal::Header)?;
             // Readable title memory: a page that is not reads as zeros in a
             // copy. A piece's address is not memory: its system copy is
-            // read (`crate::pieces`), and a header outside the vertex
-            // buffer's piece is counted.
-            crate::pieces::header(header, vb);
-            read::<[u32; 8]>(crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header)).ok_or(Refusal::Header)?;
+            // read (`crate::pieces`).
+            read::<[u32; 8]>(crate::pieces::readable(header)).ok_or(Refusal::Header)?;
             copy_of(header, HEADER + len)? + HEADER
         } else {
             copy_of(vb, len)?
@@ -2713,7 +2706,7 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     let Some(ready) = made() else { return };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
         for (copy, at, len) in &copies {
-            copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
+            copy.refresh(l, *at, *len);
         }
         let passes = record_jobs(ready, l, jobs, rehydrate);
         if passes {
@@ -3269,7 +3262,7 @@ fn give_sizes(
         };
         for &dest in &job.posts {
             // At a piece's address (`crate::pieces`): not memory; refused.
-            if crate::pieces::holds(dest, 8) {
+            if crate::pieces::holds(dest) {
                 crate::pieces::refused(crate::pieces::Refused::PostBuild, dest, 8);
                 continue;
             }
@@ -3289,7 +3282,7 @@ fn give_sizes(
                 C[C_POST_NO_COPY].fetch_add(1, Ordering::Relaxed);
                 continue;
             };
-            copy.refresh(l, dest, 8, Ask::sized(Who::RtRange, 8));
+            copy.refresh(l, dest, 8);
             copy.gpu_writes(l, dest, 8);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).

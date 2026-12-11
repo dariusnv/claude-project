@@ -43,7 +43,6 @@ use std::sync::{Arc, Mutex};
 use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
 use windows::Win32::Graphics::Direct3D12::*;
 
-use crate::askwhy::{Ask, Who};
 use crate::descriptor::host::HostHeap;
 use crate::host::{HostList, host};
 use crate::shadow::Shadow;
@@ -308,7 +307,7 @@ impl Memory {
             return Err("not the title's memory");
         }
         // A piece's address is no memory of the process's (`crate::pieces`).
-        if !crate::pieces::holds(start, PAGE) && !crate::texture::committed(start as *const u8, PAGE as usize) {
+        if !crate::pieces::holds(start) && !crate::texture::committed(start as *const u8, PAGE as usize) {
             self.refused.insert(page);
             return Err("not the title's memory");
         }
@@ -714,7 +713,7 @@ pub(crate) fn ready(
             }
             if each == 2 {
                 count(W_REFRESHED, len);
-                c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
+                c.shadow.refresh(list, start, len);
             } else if c.shadow.uploaded() {
                 // A buffer object the title made for the CPU to write and the
                 // GPU to read: that a program storing by address could reach

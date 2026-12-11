@@ -9,15 +9,11 @@ publish.workspace = true
 
 [dependencies]
 memchr.workspace = true
-larp-core.workspace = true
-larp-formats.workspace = true
 tracing.workspace = true
 zlib-rs.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-thiserror.workspace = true
 larp-loader.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
 
 [lints]
 workspace = true

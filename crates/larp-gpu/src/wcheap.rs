@@ -75,7 +75,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 
-use crate::finals::{Class, Ended};
+use crate::finals::Class;
 
 /// What the title's creation of a buffer under way on this thread says
 /// ([`creating`]), and what was taken inside it.
@@ -256,12 +256,11 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     } else if c.allocates && len > 0 && c.mem_flags & 0x1F80 != 0x980 {
         let decided = crate::bufobj::decide(class_bind(&c), c.mem_flags, start, len);
         c.decided = Some(decided);
-        decided.ok().map(|heap| crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, true, false))
+        decided.ok().map(|heap| crate::bufobj::Object::new(start, len, heap, true, false))
     } else {
         None
     };
     CREATING.with(|cell| cell.set(Some(c)));
-    let _ = left;
     if let Some(object) = object {
         OBJECT.with(|o| *o.borrow_mut() = Some(object.clone()));
         return Registered::Uploaded(object);
@@ -297,7 +296,7 @@ fn object_created(resource: &Resource) -> bool {
             CREATING.with(|cell| cell.set(Some(c)));
             decided.ok().map(|heap| {
                 let object =
-                    crate::bufobj::Object::new(resource.memory, resource.len, c.bind, c.mem_flags, heap, false, false);
+                    crate::bufobj::Object::new(resource.memory, resource.len, heap, false, false);
                 crate::shadow::register_object(object.clone());
                 object
             })
@@ -324,22 +323,14 @@ pub fn create_ended(ok: bool) {
     if ok && let Some(Err(why)) = c.decided {
         crate::bufobj::left_out(why);
     }
-    if let Some((start, len, true)) = c.registered {
+    if let Some((start, _, true)) = c.registered
+        && !ok
+    {
         if c.readback {
-            // Counted as readback objects, not as taken buffers.
-            if !ok {
-                crate::copyback::readbacks::released(start);
-                crate::regions::untake(start);
-                crate::shadow::let_go_taken(start as u64);
-            }
-            let _ = len;
-        } else if ok {
-            let _ = len;
-        } else {
-            crate::regions::untake(start);
-            crate::shadow::let_go_taken(start as u64);
+            crate::copyback::readbacks::released(start);
         }
-    } else if ok && c.registered.is_none() && c.allocates && take_bind(class_bind(&c)) && c.mem_flags & 3 <= 1 {
+        crate::regions::untake(start);
+        crate::shadow::let_go_taken(start as u64);
     }
 }
 
@@ -379,7 +370,7 @@ pub fn created_borrowed(resource: Resource) {
             }
         })
     };
-    let object = decided.ok().map(|heap| crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, false, true));
+    let object = decided.ok().map(|heap| crate::bufobj::Object::new(start, len, heap, false, true));
     let decided = match &object {
         Some(object) if crate::bufobj::created_borrowed(object) => {
             crate::shadow::register_object(object.clone());
@@ -428,12 +419,6 @@ static READ_LOCKS_TAKEN: AtomicU64 = AtomicU64::new(0);
 /// Creations over a taken buffer whose release was not seen, since the
 /// start (must be 0): [`created`] gives the old one back.
 static STALE_TAKES: AtomicU64 = AtomicU64::new(0);
-
-/// Another title buffer was still registered over a buffer being taken,
-/// and was let go (`crate::shadow::register`); `copy`: it had a host copy.
-pub(crate) fn stale_entry(copy: bool) {
-    let _ = copy;
-}
 
 // ----- The registry of the heap's buffers -----
 
@@ -537,7 +522,7 @@ pub fn locked(lock: Lock) {
     if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
         return;
     }
-    crate::finals::end(lock.ptr, end, Ended::LockOpened);
+    crate::finals::end(lock.ptr, end);
     let mut open = open();
     let entry = open.entry(lock.ptr).or_insert(Open { end, openers: 0 });
     entry.end = entry.end.max(end);
@@ -553,23 +538,6 @@ fn lock_object(lock: &Lock) -> Option<std::sync::Arc<crate::bufobj::Object>> {
         .and_then(|resource| crate::bufobj::at(resource.memory))
         .or_else(|| crate::bufobj::holding(lock.ptr))?;
     object.in_class().then_some(object)
-}
-
-/// Why an unlock in the heap made nothing final (diagnostics).
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum NotFinal {
-    /// No lock was seen open at its pointer (a lock that failed).
-    NoLock,
-    /// Another lock on the range is still open.
-    StillOpen,
-    /// Not a write lock (mode other than 2).
-    NotWrite,
-    /// A texture.
-    Texture,
-    /// Not memory the buffer owns from this heap, or the range lies
-    /// outside the buffer or the heap.
-    NotOwned,
 }
 
 /// `tex_unlock(lock)` is about to run: the end of a write window. The
@@ -592,7 +560,7 @@ pub fn unlocking(lock: Lock) {
     {
         crate::bufobj::lock_closing(&object);
         let how = crate::shadow::object_written(&object);
-        crate::bufobj::closed(&object, how);
+        crate::bufobj::closed(how);
         return;
     }
     let Some(resource) = lock.resource else { return };
@@ -616,31 +584,22 @@ pub fn unlocking(lock: Lock) {
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
     if seen.is_some() && lock.mode != 1 && is_taken(&resource) {
-        let now = crate::shadow::taken_written(resource.memory as u64);
-        let _ = now;
+        crate::shadow::taken_written(resource.memory as u64);
         return;
     }
     let (start, end) = (
         lock.ptr.max(resource.memory),
         lock.ptr.saturating_add(lock.size).min(resource.memory.saturating_add(resource.len)),
     );
-    let why = match seen {
-        None => Some(NotFinal::NoLock),
-        Some(false) => Some(NotFinal::StillOpen),
-        _ if lock.mode != 2 => Some(NotFinal::NotWrite),
-        _ if resource.texture() => Some(NotFinal::Texture),
-        _ if !resource.owned_here() || start >= end || !crate::regions::in_wc_heap(start, end - start) => {
-            Some(NotFinal::NotOwned)
-        }
-        _ => None,
-    };
-    match why {
-        Some(why) => {
-            let _ = why;
-        }
-        None => {
-            crate::finals::make(Class::WcHeap, start, end, resource.memory, "an unlock");
-        }
+    // A write lock seen closed on a buffer of ours in the heap: its range is final.
+    if seen == Some(true)
+        && lock.mode == 2
+        && !resource.texture()
+        && resource.owned_here()
+        && start < end
+        && crate::regions::in_wc_heap(start, end - start)
+    {
+        crate::finals::make(Class::WcHeap, start, end, resource.memory);
     }
 }
 
@@ -661,17 +620,16 @@ pub fn created(resource: Resource, initial_data: bool) {
         return;
     }
     let taken = mine.is_some() && crate::regions::in_taken(resource.memory, resource.len);
-    let ring = CREATING.with(Cell::get).is_some_and(|c| c.ring);
     // A taken buffer and a buffer object have no final range: nothing
     // refreshes their copies.
     if taken || uploaded {
-        crate::finals::end(resource.memory, end, Ended::Allocated);
+        crate::finals::end(resource.memory, end);
         return;
     }
     if initial_data {
-        crate::finals::make(Class::WcHeap, resource.memory, end, resource.memory, "a creation with initial data");
+        crate::finals::make(Class::WcHeap, resource.memory, end, resource.memory);
     } else {
-        crate::finals::end(resource.memory, end, Ended::Allocated);
+        crate::finals::end(resource.memory, end);
     }
 }
 
@@ -698,7 +656,7 @@ pub fn released(memory: usize, cpu_kind: u8) {
     if crate::regions::untake(memory) {
         crate::shadow::let_go_taken(memory as u64);
     }
-    crate::finals::end_origin(Class::WcHeap, memory, Ended::BufferReleased);
+    crate::finals::end_origin(Class::WcHeap, memory);
 }
 
 /// At the return of a creation that allocated `resource`'s memory (mem_flags

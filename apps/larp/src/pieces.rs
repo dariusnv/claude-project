@@ -186,10 +186,10 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
         };
         // Where the GPU reads the bytes, and where the CPU has them.
         let mut piece = None;
-        let (gpu, system) = if larp_hle::pieces::holds(memory, 1) {
+        let (gpu, system) = if larp_hle::pieces::holds(memory) {
             (memory, larp_hle::pieces::system(memory).unwrap_or(memory))
         } else {
-            piece = larp_hle::pieces::make(buf, get::<usize>(buf), memory as usize, size as usize, bind);
+            piece = larp_hle::pieces::make(buf, memory as usize, size as usize);
             (piece.unwrap_or(memory), memory)
         };
         // SAFETY: the title's test, one argument.
@@ -341,7 +341,7 @@ extern "system" fn uav_alias(slot: usize, key: u64, source: usize) -> u64 {
         let buffer = get::<usize>(source + 0x10);
         let mut init = [0u8; 0x28];
         if buffer != 0 {
-            let memory = larp_hle::pieces::alias_source(buffer, u64::from(size)).unwrap_or(get::<u64>(buffer + 0x18));
+            let memory = larp_hle::pieces::alias_source(buffer).unwrap_or(get::<u64>(buffer + 0x18));
             init[0x10..0x18].copy_from_slice(&memory.to_le_bytes());
             init[0x18..0x20].copy_from_slice(&u64::from(size).to_le_bytes());
         } else {

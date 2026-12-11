@@ -253,14 +253,22 @@ fn ours(target: Target, value: Option<f64>) {
     }
 }
 
-/// A settings file's text, decoded as `controls.ini` is
-/// (`mouse::decode_controls`): UTF-16 by its byte order mark, else UTF-8
-/// with any byte that is not (a code page's accented letter in a comment)
+/// A settings file's text: UTF-16 by its byte order mark, else UTF-8 with
+/// any byte that is not (a code page's accented letter in a comment)
 /// replaced, and without a leading byte order mark. Read as strict UTF-8,
 /// such a file was refused whole: none of its values was used, and the
 /// menu's next change wrote it anew from what it had, nothing.
 fn read_text(path: &Path) -> std::io::Result<String> {
-    let text = crate::modules::gameinput::mouse::decode_controls(&std::fs::read(path)?);
+    let bytes = std::fs::read(path)?;
+    let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
+        let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
+        char::decode_utf16(words).map(|c| c.unwrap_or('\u{FFFD}')).collect()
+    };
+    let text: String = match bytes.as_slice() {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        bytes => String::from_utf8_lossy(bytes).into_owned(),
+    };
     Ok(match text.strip_prefix('\u{FEFF}') {
         Some(rest) => rest.to_owned(),
         None => text,
@@ -532,9 +540,6 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
     });
-    larp_gpu::on_presenter_message(Some(
-        crate::modules::gameinput::mouse::handle_window_message,
-    ));
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -893,10 +898,6 @@ mod tests {
         assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
         assert_eq!(parse(res, "default"), Some(None));
         assert_eq!(parse(res, "800x600"), None);
-    }
-
-    #[test]
-    fn legacy_ui_size_only_uses_active_virtual_hud() {
     }
 
     /// The hold writes only when the title's value differs from what was

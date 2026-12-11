@@ -24,12 +24,9 @@ pub(crate) struct AtClose {
 }
 
 impl AtClose {
-    /// Whether a fill of `len` bytes from `src` (made by `from`) is held for
-    /// the close, then held; else it stays a step of the submission.
-    pub(crate) fn hold(&mut self, dst: usize, src: usize, len: usize, from: crate::host::StepFrom) -> bool {
-        if from != crate::host::StepFrom::FillTable {
-            return false;
-        }
+    /// Whether a table's fill of `len` bytes from `src` is held for the
+    /// close, then held; else it stays a step of the submission.
+    pub(crate) fn hold(&mut self, dst: usize, src: usize, len: usize) -> bool {
         if !crate::regions::in_execute_read(src, len) {
             return false;
         }
@@ -40,18 +37,15 @@ impl AtClose {
     /// The held fills, done now on this thread: at the list's close, or
     /// (`closed` false) by the submission for a list that came to it
     /// without one.
-    pub(crate) fn run(&mut self, closed: bool) {
+    pub(crate) fn run(&mut self) {
         if self.fills.is_empty() {
             return;
         }
         for &(dst, src, len) in &self.fills {
             // Its source in place where views the runtime mapped show it
             // (`crate::safecopy::read`), as the step at submission reads it.
-            let read = crate::safecopy::step();
             crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
-            drop(read);
         }
-        let _ = closed;
         self.fills.clear();
     }
 

@@ -464,15 +464,6 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
         })
 }
 
-/// Whether [`translate`] of `container` can differ between builds with and without the
-/// `diagnostics` feature: in a diagnostics build, for a program with a site with a candidate body
-/// in [`sites`]' table, which such a build counts ([`sites::counted`], for no other program).
-/// The translation reads the feature nowhere else but in [`loop_limit`], whose value is a setting
-/// of its own. The shader cache keys on it.
-pub fn differs_by_diagnostics(container: &[u8]) -> bool {
-    false
-}
-
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on.

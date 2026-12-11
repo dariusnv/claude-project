@@ -1115,7 +1115,6 @@ pub extern "system" fn XMemMapPhysicalPages(
         // SAFETY: the title passes `n` page numbers.
         let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
         if shown_already(&physical, base, wanted) {
-            larp_gpu::mapping_note(3, n as u64);
             return address;
         }
     }
@@ -1263,7 +1262,6 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     let mut i = 0;
     while i < n {
         if shown[i] {
-            larp_gpu::mapping_note(3, 1);
             i += 1;
             continue;
         }
@@ -1363,9 +1361,9 @@ fn lift(physical: &mut Physical, at: usize) {
     };
     larp_gpu::title_memory_view_again(at, size);
     // SAFETY: a view we mapped; it becomes a placeholder again.
-    let unmapped = larp_gpu::mapping_call(true, || unsafe {
+    let unmapped = unsafe {
         UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
-    });
+    };
     if unmapped != 0 {
         physical.placeholders.one(at, size);
     }
@@ -1403,22 +1401,14 @@ fn join_split(physical: &mut Physical, base: usize, len: usize, spared: [bool; 2
         // SAFETY: splits a placeholder around one page (failing harmlessly
         // when the page is the whole placeholder); acts only on
         // placeholders.
-        let split = larp_gpu::mapping_call_of(
-            larp_gpu::MappingCall::Split,
-            || unsafe { VirtualFree(edge as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0 },
-            |&split| split,
-        );
+        let split = unsafe { VirtualFree(edge as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0 };
         if split {
             physical.placeholders.split(edge, PAGE);
         }
     }
     // SAFETY: joins placeholders that lie side by side over exactly the
     // range; fails and changes nothing otherwise.
-    let joined = larp_gpu::mapping_call_of(
-        larp_gpu::MappingCall::Split,
-        || unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != 0 },
-        |&joined| joined,
-    );
+    let joined = unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != 0 };
     if joined {
         physical.placeholders.one(base, len);
     }
@@ -1434,21 +1424,18 @@ fn join_split(physical: &mut Physical, base: usize, len: usize, spared: [bool; 2
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (usize, usize)) -> bool {
     // SAFETY: maps the section in place of the placeholder that is exactly
     // the range; changes nothing where there is none.
-    // (Timed with larp_gpu's memory-map calls in diagnostics builds.)
-    let replace = || {
-        larp_gpu::mapping_call(false, || unsafe {
-            MapViewOfFile3(
-                slice.section.0,
-                GetCurrentProcess(),
-                base as *const c_void,
-                (slice.index * PAGE) as u64,
-                len,
-                MEM_REPLACE_PLACEHOLDER,
-                PAGE_READWRITE,
-                std::ptr::null_mut(),
-                0,
-            )
-        })
+    let replace = || unsafe {
+        MapViewOfFile3(
+            slice.section.0,
+            GetCurrentProcess(),
+            base as *const c_void,
+            (slice.index * PAGE) as u64,
+            len,
+            MEM_REPLACE_PLACEHOLDER,
+            PAGE_READWRITE,
+            std::ptr::null_mut(),
+            0,
+        )
     };
     // Where the range is known to be exactly one placeholder (a page mapped
     // before and taken away since: every mapping of it after the first), a
@@ -1457,10 +1444,8 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     // goes on as it would have: split, map.
     let mut view = MEMORY_MAPPED_VIEW_ADDRESS { Value: std::ptr::null_mut() };
     if physical.placeholders.exact(base, len) {
-        larp_gpu::mapping_note(4, 1);
         view = replace();
         if view.Value as usize != base {
-            larp_gpu::mapping_note(5, 1);
             physical.placeholders.forget(base, len);
         }
     }
@@ -1468,11 +1453,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
         // SAFETY: splits the placeholder around the range (failing
         // harmlessly when the range is the whole placeholder or lies over
         // several); acts only on placeholders.
-        let split = larp_gpu::mapping_call_of(
-            larp_gpu::MappingCall::Split,
-            || unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0 },
-            |&split| split,
-        );
+        let split = unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0 };
         if split {
             physical.placeholders.split(base, len);
         }
@@ -1645,7 +1626,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             larp_gpu::title_memory_view_again(gone_end, at + size - gone_end);
         }
         // SAFETY: a view we mapped; it becomes a placeholder again.
-        let unmapped = larp_gpu::mapping_call(true, || unsafe {
+        let unmapped = unsafe {
             UnmapViewOfFile2(
                 GetCurrentProcess(),
                 MEMORY_MAPPED_VIEW_ADDRESS {
@@ -1653,7 +1634,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 },
                 MEM_PRESERVE_PLACEHOLDER,
             )
-        });
+        };
         // A placeholder of exactly the view's range (what is mapped again
         // of it below splits it).
         if unmapped != 0 {

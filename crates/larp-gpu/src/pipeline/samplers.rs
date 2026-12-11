@@ -229,7 +229,6 @@ fn places_with_fast(
     title_ok: &std::sync::atomic::AtomicBool,
     made_lock: &Mutex<Made>,
     samplers: &[StaticSampler],
-    run: impl Fn() -> u128,
     mut unlisted: impl FnMut(&Words) -> Option<ID3D12RootSignature>,
 ) -> Vec<u8> {
     if samplers.is_empty() {
@@ -264,10 +263,6 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
         &PRIMED_TITLE_OK,
         made,
         samplers,
-        || {
-            RUN_OWN.set(true);
-            run()
-        },
         |w| match root_with(device, w) {
             Ok(root) => Some(root),
             Err(e) => {
@@ -625,36 +620,32 @@ mod tests {
         let made_fast = Mutex::new(Made { samplers: TITLE.to_vec(), seeded_len: TITLE.len(), _roots: Vec::new() });
         let slow_flag = AtomicBool::new(false);
         let made_slow = Mutex::new(Made { samplers: TITLE.to_vec(), seeded_len: TITLE.len(), _roots: Vec::new() });
-        let with_run = || {
-            RUN_OWN.set(true);
-            run()
-        };
 
         let batch = [sampler(&TITLE[0]), sampler(&TITLE[12]), sampler(&TITLE[24])];
-        let expected = places_with_fast(&slow_flag, &made_slow, &batch, with_run, |_| None);
+        let expected = places_with_fast(&slow_flag, &made_slow, &batch, |_| None);
         assert!(!take_run_own());
 
         // Hold `made_fast` across the call to prove TITLE lookups never touch the mutex.
         let held = made_fast.lock().unwrap();
-        let actual = places_with_fast(&title_ok, &made_fast, &batch, with_run, |_| panic!("TITLE lookup should not make root"));
+        let actual = places_with_fast(&title_ok, &made_fast, &batch, |_| panic!("TITLE lookup should not make root"));
         assert_eq!(actual, expected);
         assert!(!take_run_own());
-        assert!(places_with_fast(&title_ok, &made_fast, &[], with_run, |_| panic!("empty should not make root")).is_empty());
+        assert!(places_with_fast(&title_ok, &made_fast, &[], |_| panic!("empty should not make root")).is_empty());
         drop(held);
 
         // Non-TITLE sampler falls back to the slow path and marks RUN_OWN.
         let mut custom = TITLE[0];
         custom[4] = 0.25f32.to_bits();
         let mixed = [sampler(&TITLE[3]), sampler(&custom)];
-        let mixed_fast = places_with_fast(&title_ok, &made_fast, &mixed, with_run, |_| None);
+        let mixed_fast = places_with_fast(&title_ok, &made_fast, &mixed, |_| None);
         assert!(take_run_own());
-        let mixed_slow = places_with_fast(&slow_flag, &made_slow, &mixed, with_run, |_| None);
+        let mixed_slow = places_with_fast(&slow_flag, &made_slow, &mixed, |_| None);
         assert!(take_run_own());
         assert_eq!(mixed_fast, mixed_slow);
 
         // When prime failed (`title_ok == false`), TITLE samplers still use the locked path.
         let failed_made = Mutex::new(Made { samplers: Vec::new(), seeded_len: 0, _roots: Vec::new() });
-        let failed_name = places_with_fast(&slow_flag, &failed_made, &[sampler(&TITLE[1])], with_run, |_| None);
+        let failed_name = places_with_fast(&slow_flag, &failed_made, &[sampler(&TITLE[1])], |_| None);
         assert_eq!(failed_name.len(), 14 + 4 + 4 + 16);
         assert!(take_run_own());
     }
@@ -683,7 +674,7 @@ mod tests {
                 s.spawn(move || {
                     let mut sum = 0usize;
                     for i in 0..PIPELINES_PER_THREAD {
-                        let out = places_with_fast(slow_flag, slow_made, &samples[(i + t) % samples.len()], || 1, |_| None);
+                        let out = places_with_fast(slow_flag, slow_made, &samples[(i + t) % samples.len()], |_| None);
                         sum = sum.wrapping_add(out.len());
                     }
                     std::hint::black_box(sum);
@@ -702,7 +693,7 @@ mod tests {
                 s.spawn(move || {
                     let mut sum = 0usize;
                     for i in 0..PIPELINES_PER_THREAD {
-                        let out = places_with_fast(fast_flag, fast_made, &samples[(i + t) % samples.len()], || 1, |_| None);
+                        let out = places_with_fast(fast_flag, fast_made, &samples[(i + t) % samples.len()], |_| None);
                         sum = sum.wrapping_add(out.len());
                     }
                     std::hint::black_box(sum);

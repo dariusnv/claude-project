@@ -445,63 +445,30 @@ pub(crate) fn in_class(class: Class, at: usize) -> bool {
     FINALS.in_class(class, at)
 }
 
-/// Why final ranges stopped being final.
-#[derive(Clone, Copy)]
-#[repr(u8)]
-pub(crate) enum Ended {
-    /// An event of the title's over them (counted only).
-    Replaced,
-    /// `xmem_stream_free_single_chunk_q`.
-    Released,
-    /// `xmem_resource_map_release_q`: a tiny chunk, or a map going back
-    /// whole.
-    ReleasedInMap,
-    /// A write of ours that puts what shaders wrote back into title memory.
-    CopiedBack,
-    /// Any other write of ours: a storage read, a title copy carried out
-    /// in title memory.
-    Written,
-    /// A write lock of the title's opened over them (`tex_lock`).
-    LockOpened,
-    /// The buffer's memory went back to the heap (`gbuf_release_parts`).
-    BufferReleased,
-    /// A buffer's fresh allocation over them (`gbuf_create_resource`
-    /// without initial data).
-    Allocated,
-}
-
-/// Diagnostics: `gone` stopped being final for `why`.
-fn gone_for(gone: &[Arc<Final>], why: Ended) {
-    let _ = (gone, why);
-}
-
-/// Ends the final ranges sharing a byte with `[from, to)`, counted under
-/// `why`; the write lock only if there are any.
-pub(crate) fn end(from: usize, to: usize, why: Ended) {
+/// Ends the final ranges sharing a byte with `[from, to)`; the write lock
+/// only if there are any.
+pub(crate) fn end(from: usize, to: usize) {
     if !touches(from, to) {
         return;
     }
     if !has_overlapping(&finals().map, from, to) {
         return;
     }
-    let gone = FINALS.remove_overlapping(from, to);
-    gone_for(&gone, why);
+    FINALS.remove_overlapping(from, to);
 }
 
 /// Ends the final ranges of `class` whose origin is `origin`, from `origin`
 /// on in address order (a buffer's: they lie in its allocation, which
 /// starts at its origin and holds no other buffer's).
-pub(crate) fn end_origin(class: Class, origin: usize, why: Ended) {
-    let gone = FINALS.remove_origin(class, origin);
-    gone_for(&gone, why);
+pub(crate) fn end_origin(class: Class, origin: usize) {
+    FINALS.remove_origin(class, origin);
 }
 
 /// `[start, end)` is final from now on, of `class`, with a new generation,
 /// in place of any final range it overlaps. `how` names the title event
 /// (diagnostics). Returns the range's generation.
-pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize, how: &'static str) -> u64 {
+pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize) -> u64 {
     let generation = GENERATION.fetch_add(1, Relaxed);
-    let _ = how;
     let entry = Arc::new(Final {
         start,
         end,
@@ -509,8 +476,7 @@ pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize, how: &
         class,
         origin,
     });
-    let gone = FINALS.insert_replacing(entry);
-    gone_for(&gone, Ended::Replaced);
+    FINALS.insert_replacing(entry);
     generation
 }
 
@@ -520,25 +486,15 @@ pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize, how: &
 /// final there stops being so: the write watch and the guards see the
 /// write, as everywhere else. Addresses in the streaming pager's window A
 /// are found at their window-B address too.
-pub(crate) fn written(at: usize, len: usize, copy_back: bool) {
+pub(crate) fn written(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    let why = if copy_back { Ended::CopiedBack } else { Ended::Written };
     let to = at.saturating_add(len);
-    end(at, to, why);
+    end(at, to);
     if let Some(bound) = crate::streamed::alias(at) {
-        end(bound, bound.saturating_add(len), why);
+        end(bound, bound.saturating_add(len));
     }
-}
-
-/// The runtime changed what title memory `[at, at + len)` shows. The pager
-/// unmaps a chunk's pages only after its release, and the runtime's own
-/// remapping of a view maps the same pages again at the same addresses:
-/// nothing final changes. Counted where it meets a final range (the
-/// premise is that no new bytes come of it; the check would see them).
-pub(crate) fn remapped(at: usize, len: usize) {
-    let _ = (at, len);
 }
 
 /// What a host copy holds of final ranges: per range (by start), its
@@ -623,17 +579,6 @@ fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> 
     out
 }
 
-/// Which reader brings a host copy up to date ([`refresh`]).
-#[derive(Clone, Copy)]
-pub(crate) enum Path {
-    /// A refresh of a buffer's host copy at submission
-    /// (`crate::shadow::Shadow::update`).
-    Refresh,
-    /// A root view taken by the engine's size
-    /// (`crate::shadow::Shadow::take_exact`).
-    BySize,
-}
-
 /// Brings `[from, to)` of a host copy up to date as far as final ranges
 /// go: the parts of final ranges the copy does not hold at their current
 /// generation are copied with `copy` (from title memory into the copy,
@@ -646,7 +591,6 @@ pub(crate) fn refresh(
     held: &Held,
     from: usize,
     to: usize,
-    path: Path,
     mut copy: impl FnMut(usize, usize) -> usize,
 ) -> Option<(Vec<(usize, usize)>, usize)> {
     if !touches(from, to) {
@@ -688,7 +632,6 @@ pub(crate) fn refresh(
         copied += copy(a, b);
         held.mark(f, a, b);
     }
-    let _ = path;
     Some((plain, copied))
 }
 

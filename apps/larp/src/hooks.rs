@@ -1140,7 +1140,6 @@ extern "system" fn chunk_released(address: u64, size: u64, is_physical: u64) -> 
             pager_windows(),
             address as usize,
             size as usize,
-            larp_hle::streamed::Release::Chunk,
         );
     }
     original(address, size, is_physical)
@@ -1160,7 +1159,7 @@ extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
     let windows = pager_windows();
     for (address, size) in chunks {
         if address != 0 && (whole || size < 0x801) {
-            larp_hle::streamed::released(windows, address, size, larp_hle::streamed::Release::InMap);
+            larp_hle::streamed::released(windows, address, size);
         }
     }
     original(manager, map)
@@ -1882,7 +1881,7 @@ extern "system" fn buffer_released(buffer: *const u8) -> u64 {
         unsafe { std::mem::transmute(BUFFER_RELEASE.load(Ordering::Acquire)) };
     // SAFETY: the buffer the title passed, alive for this call.
     let resource = unsafe { resource_at(buffer) };
-    larp_hle::pieces::ended(buffer as usize, resource.memory);
+    larp_hle::pieces::ended(buffer as usize);
     larp_hle::wcheap::buffer_releasing(resource);
     original(buffer)
 }
@@ -2699,7 +2698,6 @@ static VIDEO_FIELDS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 /// its return address; the other argument registers are passed on as they
 /// come and `rax` is passed back.
 extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u64 {
-    use larp_hle::texevents::VideoSkip;
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(WRITEBACK.load(Ordering::Acquire)) };
@@ -2715,17 +2713,14 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
     // offsets are the build's (`VideoPlanes`).
     let (no_textures, state) = unsafe { (p.add(no_textures_at).read(), p.add(state_at).read()) };
     if no_textures != 0 {
-        larp_hle::texevents::video_skipped(VideoSkip::NoTextures);
         return result;
     }
     if usize::from(state) != playing {
-        larp_hle::texevents::video_skipped(VideoSkip::NotPlaying);
         return result;
     }
     // SAFETY: as above.
     let set = unsafe { p.add(set_at).cast::<u32>().read_unaligned() };
     if set as usize >= sets {
-        larp_hle::texevents::video_skipped(VideoSkip::SetIndex);
         return result;
     }
     let mut present = Vec::with_capacity(planes);
@@ -2739,7 +2734,7 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
             present.push((plane as u32, buffer as usize));
         }
     }
-    larp_hle::texevents::video_written(pager_windows(), player as usize, set, &present);
+    larp_hle::texevents::video_written(pager_windows(), set, &present);
     result
 }
 

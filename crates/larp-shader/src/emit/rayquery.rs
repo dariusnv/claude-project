@@ -375,7 +375,7 @@ impl<'a> Lower<'a> {
             Some(g) => self.s.m.bin(c, Bin::And, g, yes),
             None => yes,
         };
-        let (commit, join) = emit_ray_commit(&mut self.s, c, rq, yes, site.flags);
+        let (_, join) = emit_ray_commit(&mut self.s, c, rq, yes, site.flags);
         self.cur = join;
         Ok(())
     }
@@ -384,7 +384,7 @@ impl<'a> Lower<'a> {
     /// committed hit, in lanes that traced; a miss elsewhere. Diagnostics builds count the
     /// hits and keep samples of them.
     fn ray_committed(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
-        let (rq, traced, ray) = self.open_query(s)?;
+        let (rq, traced, _) = self.open_query(s)?;
         let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
         let guard = self.guard(b, i)?;
         let c = self.cur;
@@ -411,7 +411,7 @@ impl<'a> Lower<'a> {
         values.extend(fields.iter().map(|&v| (v, zero)));
         let out = self.end_guarded(gate, &values);
         let j = self.cur;
-        let (hit, t, front, geometry) = (out[0], self.as_int(out[1]), out[2], out[3]);
+        let (hit, t, front) = (out[0], self.as_int(out[1]), out[2]);
         let bary: Vec<V> = out[4..4 + 2 * usize::from(needs_bary)].iter().map(|&v| self.as_int(v)).collect();
         let fields: Vec<V> = out[4 + 2 * usize::from(needs_bary)..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect();
         let kind = self.hit_kind(j, front);

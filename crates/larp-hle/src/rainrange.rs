@@ -32,8 +32,7 @@ static RANGE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
 /// The hooks are about to be placed for this build. Call before them.
 pub fn hooked(table: &'static RainHeightRange) {
-    if TABLE.set(table).is_ok() {
-    }
+    let _ = TABLE.set(table);
 }
 
 /// The phase's prepare has copied its view for the draws: the range that

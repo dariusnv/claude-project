@@ -73,11 +73,6 @@ impl Readback {
         self.alive.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Its copy on the card is `shadow` (`crate::shadow`, when it is made).
-    pub(crate) fn copy_made(&self, shadow: &Arc<Shadow>) {
-        let _ = shadow;
-    }
-
     /// A read-back buffer of its size that no submission in the air uses,
     /// noted as used by `number`.
     fn buffer(&self, host: &Host, number: u64) -> Option<ID3D12Resource> {
@@ -527,26 +522,15 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
     let in_air = rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).front().copied();
     let landed = rb.landed_sent.load(Relaxed);
     let frame = crate::frame::current();
-    let found = match (landed, in_air) {
-        (0, None) => {
-            add(READ_NEVER, 1);
-            3
-        }
-        (0, Some(_)) => {
-            add(READ_NOTHING, 1);
-            2
-        }
+    match (landed, in_air) {
+        (0, None) => add(READ_NEVER, 1),
+        (0, Some(_)) => add(READ_NOTHING, 1),
         (_, Some(_)) => {
             let age = frame.saturating_sub(landed - 1).clamp(1, 3);
             add(READ_IN_AIR + age as usize - 1, 1);
-            1
         }
-        (_, None) => {
-            add(READ_CURRENT, 1);
-            0
-        }
-    };
-    let _ = found;
+        (_, None) => add(READ_CURRENT, 1),
+    }
 }
 
 /// `tex_unlock` is about to run on a lock of the readback object `rb`:

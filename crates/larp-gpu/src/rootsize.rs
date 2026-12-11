@@ -80,8 +80,7 @@ pub fn learned(compute: bool, address: u64, size: u64) {
         return;
     }
     let frame = crate::frame::current();
-    let before = SET.with(|set| set[usize::from(compute)].replace((address, size, frame)));
-    let _ = before;
+    SET.with(|set| set[usize::from(compute)].set((address, size, frame)));
 }
 
 /// The title bound a root shader resource view (or, with `uav`, an
@@ -90,7 +89,7 @@ pub fn learned(compute: bool, address: u64, size: u64) {
 /// this thread for this address in this frame or the last, if one did and
 /// no bind took it yet (it is used up now); never for an unordered access
 /// view. Nothing without the hooks.
-pub(crate) fn bound(compute: bool, uav: bool, slot: u32, address: u64) -> Option<u64> {
+pub(crate) fn bound(compute: bool, uav: bool, address: u64) -> Option<u64> {
     if !HOOKED.load(Relaxed) {
         return None;
     }
@@ -107,7 +106,6 @@ pub(crate) fn bound(compute: bool, uav: bool, slot: u32, address: u64) -> Option
         })
         .filter(|&size| size > 0)
     };
-    let _ = slot;
     size
 }
 

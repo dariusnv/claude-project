@@ -931,20 +931,6 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     feed().cards_own = joined;
 }
 
-/// The heap's named parts are now `named` (the title's frame heaps' buffers
-/// and pools, as the hooks know them): the check reports the bytes that
-/// differ by them. The hooks tell it at each frame flip.
-pub fn regions(named: &[Region]) {
-    let _ = named;
-}
-
-/// The title's frame heaps flipped (after the flip's own [`written`]
-/// calls): with the check, title memory is compared with what went up, the
-/// flip is counted ([`FLIPS`]), and the differing ranges of lists' reads
-/// that are followed far enough are settled ([`Follow::flipped`]).
-pub fn flipped() {
-}
-
 
 
 

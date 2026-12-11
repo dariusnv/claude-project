@@ -58,7 +58,7 @@ pub const INTERFACES: &[Interface] = &[
 type This = *const Object;
 
 /// 2: disabled (the presentation is SDR).
-extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
     tracing::debug!(preference, "HDR mode: disabled (SDR presentation)");
     2
 }

@@ -52,7 +52,7 @@ fn summary(
         for step in &d.copies {
             s.weight += 1;
             match step {
-                &Step::Copy(dst, src, len, _) => {
+                &Step::Copy(dst, src, len) => {
                     s.weight += (len >> 16) as u64;
                     s.reads.push((0, src, src + len, K_COPY));
                     s.reads.push((0, dst, dst + len, K_COPY));
@@ -63,12 +63,12 @@ fn summary(
                         s.writes.push((0, dst, dst + len));
                     }
                 }
-                &Step::Fill(_, src, len, _) => {
+                &Step::Fill(_, src, len) => {
                     s.weight += (len >> 16) as u64;
                     s.reads.push((0, src, src + len, K_FILL));
                 }
                 &Step::HostRead(src, len, _) => s.reads.push((0, src, src + len, K_HOST)),
-                Step::Refresh(copy, address, len, _) | Step::Exact(copy, address, len, _) => {
+                Step::Refresh(copy, address, len) | Step::Exact(copy, address, len) => {
                     let (from, to) = (*address, *address + *len);
                     let mine = std::sync::Arc::as_ptr(copy) as usize;
                     s.reads.push((mine, from, to, K_REFRESH));

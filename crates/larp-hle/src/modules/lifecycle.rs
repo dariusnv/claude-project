@@ -242,7 +242,6 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
-    larp_gpu::on_presenter_message(Some(super::gameinput::mouse::handle_window_message));
     if hwnd.is_null() {
         return;
     }
@@ -339,7 +338,7 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
-    if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
+    if larp_gpu::hide_cursor(hwnd, message, lparam) {
         return 0;
     }
     let title = {
@@ -454,7 +453,7 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
-    // Release any stiff DualSense triggers and stop pad rumble before terminating.
+    // Stop pad rumble before terminating.
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();

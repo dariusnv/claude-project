@@ -118,12 +118,6 @@ pub(crate) fn name(queue: usize) -> &'static str {
 /// Why a host queue was told to wait for the other ([`waited`]): a value
 /// wait of the title's met by a flight's bottom-of-pipe write.
 pub(crate) const WHY_TITLE: usize = 0;
-/// Its lists, or the layer's work in them (copies on the card, the
-/// compare of copies in the card's memory, fills on the card), touch a
-/// texture or a range of a host copy that a flight of the other queue
-/// touches, one of the two writing it (a texture: or taking it to a copy
-/// layout and back for a copy back).
-pub(crate) const WHY_SHARED: usize = 1;
 /// The layer's sends to the graphics queue: there, a send ahead of its
 /// lists (readback objects' bytes and textures up, card copies, the
 /// relay's fetch, tile mappings) touching what a compute
@@ -131,116 +125,14 @@ pub(crate) const WHY_SHARED: usize = 1;
 /// the compute queue, the lists behind the sends before them. (The copy
 /// queue's are not waits for the other queue.)
 pub(crate) const WHY_SEND: usize = 2;
-/// A send on the graphics queue, or a texture a submission does not write
-/// that the layer takes to a copy layout and back, where the layer cannot
-/// tell whether a flight of the other queue
-/// reads it (views picked from a heap by a computed index are not
-/// tracked): behind every flight of the other queue. Or a texture a flight
-/// of the other queue takes to a copy layout and back that the
-/// submission may reach so: behind that flight.
-pub(crate) const WHY_UNTOLD: usize = 3;
 /// A title list with a wait for earlier work (its setup lists, run before
 /// a list that reuses a transient page another queue released): behind
 /// everything submitted before it on the other host queue.
 pub(crate) const WHY_SETUP: usize = 4;
-/// On the compute queue: behind the relay's fetch of card copies' pieces
-/// on the graphics queue (a wait on the relay's own fence).
-pub(crate) const WHY_FETCH: usize = 5;
 
 
-/// The kinds of the layer's sends to the graphics queue that go behind the
-/// compute flights (`crate::host::Host::graphics_send`): the readback
-/// objects' bytes, the texture events' uploads, the mip handles' copies,
-/// the uploads into title texture objects, the sends to copies in the
-/// card's memory with the card copies between host copies, and the tile
-/// mappings of reserved buffers taken out (`crate::sparse`).
-pub(crate) const SEND_READBACK: usize = 0;
-pub(crate) const SEND_EVENT_TEXTURES: usize = 1;
-pub(crate) const SEND_MIP_HANDLES: usize = 2;
-pub(crate) const SEND_OBJECT_TEXTURES: usize = 3;
-pub(crate) const SEND_COPIES: usize = 4;
-pub(crate) const SEND_TILES: usize = 5;
 
 
-/// A title list is submitted to host queue `queue` again with no reset
-/// since; whether it holds a wait for earlier work, and whether its first
-/// submission did other work (diagnostics).
-pub(crate) fn repeated(queue: usize, syncs: bool, worked: bool) {
-    let _ = (queue, syncs, worked);
-}
-
-/// A submission is prepared for host queue `queue` (diagnostics).
-pub(crate) fn submitted(queue: usize) {
-    let _ = queue;
-}
-
-/// A submission's lists went to host queue `queue`; `beside`: the other
-/// queue had work the card may still run that this one was not told to
-/// wait for (diagnostics).
-pub(crate) fn sent(queue: usize, beside: bool) {
-    let _ = (queue, beside);
-}
-
-/// Host queue `queue` was told to wait for the other, for `why`
-/// (diagnostics).
-pub(crate) fn waited(queue: usize, why: usize) {
-    let _ = (queue, why);
-}
-
-/// The textures `crate::host`'s `untold` and `bracketed` found for a
-/// submission to host queue `queue`; `waited`: the queue was told to wait
-/// for [`WHY_UNTOLD`] by them (diagnostics).
-pub(crate) fn untold_textures(queue: usize, found: [u32; 2], waited: bool) {
-    let _ = (queue, found, waited);
-}
-
-/// The graphics queue was told to wait for [`WHY_UNTOLD`] by a send of the
-/// layer's of `kind` (a `SEND_` place; diagnostics).
-pub(crate) fn untold_send(kind: usize) {
-    let _ = kind;
-}
-
-/// Pairs of a submission to host queue `queue` and flights of the other
-/// queue that the title's waits leave unordered: one writing a texture the
-/// other touches, one writing a range of a host copy the other touches,
-/// both naming a copy of memory the GPU owns or a buffer object
-/// (diagnostics).
-pub(crate) fn unordered(queue: usize, pairs: [u64; 3]) {
-    let _ = (queue, pairs);
-}
-
-/// Kinds of the title's bottom-of-pipe writes ([`write`]): a value of 32
-/// or 64 bits, the GPU clock, the system clock.
-pub(crate) const WRITE_VALUE32: usize = 0;
-pub(crate) const WRITE_VALUE64: usize = 1;
-pub(crate) const WRITE_GPU_CLOCK: usize = 2;
-pub(crate) const WRITE_SYSTEM_CLOCK: usize = 3;
-/// What became of a value write ([`write`]): at memory a value wait has
-/// named; of those, the host list ended at it, the write joined to the
-/// host list before (nothing recorded between), left to its flight's end
-/// for want of a host list.
-pub(crate) const WRITE_WAITED: usize = 4;
-pub(crate) const WRITE_ENDED: usize = 5;
-pub(crate) const WRITE_JOINED: usize = 6;
-pub(crate) const WRITE_NO_LIST: usize = 7;
-
-/// A bottom-of-pipe write of the title's, or what became of one (a
-/// `WRITE_` place; diagnostics).
-pub(crate) fn write(what: usize) {
-    let _ = what;
-}
-
-/// A submission to host queue `queue` was sent in one more group
-/// (diagnostics).
-pub(crate) fn marked(queue: usize) {
-    let _ = queue;
-}
-
-/// A wait for a memory value was met by the write of a flight in the air;
-/// `early`: from a mark before the flight's end (diagnostics).
-pub(crate) fn met_at(early: bool) {
-    let _ = early;
-}
 
 #[cfg(test)]
 mod tests {

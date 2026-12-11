@@ -1450,7 +1450,7 @@ pub(crate) extern "system" fn create_placed_srv(
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
         if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
-            crate::mips::view_of(&resource, &desc, handle, true);
+            crate::mips::view_of(&resource, &desc, handle);
             return;
         }
         let view = View::Placed(false, resource, desc);

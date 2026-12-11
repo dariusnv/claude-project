@@ -225,8 +225,6 @@ impl At {
     fn read_for(&self, handle: u64, wants: bool, texinfo: usize, entry: u32, extra: u32, offset: u32, size: u32) {
         if wants {
             self.read(texinfo, entry, extra, layer::read_into(handle, u64::from(offset), u64::from(size)), size);
-        } else {
-            layer::not_read(u64::from(size));
         }
     }
     fn take_storage(&self, texture: u64, from: u64) {

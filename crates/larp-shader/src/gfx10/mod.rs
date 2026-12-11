@@ -452,14 +452,13 @@ mod tests {
 
     #[test]
     fn valu_dwords_matches_split_for_all_valu_opcodes() {
-        for &(op, label) in opcodes::VOP1
+        for &(_, label) in opcodes::VOP1
             .iter()
             .chain(opcodes::VOP2)
             .chain(opcodes::VOPC)
             .chain(opcodes::VOP3)
             .chain(opcodes::VOP3P)
         {
-            let _ = op;
             let got = fields::valu_dwords(label);
             let parts: Vec<&str> = label.split('_').collect();
             let expected = match label {

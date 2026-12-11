@@ -86,7 +86,6 @@ fn heap<'a>(this: This) -> Option<&'a Heap> {
 fn occlusion<'a>(this: This, index: u32) -> Option<&'a Heap> {
     let heap = heap(this).filter(|h| h.desc.kind == HEAP_OCCLUSION)?;
     if index >= heap.desc.count {
-        count(C_BEYOND, 1);
         return None;
     }
     Some(heap)
@@ -139,15 +138,12 @@ static FUNCTIONS: Table<24> = {
 /// and the address of each answer of `first..first + n` that is in the heap
 /// (the rest are not resolved, counted). `None`: not one the layer answers.
 pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc<Answers>, Vec<usize>)> {
-    count(C_RESOLVES + type_place(kind), 1);
-    count(C_RESOLVED + type_place(kind), u64::from(n));
     if kind != OCCLUSION {
         return None;
     }
     let heap = heap(this).filter(|h| h.desc.kind == HEAP_OCCLUSION)?;
     let end = first.saturating_add(n);
     let inside = end.min(heap.desc.count);
-    count(C_RESOLVED_BEYOND, u64::from(end - inside.max(first)));
     let at = (first..inside).map(|i| heap.answers.answer(i)).collect();
     Some((heap.answers.clone(), at))
 }
@@ -325,8 +321,7 @@ fn finish(list: &crate::host::HostList, q: &Open) {
     } else {
         None
     };
-    if let Some(why) = why {
-        count(why, 1);
+    if why.is_some() {
         list.defer_write(q.answers.answer(q.index) as *mut u8, crate::queue::Written::Own(OLD), 8);
     }
 }
@@ -375,7 +370,6 @@ fn chunk() -> Option<Chunk> {
         ONCE.call_once(|| tracing::warn!(error = %e, "occlusion queries: no host query heap, the title's queries answer a million samples"));
         return None;
     }
-    count(C_CHUNKS, 1);
     crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &readback, back.as_ref()?);
     crate::host::name(back.as_ref()?, || "host occlusion query results".into());
     Some(Chunk { heap: heap?, back: back?, data: data.cast() })
@@ -383,7 +377,6 @@ fn chunk() -> Option<Chunk> {
 
 /// The title's `BeginQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
-    count(C_BEGINS + type_place(kind), 1);
     if kind != OCCLUSION {
         return;
     }
@@ -395,10 +388,8 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
     // Begun again while open: what it counted so far is not its answer.
     if let Some(at) = q.open.iter().position(|o| Arc::ptr_eq(&o.answers, &heap.answers) && o.index == index) {
         q.open.remove(at);
-        count(C_TWICE, 1);
     }
     if q.open.len() >= OPEN_MOST {
-        count(C_FULL, 1);
         list.defer_write(heap.answers.answer(index) as *mut u8, crate::queue::Written::Own(OLD), 8);
         q.begin_segment(list);
         return;
@@ -420,7 +411,6 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
 
 /// The title's `EndQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
-    count(C_ENDS + type_place(kind), 1);
     if kind != OCCLUSION {
         return;
     }
@@ -430,8 +420,6 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
     q.hold(&heap.answers);
     match q.open.iter().position(|o| Arc::ptr_eq(&o.answers, &heap.answers) && o.index == index) {
         None => {
-            // Begun on another list, or not at all: not counted here.
-            count(C_UNBEGUN, 1);
             list.defer_write(heap.answers.answer(index) as *mut u8, crate::queue::Written::Own(OLD), 8);
         }
         Some(at) => {
@@ -448,7 +436,7 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
 /// A title draw on `list` (`ran`: recorded on the host), with title
 /// queries open there: they note it. `what` describes the host pipeline
 /// and targets it drew with (diagnostics).
-pub(crate) fn drawn(list: &crate::host::HostList, ran: bool, what: impl FnOnce() -> String) {
+pub(crate) fn drawn(list: &crate::host::HostList, ran: bool) {
     if !list.queries().open() {
         return;
     }
@@ -461,7 +449,6 @@ pub(crate) fn drawn(list: &crate::host::HostList, ran: bool, what: impl FnOnce()
         o.recorded += u64::from(ran);
     }
     drop(q);
-    let _ = what;
 }
 
 /// Records `work`, a draw of the layer's own, into `list` outside the
@@ -524,7 +511,6 @@ pub(crate) fn close(list: &crate::host::HostList) {
     q.end_segment(list);
     list.queries().open.store(false, Ordering::Relaxed);
     drain_open(&mut q.open, |o| {
-        count(C_OPEN_AT_CLOSE, 1);
         list.defer_write(
             o.answers.answer(o.index) as *mut u8,
             crate::queue::Written::Own(OLD),
@@ -557,34 +543,9 @@ pub(crate) fn reset(list: &crate::host::HostList) {
     list.queries().open.store(false, Ordering::Relaxed);
 }
 
-// The counters (diagnostics builds).
-const C_BEGINS: usize = 0;
-const C_ENDS: usize = 5;
-const C_RESOLVES: usize = 10;
-const C_RESOLVED: usize = 15;
-const C_BEYOND: usize = 20;
-const C_RESOLVED_BEYOND: usize = 21;
-const C_OPEN_AT_CLOSE: usize = 26;
-const C_UNBEGUN: usize = 27;
 const C_NONE_DRAWN: usize = 28;
 const C_NO_SLOT: usize = 29;
-const C_FULL: usize = 30;
-const C_TWICE: usize = 31;
-const C_CHUNKS: usize = 40;
 
-
-fn count(at: usize, n: u64) {
-    let _ = (at, n);
-}
-
-/// A query type's place among the counters of each kind: the four types,
-/// then the rest.
-fn type_place(kind: u32) -> usize {
-    match kind {
-        OCCLUSION | BINARY_OCCLUSION | TIMESTAMP | PIPELINE_STATISTICS => kind as usize,
-        _ => 4,
-    }
-}
 
 #[cfg(test)]
 mod close_tests {
