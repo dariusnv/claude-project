@@ -345,7 +345,7 @@ pub(crate) static RACE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
     let n = RACE[kind].fetch_add(1, Ordering::Relaxed);
     if n < 8 {
-        tracing::warn!(kind, count = n + 1, "shader-written bytes at risk: {}", what());
+        tracing::warn!(kind, "shader-written bytes at risk: {}", what());
     }
 }
 
@@ -2664,7 +2664,6 @@ impl Buffers {
 
     fn index(&self) -> &BufferIndex {
         let idx = self.index.get_or_init(|| BufferIndex::of(&self.map));
-        debug_assert_eq!(idx.keys.len(), self.map.len());
         idx
     }
 

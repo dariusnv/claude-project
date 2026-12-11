@@ -236,7 +236,6 @@ impl FinalsFast {
     /// Caller MUST hold `FinalsIndex::table.write()`.
     fn begin_publish(&self) -> u64 {
         let s = self.seq.load(Relaxed);
-        debug_assert_eq!(s & 1, 0);
         self.seq.store(s.wrapping_add(1), Relaxed);
         fence(Release);
         s

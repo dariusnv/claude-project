@@ -178,7 +178,7 @@ pub fn now_hooked(console_prebuild: usize) {
 /// allocator object or null), in the image (0: not known for this build).
 static ARENA: AtomicUsize = AtomicUsize::new(0);
 
-/// The addresses of the title's `g_mem_bvh_arena_q` and `g_mem_bvh_alloc_fail_count_q`.
+/// The address of the title's `g_mem_bvh_arena_q`.
 pub fn arena_at(global: usize) {
     ARENA.store(global, Ordering::Release);
 }
