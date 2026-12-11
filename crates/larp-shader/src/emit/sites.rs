@@ -327,11 +327,6 @@ pub const SAMPLES: u32 = SAMPLE_SITES * SITE_SAMPLES;
 /// `RootType::Other` code: see [`SLOT_RTAS`].
 pub const USER_RTAS: u32 = 0x105;
 
-/// Whether the program with this hash (as logs name it) has sites in the table.
-pub fn listed(hash: u64) -> bool {
-    TABLE.iter().any(|e| e.hash == hash)
-}
-
 /// The place in the table of the program with this hash.
 pub fn program(hash: u64) -> Option<usize> {
     TABLE.iter().position(|e| e.hash == hash)

@@ -1473,19 +1473,6 @@ pub(crate) fn counters() -> Option<u64> {
     made().map(|r| r.counts_gpu)
 }
 
-/// A listed program bound with its walks (its translation without queries).
-pub(crate) fn walks_bound(hash: &str) {
-    static SAID: OnceLock<std::sync::RwLock<crate::host::FastSet<String>>> = OnceLock::new();
-    let lock = SAID.get_or_init(|| std::sync::RwLock::new(crate::host::FastSet::default()));
-    if lock.read().unwrap_or_else(|e| e.into_inner()).contains(hash) {
-        return;
-    }
-    let mut said = lock.write().unwrap_or_else(|e| e.into_inner());
-    if said.insert(hash.to_owned()) {
-        tracing::warn!(hash, "host ray tracing: a program with query sites runs with its walks (its translation says why)");
-    }
-}
-
 /// A program that reads title memory by address and traces no host structure is bound for a
 /// dispatch: one of the title's programs with a node test that is neither in the site table
 /// nor replaced, whose walks read title memory where nothing

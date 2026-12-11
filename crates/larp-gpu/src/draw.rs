@@ -3019,9 +3019,6 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
-            if stage.walks_listed {
-                crate::rt::walks_bound(&stage.shader.hash);
-            }
             // Structures it picks from the view heap: kept for the list, or the dispatch is
             // dropped before the host side is ready.
             if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
