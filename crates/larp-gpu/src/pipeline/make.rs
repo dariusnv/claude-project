@@ -369,7 +369,7 @@ impl Pending {
 
 
     /// Whether what a draw or dispatch with it would have written can be
-    /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
+    /// lost for good when it is dropped: a dispatch's
     /// results are read by later passes and frames, and the title's
     /// decoration bake draws its characters' skin once, while it loads.
     fn lasting(&self) -> bool {
@@ -409,7 +409,6 @@ const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
 static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
-static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
 
 fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
@@ -435,19 +434,7 @@ fn retain_built_graphics(
 }
 
 fn refresh_drawn_commit_guard() {
-    let commit_low = SystemCommit::sample().is_some_and(|commit| {
-        let low = drawn_commit_headroom_low(commit.headroom());
-        if low && !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                used_mib = commit.used >> 20,
-                limit_mib = commit.limit >> 20,
-                headroom_mib = commit.headroom() >> 20,
-                floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
-                "pipelines: Windows commit headroom below 4 GiB; trimming cold graphics PSOs via LRU"
-            );
-        }
-        low
-    });
+    let commit_low = SystemCommit::sample().is_some_and(|commit| drawn_commit_headroom_low(commit.headroom()));
     let ram_low = !crate::host::host_ram_ok();
     let frame = crate::frame::current();
     if commit_low || ram_low {
@@ -462,12 +449,7 @@ fn drawn_before(key: &str) -> bool {
     DRAWN
         .get_or_init(|| {
             refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
-            tracing::info!(
-                count = drawn.len(),
-                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident"
-            );
-            drawn
+            super::created::drawn()
         })
         .contains(key)
 }
@@ -587,9 +569,6 @@ fn notify_done_in(waiters: &AtomicUsize, done: &(Mutex<()>, Condvar)) {
 fn notify_done() {
     notify_done_in(&DONE_WAITERS, &DONE);
 }
-
-/// Waiting allowed per title frame, over all threads.
-const WAIT_BUDGET: Duration = Duration::from_millis(500);
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
@@ -711,16 +690,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
                 p.dropped_once.store(true, Ordering::Relaxed);
             }
         }
-        BudgetedWait::DefaultPath => {
-            if waits_for_all() {
-                wait_for(p);
-            } else {
-                wait(p, frame);
-                if p.made.is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                    wait_lasting(p, frame);
-                }
-            }
-        }
+        BudgetedWait::DefaultPath => wait_for(p),
     }
     let out = p.made.get_cloned()?.as_ref().cloned();
     if out.is_some() {
@@ -758,32 +728,6 @@ fn budgeted_wait(lasting: bool, is_quad_variant: bool, budget: Option<Duration>)
         Some(d) => BudgetedWait::Wait(d),
         None => BudgetedWait::DefaultPath,
     }
-}
-
-/// Whether a draw or dispatch whose pipeline is being made waits for it,
-/// however long that takes: nothing is dropped for a pipeline that is
-/// being made. On where the title's watchdog can be fed
-/// ([`feed_watchdog_at`]: this build of the title); otherwise the frame's
-/// budget ([`wait`]) and the waits past it ([`wait_lasting`]).
-///
-/// Cold runs dropped the first frames of work the title sets up once and
-/// then carries from frame to frame (hair strands, the sky's and the
-/// lights' caches), and stayed wrong minutes after every pipeline was made
-/// (hair broken, the scene darker); a warm run dropped almost nothing and
-/// was right. A warm run's late pipeline is rare and costs one load or
-/// compile (a tenth of a second mostly; graphics ones are made on the
-/// waiting thread), so it is waited for too.
-fn waits_for_all() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
-        tracing::info!(
-            on,
-            "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
-             watchdog is fed)"
-        );
-        on
-    })
 }
 
 /// The title's watchdog heartbeat (0: not known for this build).
@@ -851,7 +795,6 @@ fn feeder() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("larp-watchdog-feed".into()).spawn(|| {
-            let mut fed = false;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 let at = HEARTBEAT.load(Ordering::Relaxed);
@@ -865,10 +808,6 @@ fn feeder() {
                     // 8-byte value in its mapped data; the title only
                     // stores times there and compares them.
                     unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
-                    if !fed {
-                        fed = true;
-                        tracing::info!("title's watchdog: fed while pipelines are being made");
-                    }
                 }
             }
         });
@@ -878,48 +817,6 @@ fn feeder() {
     });
 }
 
-/// The waits past the frame's budget ([`wait_lasting`]) go only to work
-/// the title asks for once (as first made they did not):
-///
-/// - Only in the frame a pipeline is first asked for. A program the title
-///   runs every frame asks again in the next one and loses one frame's
-///   output; one it runs once has no next frame. At world entry in one cold run
-///   753 pipelines' lasting work and 562 others
-///   were dropped in one frame; "made after drops" showed most of them
-///   running every frame (CS_ComputeImposterTransform: 16,294 dispatches
-///   dropped over 54 frames), and 15 of the 17 waits were lost, at
-///   4 s a frame, until the 60 s the run had were gone.
-/// - The pipeline waited for goes to the front of the queue: it waited
-///   behind the 1,145 asked for before it, which a 4 s wait cannot outlast.
-/// - In place of 60 s per run: waits bank a quarter of the time that
-///   passes, up to this, so later once-work (a character baked as it
-///   streams in) still finds some, and frames are held for no more than a
-///   quarter of any long stretch.
-const LASTING_BANK: Duration = Duration::from_secs(8);
-
-/// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
-fn bump(p: &Arc<Pending>) {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
-        // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
-    }
-}
-
-/// A draw or dispatch keeps what it would write when its pipeline is still
-/// being made:
-///
-/// - A graphics pipeline no worker has taken yet is made by the title's
-///   thread that waits for it, within the frame's wait ([`wait`]), not
-///   behind the queued ones. With the workers at many new compute
-///   programs, the decoration bake's first draw (`PS_BakeDecorations`)
-///   waited its 500 ms for one of them to come free and was dropped,
-///   though the driver's part of its pipeline took milliseconds. Graphics
-///   pipelines take a driver a few seconds at most; compute pipelines far
-///   longer, and are left to the workers.
-/// - A draw or dispatch whose loss lasts ([`Pending::lasting`]) waits on
-///   past the frame's wait ([`wait_lasting`]).
-///
 /// Takes `p` from the queue for the calling thread to make, if it is queued
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
@@ -946,67 +843,6 @@ fn make_here(p: &Pending) {
 /// Title threads making a pipeline now ([`make_here`]), workers making one
 /// now, and workers started ([`workers`]).
 static HERE_NOW: AtomicU64 = AtomicU64::new(0);
-
-/// What all of a frame's waits past its budget may take ([`wait_lasting`]).
-const LASTING_FRAME: Duration = Duration::from_secs(4);
-
-/// Waits on for `p` after the frame's budget ([`wait`]) when what its draw
-/// or dispatch writes would be lost for good: up to [`LASTING_FRAME`] for
-/// all of a frame's such waits together, and what is banked
-/// ([`LASTING_BANK`]), so no frame is held anywhere near the title's watchdog (about 30 s
-/// without its main thread advancing, `larp-loader` `hooks`). A compute
-/// pipeline is waited for, not made here: one can take a driver many
-/// seconds, and a wait can end.
-fn wait_lasting(p: &Arc<Pending>, frame: u64) {
-    /// The frame `frame_spent` is of; what was taken of it; what is
-    /// banked ([`LASTING_BANK`]) and when that was last counted.
-    struct Spent {
-        frame: u64,
-        frame_spent: Duration,
-        bank: Option<(Duration, Instant)>,
-    }
-    static SPENT: Mutex<Spent> = Mutex::new(Spent {
-        frame: u64::MAX,
-        frame_spent: Duration::ZERO,
-        bank: None,
-    });
-    let left = {
-        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.frame != frame {
-            (spent.frame, spent.frame_spent) = (frame, Duration::ZERO);
-        }
-        let now = Instant::now();
-        let (banked, at) = spent.bank.unwrap_or((LASTING_BANK, now));
-        let room = (banked + now.duration_since(at) / 4).min(LASTING_BANK);
-        spent.bank = Some((room, now));
-        let left = LASTING_FRAME.saturating_sub(spent.frame_spent).min(room);
-        spent.frame_spent += left;
-        if let Some((banked, _)) = spent.bank.as_mut() {
-            *banked = banked.saturating_sub(left);
-        }
-        left
-    };
-    if left.is_zero() {
-        return;
-    }
-    let started = Instant::now();
-    if !p.computes() && claim(p) {
-        make_here(p);
-    } else {
-        bump(p);
-        until_made(p, left);
-    }
-    let whole = started.elapsed();
-    let waited = whole.min(left);
-    let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    if spent.frame == frame {
-        spent.frame_spent = spent.frame_spent.saturating_sub(left - waited);
-    }
-    if let Some((banked, _)) = spent.bank.as_mut() {
-        *banked = (*banked + (left - waited)).min(LASTING_BANK);
-    }
-}
-
 
 /// Waits until `p` is made or `left` has passed. At each wake the worker
 /// making it, once one has taken it, is raised to normal priority
@@ -1098,19 +934,16 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
-        let began = Instant::now();
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
         let with_variant = super::created::quads();
-        let [mut queued, mut variants] = [0u64; 2];
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
             queue(&p);
-            queued += 1;
             // The quad mask variants an earlier run's draw asked for, made here
             // and kept (`keeps_quad_variant`), so they are ready at their first
             // fade-in draw instead of drawn whole with the base pipeline until
@@ -1119,30 +952,18 @@ fn listed() {
             // creations on warm starts.
             if p.graphics.is_some() && with_variant.contains(p.key()) {
                 queue(&shared(Pending::quad_of(&p)));
-                variants += 1;
             }
             p
         }));
-        let without_shader = match read {
+        match read {
             Some(Ok(read)) => {
-                let n = read.without_shader;
                 super::created::seed(read);
-                n
             }
             Some(Err(e)) => {
                 tracing::warn!(error = %e, "pipelines: the listed creations could not be read");
-                0
             }
-            None => 0,
-        };
-        tracing::info!(
-            listed = queued + without_shader,
-            queued,
-            quad_mask_variants = variants,
-            without_a_stored_shader = without_shader,
-            ms = began.elapsed().as_millis() as u64,
-            "pipelines: those of the title's creations in earlier runs are queued"
-        );
+            None => {}
+        }
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     });
     if let Err(e) = spawned {
@@ -1190,19 +1011,12 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
-    let began = Instant::now();
-    let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
-    tracing::info!(
-        queued_at_its_start = waiting,
-        ms = began.elapsed().as_millis() as u64,
-        "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
-    );
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
@@ -1249,7 +1063,6 @@ fn progress() {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     publish_phase_flag(&QUEUE, &AVAILABLE, &HOLD, false);
-                    tracing::info!(made, "pipelines: every queued one is made, the title gets its input");
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1302,7 +1115,7 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
 /// was waited of it, or is taken by a thread waiting now.
 type FrameSpent = (Option<u64>, Duration);
 
-/// Waits for `p` while frame `frame` has budget left ([`WAIT_BUDGET`]).
+/// Runs `f` with what is left of frame `frame`'s `budget`.
 ///
 /// The frame's budget is one for all threads together: a thread that
 /// waits takes what is left of it and gives back what it did not use.
@@ -1349,21 +1162,6 @@ fn run_with_frame_budget(
     if spent.0 == Some(frame) {
         spent.1 = spent.1.saturating_sub(left - waited);
     }
-}
-
-fn wait(p: &Pending, frame: u64) {
-    // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now).
-    static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
-    run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
-        // (A graphics pipeline takes a driver well under the budget mostly;
-        // one made here can take longer, and the frame's budget is spent then.)
-        if !p.computes() && claim(p) {
-            make_here(p);
-        } else {
-            until_made(p, left);
-        }
-    });
 }
 
 /// Waits up to `budget` per title frame (shared across all threads) for a
@@ -1677,7 +1475,6 @@ fn register_worker(i: usize) {
     } != 0;
     if duplicated {
         slot.store(handle as usize, Ordering::Release);
-    } else {
     }
 }
 
@@ -2580,8 +2377,4 @@ mod tests {
         assert_eq!(waiters.load(Ordering::SeqCst), 0);
     }
 
-}
-
-#[cfg(test)]
-mod leave_out_tests {
 }

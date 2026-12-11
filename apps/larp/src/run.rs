@@ -12,13 +12,7 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;
-    let original_hash = prepared.original_hash.clone();
     let hash = prepared.original_hash.to_hex();
-    let build = larp_game::identify(&hash);
-    match build {
-        Some(build) => println!("build          {} ({hash})", build.label),
-        None => println!("build          unknown ({hash})"),
-    }
 
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     // A missing manifest leaves id 0 and no storage quota.
@@ -35,9 +29,7 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     let image = Arc::new(larp_loader::load(&prepared, &images)?);
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
-    if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &original_hash) {
-        larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
-    }
+    larp_hle::modules::d3d12x::feed_watchdog_at(larp_loader::watchdog_heartbeat(image.base()));
 
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
@@ -47,29 +39,16 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     larp_hle::runtime::set_main_image(image.base());
     larp_hle::runtime::set_image_path(image.base(), exe);
     larp_hle::modules::kernel::set_title_args(exe, title_args);
-    println!(
-        "mapped at      {:#x} (preferred {:#x})",
-        image.base(),
-        image.info().image_base
-    );
     let resolver = HleResolver::new(HostPolicy::default());
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
-    println!(
-        "title          {:08X}, storage {} ({} MB)",
-        title.id,
-        storage.display(),
-        title.storage_bytes >> 20
-    );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     larp_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
-    println!("console        {}", larp_hle::console::NAME);
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
-        println!("title dll      {name} at {:#x}", dll.base());
         larp_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
     }
 
@@ -131,10 +110,7 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     crate::heap_events::heap_events(&hash, image.base());
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { image.clone().spawn_main(dlls)? };
-    let code = main
-        .join()
-        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
-    println!("title exited with {code}");
+    main.join().map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     Ok(())
 }
 
@@ -191,8 +167,6 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         dlss::not_used(why);
     };
     let Some(mode) = mode else {
-        println!("dlss           not used: no hooks for this build (the upscaler's pick)");
-        dlss::not_used("no hooks for this build (the upscaler's pick)");
         return Ok(());
     };
     let imports = [
@@ -205,12 +179,9 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         not_used(&format!("no import {missing}"));
         return Ok(());
     }
-    match dlss::prepare() {
-        Ok(line) => println!("dlss           DLSS: {line}"),
-        Err(why) => {
-            not_used(&format!("DLSS is not there: {why}"));
-            return Ok(());
-        }
+    if let Err(why) = dlss::prepare() {
+        not_used(&format!("DLSS is not there: {why}"));
+        return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not
     // taken until the pick is detoured. The console's FidelityFX code is

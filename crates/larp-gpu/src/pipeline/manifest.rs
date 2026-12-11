@@ -38,8 +38,6 @@ const VERSION: &[u8] = b"warm-manifest-v1";
 const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
-/// [`load`]'s word for a manifest of another identity.
-const STALE: &str = "another build's, replaced at the next save";
 
 type Entries = HashMap<[u8; 16], [u8; 16]>;
 
@@ -73,33 +71,10 @@ pub(crate) fn load() {
     let Some(dir) = super::blobs::entries_dir() else {
         return;
     };
-    let began = std::time::Instant::now();
     let Some(identity) = identity_now(dir) else { return };
     let path = dir.join(FILE);
-    let (entries, found) = match std::fs::read(&path) {
-        Ok(bytes) => match decode(&bytes, &identity) {
-            Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), STALE),
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
-        Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
-            (Entries::new(), "unreadable")
-        }
-    };
-    let count = entries.len();
-    let loaded = Loaded { path, identity, state: Mutex::new(State { entries, dirty: false }) };
-    if MANIFEST.set(loaded).is_err() {
-        return;
-    }
-    let ms = began.elapsed().as_millis() as u64;
-    if count > 0 {
-        tracing::info!(entries = count, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
-    } else if found == STALE {
-        // Every pipeline is then described again (a minute or more): say
-        // so where a release build's log shows it.
-        tracing::info!(ms, "pipeline warm manifest: made under another build or driver; not used, written anew");
-    }
+    let entries = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes, &identity)).unwrap_or_default();
+    let _ = MANIFEST.set(Loaded { path, identity, state: Mutex::new(State { entries, dirty: false }) });
 }
 
 /// The blob's name the manifest has for the title pipeline with `key`.
@@ -138,10 +113,10 @@ fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
     entries.insert(key, name) != Some(name)
 }
 
-/// Writes the manifest if it changed (`blobs::save_created`): the number of
-/// entries written, `None` without a manifest or a change. A failed write
-/// is tried again at the next save.
-pub(crate) fn flush() -> Option<io::Result<usize>> {
+/// Writes the manifest if it changed (`blobs::save_created`): `None`
+/// without a manifest or a change. A failed write is tried again at the
+/// next save.
+pub(crate) fn flush() -> Option<io::Result<()>> {
     let loaded = MANIFEST.get()?;
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
     let entries: Vec<([u8; 16], [u8; 16])> = {
@@ -152,17 +127,12 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
         state.dirty = false;
         state.entries.iter().map(|(k, v)| (*k, *v)).collect()
     };
-    let count = entries.len();
     let bytes = encode(&loaded.identity, entries);
-    match write_whole(&loaded.path, &bytes) {
-        Ok(()) => {
-            Some(Ok(count))
-        }
-        Err(e) => {
-            state(loaded).dirty = true;
-            Some(Err(e))
-        }
+    let written = write_whole(&loaded.path, &bytes);
+    if written.is_err() {
+        state(loaded).dirty = true;
     }
+    Some(written)
 }
 
 /// The file's entries, if it is a manifest of `identity`.
@@ -283,13 +253,7 @@ impl Parts {
 
 /// This run's identity, `None` (no manifest) if the executable cannot be read.
 fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
-        Ok(exe) => exe,
-        Err(e) => {
-            tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
-            return None;
-        }
-    };
+    let exe = exe_hash().ok()?;
     let host = crate::host::host();
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),

@@ -409,7 +409,7 @@ impl Disk {
     /// still lose each other's appends after that, as they could before
     /// seeding.
     fn seeded(dir: &Path, read: ListedRead) -> io::Result<Self> {
-        let ListedRead { keys, whole, shaders, shaders_whole, fingerprints, without_shader: _ } = read;
+        let ListedRead { keys, whole, shaders, shaders_whole, fingerprints } = read;
         Ok(Self {
             keys,
             whole,
@@ -751,7 +751,7 @@ impl<'a> ListedShaders<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> (Self, u64) {
         Self::new_with_threads(
             bytes,
-            std::thread::available_parallelism().map_or(1, |n| n.get()).min(8),
+            8,
         )
     }
 
@@ -1091,7 +1091,7 @@ pub(crate) fn visit_listed<'a>(bytes: &'a [u8], mut visit: impl FnMut(Listed<'a>
 }
 
 /// What [`read_listed`] read of the files: the first save's index, keyed as
-/// [`Disk::read`] keys it ([`seed`]), and the records naming a shader the store lacks.
+/// [`Disk::read`] keys it ([`seed`]).
 pub(crate) struct ListedRead {
     keys: HashSet<String>,
     whole: u64,
@@ -1099,7 +1099,6 @@ pub(crate) struct ListedRead {
     shaders_whole: u64,
     /// Content fingerprints of the files as read, for the first save to verify ([`Disk::still_seeded`]).
     fingerprints: SeedFingerprints,
-    pub(crate) without_shader: u64,
 }
 
 /// Reads the stored containers and the list in `dir`, hands each record whose
@@ -1127,7 +1126,7 @@ pub(crate) fn read_listed_batched(
     let (mut stored, shaders_whole) = ListedShaders::new(&bytes);
     let (list, list_fingerprint) = read_fingerprinted(&dir.join(FILE))?;
     let mut states = GraphicsStates::default();
-    let (mut keys, mut without_shader) = (HashSet::new(), 0);
+    let mut keys = HashSet::new();
     let batch_size = batch_size.max(1);
     let mut batch = Vec::with_capacity(batch_size);
     let whole = visit_listed(&list, |listed| {
@@ -1136,7 +1135,6 @@ pub(crate) fn read_listed_batched(
         let (graphics, described) = listed.graphics_cached(&mut states);
         let Some(shaders) = shaders else {
             keys.insert(listed.key_with(described));
-            without_shader += 1;
             return;
         };
         // A container first resolved under another stage keeps that stage.
@@ -1152,7 +1150,7 @@ pub(crate) fn read_listed_batched(
         hand_batch(batch);
     }
     let fingerprints = SeedFingerprints { list: list_fingerprint, shaders: shaders_fingerprint };
-    Ok(ListedRead { keys, whole, shaders: stored.hashes(), shaders_whole, fingerprints, without_shader })
+    Ok(ListedRead { keys, whole, shaders: stored.hashes(), shaders_whole, fingerprints })
 }
 
 #[cfg(test)]
@@ -1605,7 +1603,6 @@ mod seed_tests {
                 shaders: other,
                 shaders_whole: 1,
                 fingerprints: SeedFingerprints::default(),
-                without_shader: 0,
             }
         };
         assert!(!seed_into(&disk, &dir, other()));
@@ -1680,7 +1677,6 @@ mod seed_tests {
             assert_eq!(actual.shaders, expected.shaders);
             assert_eq!(actual.shaders_whole, expected.shaders_whole);
             assert_eq!(actual.fingerprints, expected.fingerprints);
-            assert_eq!(actual.without_shader, expected.without_shader);
             assert_eq!(batched_keys, single_keys);
             assert_eq!(batch_sizes.iter().sum::<usize>(), single_keys.len());
         }

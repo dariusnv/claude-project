@@ -37,13 +37,11 @@ use shader_sources::source_files;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
-        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
-        // `d3d12.dll` loads on its first use, not with the program.
-        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
-        println!("cargo:rustc-link-arg-bins=delayimp.lib");
-    }
+    println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
+    println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+    // `d3d12.dll` loads on its first use, not with the program.
+    println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
     replacements();
 }
 
@@ -105,11 +103,10 @@ fn compile(
     to: &Path,
     profile: &str,
     heap_size: Option<u32>,
-    opt_flag: &str,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
-    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
+    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug"]);
     if let Some(size) = heap_size {
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
@@ -129,11 +126,9 @@ fn compile(
 
 /// How many dxc runs go at once. Large sources need no serial pass: dxc peaks
 /// near 260 MB on the largest (3 MiB) source and near 110 MB on
-/// `191ecaed66eea3b1`, so the default four workers stay near 1 GB. (#249 is the
+/// `191ecaed66eea3b1`, so four workers stay near 1 GB. (#249 is the
 /// driver's compiler at runtime, not dxc.)
-fn parallel_jobs() -> usize {
-    std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
-}
+const PARALLEL_JOBS: usize = 4;
 
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
@@ -153,7 +148,7 @@ fn replacements() {
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -179,22 +174,18 @@ fn replacements() {
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
-        let variants: Vec<(PathBuf, Option<u32>, &str)> = vec![(out.clone(), uses_layout.then_some(1_000_000), "-O3")];
-        for (dir, heap_size, opt_flag) in variants {
-            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-            let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-                continue;
-            }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+        let to = out.join(format!("{name}.dxil"));
+        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            continue;
         }
+        jobs.push((path.as_path(), to, profile, uses_layout.then_some(1_000_000)));
     }
     if !jobs.is_empty() {
         let compiler = dxc();
-        // Every job runs in the pool (see `parallel_jobs`), largest first, so
+        // Every job runs in the pool (see `PARALLEL_JOBS`), largest first, so
         // the longest compiles never start last and run alone.
         jobs.sort_by_cached_key(|(from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));
-        let workers = parallel_jobs().min(jobs.len());
+        let workers = PARALLEL_JOBS.min(jobs.len());
         let next = AtomicUsize::new(0);
         let compile_failed = Mutex::new(Vec::new());
         std::thread::scope(|scope| {
@@ -202,10 +193,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

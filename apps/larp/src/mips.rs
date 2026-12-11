@@ -63,7 +63,7 @@
 //! bits 0-2, one more when the class key is 0x10000000 or above); a count of
 //! `k` levels starts at entry `E - k`. Branch labels are the title's addresses.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
@@ -441,43 +441,19 @@ fn set_memory(texture: u64, value: u64) {
     unsafe { put(texture as usize + 0x18, value) }
 }
 
-/// What a premise of these replacements that turns out wrong looks like;
-/// each said once (a release build prints them).
+/// What leaves the title's CPU reader or its colour ramp without an
+/// image; each said once (a release build prints them).
 #[derive(Clone, Copy)]
 enum Warn {
-    /// A value the title gives back, or asks about, as a handle is not one.
-    NotHandle,
-    /// A small handle given back with no size counted for it, or at another
-    /// size than it was counted at.
-    SmallCount,
-    /// `tex_get_gpu_address` asked of a texture whose memory is a mip
-    /// handle.
-    AddressOfHandle,
-    /// A view at a handle through the alias-format path.
-    ViewOfHandle,
-    /// The CPU reader's texture: none, its memory no handle, or a handle
-    /// not handed out for a CPU reader.
+    /// The CPU reader's texture's memory is no handle.
     Reader,
     /// The reader's plain image does not fit the item.
     ReaderImage,
-    /// A loaded texture placed with no memory, or with a handle already in
-    /// its memory field: no handle is handed out for it.
-    LoadedMemory,
-    /// A level's plain image from the layer does not have the measures of
-    /// the layout it is laid out by.
-    LoadedImage,
-    /// A readback item of a loaded texture with a GPU copy destination
-    /// (+0x50): the title recorded a copy from the handle.
-    LoadedCopy,
-    /// A CPU sampler view's layout from the title (`g_tex_cpu_view_layouts_q`)
-    /// missing, or for other measures than its texture's level.
-    ViewLayout,
-    /// The colour ramp's texture is no loaded handle's, or has no plain
-    /// image (a resource object).
+    /// The colour ramp's texture has no plain image.
     RampTexture,
 }
 
-static WARNED: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
+static WARNED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
 
 fn warn(kind: Warn, what: impl FnOnce() -> String) {
     if !WARNED[kind as usize].swap(true, Ordering::Relaxed) {
@@ -495,9 +471,6 @@ fn unreached(address: u64, what: &str) -> ! {
 
 /// The size each small whole handle was counted at.
 static SMALL: LazyLock<Mutex<HashMap<u64, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// The handles handed out for the title's CPU reader.
-static CPU_READ: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// The title's test at a release: a rounded size that is not a multiple
 /// of 64 KiB is a small range (`(u16)size != 0`).
@@ -539,11 +512,7 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
         shifted,
         content: t.content(texinfo),
     };
-    let handle = layer::hand_out(&range);
-    if cpu_read {
-        CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).insert(handle);
-    }
-    handle
+    layer::hand_out(&range)
 }
 
 /// A whole handle of `size` (rounded) bytes, counted: a small one at its
@@ -562,33 +531,18 @@ fn hand_out_whole(t: &At, texinfo: usize, class: Class, first: u32, size: u32, h
 /// not.
 fn release_whole(handle: u64, size: u32) -> Option<u32> {
     if !layer::is_handle(handle) {
-        warn(Warn::NotHandle, || format!("a whole range given back is no handle ({handle:#x})"));
         return None;
     }
     let counted = SMALL.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
-    CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
     layer::release(handle);
-    match counted {
-        Some(bytes) if bytes != size => {
-            warn(Warn::SmallCount, || format!("a small handle given back at {size:#x} bytes was counted at {bytes:#x}"));
-            Some(bytes)
-        }
-        Some(bytes) => Some(bytes),
-        None if small(size) => {
-            warn(Warn::SmallCount, || format!("a small handle given back at {size:#x} bytes was not counted"));
-            Some(size)
-        }
-        None => None,
-    }
+    counted.or_else(|| small(size).then_some(size))
 }
 
 /// Releases an in-place handle.
 fn release_in_place(handle: u64) {
     if !layer::is_handle(handle) {
-        warn(Warn::NotHandle, || format!("an in-place range given back is no handle ({handle:#x})"));
         return;
     }
-    CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
     layer::release(handle);
 }
 
@@ -596,8 +550,6 @@ fn release_in_place(handle: u64) {
 fn set_levels(handle: u64, first: u32) {
     if layer::is_handle(handle) {
         layer::set_levels(handle, first);
-    } else {
-        warn(Warn::NotHandle, || format!("an in-place texture's memory is no handle ({handle:#x})"));
     }
 }
 
@@ -993,7 +945,6 @@ extern "system" fn release_ready(key: u64, levels: u64, old: u64) -> u64 {
     }
     // 0x144FD2697
     if !layer::is_handle(old) {
-        warn(Warn::NotHandle, || format!("a releasing job's old memory is no handle ({old:#x})"));
         return 1;
     }
     u64::from(!layer::reads_pending(old))
@@ -1022,7 +973,6 @@ extern "system" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
     // 0x144FD2818, 0x144FD2762
     let handle = memory(t.slot(texinfo).texture());
     if !layer::is_handle(handle) {
-        warn(Warn::NotHandle, || format!("a dropping texture's memory is no handle ({handle:#x})"));
         return 1;
     }
     u64::from(!layer::reads_pending(handle))
@@ -1151,18 +1101,12 @@ fn texture_address(texture: usize) -> u64 {
 /// In place of `tex_get_gpu_address(texture) -> address` 0x144ECC8F0. Its
 /// callers left are not mip textures' (the copies, `tex_release`,
 /// `tex_take_storage_or_release_deferred_q` with a resource object, the
-/// aliased targets): a mip handle here is said. A loaded handle is asked
+/// aliased targets). A loaded handle is asked
 /// for by the title's promotion of a dictionary texture
 /// (`tex_ensure_d3d_resource_at_address`, which makes a resource object at
 /// it) and is given as it is.
 extern "system" fn gpu_address(texture: u64) -> u64 {
-    let address = texture_address(texture as usize);
-    if layer::is_handle(address) && !layer::is_loaded(address) {
-        warn(Warn::AddressOfHandle, || {
-            format!("tex_get_gpu_address asked of texture {texture:#x}, whose memory is a handle ({address:#x})")
-        });
-    }
-    address
+    texture_address(texture as usize)
 }
 
 /// The placed view of `texture` into `slot`: device method 0x230 through
@@ -1350,9 +1294,6 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
         // takes as there.
         unsafe {
             let object = get::<usize>(tex + 0x20);
-            if layer::is_handle(get::<u64>(tex + 0x18)) {
-                warn(Warn::ViewOfHandle, || format!("an alias-format view of texture {tex:#x}, whose memory is a handle"));
-            }
             let describe: extern "system" fn(usize, usize) -> u64 =
                 std::mem::transmute(get::<usize>(get::<usize>(object) + 0x50));
             describe(object, resource.at_mut());
@@ -1501,9 +1442,6 @@ extern "system" fn readback_once() -> u64 {
             warn(Warn::Reader, || format!("the CPU reader's texture's memory is no handle ({handle:#x})"));
             return 0;
         }
-        if !CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).contains(&handle) {
-            warn(Warn::Reader, || format!("the CPU reader's texture's handle {handle:#x} was not handed out for it"));
-        }
         let Some(image) = layer::cpu_image(handle) else {
             return 0;
         };
@@ -1547,14 +1485,6 @@ extern "system" fn readback_once() -> u64 {
             finish_readback(t, item);
             return 0;
         };
-        if image.row_bytes != row || image.rows != rows || pitch < u64::from(row) {
-            warn(Warn::ReaderImage, || {
-                format!(
-                    "the CPU reader's image has rows of {} bytes, {} a slice; its item reads {row}, {rows} at a pitch of {pitch}",
-                    image.row_bytes, image.rows
-                )
-            });
-        }
         let copy = u64::from(image.row_bytes.min(row));
         let length = slice * u64::from(depth - 1) + pitch * u64::from(rows.max(1) - 1) + u64::from(row);
         let mut plain = vec![0u8; length as usize];
@@ -1656,9 +1586,6 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
         // 0x140325118
         let memory = get::<u64>(tex + 0x18);
         let handle = if memory == 0 || layer::is_handle(memory) {
-            warn(Warn::LoadedMemory, || {
-                format!("loaded texture {tex:#x} placed with memory {memory:#x}: no handle is handed out for it")
-            });
             None
         } else {
             let mut desc = Block::<56>::new();
@@ -1825,24 +1752,14 @@ struct Measures {
     depth: u32,
 }
 
-/// Copies `image` into `len` bytes at `to` laid out by `m`; `what` names the
-/// reader. Measures that differ from the image's are said; what lies in
+/// Copies `image` into `len` bytes at `to` laid out by `m`: what lies in
 /// both is copied.
 ///
 /// # Safety
 /// `to` is writable for `len` bytes.
-unsafe fn lay_out(image: &layer::CpuImage, m: Measures, to: *mut u8, len: usize, what: &str) {
+unsafe fn lay_out(image: &layer::CpuImage, m: Measures, to: *mut u8, len: usize) {
     let slice = image.row_bytes as usize * image.rows as usize;
     let slices = if slice != 0 { image.bytes.len() / slice } else { 0 };
-    if image.row_bytes != m.row || image.rows != m.rows || slices < m.depth as usize {
-        warn(Warn::LoadedImage, || {
-            format!(
-                "{what}: the level's image has rows of {} bytes, {} a slice, {slices} slices; its layout {} bytes, {} \
-                 rows, {} slices",
-                image.row_bytes, image.rows, m.row, m.rows, m.depth
-            )
-        });
-    }
     let copy = image.row_bytes.min(m.row) as usize;
     for z in 0..(m.depth as usize).min(slices) {
         for y in 0..m.rows.min(image.rows) as usize {
@@ -2128,7 +2045,6 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
         let level = if title_layout != 0 {
             get::<u32>(title_layout + 20)
         } else {
-            warn(Warn::ViewLayout, || format!("the view filled at {function:#x} has no layout of the title's: level 0 is read"));
             0
         };
         // The description block as `xmem_readback_item_alloc_dest_q` makes
@@ -2141,22 +2057,11 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
         block.u32(24, u32::from(get::<u16>(texture + 0xE)));
         let layout = plain_layout(block.at());
         let l = &*(layout as *const PlainLayout);
-        let (title_row, title_rows) =
-            if title_layout != 0 { (get::<u32>(title_layout + 32), get::<u32>(title_layout + 40)) } else { (l.row, l.rows) };
-        if (title_row, title_rows) != (l.row, l.rows) {
-            let (row, rows) = (l.row, l.rows);
-            warn(Warn::ViewLayout, || {
-                format!(
-                    "the view filled at {function:#x}: the title's layout is for rows of {title_row} bytes, {title_rows} \
-                     rows; its texture's level {level} has {row}, {rows}"
-                )
-            });
-        }
         let Some(image) = layer::level_image(handle, level) else {
             unreached(function, "a CPU sampler view's texture has no plain image");
         };
         let mut plain = vec![0u8; l.size as usize].into_boxed_slice();
-        lay_out(&image, l.measures(), plain.as_mut_ptr(), plain.len(), "a CPU sampler view");
+        lay_out(&image, l.measures(), plain.as_mut_ptr(), plain.len());
         let texels = plain.as_ptr() as u64;
         VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner()).push(plain);
         (layout, texels)
@@ -2178,7 +2083,7 @@ const RAMP_FORMAT: u64 = 0x1C;
 /// until the texture's release; 0 (the ramp skips the sample, 0x14077A76A)
 /// when the layer has none. The ramp's layout objects are all
 /// [`ramp_layout`]'s, kept by the texture's size, so a texture with no
-/// handle, read at its memory through one of them, is said.
+/// handle is read at its memory through one of them.
 extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
     let t = at();
     let handle = if resource != 0 {
@@ -2191,9 +2096,6 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
         memory
     };
     if !layer::is_loaded(handle) {
-        warn(Warn::RampTexture, || {
-            format!("the colour ramp's texture (memory {memory:#x}, resource {resource:#x}) has no loaded handle: read at its memory through a plain layout")
-        });
         // SAFETY: `tex_cpu_address_of_q(memory, resource)`.
         return unsafe { t.call2(t.m.calls.cpu_address_of, memory, resource) };
     }
@@ -2209,7 +2111,7 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
     let m = Measures { row, slice: row.wrapping_mul(image.rows), rows: image.rows, depth: 1 };
     let mut plain = vec![0u8; m.slice as usize].into_boxed_slice();
     // SAFETY: `plain`'s bytes.
-    unsafe { lay_out(&image, m, plain.as_mut_ptr(), plain.len(), "the colour ramp") };
+    unsafe { lay_out(&image, m, plain.as_mut_ptr(), plain.len()) };
     let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
     images.entry(handle).or_insert(plain).as_ptr() as u64
 }
@@ -2460,11 +2362,6 @@ unsafe fn give_image(t: &At, item: usize, handle: u64, site: u64) {
     let c = &t.m.calls;
     // SAFETY: by the caller; the title's layout object and functions.
     unsafe {
-        if get::<u64>(item + 0x50) != 0 {
-            warn(Warn::LoadedCopy, || {
-                format!("readback item {item:#x} of loaded handle {handle:#x} has a GPU copy destination")
-            });
-        }
         let layout = get::<usize>(item + 0x38);
         if layout == 0 || get::<usize>(layout) != t.g(t.m.globals.layout_vtable) {
             unreached(site, "a loaded texture's readback item has no layout object of the title's");
@@ -2490,7 +2387,7 @@ unsafe fn give_image(t: &At, item: usize, handle: u64, site: u64) {
             rows: get::<u32>(layout + 40),
             depth: get::<u32>(layout + 44),
         };
-        lay_out(&image, measures, to as *mut u8, size as usize, "a wind readback item");
+        lay_out(&image, measures, to as *mut u8, size as usize);
         // 0x140979DB7
         t.call1(c.item_free_source, item as u64);
         put::<u64>(item + 0x18, to as u64);

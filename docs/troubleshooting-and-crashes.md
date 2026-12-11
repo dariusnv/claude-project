@@ -15,7 +15,7 @@ When the game ends with an error, the launcher window stays open (`Press any key
 
 ## No input at the start
 
-On the first start, after an NVIDIA driver update, and after a larp build that changed the shader translation, larp compiles the game's pipelines and shows a count across the top of the picture. The game gets no input until that is done. The log then says `pipelines: every queued one is made, the title gets its input`.
+On the first start, after an NVIDIA driver update, and after a larp build that changed the shader translation, larp compiles the game's pipelines and shows a count across the top of the picture. The game gets no input until that is done. The count goes away when it is done.
 
 If the controller still does nothing after that, check that Windows sees it as an Xbox (XInput) controller. larp reads no other kind.
 
@@ -27,15 +27,14 @@ On NVIDIA this is almost always the driver's shader heap, 512 MiB by default, fi
 & "D:\Larp\bin\larp.exe" nv-profile --mb 2048
 ```
 
-Use `--mb 1024` on cards with 8 to 10 GB. `larp.exe nv-profile` without `--mb` shows whether the setting applies to `larp.exe`. It should say 1024 or 2048 MiB, not the driver's 512.
+`larp.exe nv-profile` without `--mb` shows whether the setting applies to `larp.exe`. It should say 2048 MiB, not the driver's 512.
 
 ## DLSS is not used
 
-At start the log has a line beginning with `dlss`. If it goes on with `DLSS: ...`, DLSS is in use. If it says `not used: <reason>`, the game runs its own upscaler instead. Common reasons:
+If the log has a line `dlss           not used: <reason>` at start, the game runs its own upscaler instead; without that line DLSS is in use. Common reasons:
 
 - `DLSS is not there: ... no NGX core`: the NVIDIA driver's DLSS part was not found. Update or reinstall the NVIDIA driver.
 - `DLSS is not available (...; model folder none: LARP_DLSS_PATH unset)` or a wrong folder: put `nvngx_dlss.dll` in `bin\dlss\`. The launcher points `LARP_DLSS_PATH` there.
-- `no hooks for this build`: the game executable is not the build larp knows. The `build` line at start says `unknown`.
 
 ## The game freezes for about 30 seconds, then closes
 

@@ -119,7 +119,6 @@ pub(crate) fn prime(device: &ID3D12Device) {
             }
         }
     }
-    tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
     let _ = MADE.set(Mutex::new(Made { samplers: seeded, seeded_len, _roots: roots }));
     // Every entry of [`TITLE`] made in order: [`places`] and [`identity`]
     // answer from [`TITLE`] alone.

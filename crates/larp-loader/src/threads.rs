@@ -88,10 +88,6 @@ extern "C" fn detach_all() {
         .collect();
     let (dlls, exes): (Vec<_>, Vec<_>) =
         attached.into_iter().rev().partition(|i| i.info().is_dll());
-    tracing::info!(
-        images = dlls.len() + exes.len(),
-        "process exit: ending other threads, detaching title images"
-    );
     EXITING.store(true, Ordering::SeqCst);
     // As on Windows, a lock a thread held when it ended stays taken; detach
     // code that waits for one would hang the exit. The watchdog runs before

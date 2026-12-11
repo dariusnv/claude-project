@@ -37,7 +37,7 @@ Larp\
 2. **Raise the NVIDIA shader heap (once).** Right-click `2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat` and choose **Run as administrator**. It sets 2048 MiB. The driver's default of 512 MiB fills up and ends the game with `0x887A0005` (device removed). From an administrator PowerShell the same is `& "D:\Larp\bin\larp.exe" nv-profile --mb 2048`, and `nv-profile` alone shows the setting.
 3. **Optional:** `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` (as administrator) excludes `cache\pipelines` from Windows Defender's real-time scanning, or removes that exclusion again.
 4. **Play.** Double-click `4-Play-SeriesX-Gamepad-Xbox.bat`. Do not run it as administrator.
-5. **Wait for the pipelines.** On the first start larp compiles the game's graphics pipelines and shows a count across the top of the picture. Until the count is done, the game is held at its menu and gets no controller input. The log then says `pipelines: every queued one is made, the title gets its input`. Later starts load the compiled pipelines from `cache\pipelines` and are much shorter. After an NVIDIA driver update, the pipelines are compiled again once, because they are kept per graphics card and driver.
+5. **Wait for the pipelines.** On the first start larp compiles the game's graphics pipelines and shows a count across the top of the picture. Until the count is done, the game is held at its menu and gets no controller input. The count goes away when it is done. Later starts load the compiled pipelines from `cache\pipelines` and are much shorter. After an NVIDIA driver update, the pipelines are compiled again once, because they are kept per graphics card and driver.
 
 The window is borderless and covers the monitor it opens on. Press F10 (or View + Menu on the controller) for the settings menu. See [controls-and-input.md](controls-and-input.md).
 
@@ -47,7 +47,7 @@ Replace `bin\larp.exe` and `bin\shader-replace\` with the new build's. `cache\` 
 
 ## 5. Saves and settings
 
-Saves are in `data\<title id>\saves` and `data\<title id>\storage`. The title id is an 8-digit hex number, and larp prints it at start (`title  <id>, storage <folder>`). The same folder holds `settings.ini` (the F10 menu's options).
+Saves are in `data\<title id>\saves` and `data\<title id>\storage`. The title id of this game is `7952987A`. The same folder holds `settings.ini` (the F10 menu's options).
 
 - Deleting `cache\` never touches saves.
 - To move or back up saves, copy both `saves` and `storage`, keeping the same folder level (`data\<title id>\saves`, not `data\<title id>\<title id>\saves`). Close the game first.

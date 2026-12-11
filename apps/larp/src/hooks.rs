@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// is. Call before the title runs.
 pub fn constant_uploads(blake3_hex: &str, base: usize) {
     let Some(hooks) = larp_game::hooks::hooks(blake3_hex).filter(|h| !h.constant_alignments.is_empty()) else {
-        tracing::warn!("hook: none for this build (constant buffer uploads): tables' constant views are copied");
         return;
     };
     for &rva in hooks.constant_alignments.iter() {
@@ -36,9 +35,6 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
 /// title runs.
 pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_mix_unlock.as_ref()) else {
-        tracing::warn!(
-            "hook: none for this build (audio mix lock): without a playback device the title's audio stalls and it breaks"
-        );
         return;
     };
     // SAFETY: the table is for this exact image (its hash), mapped at
@@ -89,10 +85,6 @@ const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f
 pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, (w, h): (u32, u32)) {
     const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
     if blake3_hex != RETAIL_BUILD {
-        return;
-    }
-    // Stock Series X @ 3840x2160 (legacy flag 0) needs no patch.
-    if (w, h) == (3840, 2160) {
         return;
     }
     let pool = ui_pool_bytes_for(w, h);
@@ -178,7 +170,6 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
 /// pool keeps the console's size. Call before the title runs.
 pub fn capacities(blake3_hex: &str, base: usize) {
     let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
-        tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
         return;
     };
     // The heap committed as it is used: both entries hooked, or the heap
@@ -339,7 +330,6 @@ unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize
 pub fn range_allocator(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "#395's hang and its -1 crash are not fixed";
     let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator.as_ref()) else {
-        tracing::warn!("hook: none for this build (range allocator): {WITHOUT}");
         return;
     };
     ALLOCATOR_LOCK_OBJECT.store(base + r.lock_object, Ordering::Relaxed);
@@ -630,7 +620,6 @@ unsafe extern "C" fn record_set_pusher_entry(regs: *mut larp_loader::callhook::R
 pub fn record_set_guard(blake3_hex: &str, base: usize, image_size: usize) {
     const WITHOUT: &str = "long-session type-0x1a record-set 16-bit capacity wrap is not guarded";
     let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.record_set_guard.as_ref()) else {
-        tracing::warn!("hook: none for this build (record-set guard): {WITHOUT}");
         return;
     };
     // SAFETY: `base` is the mapped title image of `image_size` bytes from `LoadedImage`.
@@ -985,7 +974,6 @@ extern "system" fn vertex_copy_filled_2(owner: u64, b: u64, c: u64, d: u64) -> u
 /// Call before the title runs.
 pub fn streamed_final(blake3_hex: &str, base: usize) {
     let Some(chunks) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.streamed) else {
-        tracing::warn!("hook: none for this build (streamed chunks): no streamed chunk is final");
         return;
     };
     for (slot, rva) in WINDOW_GLOBALS.iter().zip([chunks.window_a, chunks.window_size, chunks.window_b]) {
@@ -1333,7 +1321,6 @@ extern "system" fn phases_created() -> u64 {
 pub fn render_phases_create(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "a first run's world starts while its pipelines are still being made";
     let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases_create) else {
-        tracing::warn!("hook: none for this build (frame_render_phases_create): {WITHOUT}");
         return;
     };
     // SAFETY: the table is for this exact image (its hash), mapped at
@@ -1392,7 +1379,6 @@ pub fn reflex(blake3_hex: &str, base: usize) {
     ];
     for (name, function, replacement, original, without) in places {
         let Some(f) = function else {
-            tracing::warn!("hook: none for this build ({name}): {without}");
             continue;
         };
         // SAFETY: the table is for this exact image (its hash), mapped at
@@ -1476,7 +1462,6 @@ extern "system" fn global_table_bound_compute(context: u64, block: u64) -> u64 {
 pub fn global_tables(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "threads that record may rewrite a shared table of views while another reads it";
     let Some(tables) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.global_tables) else {
-        tracing::warn!("hook: none for this build (global tables): {WITHOUT}");
         return;
     };
     GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
@@ -1529,7 +1514,6 @@ extern "system" fn table_filled_compute(block: u64, layout: u64, table: u64) -> 
 pub fn descriptor_tables(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "every draw or dispatch that reads a transient descriptor table is dropped";
     let Some(tables) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.descriptor_tables) else {
-        tracing::error!("hook: none for this build (descriptor table fills): {WITHOUT}");
         return;
     };
     larp_hle::tablefill::persistent_tables(
@@ -1697,7 +1681,6 @@ extern "system" fn buffer_parts_released(parts: *const u8) -> u64 {
 /// (`larp_gpu::wcheap`). Call before the title runs.
 pub fn wcheap_final(blake3_hex: &str, base: usize) {
     let Some(writes) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.wcheap) else {
-        tracing::warn!("hook: none for this build (write-combined heap): nothing in the write-combined heap is final");
         return;
     };
     // The ends first: the release (without it a range would stay final
@@ -1961,7 +1944,6 @@ pub fn bvh_memory(blake3_hex: &str, base: usize) -> bool {
     let (Some(alloc), Some(free), Some(arena)) =
         (hooks.and_then(|h| h.bvh_alloc), hooks.and_then(|h| h.bvh_free), hooks.and_then(|h| h.bvh_arena))
     else {
-        tracing::warn!("hook: none for this build (xmem_alloc_wc_256_or_break, xmem_free_bvh, g_mem_bvh_arena_q)");
         return false;
     };
     // SAFETY: the image is mapped at `base`; each entry's bytes are read.
@@ -2018,7 +2000,6 @@ extern "system" fn view_pool_freed(slot: u64) -> u64 {
 pub fn view_pool_free(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "a freed view slot is found by the sweep of the buffer views picked by index";
     let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.view_pool_free) else {
-        tracing::warn!("hook: none for this build (desc_view_pool_free): {WITHOUT}");
         return;
     };
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
@@ -2094,7 +2075,6 @@ extern "system" fn rain_height_range_read() -> usize {
 pub fn rain_height_range(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "the height map's build reads the range as the tick leaves it (heights off for a frame when it changes)";
     let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.rain_height_range.as_ref()) else {
-        tracing::warn!("hook: none for this build (rain height range): {WITHOUT}");
         return;
     };
     for site in &r.reads {
@@ -2139,7 +2119,6 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
 /// loaded.
 pub fn settings(blake3_hex: &str, base: usize) {
     let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.settings.as_ref()) else {
-        tracing::warn!("hook: none for this build (frame_settings_mgr_apply): the title's settings are not changed");
         return;
     };
     let f = &m.apply;
@@ -2177,33 +2156,15 @@ pub fn settings(blake3_hex: &str, base: usize) {
 /// its per-frame consumer divides by it, so either would leave the setting
 /// ignored (or the distances infinite) for the rest of the session. The
 /// check runs inside the settings manager update's condition, which the
-/// title asks every frame in the world; when that is not hooked, a thread
-/// every half second instead. The metres global beside it (+0x6b520b0) is
+/// title asks every frame in the world. The metres global beside it (+0x6b520b0) is
 /// only written by the title's own settings apply and never clobbered, so
 /// the hold never writes it. Call before the title runs, after
 /// `settings`.
 pub fn lod_scale(blake3_hex: &str, base: usize) {
-    const WITHOUT: &str = "the title's LOD start-up wins after it runs";
     let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()) else {
-        tracing::warn!("hook: none for this build (lod scale hold): {WITHOUT}");
         return;
     };
     larp_hle::settings::lod_scale_at(base + r.scale);
-    if larp_hle::settings::live() {
-        return;
-    }
-    tracing::info!(
-        "settings: the update's condition is not watched: object detail distance held by a thread"
-    );
-    let started = std::thread::Builder::new().name("larp-lod".to_owned()).spawn(|| loop {
-        larp_hle::settings::lod_scale_once();
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    });
-    if let Err(error) = started {
-        tracing::warn!(
-            "settings: object detail distance is not held, its thread did not start: {error}"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -2230,7 +2191,6 @@ mod lod_scale_tests {
 /// Call before the title runs.
 pub fn turn_limit(blake3_hex: &str, base: usize) {
     let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
-        tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
         return;
     };
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
@@ -2295,24 +2255,15 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
 }
 
 /// Detours the video player's write-back of a decoded frame's planes in
-/// the image at `base`, if it is a build we have it for and the pager's
-/// windows are known (`streamed_final` placed its detours: the plane
+/// the image at `base`, if it is a build we have it for (the plane
 /// pointers are window-A addresses): each plane of the set just decoded
 /// goes up whole into the host textures at its window-B address
 /// (`larp_gpu::texevents`). Call after `streamed_final`, before the
 /// title runs.
 pub fn video_planes(blake3_hex: &str, base: usize) {
     let Some(v) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.video_planes) else {
-        tracing::warn!("hook: none for this build (video planes): video planes get no statement of their write-back (texture events)");
         return;
     };
-    if WINDOW_GLOBALS[0].load(Ordering::Relaxed) == 0 {
-        tracing::warn!(
-            "hook: tex_bink_writeback_frame_planes not placed: the pager's windows are not known; video \
-             planes get no statement of their write-back (texture events)"
-        );
-        return;
-    }
     let fields = [
         v.no_textures_at,
         v.state_at,

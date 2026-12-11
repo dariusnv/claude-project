@@ -337,29 +337,19 @@ fn store() -> Option<&'static Store> {
     let dir = DIR.get()?;
     let identity = *WINDOWS_IDENTITY.get()?;
     STORE
-        .get_or_init(|| {
-            if identity.is_none() {
-                tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, none is kept");
-            }
-            identity.map(|identity| Store::new(dir, identity))
-        })
+        .get_or_init(|| identity.map(|identity| Store::new(dir, identity)))
         .as_ref()
 }
 
 /// Appends the title's creations the list on disk lacks
-/// (`super::created::save`), and says so.
+/// (`super::created::save`) and writes the warm manifest
+/// (`super::manifest::flush`); says which is not saved.
 pub(crate) fn save_created() {
-    match super::created::save() {
-        Some(Ok((new, _))) if new > 0 => {
-            ()
-        }
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
-        _ => {}
+    if let Some(Err(e)) = super::created::save() {
+        tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved");
     }
-    match super::manifest::flush() {
-        Some(Ok(_)) => (),
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
-        None => {}
+    if let Some(Err(e)) = super::manifest::flush() {
+        tracing::warn!(error = %e, "pipeline warm manifest: not saved");
     }
 }
 
@@ -446,7 +436,6 @@ pub(crate) fn passed_over() -> bool {
 ///
 /// Lets [`super::host::HostPipeline::new`] bail out before looking up or
 /// creating a D3D12 root signature and building D3D12 PSO descriptors.
-/// (`super::make` increments [`PASSED_OVER`] once the pipeline is released.)
 pub(crate) fn skip_if_on_disk(name: &str) -> bool {
     skip_if_all_on_disk_in(store(), &[name])
 }
@@ -493,11 +482,9 @@ fn read(store: &Store, name: &str) -> Found {
 }
 
 struct Counts {
-    /// Entries written; writes that failed; `GetCachedBlob` calls that
-    /// failed.
+    /// Entries written; writes that failed.
     written: AtomicU64,
     write_failed: AtomicU64,
-    blob_failed: AtomicU64,
     /// Entries in the writer's queue now.
     queue: AtomicU64,
 }
@@ -505,7 +492,6 @@ struct Counts {
 static COUNTS: Counts = Counts {
     written: AtomicU64::new(0),
     write_failed: AtomicU64::new(0),
-    blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
 };
 
@@ -547,17 +533,10 @@ fn pipeline_in<T>(
     let pso = create(None)?;
     MADE.fetch_add(1, Relaxed);
     let Some(store) = store else { return Ok(pso) };
-    let blob = cached_blob(&pso);
-    match blob {
-        Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
-        Ok(_) => {
-            COUNTS.blob_failed.fetch_add(1, Relaxed);
-        }
-        Err(e) => {
-            if COUNTS.blob_failed.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(error = %e, "pipeline blobs: the host gave none for a pipeline, it is compiled again by the next run");
-            }
-        }
+    if let Ok(blob) = cached_blob(&pso)
+        && !blob.is_empty()
+    {
+        keep(store, name, blob, replace);
     }
     Ok(pso)
 }

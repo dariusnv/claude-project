@@ -112,10 +112,6 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
-/// The title's settings manager update's condition was hooked: a change
-/// made while the title runs takes effect at once, and [`asking`] runs
-/// every frame (the LOD scale's hold rides on it).
-static LIVE: AtomicBool = AtomicBool::new(false);
 /// The world LOD scale the `lod_scale` option asked for, as f32 bits (`0` =
 /// nothing asked): the title's LOD start-up stores 1.0 over it and a
 /// subsystem init 0.0, and its per-frame consumer divides by it, so
@@ -275,18 +271,10 @@ pub fn load(path: PathBuf) {
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
-    LIVE.store(live, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
     }
-}
-
-/// Whether the title's update's condition is hooked: a change made while
-/// the title runs takes effect at once, and [`asking`] (with the LOD
-/// scale's hold in it) runs every frame.
-pub fn live() -> bool {
-    LIVE.load(Ordering::Relaxed)
 }
 
 /// Where the title keeps its world LOD scale, in the image

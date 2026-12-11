@@ -452,8 +452,8 @@ fn a_variable_that_is_unset_empty_or_blank_names_no_folder() {
 
 /// Makes NGX ready on the host device, before the title runs: loads the
 /// core, initialises it with a project identifier and asks whether DLSS is
-/// there. Ok: the line to print; Err: why DLSS is not used.
-pub fn prepare() -> Result<String, String> {
+/// there. Err: why DLSS is not used.
+pub fn prepare() -> Result<(), String> {
     let host = crate::host::host().ok_or("no host D3D12 device")?;
     let (module, core) = load_core()?;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
@@ -546,10 +546,7 @@ pub fn prepare() -> Result<String, String> {
         evaluate,
         release,
     });
-    Ok(format!(
-        "NGX core {core}, model folder {}, preset M",
-        model.as_deref().unwrap_or("none (the program's own)"),
-    ))
+    Ok(())
 }
 
 /// A DLSS feature and the parameter map it is evaluated with. Released

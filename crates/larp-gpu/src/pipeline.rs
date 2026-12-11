@@ -138,9 +138,8 @@ impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
-        timed(
-            &self.translated,
-            || {
+        self.translated
+            .get_or_init(|| {
                 let mut done = translate(&self.container, false);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -177,8 +176,8 @@ impl Shader {
                     ),
                 }
                 done.ok()
-            },
-        )
+            })
+            .as_ref()
     }
 
     /// A pixel program's quad mask variant, made on first use: its translation
@@ -189,9 +188,8 @@ impl Shader {
     /// replacement's (a replacement has no variant): its draws with a quad
     /// sample mask are drawn whole. Each is said once.
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
-        timed(
-            &self.quad,
-            || {
+        self.quad
+            .get_or_init(|| {
                 if self.stage != "pixel" || self.translated()?.replaced {
                     if self.stage == "pixel" {
                         tracing::warn!(
@@ -214,14 +212,9 @@ impl Shader {
                         None
                     }
                 }
-            },
-        )
+            })
+            .as_ref()
     }
-}
-
-/// `cell`'s translation, made by `init` on first use.
-fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
-    cell.get_or_init(init).as_ref()
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none, for

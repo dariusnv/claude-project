@@ -42,15 +42,9 @@ pub fn load_mods() {
     dlls.sort();
     for dll in dlls {
         let name = file_stem(&dll);
-        match load_library(&dll) {
-            Ok(()) => {
-                tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
-                eprintln!("Mod {name} loaded ({}).", dll.display());
-            }
-            Err(code) => {
-                tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
-                eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
-            }
+        if let Err(code) = load_library(&dll) {
+            tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
+            eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
         }
     }
 }

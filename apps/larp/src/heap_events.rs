@@ -1317,7 +1317,6 @@ extern "system" fn view_finished(vis: usize) -> u64 {
 /// of their own). Call before the title runs.
 pub fn heap_events(blake3_hex: &str, base: usize) {
     let Some(events) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.heap_events) else {
-        tracing::warn!("hook: none for this build (heap events); the graphics heap is not fed");
         return;
     };
     let _ = TABLE.set((events, base));
