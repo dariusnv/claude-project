@@ -27,7 +27,7 @@ Larp\
 ```
 
 - The `.bat` files are in `docs\launchers` in the repository. Copy them into the top of the folder.
-- `larp.exe` and `shader-replace\` come from `cargo build --release --locked` (see the README). Copy `shader-replace\` whole. The build also writes subfolders in it (`heap-2097152`, `nvidia-od`), and larp needs them.
+- `larp.exe` and `shader-replace\` come from `cargo build --release --locked` (see the README). Copy `shader-replace\` whole. The build also writes the `nvidia-od` subfolder in it, and larp needs it.
 - The DLSS model and the Agility SDK files are not in the repository. The Agility SDK files are in the NuGet package `Microsoft.Direct3D.D3D12` 1.620.2, under `build\native\bin\x64`. Without them larp uses the Direct3D 12 runtime that comes with Windows and prints `D3D12 runtime: asking Windows for SDK version ...` at start.
 - The launcher makes `cache\`, `data\`, `logs\` and `mods\` itself on its first run.
 
