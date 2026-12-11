@@ -1763,41 +1763,6 @@ mod tests {
         }
     }
 
-    /// Release benchmark of one inverse transform per subframe size, tabled
-    /// against untabled:
-    /// `cargo test --release -p larp-formats imdct_throughput -- --ignored --nocapture`.
-    #[test]
-    #[ignore = "benchmark"]
-    fn imdct_throughput() {
-        for n in [128usize, 256, 512] {
-            let inputs: Vec<Vec<f32>> = (0..64).map(|seed| noise(n, seed)).collect();
-            let mut out = vec![0f32; n];
-            let rounds = 20_000;
-            let mut time = |f: fn(&[f32], &mut [f32], f32)| {
-                let mut best = f64::MAX;
-                for _ in 0..3 {
-                    let started = std::time::Instant::now();
-                    for i in 0..rounds {
-                        f(
-                            std::hint::black_box(&inputs[i % inputs.len()]),
-                            &mut out,
-                            1.0,
-                        );
-                        std::hint::black_box(&out);
-                    }
-                    best = best.min(started.elapsed().as_secs_f64() * 1e9 / rounds as f64);
-                }
-                best
-            };
-            let before = time(imdct_half_untabled);
-            let after = time(imdct_half);
-            println!(
-                "n {n}: untabled {before:.0} ns, tabled {after:.0} ns, {:.1}x",
-                before / after
-            );
-        }
-    }
-
     /// Every 2-level O(1) VLC table gives the exact same symbol and bit length
     /// as prefix binary search on every code boundary and across random inputs.
     #[test]
@@ -1921,73 +1886,6 @@ mod tests {
             let got = pcm[2 * i + 1];
             assert!((i32::from(got) - want).abs() <= 2, "sample {i}: {got}, pinned {want}");
         }
-    }
-
-    /// Baseline/comparison benchmark for XMA frame extraction, VLC lookups,
-    /// and valid stereo frame decoding:
-    /// `cargo test --release -p larp-formats xma_throughput -- --ignored --nocapture`.
-    #[test]
-    #[ignore = "benchmark"]
-    fn xma_throughput() {
-        let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
-        let (stream, written) = noise_stream(&mut noise, 64, 0);
-        let first_at = HEADER_BITS + packet(&stream, 0).unwrap().first_frame_bit as usize;
-        let rounds = 400;
-        let mut best_walk = f64::MAX;
-        for _ in 0..5 {
-            let started = std::time::Instant::now();
-            for _ in 0..rounds {
-                let mut at = Some(first_at);
-                let mut n = 0;
-                while let Some(frame) = at.and_then(|bit| read_frame(&stream, bit)) {
-                    std::hint::black_box(frame.data.len());
-                    n += 1;
-                    at = frame.next;
-                }
-                assert_eq!(n, written);
-            }
-            best_walk = best_walk.min(started.elapsed().as_secs_f64() * 1e9 / (rounds * written) as f64);
-        }
-
-        // VLC hot loop benchmark over pseudo-random 32-bit prefixes across all 7 tables.
-        let c = codes();
-        let tables = [&c.scale, &c.scale_rl, &c.coef[0], &c.coef[1], &c.vec4, &c.vec2, &c.vec1];
-        let vlc_buf = noise.bytes(4096, 0);
-        let vlc_iters = 50_000;
-        let mut best_vlc = f64::MAX;
-        for _ in 0..5 {
-            let mut sum = 0i64;
-            let started = std::time::Instant::now();
-            for step in 0..vlc_iters {
-                let mut b = Bits {
-                    data: &vlc_buf,
-                    pos: (step * 17) % ((vlc_buf.len() - 8) * 8),
-                    end: vlc_buf.len() * 8,
-                };
-                for t in tables {
-                    sum = sum.wrapping_add(i64::from(t.read(&mut b)));
-                }
-            }
-            std::hint::black_box(sum);
-            best_vlc = best_vlc.min(started.elapsed().as_secs_f64() * 1e9 / (vlc_iters * tables.len()) as f64);
-        }
-
-        let (mut decoder, frame, total_bits) = stereo_frame();
-        let mut pcm = Vec::with_capacity(FRAME_SAMPLES * 2);
-        decoder.decode(&frame, total_bits, &mut pcm).unwrap();
-
-        let decode_rounds = 10_000;
-        let mut best_dec = f64::MAX;
-        for _ in 0..5 {
-            let started = std::time::Instant::now();
-            for _ in 0..decode_rounds {
-                pcm.clear();
-                let _ = decoder.decode(std::hint::black_box(&frame), total_bits, &mut pcm);
-                std::hint::black_box(&pcm);
-            }
-            best_dec = best_dec.min(started.elapsed().as_secs_f64() * 1e9 / decode_rounds as f64);
-        }
-        println!("xma: read_frame {best_walk:.1} ns/frame | vlc {best_vlc:.2} ns/sym | decode {best_dec:.0} ns/frame");
     }
 
     /// Windowed MDCT blocks of a signal, put back together the way the

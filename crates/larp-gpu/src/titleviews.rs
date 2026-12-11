@@ -535,47 +535,6 @@ mod tests {
         assert!(by_range(0x7500_0000_0000, 8 * ALIAS_BLOCK, 64).is_empty());
     }
 
-    /// Not a check: how long the views of a frame reset take to look up, by
-    /// block and by range (`cargo test --release -p larp-gpu -- --ignored
-    /// --nocapture titleviews`). The shape measured in game: about 28,000
-    /// views, most of 5 to 33 or more blocks, most blocks shown at a few
-    /// other addresses.
-    #[test]
-    #[ignore]
-    fn time_a_frame_reset_of_views() {
-        let (section, base) = (0x5ec7_1002, 0x7600_0000_0000);
-        let b = ALIAS_BLOCK;
-        let (views_n, blocks, shown_at) = (28_000usize, 24usize, 4usize);
-        let mut ranges = Vec::new();
-        for i in 0..views_n {
-            let at = base + i * (blocks + 1) * b;
-            // Every `shown_at` views show the same bytes.
-            map(
-                at,
-                blocks * b,
-                section,
-                ((i / shown_at) * blocks * b) as u64,
-            );
-            ranges.push(at);
-        }
-        let t = std::time::Instant::now();
-        let mut n = 0;
-        for &at in &ranges {
-            n += by_block(at, blocks * b, 64).len();
-        }
-        let old = t.elapsed();
-        let t = std::time::Instant::now();
-        let mut m = 0;
-        for &at in &ranges {
-            aliases_of_range(at, blocks * b, 64, |_| m += 1);
-        }
-        let new = t.elapsed();
-        assert_eq!(n, m);
-        println!(
-            "{views_n} views of {blocks} blocks, each shown at {shown_at} addresses: by block {old:?}, by range {new:?} ({n} aliases)"
-        );
-    }
-
     /// Reference implementation mirroring the original `BTreeMap` + per-block
     /// `BTreeSet` table, used for randomized equivalence testing and benchmarks.
     #[derive(Default)]
@@ -785,68 +744,4 @@ mod tests {
         });
     }
 
-    #[test]
-    #[ignore = "benchmark"]
-    fn benchmark_titleviews_shown_and_map_joined() {
-        use std::sync::Mutex;
-        use std::time::{Duration, Instant};
-
-        let (mut old_ref, mut new_views, new_cache) = (ReferenceViews::default(), Views::new(), ShownCache::new());
-        for region in 0..4usize {
-            let rbase = 0x1_0000_0000usize * (region + 1);
-            for i in 0..375usize {
-                let (len, at, off) = (64 * ALIAS_BLOCK, rbase + i * 64 * ALIAS_BLOCK, (i * 64 * ALIAS_BLOCK) as u64);
-                old_ref.insert_view(at, len, region + 1, off);
-                new_views.insert_view(at, len, region + 1, off);
-            }
-        }
-        new_cache.publish(&new_views.spans);
-        let (old_lock, new_lock) = (Mutex::new(old_ref), RwLock::new(new_views));
-        let probes = [(0x1_1234_0000, 0x1000), (0x2_3FFF_F000, 0x2000), (0x4_2000_0000, 0x4000), (0x9_0000_0000, 0x1000)];
-        let run_8t = |f: &(dyn Fn(usize, usize) -> bool + Sync)| -> Duration {
-            let t = Instant::now();
-            std::thread::scope(|s| {
-                for _ in 0..8usize {
-                    s.spawn(|| {
-                        let mut hits = 0usize;
-                        for i in 0..500_000usize { hits += usize::from(f(probes[i & 3].0, probes[i & 3].1)); }
-                        std::hint::black_box(hits);
-                    });
-                }
-            });
-            t.elapsed()
-        };
-        let old_shown = run_8t(&|at, len| old_lock.lock().unwrap().shown(at, len));
-        let new_shown = run_8t(&|at, len| {
-            let end = at + len.max(1);
-            new_cache.try_contains(at, end).unwrap_or_else(|| new_lock.read().unwrap().contains_span(at, end))
-        });
-        let run_map = |f: &mut dyn FnMut(usize, u64, usize)| -> Duration {
-            let t = Instant::now();
-            for chunk in 0..50usize {
-                let (base, off) = (0x10_0000_0000 + chunk * 64 * ALIAS_BLOCK, (chunk * 64 * ALIAS_BLOCK) as u64);
-                for pages in 1..=64usize { f(base, off, pages); }
-            }
-            t.elapsed()
-        };
-        let mut r = ReferenceViews::default();
-        let old_map = run_map(&mut |base, off, pages| {
-            if pages > 1 { r.remove_views(base, (pages - 1) * ALIAS_BLOCK); }
-            r.insert_view(base, pages * ALIAS_BLOCK, 1, off);
-            for p in 0..pages { std::hint::black_box(r.aliases_of_block(base + p * ALIAS_BLOCK)); }
-        });
-        let (mut v, c) = (Views::new(), ShownCache::new());
-        let new_map = run_map(&mut |base, off, pages| {
-            if pages > 1 && v.remove_views(base, (pages - 1) * ALIAS_BLOCK).1 { c.publish(&v.spans); }
-            let (sc, notify) = v.insert_view(base, pages * ALIAS_BLOCK, 1, off);
-            if sc { c.publish(&v.spans); }
-            if notify { v.aliases_of_range(base, pages * ALIAS_BLOCK, 64, |a| { std::hint::black_box(a); }); }
-        });
-        eprintln!(
-            "shown() 8T x 500k (1500 views / 6 GiB): old={:.2} ms -> new={:.2} ms ({:.2}x)\n\
-             map_joined 50x64 growth (3200 steps): old={:.2} ms -> new={:.2} ms ({:.2}x)",
-            old_shown.as_secs_f64() * 1e3, new_shown.as_secs_f64() * 1e3, old_shown.as_secs_f64() / new_shown.as_secs_f64(),
-            old_map.as_secs_f64() * 1e3, new_map.as_secs_f64() * 1e3, old_map.as_secs_f64() / new_map.as_secs_f64(),
-        );
-    }
 }

@@ -517,32 +517,4 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "benchmark"]
-    fn benchmark_container_md5_hash() {
-        use std::time::Instant;
-        let payload: Vec<u8> = (0..(512 << 10)).map(|i| ((i * 73 + 11) & 0xff) as u8).collect();
-        let iters = 100usize;
-
-        let t0 = Instant::now();
-        let mut ref_digest = [0u8; 16];
-        for _ in 0..iters {
-            ref_digest = hash_reference(&payload);
-        }
-        let old_dt = t0.elapsed();
-
-        let t1 = Instant::now();
-        let mut new_digest = [0u8; 16];
-        for _ in 0..iters {
-            new_digest = hash(&payload);
-        }
-        let new_dt = t1.elapsed();
-        assert_eq!(ref_digest, new_digest);
-        eprintln!(
-            "container::hash ({iters} x 512 KiB): old={:.2} ms -> new={:.2} ms, speedup={:.2}x",
-            old_dt.as_secs_f64() * 1e3,
-            new_dt.as_secs_f64() * 1e3,
-            old_dt.as_secs_f64() / new_dt.as_secs_f64(),
-        );
-    }
 }

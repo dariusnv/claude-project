@@ -464,40 +464,4 @@ mod tests {
         assert_eq!(list[4].name(), Some("s_endpgm"));
     }
 
-    #[test]
-    #[ignore = "benchmark"]
-    fn benchmark_decode_and_ir_build() {
-        use std::time::Instant;
-        // 2,000-instruction synthetic GFX10 program (v_add_f32 / v_mul_f32 / v_cvt_f32_u32 + s_endpgm).
-        let n = 2_000usize;
-        let mut words = Vec::with_capacity(n + 1);
-        for i in 0..n {
-            let dst = (i % 32) as u32;
-            let src1 = ((i + 1) % 32) as u32;
-            let src0 = 256 + ((i + 2) % 32) as u32; // VGPR
-            let w = match i % 3 {
-                0 => (0x03 << 25) | (dst << 17) | (src1 << 9) | src0, // v_add_f32
-                1 => (0x07 << 25) | (dst << 17) | (src1 << 9) | src0, // v_mul_f32
-                _ => (0x3F << 25) | (dst << 17) | (0x06 << 9) | src0, // v_cvt_f32_u32 (VOP1)
-            };
-            words.push(w);
-        }
-        words.push(0xBF81_0000); // s_endpgm
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-
-        let iters = 200usize;
-        let t0 = Instant::now();
-        let mut count = 0usize;
-        for _ in 0..iters {
-            let p = crate::ir::build(&code, false, 64).expect("ir::build");
-            count += p.blocks[0].insts.len();
-        }
-        let dt = t0.elapsed();
-        std::hint::black_box(count);
-        eprintln!(
-            "gfx10::decode + ir::build ({iters} x {n} insts): {:.2} ms ({:.2} us/shader)",
-            dt.as_secs_f64() * 1e3,
-            dt.as_secs_f64() * 1e6 / iters as f64,
-        );
-    }
 }

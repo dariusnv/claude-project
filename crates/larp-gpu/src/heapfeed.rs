@@ -1382,44 +1382,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "manual release benchmark"]
-    fn benchmark_heapfeed_outside_and_coalesce() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        // 1. outside() on 4 cards_own ranges x 2,000,000 announcements.
-        const ANNOUNCE: usize = 2_000_000;
-        let skip = [(0x10_0000, 0x20_0000), (0x40_0000, 0x50_0000), (0x80_0000, 0x90_0000), (0xC0_0000, 0xD0_0000)];
-        let ranges = [(0x25_0000, 0x25_1000), (0x35_0000, 0x45_0000), (0x01_0000, 0x02_0000), (0xE0_0000, 0xE1_0000)];
-
-        let t0 = Instant::now();
-        let mut old_bytes = 0usize;
-        for i in 0..ANNOUNCE {
-            let (from, to) = ranges[i & 3];
-            for (a, b) in old_outside(black_box(from), black_box(to), black_box(&skip)) {
-                old_bytes += b - a;
-            }
-        }
-        let old_outside_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        let t1 = Instant::now();
-        let mut new_bytes = 0usize;
-        for i in 0..ANNOUNCE {
-            let (from, to) = ranges[i & 3];
-            for (a, b) in outside(black_box(from), black_box(to), black_box(&skip)) {
-                new_bytes += b - a;
-            }
-        }
-        let new_outside_ms = t1.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(old_bytes, new_bytes);
-
-        println!(
-            "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
-            old_outside_ms / new_outside_ms
-        );
-    }
-
-    #[test]
     fn pad_fill_only_inside_the_heap_and_outside_the_card_own() {
         let end = 0x2000;
         let own = [(0x1F80, 0x1FA0)];

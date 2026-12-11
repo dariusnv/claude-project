@@ -1322,34 +1322,4 @@ mod tests {
         assert_eq!(waiting.as_slice(), &[1, 2, 3, 4, 5]);
     }
 
-    /// Synthetic A/B for the waiting-queue snapshot: the old path clones a
-    /// Vec under its mutex on every pass; the new path clones an Arc snapshot.
-    /// Run `cargo test -p larp-gpu waiting_snapshot_vec_clone_vs_arc_clone`.
-    /// Add `--lib -- --ignored --nocapture` to print the timings.
-    #[test]
-    #[ignore = "manual synthetic A/B benchmark"]
-    fn waiting_snapshot_vec_clone_vs_arc_clone() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        const ITERATIONS: usize = 200_000;
-        for count in [1usize, 2, 4, 8, 16] {
-            let source: Vec<usize> = (0..count).collect();
-            let old_waiting = std::sync::Mutex::new(source.clone());
-            let started = Instant::now();
-            for _ in 0..ITERATIONS {
-                black_box(lock(&old_waiting).clone());
-            }
-            let clone_time = started.elapsed();
-
-            let new_waiting = std::sync::Mutex::new(std::sync::Arc::new(source));
-            let started = Instant::now();
-            for _ in 0..ITERATIONS {
-                let snapshot = std::sync::Arc::clone(&*lock(&new_waiting));
-                black_box(snapshot);
-            }
-            let arc_time = started.elapsed();
-            eprintln!("queues={count}: Vec clone {clone_time:?}, Arc snapshot {arc_time:?}");
-        }
-    }
 }

@@ -2684,47 +2684,6 @@ mod indexed_table_tests {
         assert_eq!(cursor, tables.len());
     }
 
-    #[test]
-    #[ignore = "microbenchmark; run in release mode with --ignored --nocapture"]
-    fn benchmark_sorted_table_cursor() {
-        use std::{hint::black_box, time::Instant};
-
-        for (jobs, rounds) in [(64usize, 1_000usize), (256, 250), (1_024, 50), (4_096, 5)] {
-            // Half the jobs have a table, matching a sparse set of top-level builds.
-            let tables: Vec<(usize, usize)> =
-                (0..jobs).step_by(2).map(|index| (index, index)).collect();
-
-            let begin = Instant::now();
-            for _ in 0..rounds {
-                for job in 0..jobs {
-                    black_box(
-                        tables
-                            .iter()
-                            .find(|(at, _)| *at == job)
-                            .map(|(_, value)| value),
-                    );
-                }
-            }
-            let linear = begin.elapsed();
-
-            let begin = Instant::now();
-            for _ in 0..rounds {
-                let mut cursor = 0;
-                for job in 0..jobs {
-                    black_box(next_indexed(&tables, &mut cursor, job));
-                }
-            }
-            let sorted = begin.elapsed();
-
-            println!(
-                "rt_table_lookup jobs={jobs} tables={} rounds={rounds} linear_find={:.2} ms sorted_cursor={:.2} ms speedup={:.2}x",
-                tables.len(),
-                linear.as_secs_f64() * 1_000.0,
-                sorted.as_secs_f64() * 1_000.0,
-                linear.as_secs_f64() / sorted.as_secs_f64().max(1e-9),
-            );
-        }
-    }
 }
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.

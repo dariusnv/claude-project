@@ -104,9 +104,4 @@ mod tests {
     #[test]
     fn indexed_pager_queries_match_scanning_a_mixed_storage_batch() { replay(500, 2048, false); }
 
-    #[test]
-    #[ignore = "single-thread CPU timing, no title or GPU"]
-    fn compare_chase_sized_stream_batches() {
-        for count in [64, 1024, 4095] { replay(count, 8192, true); }
-    }
 }

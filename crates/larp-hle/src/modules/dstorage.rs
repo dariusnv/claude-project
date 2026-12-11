@@ -1886,8 +1886,6 @@ mod queue_tests {
         release(array);
     }
 
-    include!("dstorage/submit_bench.rs");
-
     fn push_read(lanes: &mut Lanes, id: u64, source_size: u32) {
         lanes
             .lanes

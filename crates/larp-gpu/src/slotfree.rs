@@ -460,52 +460,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "benchmark"]
-    fn benchmark_slotfree_cursor_vs_full_scan() {
-        use std::time::Instant;
-
-        // Driven run: ~2,800 frees/frame x 3+ frames queued (~8,400 entries, first 2,800 stamped waiting on GPU finish).
-        let mut fast = Queue::new();
-        let mut old: VecDeque<Waiting> = VecDeque::new();
-        for f in 1..=4u64 {
-            for i in 0..2_800u64 {
-                let s = (f << 20) + i * 32;
-                fast.push(s, f);
-                old.push_back(Waiting { slot: s, frame: f, stamp: 0 });
-            }
-        }
-        // Frame 4: frame-1 entries get stamped with stamp=10 (still in flight, finished=9).
-        let _ = fast.take_ready(4, 10, 9);
-        let _ = ref_take_ready(&mut old, 4, 10, 9);
-
-        let defers = 2_800u64;
-        let t0 = Instant::now();
-        for i in 0..defers {
-            let s = (5u64 << 20) + i * 32;
-            old.push_back(Waiting { slot: s, frame: 4, stamp: 0 });
-            let (ready, _, _) = ref_take_ready(&mut old, 4, 10, 9);
-            std::hint::black_box(ready);
-        }
-        let old_dt = t0.elapsed();
-
-        let t1 = Instant::now();
-        for i in 0..defers {
-            let s = (5u64 << 20) + i * 32;
-            fast.push(s, 4);
-            let (ready, _, _) = fast.take_ready(4, 10, 9);
-            std::hint::black_box(ready);
-        }
-        let new_dt = t1.elapsed();
-
-        eprintln!(
-            "{defers} defers in one frame (2,800 stamped + 8,400 queued): old(O(N^2) rescan)={:.3} ms -> new(O(1) cursor)={:.3} ms, speedup={:.1}x",
-            old_dt.as_secs_f64() * 1e3,
-            new_dt.as_secs_f64() * 1e3,
-            old_dt.as_secs_f64() / new_dt.as_secs_f64(),
-        );
-    }
-
-    #[test]
     fn defer_registers_slot_in_waiting_before_clearing_tag() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut record = [0xDEAD_BEEFu32; 8];

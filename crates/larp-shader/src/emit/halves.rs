@@ -267,32 +267,4 @@ mod tests {
         assert!(ht && hf && ct && cf);
     }
 
-    #[test]
-    #[ignore = "benchmark"]
-    fn benchmark_readers_indexed_halves_and_computed_with() {
-        use std::time::Instant;
-        let p = synthetic_program(340); // 2,040 instructions
-        let readers = Readers::from_program(&p);
-        let vals: Vec<Value> = p.blocks[0].insts.iter().filter_map(|i| i.writes.first().map(|w| w.1)).take(256).collect();
-        let (t0, mut c0) = (Instant::now(), 0usize);
-        for &v in &vals { c0 += usize::from(old_read_only_as_halves(&p, v)); }
-        let old_h = t0.elapsed();
-        let (t1, mut c1) = (Instant::now(), 0usize);
-        for &v in &vals { c1 += usize::from(read_only_as_halves_with(&p, &readers, v)); }
-        let new_h = t1.elapsed();
-        assert_eq!(c0, c1);
-        let (t2, mut d0) = (Instant::now(), 0usize);
-        for &v in &vals { d0 += usize::from(old_computed_with(&p, v, 6)); }
-        let old_c = t2.elapsed();
-        let (t3, mut d1) = (Instant::now(), 0usize);
-        for &v in &vals { d1 += usize::from(computed_with_readers(&p, &readers, v, 6)); }
-        let new_c = t3.elapsed();
-        assert_eq!(d0, d1);
-        eprintln!(
-            "read_only_as_halves (2040 insts x {}): old={:.2} ms -> new={:.2} ms ({:.1}x)\n\
-             computed_with d=6 (2040 insts x {}): old={:.2} ms -> new={:.2} ms ({:.1}x)",
-            vals.len(), old_h.as_secs_f64() * 1e3, new_h.as_secs_f64() * 1e3, old_h.as_secs_f64() / new_h.as_secs_f64(),
-            vals.len(), old_c.as_secs_f64() * 1e3, new_c.as_secs_f64() * 1e3, old_c.as_secs_f64() / new_c.as_secs_f64(),
-        );
-    }
 }

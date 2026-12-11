@@ -1606,67 +1606,6 @@ mod tests {
         drop(held);
     }
 
-    #[ignore = "benchmark"]
-    #[test]
-    fn heap_structures_benchmark() {
-        use std::sync::Mutex;
-        use std::sync::atomic::AtomicBool;
-        use std::time::Instant;
-
-        const THREADS: usize = 8;
-        const QUERIES_PER_THREAD: usize = 50_000;
-        let hashes = [
-            "002e93a6cc2aa355",
-            "191ecaed66eea3b1",
-            "07c93bfb77fecebb",
-            "deadbeefcafebabe",
-        ];
-
-        let hashes = &hashes;
-        let heap = Mutex::new(Vec::<super::ReplacementHash>::new());
-        let slow_began = Instant::now();
-        std::thread::scope(|s| {
-            for t in 0..THREADS {
-                let heap = &heap;
-                s.spawn(move || {
-                    let mut hits = 0usize;
-                    for i in 0..QUERIES_PER_THREAD {
-                        let h = hashes[(i + t) % hashes.len()];
-                        let found = super::ReplacementHash::parse(h).is_some_and(|parsed| {
-                            heap.lock().unwrap_or_else(|e| e.into_inner()).contains(&parsed)
-                        });
-                        hits += usize::from(found);
-                    }
-                    std::hint::black_box(hits);
-                });
-            }
-        });
-        let slow_ms = slow_began.elapsed().as_secs_f64() * 1000.0;
-
-        let nonempty = AtomicBool::new(false);
-        let fast_began = Instant::now();
-        std::thread::scope(|s| {
-            for t in 0..THREADS {
-                let nonempty = &nonempty;
-                let heap = &heap;
-                s.spawn(move || {
-                    let mut hits = 0usize;
-                    for i in 0..QUERIES_PER_THREAD {
-                        let h = hashes[(i + t) % hashes.len()];
-                        let found = super::heap_structures_in(nonempty, heap, h);
-                        hits += usize::from(found);
-                    }
-                    std::hint::black_box(hits);
-                });
-            }
-        });
-        let fast_ms = fast_began.elapsed().as_secs_f64() * 1000.0;
-        println!(
-            "BENCH_PR_A_HEAP_STRUCTURES threads={THREADS} queries={} baseline_locked_ms={slow_ms:.2} lockfree_fast_ms={fast_ms:.2} speedup={:.2}x",
-            THREADS * QUERIES_PER_THREAD,
-            slow_ms / fast_ms.max(0.001),
-        );
-    }
 }
 
 #[cfg(test)]
