@@ -166,7 +166,6 @@ pub(crate) fn texture(
         }
         _ => {}
     }
-    crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
     Some(unsafe { ID3D12Resource::from_raw(texture) })
 }

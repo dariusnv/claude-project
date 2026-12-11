@@ -2352,7 +2352,6 @@ const SPARE_MOST: u64 = 128 << 20;
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
     if let Some((buffer, data)) = host.card_mapped_buffer(size) {
-        crate::made::at("card-mapped buffer", size);
         return Some((buffer, data, true));
     }
     host.upload_buffer(size).map(|(buffer, data)| (buffer, data, false))
@@ -4988,7 +4987,6 @@ impl Host {
 
     #[track_caller]
     fn counted_list(&self, open: bool) -> windows::core::Result<HostList> {
-        crate::made::at("host list", 0);
         let list = self.make_list(open);
         list
     }
@@ -4998,7 +4996,6 @@ impl Host {
     /// of their own, they keep their allocators.
     #[track_caller]
     fn own_pair(&self) -> Option<Prelude> {
-        crate::made::at("allocator and list", 0);
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
@@ -5025,7 +5022,6 @@ impl Host {
     /// (preludes, lists behind, the sends ahead of a submission).
     #[track_caller]
     fn closed_list(&self, kind: usize) -> Option<ID3D12GraphicsCommandList> {
-        crate::made::at(if kind == crate::allocators::COPY { "copy list" } else { "list" }, 0);
         match crate::allocators::closed_list(kind, &self.device) {
             Ok(list) => Some(list),
             Err(e) => {
@@ -9872,7 +9868,6 @@ impl Host {
         ) {
             return Some(buffer);
         }
-        crate::made::at("read-back buffer", size);
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
         let state = D3D12_RESOURCE_STATE_COPY_DEST;
         self.committed_buffer(heap, size, D3D12_RESOURCE_FLAG_NONE, state, false, "read-back buffer").map(|(b, _)| b)
@@ -9922,7 +9917,6 @@ impl Host {
                 return Some((buffer, data.cast()));
             }
         }
-        crate::made::at("upload buffer", size);
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
         let state = D3D12_RESOURCE_STATE_GENERIC_READ;
         self.committed_buffer(heap, size, D3D12_RESOURCE_FLAG_NONE, state, true, "upload buffer")
@@ -11721,7 +11715,6 @@ impl Host {
     /// committed, so zeroed.
     #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        crate::made::at("shared buffer", size);
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -11757,7 +11750,6 @@ impl Host {
     /// execution may read, starting in the common state.
     #[track_caller]
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
-        crate::made::at("card buffer", size);
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         self.committed_buffer(heap, size, flags, D3D12_RESOURCE_STATE_COMMON, false, "unordered-access buffer")
@@ -11791,7 +11783,6 @@ impl Host {
             if let Some((heap, offset)) = placement {
                 device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
             } else {
-                crate::made::at("card buffer", size);
                 let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
                 device.CreateCommittedResource3(
                     &heap,
@@ -11827,7 +11818,6 @@ impl Host {
     /// Zeroed, as a committed buffer is: the heap is new and made zeroed.
     #[track_caller]
     pub(crate) fn uav_buffer_in_heap(&self, size: u64, lead: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
-        crate::made::at("card buffer", size);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: lead.saturating_add(size).max(1),
             Properties: D3D12_HEAP_PROPERTIES {

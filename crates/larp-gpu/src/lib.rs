@@ -19,7 +19,6 @@ mod allocators;
 mod texheap;
 mod barriers;
 mod byteviews;
-mod made;
 mod ahead;
 mod heaps;
 mod sparse;

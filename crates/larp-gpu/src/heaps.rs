@@ -182,7 +182,6 @@ fn create(device: &ID3D12Device, kind: Kind, latch: bool) -> Option<ID3D12Heap> 
         refuse(&mut pools()[kind as usize], kind, latch);
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
     crate::residency::set_heap(
         device,
         &heap,
