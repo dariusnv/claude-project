@@ -518,11 +518,10 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
             panic!("the load at title+{:#x} not rewritten after it was compared: {e}", l.rva);
         }
     }
-    tracing::debug!("hook: {} loads of a buffer's memory as a root view's address read +0x38 (pieces)", p.loads.len());
     for (name, f, hook) in replacements {
         // SAFETY: as above, the entries compared above.
         match unsafe { larp_loader::replace(base + f.rva, f.entry, hook) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} replaced (pieces)", f.rva),
+            Ok(()) => (),
             Err(e) => panic!(
                 "{name} at title+{:#x} not replaced after its entry was compared: {e}; the pieces would be half placed",
                 f.rva

@@ -102,7 +102,6 @@ pub(crate) extern "system" fn create(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    tracing::debug!(?desc, "query heap: created");
     let words = (0..desc.count).map(|_| [AtomicU64::new(OLD), AtomicU64::new(0)]).collect();
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),

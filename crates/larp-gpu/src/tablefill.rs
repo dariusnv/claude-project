@@ -245,12 +245,6 @@ fn persistent() -> Option<&'static Persistent> {
     let (low, high) = (tables.first().map_or(0, |t| t.start), tables.iter().map(|t| t.end).max().unwrap_or(0));
     let writes = (0..count).map(|_| AtomicU64::new(0)).collect();
     let p = PERSISTENT.get_or_init(|| Persistent { tables, layouts, writes, low, high });
-    tracing::debug!(
-        tables = p.tables.len(),
-        "descriptor tables: the persistent ones read from the title's table objects, {:#x} to {:#x}",
-        p.low,
-        p.high
-    );
     Some(p)
 }
 

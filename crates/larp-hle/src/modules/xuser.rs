@@ -8,7 +8,7 @@ use std::ffi::{c_char, c_void};
 
 use super::xasync::{self, AsyncBlock, ProviderData};
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, text, token,
+    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, token,
 };
 
 /// The user provider.
@@ -116,8 +116,7 @@ extern "system" fn add_provider(op: u32, data: *const ProviderData) -> HRESULT {
 static ADD: u8 = 0;
 
 /// Any options add the one user, silently.
-extern "system" fn add_async(_: This, options: u32, block: *mut AsyncBlock) -> HRESULT {
-    tracing::debug!(options, "XUserAddAsync: the offline local user");
+extern "system" fn add_async(_: This, _options: u32, block: *mut AsyncBlock) -> HRESULT {
     xasync::XAsyncBegin(
         block,
         std::ptr::null_mut(),
@@ -220,17 +219,13 @@ extern "system" fn token_async(
     _: Handle,
     _options: u32,
     _method: *const c_char,
-    url: *const c_char,
+    _url: *const c_char,
     _header_count: usize,
     _headers: *const c_void,
     _body_size: usize,
     _body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        url = text(url).unwrap_or_default(),
-        "token and signature: offline"
-    );
     xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)
 }
 extern "system" fn token_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {

@@ -287,7 +287,7 @@ pub(crate) fn title_name(this: This) -> Option<String> {
 /// made after it where host objects are named.
 pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT {
     let names_on = crate::host::names_on();
-    if !names_on && !tracing::enabled!(tracing::Level::TRACE) {
+    if !names_on {
         return S_OK;
     }
     let name = if name.is_null() {
@@ -298,11 +298,9 @@ pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT 
         // SAFETY: `len` units were just read.
         String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) })
     };
-    tracing::trace!(object = ?this, %name, "object: named");
     if names_on && !name.is_empty() {
         static COUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !COUNTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::debug!(%name, "object names: the title names its objects, the first");
         }
         let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
         let map = named.get_or_insert_default();

@@ -108,11 +108,6 @@ extern "system" fn release<T>(this: *mut Instance<T>) -> u32 {
     left
 }
 
-fn iid_text(iid: *const Guid) -> String {
-    // SAFETY: the title passes a GUID (null tolerated).
-    unsafe { iid.as_ref() }.map_or_else(|| "null".into(), Guid::to_string)
-}
-
 /// `HRESULT_FROM_WIN32` of a host error.
 fn from_win32(error: &std::io::Error) -> HRESULT {
     error
@@ -125,7 +120,7 @@ fn from_win32(error: &std::io::Error) -> HRESULT {
 type Factory = *const Object;
 
 /// Opens `path` for reading; the file object owns the handle.
-extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out: Out) -> HRESULT {
+extern "system" fn open_file(_: Factory, path: *const u16, _iid: *const Guid, out: Out) -> HRESULT {
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
@@ -155,7 +150,6 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let seeks = seek_penalty(&file);
-    tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
     let id = store::FileId::of(&name, &file);
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id));
     put(out, file)
@@ -165,16 +159,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
 extern "system" fn create_status_array(
     _: Factory,
     capacity: u32,
-    name: *const c_char,
-    iid: *const Guid,
+    _name: *const c_char,
+    _iid: *const Guid,
     out: Out,
 ) -> HRESULT {
-    tracing::debug!(
-        capacity,
-        name = text(name),
-        iid = iid_text(iid),
-        "dstorage: status array"
-    );
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
@@ -197,23 +185,13 @@ struct QueueDesc {
 extern "system" fn create_queue(
     _: Factory,
     desc: *const QueueDesc,
-    iid: *const Guid,
+    _iid: *const Guid,
     out: Out,
 ) -> HRESULT {
     // SAFETY: the title passes its description (null tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    let name = text(desc.name);
-    tracing::debug!(
-        source = desc.source_type,
-        capacity = desc.capacity,
-        priority = desc.priority,
-        name,
-        unknown = desc.unknown,
-        iid = iid_text(iid),
-        "dstorage: queue"
-    );
     let Some(scheduler) = scheduler() else {
         return E_OUTOFMEMORY;
     };
@@ -243,7 +221,6 @@ fn staging_override() -> Option<u64> {
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     let effective = staging_override().unwrap_or_else(|| u64::from(size));
-    tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
     }
@@ -319,7 +296,6 @@ impl File {
         let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             if !self.no_readers.swap(true, Ordering::Relaxed) {
-                tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: reopening a file failed");
             }
             return None;
         }
@@ -631,7 +607,6 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         scheduler.workers_started.store(started, Ordering::Release);
-        tracing::debug!(workers = started, normal_workers, "dstorage: workers");
     });
     available(scheduler)
 }
@@ -1187,8 +1162,6 @@ extern "system" fn submit(this: QueueRef) {
         return;
     };
     let mut lanes = scheduler.lock();
-    let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
-    tracing::trace!(commands = pending, "dstorage: submit");
     lanes.submit(id);
     scheduler.work.notify_all();
 }
@@ -1312,12 +1285,6 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<(), HRESULT>
     if let (Some(wanted), Some(kept)) = (wanted, kept) {
         wanted.put(kept);
     }
-    tracing::trace!(
-        options = format_args!("{options:#x}"),
-        offset = request.offset,
-        size,
-        "dstorage: request done"
-    );
     Ok(())
 }
 
@@ -1401,8 +1368,7 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         let written = state.total_out() as usize;
         match status {
             Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
-            other => {
-                tracing::debug!(?other, "dstorage: zlib stream");
+            _ => {
                 Err(INVALID_DATA)
             }
         }
@@ -1421,7 +1387,6 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
             Err(E_NOTIMPL)
         }
         Err(_) => {
-            tracing::trace!("dstorage: BCPack request failed: no tables");
             Err(E_NOTIMPL)
         }
     }

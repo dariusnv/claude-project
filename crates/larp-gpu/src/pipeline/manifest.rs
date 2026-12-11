@@ -201,7 +201,6 @@ pub(crate) fn load() {
         return;
     }
     let Some(dir) = super::blobs::entries_dir() else {
-        tracing::debug!("pipeline warm manifest: off, the pipelines' blobs are not kept on disk");
         return;
     };
     let began = std::time::Instant::now();
@@ -235,7 +234,6 @@ pub(crate) fn load() {
             "pipeline warm manifest: made under another build, driver or LARP_* variables that change a pipeline; not used, written anew"
         );
     } else {
-        tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
     }
 }
 
@@ -325,12 +323,6 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     let bytes = encode(&loaded.identity, entries);
     match write_whole(&loaded.path, &bytes) {
         Ok(()) => {
-            tracing::debug!(
-                entries = count,
-                skipped = SKIPPED.load(Ordering::Relaxed),
-                mismatched = MISMATCHED.load(Ordering::Relaxed),
-                "pipeline warm manifest: written"
-            );
             Some(Ok(count))
         }
         Err(e) => {

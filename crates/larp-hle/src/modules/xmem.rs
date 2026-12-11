@@ -461,13 +461,6 @@ pub extern "system" fn XMemVirtualAlloc(
             log_low4g_map();
         }
     } else if base.is_null() {
-        tracing::debug!(
-            size,
-            kind = format_args!("{kind:#x}"),
-            flags = format_args!("{flags:#x}"),
-            at = format_args!("{at:p}"),
-            "XMemVirtualAlloc: placed by the host"
-        );
     }
     if !at.is_null() {
         larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
@@ -604,7 +597,6 @@ fn hooks() -> [usize; 2] {
                     GetProcAddress(base as _, c"__XMemAllocationHooks__".as_ptr().cast())
                 }
                 .map_or(0, |f| f as usize);
-                tracing::debug!(found = at != 0, "xmem allocation hooks: looked up");
                 at
             }),
             None => 0,
@@ -1005,7 +997,7 @@ fn physical() -> MutexGuard<'static, Physical> {
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
-    flags: u64,
+    _flags: u64,
     count: *mut usize,
     pages: *mut usize,
 ) -> BOOL {
@@ -1055,11 +1047,6 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { count.write(0) };
         return 0;
     }
-    tracing::debug!(
-        n,
-        flags = format_args!("{flags:#x}"),
-        "XMemAllocatePhysicalPages: allocated"
-    );
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
@@ -1167,14 +1154,6 @@ pub extern "system" fn XMemMapPhysicalPages(
                 })
             })
             .count();
-        if let Some(next) = pages.get(i + run).and_then(|page| physical.placed(*page)) {
-            let why = if Arc::ptr_eq(&next.section, &first.section) {
-                larp_gpu::ViewShort::Place
-            } else {
-                larp_gpu::ViewShort::Section
-            };
-            larp_gpu::title_memory_view_short(why, 1);
-        }
         if !map_joined(&mut physical, base + i * PAGE, run * PAGE, first) {
             return std::ptr::null_mut();
         }
@@ -1325,7 +1304,6 @@ fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slic
         joined += 1;
     }
     if joined > 0 {
-        larp_gpu::title_memory_view_short(larp_gpu::ViewShort::Joined, joined);
         // One placeholder under the view to be: `map` then maps at once.
         join(physical, base, len);
     }
@@ -1367,7 +1345,6 @@ fn lift(physical: &mut Physical, at: usize) {
     if unmapped != 0 {
         physical.placeholders.one(at, size);
     }
-    larp_gpu::title_memory_view_call(false, size / PAGE, physical.views.len());
 }
 
 /// Joins the placeholders `[base, base + len)` lies over into one of
@@ -1467,7 +1444,6 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     }
     // Still not: page by page, each inside the placeholder that holds it.
     if view.Value as usize != base && len > PAGE {
-        larp_gpu::title_memory_view_short(larp_gpu::ViewShort::Placeholders, len / PAGE);
         return (0..len / PAGE).all(|k| {
             let slice = Slice { index: slice.index + k, section: slice.section.clone() };
             map(physical, base + k * PAGE, PAGE, slice, fresh)
@@ -1500,7 +1476,6 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     // addresses that show the same bytes (`larp_gpu` `titleviews`).
     larp_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
     physical.views.insert(base, (len, slice));
-    larp_gpu::title_memory_view_call(true, len / PAGE, physical.views.len());
     true
 }
 
@@ -1640,10 +1615,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         if unmapped != 0 {
             physical.placeholders.one(at, size);
         }
-        larp_gpu::title_memory_view_call(false, size / PAGE, physical.views.len());
         let again = base.saturating_sub(at) + (at + size).saturating_sub(end);
         if again > 0 {
-            larp_gpu::title_memory_view_cut(again / PAGE);
         }
         if at < base {
             map(physical, at, base - at, slice.clone(), (at, at));
@@ -1731,7 +1704,6 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
 /// transfers involve tools memory, which a retail console has none of.
 pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     const TITLE_TO_SYSTEM: u32 = 0;
-    tracing::debug!(kind, size, "XMemTransferMemory: called");
     if size == 0 {
         return 1;
     }

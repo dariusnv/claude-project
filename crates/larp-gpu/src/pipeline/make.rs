@@ -85,7 +85,6 @@ struct LruEntry {
 }
 
 static LRU_ENTRIES: Mutex<Vec<LruEntry>> = Mutex::new(Vec::new());
-static EVICTED_PSOS: AtomicU64 = AtomicU64::new(0);
 
 fn lru_max_graphics_psos() -> usize {
     if total_ram_gib().is_some_and(|gb| gb <= 16) { 2560 } else { 4096 }
@@ -146,13 +145,6 @@ fn lru_evict_cold(target_keep: usize, current_frame: u64) {
         i += 1;
     }
     if evicted > 0 {
-        EVICTED_PSOS.fetch_add(evicted as u64, Ordering::Relaxed);
-        tracing::debug!(
-            evicted,
-            kept = entries.len(),
-            total_evicted = EVICTED_PSOS.load(Ordering::Relaxed),
-            "pipelines: LRU evicted cold graphics PSOs"
-        );
     }
 }
 
@@ -282,8 +274,7 @@ impl Pending {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false).map(Arc::new),
             Some(base) => {
                 let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
-                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                if let Some(_) = &made {
                 }
                 made.map(Arc::new)
             }
@@ -1016,11 +1007,6 @@ static IN_WAIT: AtomicU64 = AtomicU64::new(0);
 /// than a second between waits.
 struct Episode {
     began: Instant,
-    frame: u64,
-    /// Library loads and compiles so far when it began, and those made by
-    /// title threads ([`MADE_HERE`]).
-    made: u64,
-    here: u64,
     waits: u64,
     longest: Duration,
     /// When the last wait ended (`None` while one is under way).
@@ -1030,15 +1016,6 @@ struct Episode {
 }
 
 static EPISODE: Mutex<Option<Episode>> = Mutex::new(None);
-
-/// Library loads and compiles so far.
-fn made_so_far() -> u64 {
-    super::blobs::MADE.load(Ordering::Relaxed) + super::blobs::LOADED.load(Ordering::Relaxed)
-}
-
-/// Episodes under a second, and their milliseconds (said in the
-/// "host pipelines: all made" line).
-static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Every microsecond a title thread spent in a pipeline wait scope, sampled
 /// or not, including time in a compile past the frame's budget. Sequential
@@ -1072,9 +1049,6 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             None => {
                 *episode = Some(Episode {
                     began: Instant::now(),
-                    frame,
-                    made: made_so_far(),
-                    here: MADE_HERE.load(Ordering::Relaxed),
                     waits: 0,
                     longest: Duration::ZERO,
                     ended: None,
@@ -1168,39 +1142,13 @@ fn long_in_play(waited: Duration, holding: bool) -> bool {
 }
 
 /// Ends the episode if no wait is under way and the last ended a second
-/// ago or more: said in a line if it took a second or more.
+/// ago or more.
 fn end_episode() {
     let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(e) = episode.as_ref() else { return };
     let Some(ended) = e.ended else { return };
     if IN_WAIT.load(Ordering::Relaxed) != 0 || ended.elapsed() < Duration::from_secs(1) {
         return;
-    }
-    let took = ended.duration_since(e.began);
-    if took >= Duration::from_secs(1) {
-        let (from_blob, compiled) = super::blobs::in_play_counts();
-        tracing::debug!(
-            frames_begun_meanwhile = crate::frame::current().saturating_sub(e.frame),
-            first_frame = e.frame,
-            s = format_args!("{:.1}", took.as_secs_f64()),
-            pipelines_made_meanwhile = made_so_far().saturating_sub(e.made),
-            made_by_title_threads = MADE_HERE.load(Ordering::Relaxed).saturating_sub(e.here),
-            created_in_play = from_blob.n + compiled.n,
-            created_in_play_from_blob = from_blob.n,
-            from_blob_driver_ms = format_args!("{:.1}", from_blob.total_ms),
-            from_blob_longest_ms = format_args!("{:.1}", from_blob.longest_ms),
-            created_in_play_compiled = compiled.n,
-            compiled_driver_ms = format_args!("{:.1}", compiled.total_ms),
-            compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
-            blocked_ms_total = format_args!("{:.3}", blocked_ms()),
-            waits = e.waits,
-            longest_s = format_args!("{:.1}", e.longest.as_secs_f64()),
-            still_being_made = waiting(),
-            "pipelines: title threads waited for pipelines being made"
-        );
-    } else {
-        SHORT[0].fetch_add(1, Ordering::Relaxed);
-        SHORT[1].fetch_add(took.as_millis() as u64, Ordering::Relaxed);
     }
     *episode = None;
 }
@@ -1217,22 +1165,6 @@ fn tell_episode() {
         return;
     }
     e.told = Some(Instant::now());
-    let workers = WORKERS.load(Ordering::Relaxed);
-    let busy = BUSY.load(Ordering::Relaxed);
-    tracing::debug!(
-        s = e.began.elapsed().as_secs(),
-        first_frame = e.frame,
-        frames_begun_meanwhile = crate::frame::current().saturating_sub(e.frame),
-        pipelines_made_meanwhile = made_so_far().saturating_sub(e.made),
-        made_by_title_threads = MADE_HERE.load(Ordering::Relaxed).saturating_sub(e.here),
-        waits_ended = e.waits,
-        title_threads_waiting = IN_WAIT.load(Ordering::Relaxed),
-        title_threads_making = HERE_NOW.load(Ordering::Relaxed),
-        workers_making = busy,
-        workers_idle = workers.saturating_sub(busy),
-        being_made = waiting(),
-        "pipelines: title threads are waiting for pipelines being made (every 30 s while it lasts)"
-    );
 }
 
 /// Starts, once, the thread that feeds the title's watchdog twice a second
@@ -1267,7 +1199,6 @@ fn feeder() {
                     // 8-byte value in its mapped data; the title only
                     // stores times there and compares them.
                     unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
-                    FEEDS.fetch_add(1, Ordering::Relaxed);
                     if !fed {
                         fed = true;
                         if feeds_always() {
@@ -1286,9 +1217,6 @@ fn feeder() {
         }
     });
 }
-
-/// Times the watchdog was fed ([`feeder`]).
-static FEEDS: AtomicU64 = AtomicU64::new(0);
 
 /// The waits past the frame's budget ([`wait_lasting`]) go only to work
 /// the title asks for once (as first made they did not):
@@ -1358,12 +1286,9 @@ fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     super::blobs::in_play(|| p.make());
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
-    MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
 }
 
-/// Pipelines made by the title's threads that waited for them ([`claim`]).
-static MADE_HERE: AtomicU64 = AtomicU64::new(0);
 /// Title threads making a pipeline now ([`make_here`]), workers making one
 /// now, and workers started ([`workers`]).
 static HERE_NOW: AtomicU64 = AtomicU64::new(0);
@@ -1434,21 +1359,13 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     let kept = p.made.is_some();
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        tracing::debug!(
-            frame,
-            ms = waited.as_millis() as u64,
-            kept,
-            "pipeline: a draw or dispatch whose loss would last waited for it past the frame's budget (the first)"
-        );
     });
     KEPT[usize::from(!kept)].fetch_add(1, Ordering::Relaxed);
-    KEPT_MS.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
 }
 
 /// Waits past the frames' budgets ([`wait_lasting`]) that ended with the
 /// pipeline made, and those that did not; and their milliseconds.
 static KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Waits until `p` is made or `left` has passed. At each wake the worker
 /// making it, once one has taken it, is raised to normal priority
@@ -1831,9 +1748,7 @@ static FINISHED: AtomicU64 = AtomicU64::new(0);
 /// One left the queue made.
 fn finished() {
     FINISHED.fetch_add(1, Ordering::Relaxed);
-    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-        say_drained();
-    }
+    WAITING.fetch_sub(1, Ordering::Relaxed);
 }
 
 /// Starts the thread that shows the queue's progress across the top of
@@ -2191,7 +2106,6 @@ fn start(p: &Arc<Pending>, priority: u8) {
     if let Some(new) = queue.push(p, priority) {
         if new {
             let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
-            PEAK.fetch_max(waiting, Ordering::Relaxed);
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
@@ -2554,7 +2468,6 @@ fn register_worker(i: usize) {
     if duplicated {
         slot.store(handle as usize, Ordering::Release);
     } else {
-        tracing::debug!(worker = i, "host pipeline workers: no handle to raise one by, waits on it are not boosted");
     }
 }
 
@@ -2712,56 +2625,13 @@ impl Drop for Making<'_> {
 
 /// The workers' time since the start, in ns: waiting for a pipeline to
 /// make, and making them (of which the translations' and the host's are
-/// `TRANSLATION_NS` and the blobs' counts). Read by [`say_drained`].
+/// `TRANSLATION_NS` and the blobs' counts).
 static WORKER_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// The most pipelines waiting at once since the workers last ran out.
-static PEAK: AtomicU64 = AtomicU64::new(0);
-
-/// The most pipelines waiting at once since the start: never reset, unlike
-/// [`PEAK`] ([`say_drained`]); said when the hold ends ([`progress`]).
+/// The most pipelines waiting at once since the start; said when the hold
+/// ends ([`progress`]).
 static HOLD_PEAK: AtomicU64 = AtomicU64::new(0);
 
-/// The workers ran out of work: the "host pipelines: all made" line, after
-/// a batch of 10 or more.
-fn say_drained() {
-    use super::blobs::{LOADED, MADE};
-    if PEAK.swap(0, Ordering::Relaxed) >= 10 {
-        let (from_blob, compiled) = super::blobs::in_play_counts();
-        tracing::debug!(
-            made = MADE.load(Ordering::Relaxed),
-            loaded = LOADED.load(Ordering::Relaxed),
-            made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
-            created_in_play = from_blob.n + compiled.n,
-            created_in_play_from_blob = from_blob.n,
-            from_blob_driver_ms = format_args!("{:.1}", from_blob.total_ms),
-            from_blob_longest_ms = format_args!("{:.1}", from_blob.longest_ms),
-            created_in_play_compiled = compiled.n,
-            compiled_driver_ms = format_args!("{:.1}", compiled.total_ms),
-            compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
-            blocked_ms_total = format_args!("{:.3}", blocked_ms()),
-            kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
-            kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
-            released_unasked = RELEASED.load(Ordering::Relaxed),
-            not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
-            lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
-            lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
-            lasting_wait_ms = KEPT_MS.load(Ordering::Relaxed),
-            created_graphics = CREATED[0].load(Ordering::Relaxed),
-            created_compute = CREATED[1].load(Ordering::Relaxed),
-            short_wait_episodes = SHORT[0].load(Ordering::Relaxed),
-            short_wait_episode_ms = SHORT[1].load(Ordering::Relaxed),
-            watchdog_feeds = FEEDS.load(Ordering::Relaxed),
-            resident_gb = format_args!("{:.1}", crate::host::private_resident() as f64 / 1e9),
-            workers_waiting_s = WORKER_NS[0].load(Ordering::Relaxed) / 1_000_000_000,
-            workers_making_s = WORKER_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
-            translating_s = super::TRANSLATION_NS[0].load(Ordering::Relaxed) / 1_000_000_000,
-            waiting_for_translations_s =
-                super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
-            "host pipelines: all made"
-        );
-    }
-}
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
 /// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically

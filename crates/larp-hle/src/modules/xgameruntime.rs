@@ -173,22 +173,18 @@ pub fn token() -> u64 {
 }
 
 pub extern "system" fn XGameRuntimeInitialize() -> HRESULT {
-    tracing::debug!("XGameRuntimeInitialize: called");
     S_OK
 }
 
 pub extern "system" fn XGameRuntimeUninitialize() {
-    tracing::debug!("XGameRuntimeUninitialize: called");
 }
 
 /// The arguments identify the title's build of the stub; not checked.
-pub extern "system" fn InitializeApiImpl(version: u64, build: u64) -> HRESULT {
-    tracing::debug!(version, build, "InitializeApiImpl: called");
+pub extern "system" fn InitializeApiImpl(_version: u64, _build: u64) -> HRESULT {
     S_OK
 }
 
-pub extern "system" fn InitializeApiImplEx(version: u64, build: u64, flags: u64) -> HRESULT {
-    tracing::debug!(version, build, flags, "InitializeApiImplEx: called");
+pub extern "system" fn InitializeApiImplEx(_version: u64, _build: u64, _flags: u64) -> HRESULT {
     S_OK
 }
 
@@ -196,17 +192,15 @@ pub extern "system" fn InitializeApiImplEx(version: u64, build: u64, flags: u64)
 /// and a pointer to the title's initialisation options, null unless the
 /// title initialises with options (the title does not).
 pub extern "system" fn InitializeApiImplEx2(
-    version: u64,
-    build: u64,
-    flags: u64,
-    options: *const c_void,
+    _version: u64,
+    _build: u64,
+    _flags: u64,
+    _options: *const c_void,
 ) -> HRESULT {
-    tracing::debug!(version, build, flags, ?options, "InitializeApiImplEx2: called");
     S_OK
 }
 
 pub extern "system" fn UninitializeApiImpl() {
-    tracing::debug!("UninitializeApiImpl: called");
 }
 
 /// The object for an implemented (provider, interface id); others fail,

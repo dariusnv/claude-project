@@ -421,13 +421,6 @@ pub(crate) unsafe fn item_block(item: usize, resource: usize, layout: usize) -> 
         put::<u64>(item + 0x18, block);
         put::<u32>(item + 0x24, layout_size as u32);
         if !ITEM_SAID.swap(true, Ordering::Relaxed) {
-            tracing::debug!(
-                "copies back: the first readback item of a texture the card writes: {}x{} format {:#x} level {level}, \
-                 pitch {pitch}, {layout_size} bytes, in a block of the layer's",
-                get::<u16>(item + 8),
-                get::<u16>(item + 0xA),
-                get::<u8>(item + 0xF),
-            );
         }
         layout_size
     }
@@ -482,17 +475,14 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     // SAFETY: a direct call of this exact image, compared above; the hook
     // has the called function's signature; no title code runs yet.
     match unsafe { larp_loader::call_site(base + site.rva, &site.bytes, query_target as *const () as usize) } {
-        Ok(()) => tracing::debug!(
-            "hook: the water query step's call of tex_cpu_address_of_q at title+{:#x} calls the layer (copies back)",
-            site.rva
-        ),
+        Ok(()) => (),
         Err(e) => panic!("the water query step's call at title+{:#x} not changed after it was compared: {e}", site.rva),
     }
     for (name, f, hook) in replacements {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, its entries compared above, and no title code runs yet.
         match unsafe { larp_loader::replace(base + f.rva, f.entry, hook) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} replaced (copies back)", f.rva),
+            Ok(()) => (),
             Err(e) => panic!(
                 "{name} at title+{:#x} not replaced after its entry was compared: {e}; the copies back would be half \
                  replaced",

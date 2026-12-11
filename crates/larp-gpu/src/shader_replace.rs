@@ -1233,14 +1233,6 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
     }
     host.user_data.sort_by_key(|u| u.index);
     WITHOUT.fetch_add(1, Relaxed);
-    tracing::debug!(
-        hash,
-        stage,
-        file = %file.path.display(),
-        interface = %interface(&host),
-        "shader replacement: the program does not translate, the replacement's interface is made from the console \
-         layout and its .interface file"
-    );
     Some(host)
 }
 

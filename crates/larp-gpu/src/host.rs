@@ -570,19 +570,6 @@ fn keep_copy(number: u64, (lease, list): Small) {
 /// queue goes behind them ([`Host::behind_copies`]).
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Since the last frame line: host submissions whose queue was to go behind
-/// copies of the copy queue it was not behind yet ([`Host::behind_copies`]),
-/// and of them those for which the copy queue had not reached them (a wait
-/// was put on the queue).
-static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// Since the last frame line: per [`CopyClass`], the copies the copy queue
-/// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
-/// call of its own) and its fence signals.
-static COPY_COUNTS: [std::sync::atomic::AtomicU64; 2 * COPY_CLASSES + 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 2 * COPY_CLASSES + 2];
-const COPY_LIST_COUNT: usize = 2 * COPY_CLASSES;
-const COPY_SIGNAL_COUNT: usize = 2 * COPY_CLASSES + 1;
 
 /// What a copy on the copy queue carries (for the counts only).
 #[derive(Clone, Copy)]
@@ -1019,45 +1006,6 @@ mod copy_runs_tests {
     }
 }
 
-/// The report's line of the copy queue, per frame: copies and
-/// megabytes by [`CopyClass`], lists and fence signals, and the host
-/// submissions put behind it ([`Host::behind_copies`]) with those it had
-/// not reached. Said only when there is something to say.
-pub(crate) fn copy_line(frames: f64) {
-    let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
-    let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
-        return;
-    }
-    let n = |v: u64| v as f64 / frames;
-    let mb = |v: u64| v as f64 / 1e6 / frames;
-    let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
-    let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
-    // With `LARP_CARD_TIMES` an INFO line: what the copy queue carries over the bus each frame.
-    macro_rules! copy_say {
-        ($($t:tt)*) => {
-            if false { tracing::info!($($t)*) } else { tracing::debug!($($t)*) }
-        };
-    }
-    copy_say!(
-        "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
-         ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
-        h.0,
-        h.1,
-        o.0,
-        o.1,
-        t.0,
-        t.1,
-        w.0,
-        w.1,
-        n(c[COPY_LIST_COUNT]),
-        n(c[COPY_SIGNAL_COUNT]),
-        n(waits[0]),
-        n(waits[1]),
-    );
-}
-
 /// A retired object, dropped on whatever thread finishes the submission.
 struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
@@ -1327,7 +1275,6 @@ pub(crate) fn note_buffer(what: &'static str, buffer: &ID3D12Resource, size: u64
     }
     // SAFETY: a plain query of a buffer.
     let at = unsafe { buffer.GetGPUVirtualAddress() };
-    tracing::debug!(what, size, at = format_args!("{at:#x}"), "noted host objects: a buffer made");
     Gone::attach(buffer, what, format!("size={size} at={at:#x}"));
 }
 
@@ -1352,7 +1299,6 @@ pub(crate) fn note_texture(what: &'static str, texture: &ID3D12Resource) {
         "size={size} {}x{}x{} levels={} format={} flags={:#x}",
         desc.Width, desc.Height, desc.DepthOrArraySize, desc.MipLevels, desc.Format.0, desc.Flags.0
     );
-    tracing::debug!(what, "noted host objects: a texture made, {shape}");
     Gone::attach(texture, what, shape);
 }
 
@@ -1436,8 +1382,7 @@ impl Gone {
         let left = unsafe { &*this.cast::<Gone>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             // SAFETY: the last reference: made by `Box::into_raw` in `attach`.
-            let gone = unsafe { Box::from_raw(this.cast::<Gone>()) };
-            tracing::debug!(what = gone.what, "noted host objects: one gone, {}", gone.shape);
+            drop(unsafe { Box::from_raw(this.cast::<Gone>()) });
         }
         left
     }
@@ -1659,9 +1604,9 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// For the memory line (`crate::shadow::memory_line`): the objects that
-/// wait for a submission to finish now ([`RETIRED`], [`RETIRED_RELEASE`],
-/// and any pre-[`STARTED`] [`SUBMIT_WINDOW`] items).
+/// For tests: the objects that wait for a submission to finish now
+/// ([`RETIRED`], [`RETIRED_RELEASE`], and any pre-[`STARTED`]
+/// [`SUBMIT_WINDOW`] items).
 ///
 /// Lock-free when truly idle: masking [`REGISTERING`] to active submitter
 /// count plus monotonic token (`ACTIVE_OR_TOKEN_MASK`) ignores concurrent idle
@@ -1669,6 +1614,7 @@ static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// `RETIRED_QUEUED == 0` with identical registration token, no submitter was
 /// active or entered anywhere in that interval, so `SUBMIT_WINDOW` and
 /// in-transit batches were empty at the instant `RETIRED_QUEUED == 0` was read.
+#[cfg(test)]
 pub(crate) fn retired_waiting() -> usize {
     const ACTIVE_OR_TOKEN_MASK: u64 = REG_COUNT_MASK | REG_TOKEN_MASK;
     let reg = REGISTERING.load(Ordering::SeqCst) & ACTIVE_OR_TOKEN_MASK;
@@ -1819,332 +1765,9 @@ pub(crate) fn log_removal_context() {
     }
 }
 
-/// Time spent in submissions since the last frame-rate line, in
-/// microseconds: preparing them on the CPU (title memory copies, texture
-/// detiling), then waiting for the GPU.
-static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
-    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
-/// After submissions: shader-written ranges compared and copied back into
-/// title memory (microseconds, bytes that differed), since the last
-/// frame-rate line.
-static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
-    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
-/// The card's clock, for the frame line of every run, in microseconds since
-/// the last one: how long the card had nothing of ours queued on either
-/// host queue; how much of that while the thread that holds the submission
-/// lock was working (the card idle behind us: preparing and copying back
-/// are done with the card standing); how long that thread stood waiting for
-/// the card; how long both host queues had something of ours to run with
-/// neither standing at a wait for the other (the card could run both); and
-/// per queue how long it stood at a wait for the other ([`card_clock_held`]).
-///
-/// Every send of lists to a queue is followed by a signal on a fence of the
-/// clock's own for that queue ([`Host::card_sent`]). A thread of the clock
-/// per queue waits for the newest signal on it and notes the moment the
-/// card reached it with nothing newer sent; the next send to that queue
-/// ends that queue's idle stretch.
-static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
-/// Of the thread that holds the submission lock: the microseconds it has
-/// worked so far (preparing, copying back; not its waits for the card), and
-/// since when it works now ([`now_us`] plus one; 0: it does not).
-static WORKING: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// The thread that holds the submission lock starts (`on`) or stops
-/// working; whether it worked until now.
-fn working(on: bool) -> bool {
-    let now = now_us() + 1;
-    let since = WORKING[1].swap(if on { now } else { 0 }, Ordering::Relaxed);
-    if since != 0 {
-        WORKING[0].fetch_add(now.saturating_sub(since), Ordering::Relaxed);
-    }
-    since != 0
-}
-
-/// [`WORKING`] as of now: microseconds worked so far.
-fn worked() -> u64 {
-    let since = WORKING[1].load(Ordering::Relaxed);
-    let now = if since != 0 { (now_us() + 1).saturating_sub(since) } else { 0 };
-    WORKING[0].load(Ordering::Relaxed) + now
-}
-
-/// The thread that holds the submission lock stood waiting for the card
-/// from `since` until now ([`CARD_CLOCK_US`]).
-fn stood(since: std::time::Instant) {
-    CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-}
-
-/// What [`CARD_CLOCK_US`] is measured with.
-struct CardClock {
-    /// A fence per host queue.
-    fences: [ID3D12Fence; 2],
-    /// The host's own fence per host queue ([`Host::fences`]), which a
-    /// queue's wait for the other names.
-    host: [ID3D12Fence; 2],
-    state: Mutex<ClockState>,
-    /// Per queue: a signal was sent.
-    sent: [std::sync::Condvar; 2],
-    /// Per queue: a wait for the other queue was put on it.
-    waits: [std::sync::Condvar; 2],
-}
-
-/// [`CardClock`]'s state.
-struct ClockState {
-    /// Signals sent so far on each queue's fence.
-    sent: [u64; 2],
-    /// Per queue, since when the card has reached its last signal (`None`
-    /// while something sent to it is not run).
-    idle: [Option<std::time::Instant>; 2],
-    /// While both are idle: since when, and what [`worked`] said then.
-    none: Option<(std::time::Instant, u64)>,
-    /// Per queue, the waits for the other queue put on it and not yet
-    /// watched, oldest first: the signals sent on its fence before the
-    /// wait, and the value of the other queue's host fence it waits for.
-    waits: [std::collections::VecDeque<(u64, u64)>; 2],
-    /// Per queue, while it stands at a wait for the other queue (what was
-    /// sent to it before the wait has run, the other has not reached the
-    /// wait's value): since when.
-    held: [Option<std::time::Instant>; 2],
-    /// While both have something sent and not run and neither stands at a
-    /// wait for the other: since when.
-    both: Option<std::time::Instant>,
-}
-
-/// After a change of a queue's idle or held time: starts or ends the
-/// stretch in which both queues run something ([`ClockState::both`]).
-fn clock_both(state: &mut ClockState) {
-    let on = (0..2).all(|q| state.idle[q].is_none() && state.held[q].is_none());
-    if on {
-        state.both.get_or_insert_with(std::time::Instant::now);
-    } else if let Some(since) = state.both.take() {
-        CARD_CLOCK_US[3].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-    }
-}
-
-/// The clock's second thread for host queue `queue`: for each wait for the
-/// other queue put on it, in order, notes from when the queue stands at
-/// the wait (what was sent before it has run) until the other queue has
-/// reached the wait's value.
-fn card_clock_held(clock: &'static CardClock, queue: usize) {
-    // SAFETY: a plain event of our own.
-    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
-        return;
-    };
-    let reached = |fence: &ID3D12Fence, value: u64| {
-        // SAFETY: a plain query; the fence and this thread's event.
-        unsafe {
-            if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
-            }
-        }
-    };
-    let other = crate::queues::other(queue);
-    loop {
-        let (before, value) = {
-            let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-            let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-            loop {
-                if let Some(wait) = state.waits[queue].pop_front() {
-                    break wait;
-                }
-                state = clock.waits[queue].wait(state).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        reached(&clock.fences[queue], before);
-        // SAFETY: a plain query.
-        if unsafe { clock.host[other].GetCompletedValue() } >= value {
-            continue;
-        }
-        {
-            let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.held[queue] = Some(std::time::Instant::now());
-            clock_both(&mut state);
-        }
-        reached(&clock.host[other], value);
-        let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(since) = state.held[queue].take() {
-            CARD_CLOCK_US[4 + queue].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-        }
-        clock_both(&mut state);
-    }
-}
-
-// SAFETY: fences (free-threaded) behind a lock.
-unsafe impl Send for CardClock {}
-// SAFETY: as above.
-unsafe impl Sync for CardClock {}
-
-/// The clock's thread for host queue `queue`: waits for the newest signal
-/// sent to it and notes when the card got there with nothing newer behind
-/// it.
-fn card_clock_watch(clock: &'static CardClock, queue: usize) {
-    // SAFETY: a plain event of our own.
-    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
-        tracing::warn!("card's clock: no event to wait on; its idle times stay 0");
-        return;
-    };
-    CARD_CLOCK_WATCHED[queue].store(true, Ordering::Relaxed);
-    let other = crate::queues::other(queue);
-    let mut seen = 0;
-    loop {
-        let target = {
-            let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-            let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-            while state.sent[queue] == seen {
-                state = clock.sent[queue].wait(state).unwrap_or_else(|e| e.into_inner());
-            }
-            state.sent[queue]
-        };
-        // SAFETY: the clock's fence and this thread's event.
-        unsafe {
-            if clock.fences[queue].SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
-            }
-        }
-        seen = target;
-        let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.sent[queue] == target && state.idle[queue].is_none() {
-            let now = std::time::Instant::now();
-            state.idle[queue] = Some(now);
-            clock_both(&mut state);
-            if state.idle[other].is_some() {
-                state.none = Some((now, worked()));
-            }
-        }
-    }
-}
-
-/// Presents sent ahead ([`late`]), since the last frame-rate line: how many
-/// earlier ones the card had not finished at each, how long the swap
-/// chain's `Present` took, and how long after that call the present's own
-/// flight landed (the card had copied the frame to the back buffer). For
-/// the question of how far the title's frames run ahead of the picture.
-#[derive(Default)]
-struct PresentsAhead {
-    /// Presents in the air by the submission they flew as, and when their
-    /// `Present` returned.
-    flying: std::collections::VecDeque<(u64, std::time::Instant)>,
-    presents: u64,
-    /// Earlier presents in the air at a present: summed, the most.
-    air: (u64, u64),
-    /// `Present` calls, microseconds: summed, the longest.
-    call: (u64, u64),
-    /// From `Present` returning to the flight landing, microseconds:
-    /// landings, summed, the longest.
-    land: (u64, u64, u64),
-}
-
-static PRESENTS_AHEAD: Mutex<Option<PresentsAhead>> = Mutex::new(None);
-
-fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
-    PRESENTS_AHEAD.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// A present sent ahead as submission `flown`, with `air` earlier ones not
-/// finished, whose `Present` took `call`.
-fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
-    let mut p = presents_ahead();
-    let p = p.get_or_insert_with(PresentsAhead::default);
-    let us = call.as_micros() as u64;
-    p.presents += 1;
-    p.air = (p.air.0 + air, p.air.1.max(air));
-    p.call = (p.call.0 + us, p.call.1.max(us));
-    p.flying.push_back((flown, std::time::Instant::now()));
-}
-
-/// Submissions up to `last` have landed: the presents among them.
-fn presents_landed(last: u64) {
-    let mut p = presents_ahead();
-    let Some(p) = p.as_mut() else { return };
-    while let Some(&(flown, since)) = p.flying.front() {
-        if flown > last {
-            break;
-        }
-        p.flying.pop_front();
-        let us = since.elapsed().as_micros() as u64;
-        p.land = (p.land.0 + 1, p.land.1 + us, p.land.2.max(us));
-    }
-}
-
-/// For the frame-rate line: [`PresentsAhead`].
-fn presents_ahead_line() {
-    let mut p = presents_ahead();
-    let Some(p) = p.as_mut() else { return };
-    if p.presents == 0 {
-        return;
-    }
-    let n = p.presents as f64;
-    tracing::debug!(
-        "presents sent ahead: {} since the last line; earlier presents the card had not finished at each: {:.2} on \
-         average, {} at most; the swap chain's Present call {:.2} ms on average, {:.1} ms the longest; from that call \
-         to the present's flight landing {:.1} ms on average, {:.1} ms the longest ({} landed)",
-        p.presents,
-        p.air.0 as f64 / n,
-        p.air.1,
-        p.call.0 as f64 / n / 1000.0,
-        p.call.1 as f64 / 1000.0,
-        if p.land.0 == 0 { 0.0 } else { p.land.1 as f64 / p.land.0 as f64 / 1000.0 },
-        p.land.2 as f64 / 1000.0,
-        p.land.0,
-    );
-    (p.presents, p.air, p.call, p.land) = (0, (0, 0), (0, 0), (0, 0, 0));
-}
-
-/// Whether the clock's thread for each host queue watches it
-/// ([`card_clock_watch`]), which is what counts the idle time in
-/// [`CARD_CLOCK_US`]. The threads say so themselves: that the clock was made
-/// does not say that both started and got their event. Until both watch
-/// (before the first send, or for the whole run where one could not), the
-/// idle time stays 0, which is not a card that was never idle.
-static CARD_CLOCK_WATCHED: [std::sync::atomic::AtomicBool; 2] =
-    [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-
-/// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
-/// frame's time. Returns the card's busy share by this count, in percent;
-/// `None`, with no line, while the clock's threads do not watch both queues
-/// ([`CARD_CLOCK_WATCHED`]).
-fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
-    let [idle, behind, stood, both, graphics, compute] =
-        CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
-    if !CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed)) {
-        return None;
-    }
-    let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
-    tracing::debug!(
-        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
-         {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
-         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms; both host queues had \
-         something of ours to run, neither standing at a wait for the other, {both:.1} ms; standing at a wait for \
-         the other queue: the graphics queue {graphics:.1} ms, the compute queue {compute:.1} ms",
-        busy
-    );
-    Some(busy)
-}
-
-/// The line after the frame line, indented as its continuation: the
-/// card's memory as the system counts it for this process
-/// ([`Host::video_memory_groups`]), in the words of the memory account's
-/// line (`crate::hostmem`).
-fn card_memory_line([own, shared]: [[u64; 4]; 2]) -> String {
-    format!(
-        "  card memory, the system's count: the card's own in use {} MB of a budget of {} MB, the PC's shared with the \
-         card in use {} MB of {} MB",
-        own[1] >> 20,
-        own[0] >> 20,
-        shared[1] >> 20,
-        shared[0] >> 20,
-    )
-}
-
-/// The frame line's words for the card's busy share ([`card_clock_line`]).
-fn busy_text(busy: Option<f64>) -> String {
-    match busy {
-        Some(busy) => format!("the card about {busy:.0}% busy"),
-        None => "the card's busy share unknown (no card clock)".to_owned(),
-    }
-}
 
 /// Of the preparing: title memory copies (microseconds, bytes), since the
 /// last frame-rate line.
@@ -2181,49 +1804,6 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 /// cost 0.68 MB of private memory in one run: 431 MB for the 632 the title
 /// makes at its start).
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
-/// The process's private memory that is in the PC's physical memory (the
-/// memory lines of the log; a walk of the working set, so off the frame's
-/// path: [`private_bytes`]). The private bytes are not that on
-/// Windows: they count every page committed, touched or not, and whatever
-/// else the system charges to the process's commit. Windows reports the
-/// private working set in the longer form of the counters
-/// (`PROCESS_MEMORY_COUNTERS_EX2`, Windows 10 22H2 on); a system that
-/// fills only the short form leaves the field 0, or refuses the longer
-/// one, and the private bytes stand in: an older Windows, and Wine, whose
-/// private bytes are the anonymous memory resident or swapped out, so the
-/// same thing already.
-pub(crate) fn private_resident() -> u64 {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    /// `PROCESS_MEMORY_COUNTERS_EX2`: `cb`, the page faults, six sizes
-    /// (the working set's and the quotas'), `PagefileUsage`, its peak and
-    /// `PrivateUsage`, `PrivateWorkingSetSize`, `SharedCommitUsage`.
-    #[repr(C)]
-    #[derive(Default)]
-    struct Counters {
-        cb: u32,
-        _page_faults: u32,
-        _before: [usize; 6],
-        pagefile: usize,
-        _between: [usize; 2],
-        private_working_set: usize,
-        _shared_commit: u64,
-    }
-    let mut c = Counters { cb: size_of::<Counters>() as u32, ..Default::default() };
-    // SAFETY: our own process; the structure begins as the short form does
-    // and `cb` says its whole size, which is what the call may fill.
-    let filled = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) } != 0;
-    if filled && c.private_working_set != 0 {
-        return c.private_working_set as u64;
-    }
-    // The short form, which every system fills.
-    c = Counters { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-    // SAFETY: as above; the short form is the structure's beginning, up
-    // to the peak of `PagefileUsage`.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) };
-    c.pagefile as u64
-}
 
 /// What the runtime does when the host GPU fails for good: report it like a
 /// crash and end the run. The console has no such state, and carrying on
@@ -2840,15 +2420,11 @@ pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> O
     let display_path = (status == 0).then_some(name.adapterDevicePath.as_slice());
     let (identity_name, used_description) = adapter_identity_name(&desc, display_path);
     if used_description {
-        tracing::debug!(
-            status,
-            "host adapter: using DXGI description for native pipeline identity"
-        );
     }
     // SAFETY: DXGI accepts this IID to report the selected adapter's driver
     // package version, shared by its D3D9, D3D11 and D3D12 UMDs since WDDM 2.3.
     let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
-        .inspect_err(|error| tracing::debug!(%error, "host adapter: no driver package version"))
+        .inspect_err(|_| ())
         .ok()? as u64;
     adapter_identity(&desc, &identity_name, driver, pix)
 }
@@ -3426,8 +3002,6 @@ pub(crate) struct HostList {
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
-    /// The hudless copy this list recorded (`crate::hudless`), taken at its submission.
-    hudless: std::sync::atomic::AtomicU64,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
@@ -3847,7 +3421,6 @@ fn record_plane_pass(
                 }]);
                 list.DrawInstanced(3, 1, 0, 0);
             }
-            crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -3897,7 +3470,6 @@ fn record_twin_copy(
     } else {
         (&twin.colour.texture, depth)
     };
-    crate::resource::TWINS[2 + usize::from(colour)].fetch_add(1, Ordering::Relaxed);
     // shortcut: the depth plane's twin is not given the plane (that is a
     // pass the other way: the plane read by a shader, the twin as its
     // target). The twin then lacks what draws and clears wrote to the
@@ -3905,7 +3477,6 @@ fn record_twin_copy(
     // nothing writes that plane but the twin's pass (its 192 draws against
     // it only test), so the twin lacks nothing. Counted.
     if colour && twin.plane.is_some() {
-        crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
     }
     let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
@@ -4028,16 +3599,6 @@ pub(crate) fn dred_on() -> bool {
     *ON.get_or_init(|| larp_core::switch::on("LARP_D3D12_DRED"))
 }
 
-/// Indirect mesh dispatches since the last frame line: the largest group
-/// count a record asked for, and the groups asked in all (from the lists'
-/// budget buffers, a run late).
-static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// The indirect budget the lists spent since the last frame line (a run
-/// late, as [`MESH_GROUPS`]): the most one list's run spent, and the runs
-/// that spent all of it (their later records ran empty).
-static BUDGET_SPENT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
 /// What the clamp noted about the records it bounded (budget words 5 and
 /// 6, taken as [`MESH_GROUPS`] is): those whose counts it changed, and
 /// all.
@@ -4150,34 +3711,12 @@ const SPARE_MOST: u64 = 128 << 20;
 // each making theirs anew: some 57 upload buffers of 4 MiB made, zeroed
 // and freed per frame of gameplay.
 
-/// The lists' scratch memory (what draws read of constant buffer views
-/// filled at submission, root views not on a 256-byte line, made
-/// rectangles, replay tables) is in the card's memory, mapped for the CPU
-/// to write, where the host has such heaps.
-///
-/// Upload memory is where vkd3d-proton chooses: in the card's memory
-/// through the large BAR, within a budget of a sixteenth of the card, as
-/// long as nothing was ever made in a GPU upload heap; from the first such
-/// buffer on (the walks' page directory, `crate::memory`, or windows with
-/// [`crate::shadow`]'s mapped windows) every upload buffer made is in the
-/// PC's memory ("UPLOAD_HEAP memory will not use ReBar memory because the
-/// game has allocated memory from the GPU_UPLOAD_HEAP in the past",
-/// `libs/vkd3d/memory.c`), and every draw's constants are read over the
-/// bus. A buffer asked for in a GPU upload heap is in the card's memory
-/// whatever was made before. The CPU only writes scratch memory (fills at
-/// submission, tables when recording); nothing reads it back.
-///
-/// Scratch chunks made in the card's memory, and their bytes.
-pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
 /// A buffer of `size` bytes for scratch memory: in the card's memory
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
     if let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size) {
         crate::made::at("card-mapped buffer", size);
-        SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
-        SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
         return Some((buffer, data, true));
     }
     host.upload_buffer(Pool::Bind, size).map(|(buffer, data)| (buffer, data, false))
@@ -4657,11 +4196,6 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     }
 }
 "#;
-
-/// Since the last frame-rate line, of our own passes over copies in the
-/// card's memory: hash passes after ranges were sent up, the pieces they
-/// hashed, and compare passes after the lists.
-static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// One declared range of a copy in the card's memory, in a submission.
 struct CardRange {
@@ -5167,18 +4701,6 @@ struct FetchMark {
 // SAFETY: a D3D12 fence (free-threaded).
 unsafe impl Send for FetchMark {}
 static RELAY_FETCH: Mutex<Option<FetchMark>> = Mutex::new(None);
-
-/// Since the last frame-rate line, of the thread that lands flights
-/// ([`late`]): landings, flights landed, microseconds it waited for the
-/// card with nothing to land, microseconds it waited for fetches of card
-/// copies' pieces, microseconds of landing in all.
-static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
-
-/// Since the last frame-rate line, with [`inflight_fetch`]: pieces merged
-/// from the slots their flights fetched them to, their bytes, landings that
-/// went the old way because a plan's pieces overflowed the slots, and
-/// landings that fetched the old way (for any reason, overflow too).
-static INFLIGHT_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// After a fetch the old way taken with the queue's count at `after`, for
 /// plans whose highest send is `landed`: up to which send the notes of
@@ -5894,18 +5416,6 @@ const WHY_RUN: usize = 7;
 const WHY_MOST: usize = 8;
 const WHY_FENCE: usize = 10;
 
-/// Since the last frame-rate line: submissions sent without a wait;
-/// settles; settles by reason ([`WHY_SYNC`]..; 3, 9 and 11 unused);
-/// microseconds settles waited for the card; value waits met by a flight's
-/// bottom-of-pipe write; fence signals set behind flights.
-/// Then: the settles for title memory read, by what read it (a buffer
-/// copy, a fill of upload memory, another host copy).
-static LATE_STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
-
-/// Since the last frame-rate line: the microseconds settles waited for the
-/// card, by why they settled (the `WHY_` places).
-static LATE_WAITED: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
-
 /// With the present sent ahead ([`late`]): at least this many
 /// milliseconds between the settles made so that the sweep finds nothing
 /// in the air. Each settles every flight, with the card's work and the
@@ -5985,29 +5495,6 @@ pub(crate) fn fill_late() -> bool {
     late()
 }
 
-/// Since the last frame-rate line, with [`fill_late`]: fills done on the
-/// card, waits before a list for its fills' flights and their time
-/// (microseconds), fills that met a flight's writes when their submission
-/// began; the bytes the card copied, and the preludes that did.
-static FILL_LATE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
-
-/// Since the last frame-rate line: tables' constant views in the fed
-/// graphics heap read where they are, in the heap view
-/// (`crate::draw`'s `table_constants`).
-pub(crate) static CONSTANTS_IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Constant views whose bytes are in a buffer on the card
-/// (`crate::draw` `table_constants`, `root_view`). Tables' views of what
-/// flights write: bound where they are, copied for not lying on 256 bytes,
-/// copied for the view's room; the same three of memory the GPU owns; root
-/// views of memory the GPU owns not on 256 bytes, copied; of the tables'
-/// views not on 256 bytes, those whose title address is on 256 bytes and
-/// those inside a piece (`crate::pieces`); of the latter, those filled on
-/// the CPU from the piece's system copy (`crate::draw` `piece_constants`;
-/// not copied, so in neither count of copies), and those still copied on
-/// the card: of a piece a program was declared to write, with no scratch
-/// memory.
-pub(crate) static CARD_CONSTANTS: [std::sync::atomic::AtomicU64; 12] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 
 /// Whether a title buffer copy (`Step::Copy`) whose source bytes a
 /// flight's shaders write is done on the card in queue order instead of
@@ -6139,15 +5626,6 @@ fn planned(step: &Step) -> bool {
     })
 }
 
-/// Since the last frame-rate line: title buffer copies done on the card
-/// ([`copy_late`]), and their bytes; such copies left to the settle;
-/// refreshes followed by card copies ([`refresh_late`]), and the bytes;
-/// such refreshes left to the settle; steps taken off the plan after the
-/// asking ([`recheck_plan`]), and the waits that made (microseconds); card
-/// copies of a title buffer copy's bytes into other copies over its
-/// destination; refreshes so followed of copies not in the card's memory.
-static CARD_ORDER: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
-
 /// Since the last frame-rate line, [`recheck_plan`]: steps taken off the
 /// plan by kind (a title buffer copy, a refresh, a fill) and why their
 /// source counted as written under the flights' writes (`Shadow::stale_why`:
@@ -6253,10 +5731,6 @@ fn plan_card_order(runs: &[&HostList]) {
     // whatever is planned.
     if items.iter().any(|t| t.kind == 5) {
         return;
-    }
-    if fill_late() {
-        let met = items.iter().filter(|t| t.kind == 1 && any_written(t.from, t.to)).count();
-        FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
     }
     let one_owner = |from: usize, to: usize| -> Option<usize> {
         let mut owners = by_copy.iter().filter(|&&(_, a, b)| a < to && from < b).map(|&(o, _, _)| o);
@@ -6389,7 +5863,6 @@ fn plan_card_order(runs: &[&HostList]) {
                         plan.insert(t.at, p);
                     }
                     Err(_) => {
-                        CARD_ORDER[2].fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -6442,7 +5915,6 @@ fn plan_card_order(runs: &[&HostList]) {
                         plan.insert(t.at, p);
                     }
                     Err(_) => {
-                        CARD_ORDER[5].fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -6490,8 +5962,6 @@ fn recheck_plan() -> bool {
             Planned::Refresh(pieces) => !pieces.iter().fold(false, |any, (w, a, b)| stale(w, *a, b - a, 1) || any),
             Planned::Wait(..) => true,
         });
-        let dropped = before - p.len();
-        CARD_ORDER[6].fetch_add(dropped as u64, Ordering::Relaxed);
         p.extend(waits);
         before > p.len()
     })
@@ -6575,24 +6045,24 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
         }
         (line.written.clone(), line.by_copy.clone())
     };
-    blocked_by(&written, &by_copy, runs, true)
+    blocked_by(&written, &by_copy, runs)
 }
 
 /// [`blocked_by`] over one slice of steps against `written` (joined) and
-/// `by_copy` (per owner): `(reason,
-/// read_stat)`, with `WHY_RUN` taking precedence over an earlier `WHY_READ`.
+/// `by_copy` (per owner): the reason, with `WHY_RUN` taking precedence
+/// over an earlier `WHY_READ`.
 /// Merges #191 (aliased refreshes, read-backs, late writes) and #207
 /// (`Step::HostRead`, run-first ordering).
 fn blocked_by_steps<'a>(
     written: &[(usize, usize)],
     by_copy: &[(usize, usize, usize)],
     steps: impl IntoIterator<Item = &'a Step>,
-) -> Option<(usize, Option<usize>)> {
+) -> Option<usize> {
     if written.is_empty() {
         return None;
     }
     let any_written = |from: usize, to: usize| touches(written, from, to);
-    let mut read_stat: Option<Option<usize>> = None;
+    let mut read = false;
     for step in steps {
         match step {
             &Step::Copy(dst, src, len) => {
@@ -6600,77 +6070,67 @@ fn blocked_by_steps<'a>(
                 if planned(step) {
                     continue;
                 }
-                if read_stat.is_none() && (any_written(src, src + len) || any_written(dst, dst + len)) {
-                    read_stat = Some(Some(15));
+                if !read && (any_written(src, src + len) || any_written(dst, dst + len)) {
+                    read = true;
                 }
             }
             &Step::Fill(_, src, len) => {
                 // Done on the card in the list's prelude ([`fill_late`]).
-                if read_stat.is_none() && !planned(step) && any_written(src, src + len) {
-                    read_stat = Some(Some(16));
+                if !read && !planned(step) && any_written(src, src + len) {
+                    read = true;
                 }
             }
             &Step::HostRead(src, len, _) => {
-                if read_stat.is_none() && any_written(src, src + len) {
-                    read_stat = Some(Some(16));
+                if !read && any_written(src, src + len) {
+                    read = true;
                 }
             }
             Step::Refresh(shadow, address, len) => {
-                if read_stat.is_none() && !planned(step) {
+                if !read && !planned(step) {
                     let (from, to) = (*address, *address + *len);
                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
                     if touches_other(written, by_copy, copy, from, to) {
-                        read_stat = Some(Some(17));
+                        read = true;
                     }
                 }
             }
             // A refresh of exactly a range reads title memory as a refresh does.
             Step::Exact(shadow, address, len) => {
-                if read_stat.is_none() {
+                if !read {
                     let (from, to) = (*address, *address + *len);
                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
                     if touches_other(written, by_copy, copy, from, to) {
-                        read_stat = Some(Some(17));
+                        read = true;
                     }
                 }
             }
-            Step::Run(_) => return Some((WHY_RUN, None)),
+            Step::Run(_) => return Some(WHY_RUN),
             Step::GpuWrite(..) | Step::Host(_) => {}
         }
     }
-    read_stat.map(|stat| (WHY_READ, stat))
+    read.then_some(WHY_READ)
 }
 
-/// [`late_blocked`] against `written` (joined) and `by_copy` (per owner);
-/// `count` whether the kind of read is
-/// counted for the frame line.
+/// [`late_blocked`] against `written` (joined) and `by_copy` (per owner).
 fn blocked_by(
     written: &[(usize, usize)],
     by_copy: &[(usize, usize, usize)],
     runs: &[&HostList],
-    count: bool,
 ) -> Option<usize> {
     if written.is_empty() {
         return None;
     }
-    let mut read_stat: Option<Option<usize>> = None;
+    let mut read = false;
     for list in runs {
         let deferred = list.deferred();
-        if let Some((why, stat)) = blocked_by_steps(written, by_copy, &deferred.copies) {
+        if let Some(why) = blocked_by_steps(written, by_copy, &deferred.copies) {
             if why == WHY_RUN {
                 return Some(WHY_RUN);
             }
-            if read_stat.is_none() {
-                read_stat = Some(stat);
-            }
+            read = true;
         }
     }
-    if let Some(stat) = read_stat {
-        if count
-            && let Some(slot) = stat
-        {
-            LATE_STATS[slot].fetch_add(1, Ordering::Relaxed);
-        }
+    if read {
         return Some(WHY_READ);
     }
     None
@@ -6725,7 +6185,6 @@ pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
     if !line.push_signal(fence, value) {
         return false;
     }
-    LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
     // the helper thread for it.
@@ -6847,7 +6306,6 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
                 crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
                     // Apply the same predicate as for the word in guest memory.
                     if wait.holds_for(*v) {
-                        LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
                         let mut after = [0; 2];
                         if let Some((queue, fence, mark)) = by {
                             after[queue] = if mark == 0 { fence } else { mark.min(fence) };
@@ -6902,11 +6360,6 @@ pub(crate) fn set_line_landing(landing: bool) {
     }
 }
 
-/// Since the last frame-rate line, with [`late`]: the most host lists
-/// waiting in [`Line::landed`] at once, and the longest time in
-/// microseconds from a flight's landing to the reset of its lists.
-static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
 /// The lander ([`late`]): resets the host lists of landed flights and keeps
 /// them for reuse, as a queue does for the lists it ran
 /// (`crate::list::recycle`: descriptor slots, scratch chunks, allocator
@@ -6929,9 +6382,8 @@ fn lander() {
             }
             std::mem::take(&mut line.landed)
         };
-        for (at, lists, order) in landed {
+        for (_, lists, order) in landed {
             crate::list::recycle(lists, &order);
-            LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
 }
@@ -6966,7 +6418,6 @@ fn late_threads() {
         if let Err(e) = std::thread::Builder::new().name("larp-land".into()).spawn(lander) {
             fail(format_args!("no thread to reset the lists of landed submissions: {e}"));
         }
-        tracing::debug!("submissions: sent to the card without a wait for each, landed by a thread of their own");
         // Without it nothing would ever land.
         if let Err(e) = std::thread::Builder::new().name("larp-relay".into()).spawn(relay_worker) {
             fail(format_args!("no thread to land submissions sent ahead: {e}"));
@@ -6983,22 +6434,12 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     if done(&line) {
         return;
     }
-    LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
-    LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
-    let was_working = working(false);
-    let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     drop(noted);
     drop(line);
-    stood(waiting);
-    working(was_working);
-    let us = waiting.elapsed().as_micros() as u64;
-    LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
-    LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
-    SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -7026,9 +6467,6 @@ fn relay_worker() {
     let Some(host) = host() else {
         return;
     };
-    // Its merges spread over threads are counted apart from the submitting
-    // thread's refreshes and snapshots.
-    crate::shadow::wide_behind();
     // SAFETY: a plain event of our own.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
@@ -7073,7 +6511,6 @@ fn relay_worker() {
         match next {
             Ok(items) => host.relay_land(items, &mut fetch),
             Err((queue, target)) => {
-                let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
                     host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
@@ -7083,7 +6520,6 @@ fn relay_worker() {
                 if waited.is_err() {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-                RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         }
     }
@@ -7102,9 +6538,6 @@ fn relay_hand_back(back: &[Declared]) {
         }
         let mut spans: Vec<(usize, usize)> = Vec::new();
         join_ranges(&mut spans, declared.iter().copied());
-        for &(from, to) in &spans {
-            shadow.relay_compared(from, to - from);
-        }
         work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
     }
     if work.is_empty() {
@@ -7116,107 +6549,9 @@ fn relay_hand_back(back: &[Declared]) {
     let found = crate::shadow::find_all(&work);
     let (mut now, mut title) = (Vec::new(), Vec::new());
     for ((shadow, _, _), found) in work.iter().zip(found) {
-        let mut written = 0;
         for (at, n) in found {
-            written += shadow.relay_merge(at, n, &mut now, &mut title);
+            shadow.relay_merge(at, n, &mut now, &mut title);
         }
-        COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
-    }
-}
-
-/// For the frame-rate line, with [`late`]: what the line of flights did
-/// per frame since the last one.
-fn late_line(frames: f64) {
-    if !late() {
-        return;
-    }
-    let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    tracing::debug!(
-        "submissions sent ahead per frame: {:.1} in {:.1} settles, {:.1} ms waiting for the card in them; \
-         settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
-         title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
-         another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, \
-         a blocking fence wait {:.1}; \
-         {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights",
-        s[0],
-        s[1],
-        s[12] / 1000.0,
-        s[WHY_SYNC],
-        s[WHY_VALUE],
-        s[WHY_STALE],
-        s[WHY_READ],
-        s[15],
-        s[16],
-        s[17],
-        s[WHY_RUN],
-        s[WHY_MOST],
-        s[WHY_FENCE],
-        s[13],
-        s[14],
-    );
-    {
-        let most = LAND_STATS[0].swap(0, Ordering::Relaxed);
-        let longest = LAND_STATS[1].swap(0, Ordering::Relaxed) as f64 / 1000.0;
-        let r = crate::queue::release_waited().map(|us| us as f64 / 1000.0 / frames);
-        tracing::debug!(
-            "landed lists: at most {most} waiting at once for their reset, {longest:.2} ms the longest from a landing to its reset; \
-             waiting to look at what queues hold, per frame: the title's queue calls {:.2} ms, its presents {:.2}, \
-             fence signals {:.2}, the thread that looks after a landing {:.2}, the memory value watcher {:.2}",
-            r[0],
-            r[1],
-            r[2],
-            r[3],
-            r[4],
-        );
-    }
-    {
-        let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
-        tracing::debug!(
-            "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
-             a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
-             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, a blocking fence wait {:.1}",
-            w[WHY_SYNC],
-            w[WHY_VALUE],
-            w[WHY_STALE],
-            w[WHY_READ],
-            w[WHY_RUN],
-            w[WHY_MOST],
-            w[WHY_FENCE],
-        );
-    }
-    {
-        let r: Vec<f64> = RELAY_STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-        tracing::debug!(
-            "the relay per frame: {:.1} flights landed in {:.1} landings by the thread that copies back, \
-             beside the submitting thread; that thread waited {:.1} ms for the card with nothing to land and {:.1} ms for \
-             fetches of card copies' pieces, and was {:.1} ms landing in all (the frame line's \"copying back\" is its time; \
-             \"settles\" above are waits of other threads for it)",
-            r[1],
-            r[0],
-            r[2] / 1000.0,
-            r[3] / 1000.0,
-            r[4] / 1000.0,
-        );
-        if inflight_fetch() {
-            let i: Vec<f64> = INFLIGHT_STATS.iter().map(|i| i.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-            tracing::debug!(
-                "card copies' pieces fetched inside their flights per frame: {:.1} pieces \
-                 ({:.2} MB) merged with no fetch of their own; {:.1} landings fetched after their flight (the wait above), {:.1} of \
-                 them because a flight's pieces overflowed the slots",
-                i[0],
-                i[1] / (1 << 20) as f64,
-                i[3],
-                i[2],
-            );
-        }
-    }
-    {
-        let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
-        tracing::debug!(
-            "title bytes put in under flights' shader writes per frame: {pages:.0} pages looked at, \
-             {runs:.0} changed runs, {:.2} MB",
-            bytes / (1 << 20) as f64
-        );
     }
 }
 
@@ -7331,8 +6666,7 @@ fn hand_back(back: &[Declared]) {
     }
     let found = crate::shadow::find_all(&work);
     for ((shadow, from, to), found) in work.iter().zip(found) {
-        let written = shadow.copy_back_with(*from, to - from, found);
-        COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+        shadow.copy_back_with(*from, to - from, found);
     }
     for (shadow, declared) in back {
         shadow.copy_back_done(declared);
@@ -7515,7 +6849,6 @@ impl Host {
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),
             repeat: std::sync::atomic::AtomicU8::new(0),
-            hudless: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),
             card_declared: Mutex::default(),
             card_closed: Mutex::default(),
@@ -7526,46 +6859,6 @@ impl Host {
             notes: Mutex::default(),
             pix_depth: std::sync::atomic::AtomicU32::new(0),
         })
-    }
-
-    /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
-    fn card_clock(&self) -> Option<&'static CardClock> {
-        static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
-        static WATCH: std::sync::Once = std::sync::Once::new();
-        let clock = CLOCK
-            .get_or_init(|| {
-                // SAFETY: plain fences on our device.
-                let fence = || unsafe { self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok();
-                let now = std::time::Instant::now();
-                Some(CardClock {
-                    fences: [fence()?, fence()?],
-                    host: self.fences.clone(),
-                    state: Mutex::new(ClockState {
-                        sent: [0; 2],
-                        idle: [Some(now); 2],
-                        none: None,
-                        waits: Default::default(),
-                        held: [None; 2],
-                        both: None,
-                    }),
-                    sent: [std::sync::Condvar::new(), std::sync::Condvar::new()],
-                    waits: [std::sync::Condvar::new(), std::sync::Condvar::new()],
-                })
-            })
-            .as_ref()?;
-        WATCH.call_once(|| {
-            for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
-                let name = format!("larp-card-clock-{}", crate::queues::name(queue));
-                if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_watch(clock, queue)) {
-                    tracing::warn!(error = %e, "card's clock: no thread; its idle times stay 0");
-                }
-                let name = format!("larp-card-clock-{}-held", crate::queues::name(queue));
-                if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_held(clock, queue)) {
-                    tracing::warn!(error = %e, "card's clock: no thread; its held times stay 0");
-                }
-            }
-        });
-        Some(clock)
     }
 
     /// A list for the sends ahead of a submission ([`Host::small_send`]
@@ -7755,7 +7048,6 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
-        self.card_sent(crate::queues::GRAPHICS);
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
         let mut retired_bytes: usize = 0;
@@ -7830,7 +7122,6 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
-        self.card_sent(crate::queues::GRAPHICS);
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
         for send in owned {
             // Until this submission has finished (it is counted started);
@@ -7967,12 +7258,10 @@ impl Host {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
                 keep_copy(number, (lease, list));
-                for (idx, val) in local.into_iter().enumerate() {
+                for (_, val) in local.into_iter().enumerate() {
                     if val != 0 {
-                        COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
                     }
                 }
-                COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
                 COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
                 return;
             }
@@ -7998,12 +7287,10 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
-            for (idx, val) in local.into_iter().enumerate() {
+            for (_, val) in local.into_iter().enumerate() {
                 if val != 0 {
-                    COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
                 }
             }
-            COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
     }
@@ -8020,7 +7307,6 @@ impl Host {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
             }
             self.copy_sent.store(value, Ordering::Release);
-            COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -8041,7 +7327,6 @@ impl Host {
             return;
         }
         waited[queue] = value;
-        COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
         if unsafe { self.copy_fence.GetCompletedValue() } >= value {
             return;
@@ -8051,7 +7336,6 @@ impl Host {
         if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
-        COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Ahead of submission `number`'s lists and of everything else of it:
@@ -8203,7 +7487,6 @@ impl Host {
                 h.set_sent(number);
             }
             keep_small(number, (lease, list), Vec::new());
-            self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
         for upload in drained.uploads {
@@ -8402,7 +7685,6 @@ impl Host {
             crate::mips::sent(*handle);
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         for buffer in buffers {
             retire(buffer);
@@ -8478,35 +7760,11 @@ impl Host {
             fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         for u in uploads {
             retire(u.buffer);
             retire(u.host);
         }
-    }
-
-    /// Lists of ours just went to host queue `queue`: the clock's signal
-    /// goes behind them, and that queue's idle stretch, if one was under
-    /// way, ends here, with the card's if the other queue was idle too
-    /// ([`CARD_CLOCK_US`]).
-    fn card_sent(&self, queue: usize) {
-        let Some(clock) = self.card_clock() else {
-            return;
-        };
-        let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.sent[queue] += 1;
-        // SAFETY: our queue and the clock's fence.
-        let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
-        if state.idle[queue].take().is_some() {
-            if let Some((since, worked_then)) = state.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-                CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
-            }
-            clock_both(&mut state);
-        }
-        drop(state);
-        clock.sent[queue].notify_one();
     }
 
     /// Whether the host has what copies in the card's memory need (three
@@ -8655,10 +7913,6 @@ impl Host {
         })();
         match made {
             Ok(inflight) => {
-                tracing::debug!(
-                    slots = inflight.fetched.2,
-                    "card copies' pieces: flagged ones are fetched inside their flights"
-                );
                 Some(inflight)
             }
             Err(e) => {
@@ -8771,9 +8025,7 @@ impl Host {
                     let copies = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
                         for &(a, b) in ranges {
                             list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
-                            crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
                         }
-                        crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                     };
                     // All copies first, then one barrier, then all passes.
                     let mut barriers = Vec::new();
@@ -8816,8 +8068,6 @@ impl Host {
                         } else {
                             ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
                         };
-                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
                             let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
                             list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
@@ -8835,7 +8085,6 @@ impl Host {
             if let Err(e) = recorded {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
-            self.card_sent(crate::queues::GRAPHICS);
             used.push((false, sync));
         }
         // Behind the send-up, in a list of their own (every buffer starts
@@ -8871,7 +8120,6 @@ impl Host {
             if let Err(e) = recorded {
                 fail(format_args!("copies between host copies on the card could not be sent ({e})"));
             }
-            self.card_sent(crate::queues::GRAPHICS);
             used.push((false, sync));
         }
         // The copies' buffers live until the flight lands.
@@ -8947,7 +8195,6 @@ impl Host {
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         list.Dispatch(r.span.pieces, 1, 1);
-                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     // The fetch inside the flight (`inflight_fetch`): behind
                     // every compare of the list, the pieces they flagged go
@@ -9098,7 +8345,6 @@ impl Host {
                 let graphics = &self.queues[crate::queues::GRAPHICS];
                 graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
                 graphics.Signal(fence, sent)?;
-                self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 wait_card(event, "a mip level read back");
                 Ok(())
@@ -9180,7 +8426,6 @@ impl Host {
                             total += (hi - lo) as u64;
                         }
                     }
-                    crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                 }
             }
         }
@@ -9199,7 +8444,6 @@ impl Host {
             return;
         }
         if inflight_fetch() {
-            INFLIGHT_STATS[3].fetch_add(1, Ordering::Relaxed);
         }
         if fetch.is_none() {
             *fetch = self.make_relay_fetch();
@@ -9216,7 +8460,6 @@ impl Host {
         };
         f.sent += 1;
         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
-        let waiting = std::time::Instant::now();
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by the plans); the fence and the
         // event are this thread's.
@@ -9251,7 +8494,6 @@ impl Host {
                 }
                 let after = *order;
                 drop(order);
-                self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 wait_card(event, "the relay's fetch");
                 Ok(after)
@@ -9272,30 +8514,18 @@ impl Host {
         {
             inflight.brought.extend(pieces.iter().map(|(shadow, lo, hi, _)| (shadow.clone(), *lo, *hi, after - 1)));
         }
-        let us = waiting.elapsed().as_micros() as u64;
-        RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
-        {
-            use crate::shadow::CARD_STATS;
-            CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
-            CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
-            CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
-            CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
-        }
         // The pieces' guards opened together, copy by copy, before any is
         // put back.
         for chunk in pieces.chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
             chunk[0].0.opening(chunk.iter().map(|(_, lo, hi, _)| (*lo, *hi - *lo)));
         }
         let mut title = Vec::new();
-        let mut written = 0;
         for (shadow, lo, hi, at) in &pieces {
             // SAFETY: the mapping of the fetched bytes, `total` of them;
             // the copy into it has run.
             let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
-            let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
-            written += merged;
+            shadow.card_merge_relay(*lo, gpu, after, &mut title);
         }
-        COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
         // Sends up to `after` are of no use to any later merge; with the
         // fetch inside flights only those up to these plans' are
         // (`fallback_fetched_mark`).
@@ -9384,7 +8614,6 @@ impl Host {
                                 return false;
                             }
                             if !inflight_gets_slot(entry, plan.inflight_landed, slots) {
-                                INFLIGHT_STATS[2].fetch_add(1, Ordering::Relaxed);
                                 return false;
                             }
                             tickets.insert((copy, r.span.first + p), entry);
@@ -9430,22 +8659,12 @@ impl Host {
         // Outside the lock: no slot of these plans is written over before
         // their tickets are landed (`inflight_tickets_landed`, after this).
         let mut title = Vec::new();
-        let (mut written, mut bytes) = (0, 0u64);
         for (shadow, lo, hi, at, after) in &pieces {
             // SAFETY: inside the mapping of the slots (checked above); the
             // copy into it ran in the plan's flight, which the card has run.
             let gpu = unsafe { std::slice::from_raw_parts(*at as *const u8, hi - lo) };
-            written += shadow.card_merge_relay(*lo, gpu, *after, &mut title);
-            bytes += (hi - lo) as u64;
+            shadow.card_merge_relay(*lo, gpu, *after, &mut title);
         }
-        for plan in plans {
-            for r in &plan.ranges {
-                crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
-            }
-        }
-        COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
-        INFLIGHT_STATS[0].fetch_add(pieces.len() as u64, Ordering::Relaxed);
-        INFLIGHT_STATS[1].fetch_add(bytes, Ordering::Relaxed);
         // The next merge is of a later plan, or a fetch the old way sent now.
         if let Some(last) = plans.iter().map(|p| p.sent_as).max() {
             crate::shadow::relay_fetched(last);
@@ -9462,7 +8681,6 @@ impl Host {
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
-        let landing = std::time::Instant::now();
         {
             let flights: Vec<&Flight> = items
                 .iter()
@@ -9514,9 +8732,6 @@ impl Host {
                 for flight in &flights {
                     release(flight);
                 }
-                COPY_BACK[0].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
-                RELAY_STATS[0].fetch_add(1, Ordering::Relaxed);
-                RELAY_STATS[1].fetch_add(flights.len() as u64, Ordering::Relaxed);
             }
         }
         // In the order given: what tells the title the card is done.
@@ -9540,7 +8755,6 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::SeqCst);
-            presents_landed(last);
         }
         self.log_messages();
         {
@@ -9559,8 +8773,6 @@ impl Host {
             if !landed.is_empty() {
                 let at = std::time::Instant::now();
                 kept.extend(landed.into_iter().map(|(lists, order)| (at, lists, order)));
-                let waiting: usize = kept.iter().map(|(_, lists, _)| lists.len()).sum();
-                LAND_STATS[0].fetch_max(waiting as u64, Ordering::Relaxed);
             }
             in_hand.clear();
             // What is still in the air, from the flights that are.
@@ -9605,7 +8817,6 @@ impl Host {
         if last > 0 {
             bury(last);
         }
-        RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
     /// After a submission ran, for copies in the card's memory: the pieces
@@ -9647,7 +8858,6 @@ impl Host {
                     total += (hi - lo) as u64;
                 }
             }
-            crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
         }
         let mut written = vec![0usize; plan.ranges.len()];
         if !pieces.is_empty() {
@@ -9659,7 +8869,6 @@ impl Host {
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
             };
-            let waiting = std::time::Instant::now();
             let (allocator, list) = &work.fetch;
             // SAFETY: the list's last run was waited for; live buffers; the
             // fence and event are ours, under the submission lock.
@@ -9672,25 +8881,14 @@ impl Host {
                     }
                     list.Close()?;
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
-                    let was_working = working(false);
                     wait_card(self.event, "a submission waited for at once");
-                    stood(waiting);
-                    working(was_working);
                     Ok(())
                 })()
             };
             if let Err(e) = ran {
                 fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e})"));
-            }
-            {
-                use crate::shadow::CARD_STATS;
-                CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
-                CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
-                CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
-                CARD_STATS[6].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
             // The pieces' guards opened together, copy by copy, before
             // any is put back.
@@ -9706,8 +8904,7 @@ impl Host {
                 written[i] += merged;
             }
         }
-        for written in written {
-            COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+        for _ in written {
         }
     }
 
@@ -9736,15 +8933,6 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
         waited[queue] = value;
-        // For the card's clock: the queue stands at this wait once what
-        // was sent to it so far has run, until the other reaches `value`.
-        if let Some(clock) = self.card_clock() {
-            let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-            let before = state.sent[queue];
-            state.waits[queue].push_back((before, value));
-            drop(state);
-            clock.waits[queue].notify_one();
-        }
         true
     }
 
@@ -10215,7 +9403,6 @@ impl Host {
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
             *flying >= LATE_MOST
         };
-        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         if most {
             // Until there are fewer, not until there are none.
@@ -10241,7 +9428,6 @@ impl Host {
         self.sweep(true);
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        let was_working = working(true);
         submitting(1, 1);
         let number = active.advance_started();
         self.object_send(number);
@@ -10256,13 +9442,11 @@ impl Host {
         let fence = {
             self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
         };
-        self.card_sent(crate::queues::GRAPHICS);
         let fence = match fence {
             Ok(fence) => fence,
             Err(e) => fail(format_args!("the present's copy could not be sent and followed by a signal ({e})")),
         };
         submitting(0, 0);
-        working(was_working);
         {
             let mut line = line();
             line.lists += 1;
@@ -10279,7 +9463,6 @@ impl Host {
                 touch: Some(FlightTouch::Ready(Box::new(touch))),
             }));
         }
-        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
@@ -10344,7 +9527,6 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        let was_working = working(true);
         submitting(1, runs.len());
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
@@ -10360,7 +9542,7 @@ impl Host {
             if why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
+                relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, runs).is_none());
             } else {
                 self.settle(&mut submitted, why);
             }
@@ -10398,7 +9580,6 @@ impl Host {
         self.object_send(this_submission);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
-        let started = std::time::Instant::now();
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
@@ -10476,9 +9657,8 @@ impl Host {
                 // asking again (the landing wrote title memory).
                 if late && recheck_plan() && late_blocked(runs) == Some(WHY_READ) {
                     let settling = std::time::Instant::now();
-                    relay_wait(WHY_READ, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
+                    relay_wait(WHY_READ, |line| blocked_by(&line.written, &line.by_copy, runs).is_none());
                     let waited = settling.elapsed();
-                    CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
                     settled += waited;
                     crate::watch::ask_once(ranges);
                 }
@@ -10522,8 +9702,6 @@ impl Host {
                         let waiting = std::time::Instant::now();
                         relay_wait(WHY_READ, |line| !met(line));
                         let waited = waiting.elapsed();
-                        FILL_LATE[1].fetch_add(1, Ordering::Relaxed);
-                        FILL_LATE[2].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
                         settled += waited;
                     }
                 }
@@ -10749,7 +9927,6 @@ impl Host {
                 self.behind_copies(queue);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             };
-            self.card_sent(queue);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
@@ -10785,7 +9962,6 @@ impl Host {
                     writes.push((at, what, bytes, mark));
                 }
             }
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             let sent = Sent {
                 number: this_submission,
@@ -10798,7 +9974,6 @@ impl Host {
                 writes,
                 touch,
             };
-            working(was_working);
             return Some((submitted, sent));
         }
         let groups = [&lists[..]];
@@ -10806,19 +9981,14 @@ impl Host {
         // Behind every copy the copy queue was sent so far, as above.
         self.behind_copies(crate::queues::GRAPHICS);
         for group in groups.iter() {
-            let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
-                    self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
                 match waited {
                     Ok(()) => {
-                        working(false);
                         WaitForSingleObject(self.event, INFINITE);
-                        stood(started);
-                        working(true);
                     }
                     // Not sent, or sent and not waited for: what follows
                     // counts this submission finished, and what it retired
@@ -10829,8 +9999,6 @@ impl Host {
         }
         FINISHED.store(this_submission, Ordering::SeqCst);
         let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
-        SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         // The host resets a device whose submission runs for about 2 s.
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -10855,11 +10023,6 @@ impl Host {
             ));
         }
         submitting(3, runs.len());
-        // What shaders wrote goes back before the bottom-of-pipe writes,
-        // which tell the title the GPU is done; each range once per
-        // submission, however many dispatches declared it (the world's
-        // passes declare the same big ranges dozens of times).
-        let copying = std::time::Instant::now();
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
@@ -10869,7 +10032,6 @@ impl Host {
         if let Some(card) = card {
             self.card_done(card);
         }
-        COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
         for list in runs {
             // Read backs first: a value written at the bottom of the pipe
             // may be what tells the title that they are there.
@@ -10892,7 +10054,6 @@ impl Host {
         // submission is done.
         drop(submitted);
         bury(this_submission);
-        working(was_working);
         None
     }
 
@@ -11273,7 +10434,6 @@ impl HostList {
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
-        self.hudless.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
@@ -11564,11 +10724,6 @@ impl HostList {
         // buffers are live.
         let recorded = unsafe {
             self.open_side(LEASE_PRELUDE, list).and_then(|()| {
-                // Behind what the flights' shaders wrote to the copies,
-                // into the scratch (a GPU upload heap's buffer, in the
-                // common state, taken to the copy state by the copy),
-                // which the list's draws then read.
-                FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
                 scoped_uav_barriers(list, fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer));
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
@@ -12212,15 +11367,10 @@ impl HostList {
             // the list's end copied them here): taken, then zeroed.
             deferred.copies.push(Step::Host(Box::new(move || unsafe {
                 let words = at as *mut u32;
-                let (largest, all) = (words.add(1).read_volatile(), words.add(2).read_volatile());
-                MESH_GROUPS[0].fetch_max(u64::from(largest), Ordering::Relaxed);
-                MESH_GROUPS[1].fetch_add(u64::from(all), Ordering::Relaxed);
                 // Word 0: the budget the last run spent (with the card's
                 // copy, as the list's end copied it here).
                 let spent = u64::from(words.read_volatile());
-                BUDGET_SPENT[0].fetch_max(spent, Ordering::Relaxed);
                 if spent >= 1 << 27 {
-                    BUDGET_SPENT[1].fetch_add(1, Ordering::Relaxed);
                 }
                 for (k, note) in CLAMP_NOTES.iter().enumerate() {
                     note.fetch_add(u64::from(words.add(5 + k).read_volatile()), Ordering::Relaxed);
@@ -12526,13 +11676,10 @@ impl HostList {
                         _ => None,
                     }) {
                         self.copy_on_card(&source, &dest, dst, src, len, batch);
-                        CARD_ORDER[0].fetch_add(1, Ordering::Relaxed);
-                        CARD_ORDER[1].fetch_add(len as u64, Ordering::Relaxed);
                         // Other copies over the destination's bytes that the
                         // submission refreshes after the copy: the same.
                         for (other, a, b) in &extra {
                             self.copy_on_card(&source, other, *a, src + (a - dst), b - a, batch);
-                            CARD_ORDER[8].fetch_add(1, Ordering::Relaxed);
                         }
                         continue;
                     }
@@ -12553,8 +11700,6 @@ impl HostList {
                         // ahead of the lists.
                         batch.add(&shadow, src, len);
                         self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).push((chunk, at, shadow, from, len as u64));
-                        FILL_LATE[0].fetch_add(1, Ordering::Relaxed);
-                        FILL_LATE[4].fetch_add(len as u64, Ordering::Relaxed);
                         continue;
                     }
                     // Its source in place where views the runtime mapped
@@ -12588,12 +11733,9 @@ impl HostList {
                                             len: (b - a) as u64,
                                         })
                                     });
-                                    CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
                                 }
                             }
-                            CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
                             if !shadow.carded() {
-                                CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     });
@@ -12649,12 +11791,6 @@ impl HostList {
 /// journal and the guards are behind their own locks, as they are for the
 /// title's threads.
 const WIDE_FROM: usize = 4;
-
-/// Since the last frame-rate line: flushes spread
-/// over threads, their wall time (us), their jobs (a copy each), the jobs'
-/// summed time, the longest job of each flush summed, and the time the
-/// submitting thread spent in jobs itself.
-static WIDE_REFRESH: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// A submission's refreshes not done yet, merged per buffer copy into the
 /// range that covers them: done before a step that writes title memory or
@@ -12809,11 +11945,10 @@ impl Batch {
                 .collect();
             crate::shadow::wide_run(jobs);
             let wall = started.elapsed().as_micros() as u64;
-            for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
+            for (_, _) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
                 .into_iter()
                 .enumerate()
             {
-                WIDE_REFRESH[i].fetch_add(v, Ordering::Relaxed);
             }
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
@@ -13437,13 +12572,6 @@ const BUFFERS: u32 = 2;
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The swap chain's window (its `HWND`), 0 before the swap chain is made.
-static PRESENT_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-
-/// The swap chain's size now, `w << 32 | h`: set where it is made and at
-/// every resize.
-static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
@@ -13469,49 +12597,26 @@ struct Presenter {
     meter: Meter,
 }
 
-/// The figures of the logged frame-rate line, summed over every second
-/// since it was last logged ([`Meter::frame`]): each second adds its totals,
-/// so the line is of all those seconds and not of the last one alone.
+/// The frame rate of the logged line, summed over every second since it
+/// was last logged ([`Meter::frame`]), so the line is of all those seconds
+/// and not of the last one alone.
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Headline {
     secs: f64,
     frames: f64,
-    /// Per [`HEADLINE_FIGURES`]: the totals.
-    sums: [f64; HEADLINE_FIGURES],
-    /// The card's busy percent times the seconds it was counted for, and
-    /// those seconds.
-    busy: f64,
-    busy_secs: f64,
 }
 
-/// The per-frame figures of the line, in order: ms preparing, ms waiting
-/// for the GPU, ms of copies and their MB, ms copying back and its MB,
-/// draws, draws dropped, indirect executions.
-const HEADLINE_FIGURES: usize = 9;
-
 impl Headline {
-    /// A second `secs` long of `frames` frames, with these per-frame
-    /// figures and the card's busy percent where it was counted.
-    fn add(&mut self, secs: f64, frames: f64, per_frame: [f64; HEADLINE_FIGURES], busy: Option<f64>) {
+    /// A second `secs` long of `frames` frames.
+    fn add(&mut self, secs: f64, frames: f64) {
         self.secs += secs;
         self.frames += frames;
-        for (sum, figure) in self.sums.iter_mut().zip(per_frame) {
-            *sum += figure * frames;
-        }
-        if let Some(busy) = busy {
-            self.busy += busy * secs;
-            self.busy_secs += secs;
-        }
     }
 
-    /// Over all its seconds: frames a second, ms a frame, the per-frame
-    /// figures, the card's busy percent (if any second counted it).
-    fn figures(&self) -> (f64, f64, [f64; HEADLINE_FIGURES], Option<f64>) {
-        let frames = self.frames.max(1.0);
+    /// Over all its seconds: frames a second and ms a frame.
+    fn figures(&self) -> (f64, f64) {
         let fps = if self.secs > 0.0 { self.frames / self.secs } else { 0.0 };
-        let ms = self.secs * 1000.0 / frames;
-        let busy = (self.busy_secs > 0.0).then(|| self.busy / self.busy_secs);
-        (fps, ms, self.sums.map(|sum| sum / frames), busy)
+        (fps, self.secs * 1000.0 / self.frames.max(1.0))
     }
 }
 
@@ -13520,19 +12625,9 @@ impl Headline {
 struct Meter {
     since: std::time::Instant,
     frames: u32,
-    /// The frames presented since the last logged line: what the counters
-    /// that only that line takes are divided by. `frames` is the last
-    /// second's, and the line is logged every fifth second.
-    line_frames: u64,
-    /// The logged line's figures since it was last logged.
+    /// The logged line's frames and seconds since it was last logged.
     headline: Headline,
-    drawn: u64,
     logged: std::time::Instant,
-    /// When the frame before was presented, and the times between
-    /// presents since the last logged line, in microseconds
-    /// ([`Meter::intervals_line`]).
-    presented: Option<std::time::Instant>,
-    intervals: Vec<u32>,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
 }
@@ -13543,318 +12638,34 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
-            line_frames: 0,
             headline: Headline::default(),
-            drawn: crate::draw::drawn(),
             logged: now,
-            presented: None,
-            intervals: Vec::new(),
             caption: None,
         }
     }
 
-    /// The line of the times between the title's presents since the last
-    /// such line, each taken where the present call returned: how even
-    /// the frames reach the screen, which the frame line's average does
-    /// not say. The title moves its world by the time its frame before took,
-    /// so what shows as uneven motion is the change from
-    /// one time to the next.
-    fn intervals_line(&mut self) {
-        let mut times = std::mem::take(&mut self.intervals);
-        if times.len() >= 2 {
-            let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
-            times.sort_unstable();
-            steps.sort_unstable();
-            let at = |sorted: &[u32], share: f64| {
-                f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
-            };
-            tracing::info!(
-                "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
-                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
-                times.len(),
-                at(&times, 0.0),
-                at(&times, 0.5),
-                at(&times, 0.95),
-                at(&times, 0.99),
-                at(&times, 1.0),
-                at(&steps, 0.5),
-                at(&steps, 0.95),
-                at(&steps, 1.0),
-            );
-        }
-        // With it, what memory was made ahead, inline and committed (atomics
-        // only; the figures were sampled off this thread).
-        crate::ahead::line();
-        times.clear();
-        self.intervals = times;
-    }
-
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
-        self.frame_at(hwnd, std::time::Instant::now());
-    }
-
-    /// Counts a frame at `now`, also allowing the meter's interval boundaries
-    /// to be tested without depending on how long the test machine takes.
-    fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
-        if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
-        }
+        let now = std::time::Instant::now();
         self.frames += 1;
-        self.line_frames += 1;
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
-        let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
-        let draws = (drawn - self.drawn) as f64 / frames;
-        (self.since, self.frames, self.drawn) = (now, 0, drawn);
-        // Of a frame, ms preparing submissions and ms waiting for the GPU.
-        let [cpu, gpu] = [0, 1].map(|i| {
-            SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
-        });
-        let [copy_ms, copy_mb] = [0, 1].map(|i| {
-            let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
-            PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
-        });
-        let [back_ms, back_mb] = [0, 1].map(|i| {
-            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
-        });
-        let dropped = crate::draw::take_dropped() as f64 / frames;
-        let indirect = crate::list::take_indirect() as f64 / frames;
-        let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
-        let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
-        let [spent, full] = [0, 1].map(|i| BUDGET_SPENT[i].swap(0, Ordering::Relaxed));
-        tracing::debug!(
-            "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame \
-             by records clamped for their own draw (alone or replayed); the most of a list's indirect budget one run spent {:.2}%, \
-             {full} runs spent all of it (their later records ran empty)",
-            spent as f64 * 100.0 / f64::from(1u32 << 27),
-        );
-        {
-            let n = CLAMP_NOTES.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
-            tracing::debug!(
-                "indirect records the clamp bounded per frame: for their own execution {:.1}, the counts of {:.2} of them \
-                 changed (bounds or budget)",
-                n[1],
-                n[0],
-            );
-        }
-        {
-            let m = |i: usize| crate::shadow::MAPPED[i].load(Ordering::Relaxed);
-            let c = |i: usize| SCRATCH_ON_CARD[i].load(Ordering::Relaxed);
-            tracing::debug!(
-                "buffers in the card's memory that the CPU maps (GPU upload heaps), since the start: windows outside buffers \
-                 {} MB alive ({} made, {} left in the PC's memory for room), {} declarations of \
-                 shader writes to them (the CPU reads those over the bus); list scratch {} chunks {} MB",
-                m(0) >> 20,
-                m(1),
-                m(2),
-                m(3),
-                c(0),
-                c(1) >> 20
-            );
-            let r = crate::shadow::MAPPED_READ.each_ref().map(|r| r.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
-            tracing::debug!(
-                "  read by the CPU from copies mapped in the card's memory (write-combined, over the bus; each megabyte \
-                 costs some tens of milliseconds), MB per frame: snapshots of declared ranges {:.3}, the compare after \
-                 the card {:.3}, the landing's merges {:.3}, diagnostics {:.3}",
-                r[0],
-                r[1],
-                r[3],
-                r[4],
-            );
-        }
-        {
-            let r = crate::shadow::RACE.each_ref().map(|r| r.swap(0, Ordering::Relaxed));
-            tracing::debug!(
-                "  shader-written bytes at risk since the last line (each kind warned the first 8 times): declared ranges \
-                 released while a flight in the air still declared them {} (diagnostics builds), released twice by one \
-                 landing {}, snapshots given back with parts not yet taken {}, compares or merges that \
-                 found no snapshot {}, merges left with title memory not there {}; snapshot parts taken {}; \
-                 4 KiB pieces of our writes into title memory that failed {}",
-                r[0],
-                r[1],
-                r[2],
-                r[4],
-                r[5],
-                r[6],
-                r[7],
-            );
-        }
-        late_line(frames);
-        let busy = card_clock_line(frames, ms);
-        self.headline.add(
-            elapsed.as_secs_f64(),
-            frames,
-            [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect],
-            busy,
-        );
-        crate::hostmem::second();
+        (self.since, self.frames) = (now, 0);
+        self.headline.add(elapsed.as_secs_f64(), frames);
         crate::drivercache::second();
-        crate::heapfeed::line(frames);
-        copy_line(frames);
-        presents_ahead_line();
-        crate::shadow::back_line(frames);
-        {
-            let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
-            if passes + compares > 0.0 {
-                tracing::debug!(
-                    "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                     ranges were sent up, {compares:.0} compare passes"
-                );
-            }
-        }
-        {
-            let [changes, waiting, under_way] = [0, 1, 2].map(|i| {
-                crate::watch::REMAPS[i].swap(0, Ordering::Relaxed) as f64 / [1.0, 1e3, 1e3][i] / frames
-            });
-            if changes > 0.0 {
-                let [maps, mapped, unmaps, unmapped, cuts, again, faults, late, section, place, singly, joined] =
-                    crate::watch::VIEW_CALLS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
-                tracing::debug!(
-                    "changes of title memory's mapping per frame: {changes:.0}, {waiting:.1} ms of them waiting for reads in place, \
-                     {under_way:.1} ms under way (each holds the bytes it changes); views mapped {maps:.1} showing {mapped:.1} \
-                     pages, taken away {unmaps:.1} showing {unmapped:.1} pages, of them {cuts:.1} for a part only ({again:.1} \
-                     pages mapped again) and {joined:.1} to be mapped again as part of a longer view; views that \
-                     ended short of the pages asked for: {section:.1} at a page of another section, {place:.1} at a page not at the next place of the section, {singly:.1} pages \
-                     mapped one by one over placeholders that would not join; title threads' faults in such a gap: \
-                     {faults:.2} waited out, {late:.2} that found the address mapped again; views alive now {}",
-                    crate::watch::VIEWS_ALIVE.load(Ordering::Relaxed)
-                );
-            }
-            // The layer's allocator makes no such changes: its own line.
-            crate::pager::line(frames);
-            crate::mips::line();
-        }
-        // Passes over the heap's buffer views for shaders that pick them by index.
-        let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
-        let picked_ms =
-            crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
-        let [picked_views, picked_copies] =
-            [0, 1].map(|i| crate::draw::HEAP_PASS_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-        // Copies between depth textures and their colour twins, each way.
-        let [twin_to_depth, twin_to_colour] =
-            [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-        // Depth planes drawn from their twins.
-        let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
-        // Copies in the card's memory (`crate::shadow::cards`).
-        let card = crate::shadow::card_stats();
+        crate::pager::line();
+        crate::mips::line();
         if now.saturating_duration_since(self.logged) >= std::time::Duration::from_secs(5) {
             self.logged = now;
-            // Counts taken only here span the frames since the last logged
-            // line, not the last second's `frames`.
-            let line_frames = std::mem::take(&mut self.line_frames) as f64;
-            self.intervals_line();
-            {
-                use crate::shadow::SMALL;
-                let taken: [f64; 2] = std::array::from_fn(|i| {
-                    SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / line_frames
-                });
-                let merge: [f64; 4] = std::array::from_fn(|i| {
-                    crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / line_frames
-                });
-                tracing::debug!(
-                    "small title buffers' copies (under the least size of a copy in the card's memory) alive: {} in the \
-                     PC's memory; per frame: {:.0} asked for in the card's memory, {:.0} in the PC's memory only; \
-                     settles asked by the merge of title bytes under flights' writes, per frame, by why: not \
-                     write-watched {:.2}, the journal could not say {:.2}, no snapshot {:.2}, too many changed runs for \
-                     copies in the card's memory {:.2}",
-                    SMALL[0].load(Ordering::Relaxed),
-                    taken[0],
-                    taken[1],
-                    merge[0],
-                    merge[1],
-                    merge[2],
-                    merge[3],
-                );
-            }
-            {
-                let per_frame = |i: usize| card[i] as f64 / frames;
-                tracing::debug!(
-                    "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
-                     {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
-                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
-                    card[7],
-                    card[8] >> 20,
-                    card[9] >> 20,
-                    per_frame(0) / 1e6,
-                    per_frame(1),
-                    per_frame(2),
-                    per_frame(3),
-                    per_frame(4) / 1e6,
-                    per_frame(5),
-                    per_frame(6) / 1e3
-                );
-            }
-            crate::made::log(line_frames);
-            crate::allocators::log(line_frames);
-            {
-                let why = [0, 1, 2, 3, 4].map(|i| {
-                    crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / line_frames
-                });
-                let freed = [0, 1].map(|i| {
-                    crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64
-                        / line_frames
-                });
-                let sweep = "no sweep in this build";
-                tracing::debug!(
-                    "buffer views picked by index, looked at per frame by what named them: {:.0} written, {:.0} whose \
-                     view a release ended, {:.0} whose memory's host copies changed, {:.0} in a pass over all of them, \
-                     {sweep}; view slots the title freed per frame: {:.0}, {:.0} of them holding a buffer view (named as \
-                     written)",
-                    why[0],
-                    why[1],
-                    why[2],
-                    why[3],
-                    freed[0],
-                    freed[1],
-                );
-            }
-            tracing::debug!(
-                "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
-                 buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
-                 placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}",
-                placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
-                objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
-                refused = crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
-            );
-            tracing::debug!(
-                "depth textures with unordered access, so far: {du0} made, bound as depth {du1} times, cleared as depth \
-                 {du2} times, unordered views refused {du3} times; depth twins: {} alive, {} depth textures left without \
-                 one; per frame: twin copies {twin_to_depth:.1} into depth textures and {twin_to_colour:.1} into twins, \
-                 depth planes drawn from their twins {planes:.1}; depth planes not given back to a twin, so far: {}",
-                crate::resource::TWINS[0].load(Ordering::Relaxed),
-                crate::resource::TWINS[1].load(Ordering::Relaxed),
-                crate::resource::PLANES[1].load(Ordering::Relaxed),
-                du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
-                du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
-                du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
-                du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
-            );
-            // Of every second since the last line, not the last one alone.
-            let (fps, ms, [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect], busy) =
-                std::mem::take(&mut self.headline).figures();
-            tracing::info!(
-                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
-                 on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; {busy}",
-                making = crate::pipeline::making(),
-                busy = busy_text(busy),
-            );
-            if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
-                tracing::info!("{}", card_memory_line(groups));
-            }
-            crate::reflex::line();
-            crate::list::record_priority_line();
-            crate::shadow::memory_line();
-            crate::descriptor::fill_line();
-            if let Some(report) = ON_EVERY_REPORT.get() {
-                report();
-            }
+            // The memory worker's figures, sampled off this thread.
+            crate::ahead::sample_soon();
+            let (fps, ms) = std::mem::take(&mut self.headline).figures();
+            tracing::info!("{fps:.1} fps, {ms:.1} ms/frame");
         }
         if self.caption.is_none() {
             // The window's own text, read without a message.
@@ -13865,7 +12676,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | LarpCity {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
+        let text = format!(" | LarpCity {} {fps:.0} fps {ms:.1} ms/frame", build_name());
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -13916,648 +12727,17 @@ mod headline_tests {
 
     #[test]
     fn the_logged_line_is_of_every_second_since_the_last_and_not_the_last_alone() {
-        // Four seconds in the world at ~31.5 ms and 8,000 draws, then one
-        // second of 59 frames and 2 draws (a load screen): the line was
-        // "59.4 fps, 2 draws/frame" when it took the last second alone.
+        // Four seconds in the world at ~31.5 ms, then one second of 59
+        // frames (a load screen).
         let mut h = Headline::default();
         for _ in 0..4 {
-            h.add(1.0, 32.0, [5.0, 0.0, 0.0, 0.2, 0.0, 0.0, 8000.0, 0.0, 0.0], Some(98.0));
+            h.add(1.0, 32.0);
         }
-        h.add(1.0, 59.0, [3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0], Some(10.0));
-        let (fps, ms, figures, busy) = h.figures();
+        h.add(1.0, 59.0);
+        let (fps, ms) = h.figures();
         assert!((fps - 187.0 / 5.0).abs() < 1e-9);
         assert!((ms - 5000.0 / 187.0).abs() < 1e-9);
-        // Draws a frame weighted by frames: (4 * 32 * 8000 + 59 * 2) / 187.
-        assert!((figures[6] - (4.0 * 32.0 * 8000.0 + 59.0 * 2.0) / 187.0).abs() < 1e-9);
-        assert!((figures[0] - (4.0 * 32.0 * 5.0 + 59.0 * 3.0) / 187.0).abs() < 1e-9);
-        // Busy weighted by the seconds it was counted.
-        assert!((busy.unwrap() - (4.0 * 98.0 + 10.0) / 5.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn seconds_without_the_cards_count_leave_busy_unsaid_and_nothing_divides_by_zero() {
-        let mut h = Headline::default();
-        assert_eq!(h.figures().0, 0.0);
-        h.add(1.0, 60.0, [0.0; HEADLINE_FIGURES], None);
-        assert_eq!(h.figures().3, None);
-        assert!((h.figures().0 - 60.0).abs() < 1e-9);
-    }
-}
-
-#[cfg(test)]
-mod meter_tests {
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use tracing::span::{Attributes, Id, Record};
-
-    use super::*;
-
-    /// A line logged: its level and its text.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    struct Logged {
-        level: tracing::Level,
-        text: String,
-    }
-
-    /// The texts of `logged`, in order.
-    fn texts(logged: &[Logged]) -> Vec<String> {
-        logged.iter().map(|l| l.text.clone()).collect()
-    }
-
-    /// The texts of the lines of `logged` that are at `level` exactly: what
-    /// a test of a line's level and place reads. A thread logs on its own
-    /// subscriber, but not only what the test drives: the first call of
-    /// `host()` on the thread logs at error if there is no device, between
-    /// the lines of the report.
-    fn texts_at(logged: &[Logged], level: tracing::Level) -> Vec<String> {
-        logged
-            .iter()
-            .filter(|l| l.level == level)
-            .map(|l| l.text.clone())
-            .collect()
-    }
-
-    /// Keeps every line logged at the level or above (info: what a release
-    /// build shows), as it was logged.
-    struct Lines(Arc<Mutex<Vec<Logged>>>, tracing::Level);
-
-    impl tracing::Subscriber for Lines {
-        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-            *metadata.level() <= self.1
-        }
-
-        fn new_span(&self, _: &Attributes<'_>) -> Id {
-            Id::from_u64(1)
-        }
-
-        fn record(&self, _: &Id, _: &Record<'_>) {}
-
-        fn record_follows_from(&self, _: &Id, _: &Id) {}
-
-        fn event(&self, event: &tracing::Event<'_>) {
-            struct Text(String);
-            impl tracing::field::Visit for Text {
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    if field.name() == "message" {
-                        self.0 = format!("{value:?}");
-                    }
-                }
-            }
-            let mut text = Text(String::new());
-            event.record(&mut text);
-            self.0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(Logged {
-                    level: *event.metadata().level(),
-                    text: text.0,
-                });
-        }
-
-        fn enter(&self, _: &Id) {}
-
-        fn exit(&self, _: &Id) {}
-    }
-
-    #[test]
-    fn a_capture_has_its_threads_lines_and_texts_at_reads_one_level() {
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
-            tracing::info!("first");
-            // Another thread logs on its own subscriber, not this one.
-            std::thread::spawn(|| tracing::info!("another thread's"))
-                .join()
-                .expect("a thread that logged");
-            // This thread's own lines of other levels are kept as logged.
-            tracing::error!("an error on this thread");
-            tracing::info!("second");
-        });
-        let logged = lines.lock().unwrap();
-        assert_eq!(
-            texts(&logged),
-            ["first", "an error on this thread", "second"]
-        );
-        assert_eq!(texts_at(&logged, tracing::Level::INFO), ["first", "second"]);
-        assert_eq!(
-            texts_at(&logged, tracing::Level::ERROR),
-            ["an error on this thread"]
-        );
-    }
-
-    /// A message-only window of the system's STATIC class: the meter reads
-    /// and sets its caption as it does the title's window, with no display.
-    fn window() -> HWND {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
-        };
-        // SAFETY: a predefined class and NUL-terminated names; the
-        // message-only parent, no menu or creation data.
-        unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                windows::core::w!("STATIC"),
-                windows::core::w!("larp meter test"),
-                WINDOW_STYLE(0),
-                0,
-                0,
-                1,
-                1,
-                Some(HWND_MESSAGE),
-                None,
-                None,
-                None,
-            )
-        }
-        .expect("a message-only window")
-    }
-
-    /// Presents `frames` frames to `hwnd` over exactly one simulated second;
-    /// the last finds `since_logged` since the last logged line. No wall-clock
-    /// time spent by the test runner can move a frame across an interval edge.
-    fn second(meter: &mut Meter, hwnd: HWND, frames: u32, since_logged: Duration) {
-        let start = meter.since;
-        for frame in 1..frames {
-            let elapsed =
-                Duration::from_nanos(1_000_000_000 * u64::from(frame) / u64::from(frames));
-            meter.frame_at(hwnd, start + elapsed);
-        }
-        let now = start + Duration::from_secs(1);
-        meter.logged = now
-            .checked_sub(since_logged)
-            .expect("a clock past the time between logged lines");
-        meter.frame_at(hwnd, now);
-    }
-
-    /// Set, to the test's name, in the process [`alone`] starts.
-    const ALONE: &str = "LARP_METER_TEST_ALONE";
-
-    /// Runs `body` as the only test of a process of its own: the test
-    /// binary started again for the test `name` of this module, so that no
-    /// other test, on a device machine ones that make host objects, send
-    /// lists and take the card's clock, bumps the process-wide counters a
-    /// Meter reads while it runs. Where the process is that one, runs `body`;
-    /// a process with the variable set for another test (or by the caller)
-    /// fails, so that isolation is never skipped.
-    fn alone(name: &str, body: impl FnOnce()) {
-        match std::env::var(ALONE) {
-            Ok(of) if of == name => return body(),
-            Ok(of) => panic!("{ALONE} is {of:?} in the process of test {name:?}"),
-            Err(_) => start_alone(name),
-        }
-    }
-
-    /// Starts the test binary for the test `name` alone and checks it passed.
-    fn start_alone(name: &str) {
-        let path = module_path!();
-        let path = path.split_once("::").map_or(path, |(_, rest)| rest);
-        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1"])
-            .env(ALONE, name)
-            .output()
-            .expect("the test binary started again");
-        let said = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        // One test run: a name that matches none passes with 0.
-        assert!(out.status.success() && said.contains("1 passed;"), "{said}");
-    }
-
-    /// A thread that bumps counters a Meter reads, as device tests of other
-    /// modules do, until dropped.
-    struct Neighbour(
-        Arc<std::sync::atomic::AtomicBool>,
-        Option<std::thread::JoinHandle<()>>,
-    );
-
-    impl Neighbour {
-        fn new() -> Self {
-            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let thread = std::thread::spawn({
-                let (stop, started) = (stop.clone(), started.clone());
-                move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        crate::allocators::skipped();
-                        crate::made::at("neighbour", 0);
-                        CARD_PASSES[0].fetch_add(1, Ordering::Relaxed);
-                        CARD_CLOCK_US[0].fetch_add(1, Ordering::Relaxed);
-                        started.store(true, Ordering::Relaxed);
-                        std::thread::sleep(Duration::from_micros(100));
-                    }
-                }
-            });
-            while !started.load(Ordering::Relaxed) {
-                std::thread::yield_now();
-            }
-            Neighbour(stop, Some(thread))
-        }
-    }
-
-    impl Drop for Neighbour {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
-            if let Some(thread) = self.1.take() {
-                let _ = thread.join();
-            }
-        }
-    }
-
-    #[test]
-    fn a_neighbour_bumping_the_counters_reaches_a_meter_driven_in_this_process() {
-        // The control of the next test: the body, run in a process of its
-        // own with the neighbour, is reached (there, so that the neighbour
-        // bumps no counter of a test in this process).
-        alone(
-            "a_neighbour_bumping_the_counters_reaches_a_meter_driven_in_this_process",
-            || {
-                let _neighbour = Neighbour::new();
-                let reached = std::panic::catch_unwind(counters_taken_by_logged_lines_body);
-                assert!(
-                    reached.is_err(),
-                    "a neighbour's counts were not in the lines"
-                );
-            },
-        );
-    }
-
-    #[test]
-    fn a_neighbour_bumping_the_counters_does_not_reach_a_meter_driven_alone() {
-        // Under the lock: the neighbour bumps this process's counters,
-        // which no test driving a Meter here reads meanwhile.
-        let _serial = serial();
-        let _neighbour = Neighbour::new();
-        start_alone("counters_taken_by_logged_lines_are_per_frame_since_the_last_line");
-    }
-
-    /// The first line that starts with `prefix`.
-    fn line(lines: &[String], prefix: &str) -> String {
-        lines
-            .iter()
-            .find(|l| l.starts_with(prefix))
-            .cloned()
-            .unwrap_or_else(|| panic!("no line {prefix:?} in {lines:#?}"))
-    }
-
-    /// Held by a test for as long as it drives a Meter or changes what one
-    /// reads: a Meter takes process-wide counters, so two driven at once
-    /// under the parallel runner take each other's counts. No test outside
-    /// this module may drive one or bump the counters these tests read.
-    ///
-    /// The host is made before it returns (`host()`, once per process): a
-    /// Meter's report asks for it, and the first ask logs on the asking
-    /// thread, inside whichever test's capture it is: at error with no D3D12
-    /// device ("no D3D12 device"), at info with one ("selected
-    /// high-performance adapter" and others), which no level filter drops.
-    ///
-    /// The lock does not keep out tests of other modules, which bump the
-    /// same counters on a device machine: a test that reads exact counts
-    /// runs alone in a process of its own ([`alone`]).
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        static SERIAL: Mutex<()> = Mutex::new(());
-        let held = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = host();
-        held
-    }
-
-    /// The card's clock's thread of each host queue as watching it or not,
-    /// until dropped.
-    struct Watched([bool; 2]);
-
-    impl Watched {
-        fn new(queues: [bool; 2]) -> Self {
-            Watched([0, 1].map(|q| CARD_CLOCK_WATCHED[q].swap(queues[q], Ordering::Relaxed)))
-        }
-    }
-
-    impl Drop for Watched {
-        fn drop(&mut self) {
-            for (q, was) in self.0.into_iter().enumerate() {
-                CARD_CLOCK_WATCHED[q].store(was, Ordering::Relaxed);
-            }
-        }
-    }
-
-    #[test]
-    fn the_frame_line_says_how_busy_the_card_was() {
-        alone(
-            "the_frame_line_says_how_busy_the_card_was",
-            the_frame_line_body,
-        );
-    }
-
-    fn the_frame_line_body() {
-        let _serial = serial();
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
-            let hwnd = window();
-            let mut meter = Meter::new();
-            // Nothing of ours queued for 250 ms of each second's 10
-            // frames, as far as the clock's threads counted: none watches
-            // (no send in this test, so no card's clock), then one of the
-            // two, then both.
-            for queues in [[false, false], [true, false], [false, true], [true, true]] {
-                let _watched = Watched::new(queues);
-                CARD_CLOCK_US[0].fetch_add(250_000, Ordering::Relaxed);
-                second(&mut meter, hwnd, 10, Duration::from_secs(5));
-            }
-        });
-        let lines = texts(&lines.lock().unwrap());
-        let frames: Vec<&String> = lines
-            .iter()
-            .filter(|l| l.starts_with("10.0 fps, "))
-            .collect();
-        let [unknown @ .., counted] = &frames[..] else {
-            panic!("no frame lines in {lines:#?}")
-        };
-        assert_eq!(unknown.len(), 3, "{lines:#?}");
-        // What the line said before stays as it was, for its readers.
-        for frame in &frames {
-            assert!(
-                frame.contains(" draws/frame; dropped per frame: "),
-                "{frame}"
-            );
-        }
-        let tail = " indirect executions; the card's busy share unknown (no card clock)";
-        for frame in unknown {
-            assert!(frame.ends_with(tail), "{lines:#?}");
-        }
-        let tail = " indirect executions; the card about 75% busy";
-        assert!(counted.ends_with(tail), "{counted}");
-    }
-
-    #[test]
-    fn the_busy_share_is_said_unknown_without_the_cards_clock() {
-        assert_eq!(busy_text(Some(96.6)), "the card about 97% busy");
-        assert_eq!(
-            busy_text(None),
-            "the card's busy share unknown (no card clock)"
-        );
-    }
-
-    /// Set in the process [`a_debug_second_leaves_the_host_uncreated`]
-    /// starts again for itself.
-    const UNCREATED_CHILD: &str = "LARP_METER_TEST_UNCREATED_CHILD";
-
-    /// A logged second at debug level creates no host device: its lines
-    /// read the card's figures only from
-    /// a host something else made (#1424). The host is made once per
-    /// process, so the second is counted in a process of its own.
-    #[test]
-    fn a_debug_second_leaves_the_host_uncreated() {
-        if std::env::var_os(UNCREATED_CHILD).is_some() {
-            let lines = Arc::new(Mutex::new(Vec::new()));
-            let capture = Lines(lines.clone(), tracing::Level::DEBUG);
-            let budget = tracing::subscriber::with_default(capture, || {
-                let hwnd = window();
-                let mut meter = Meter::new();
-                second(&mut meter, hwnd, 10, Duration::from_secs(5));
-                // The card's budget part of the host memory line, which a
-                // second writes only every 30 seconds, never at the first.
-                crate::cardmem::line(&crate::hostmem::now(), 0)
-            });
-            // The second was logged at debug level.
-            let lines = texts(&lines.lock().unwrap());
-            line(&lines, "indirect mesh dispatches: ");
-            assert!(budget.starts_with("; the card's budget: "), "{budget}");
-            assert!(
-                HOST.get().is_none(),
-                "the logged second created the host device"
-            );
-            return;
-        }
-        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-            .args([
-                "--exact",
-                "host::meter_tests::a_debug_second_leaves_the_host_uncreated",
-                "--test-threads=1",
-            ])
-            .env(UNCREATED_CHILD, "1")
-            .output()
-            .expect("the test binary started again");
-        let said = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        // One test run: a name that matches none passes with 0.
-        assert!(out.status.success() && said.contains("1 passed;"), "{said}");
-    }
-
-    /// The lines logged from the frame line on.
-    fn from_the_frame_line(lines: &[String]) -> &[String] {
-        let at = lines.iter().position(|l| l.starts_with("10.0 fps, "));
-        &lines[at.unwrap_or_else(|| panic!("no frame line in {lines:#?}"))..]
-    }
-
-    #[test]
-    fn reflex_sleeps_follow_the_frame_line_at_info_while_there_are_any() {
-        alone(
-            "reflex_sleeps_follow_the_frame_line_at_info_while_there_are_any",
-            reflex_follow_body,
-        );
-    }
-
-    fn reflex_follow_body() {
-        let _serial = serial();
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let reports =
-            tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
-                let hwnd = window();
-                let mut meter = Meter::new();
-                let _on = crate::reflex::testing::On::new();
-                // Three sleeps before the first report, one before the second
-                // (counted since the first only), none before the third.
-                [&[2_000, 4_000, 9_000][..], &[1_000], &[]].map(|sleeps| {
-                    for &us in sleeps {
-                        crate::reflex::testing::slept(us);
-                    }
-                    second(&mut meter, hwnd, 10, Duration::from_secs(5));
-                    texts_at(
-                        &std::mem::take(&mut *lines.lock().unwrap()),
-                        tracing::Level::INFO,
-                    )
-                })
-            });
-        // Only the card's memory, where a device reports it, comes between.
-        let after = |report: &[String]| -> Option<String> {
-            let mut after = from_the_frame_line(report)[1..].iter();
-            after.find(|l| !l.starts_with("  card memory, ")).cloned()
-        };
-        let said = "  Reflex: 3 sleeps before a game tick since the last line, 5.0 ms on average, the longest 9.0 ms";
-        assert_eq!(after(&reports[0]).as_deref(), Some(said), "{reports:#?}");
-        let said = "  Reflex: 1 sleeps before a game tick since the last line, 1.0 ms on average, the longest 1.0 ms";
-        assert_eq!(after(&reports[1]).as_deref(), Some(said), "{reports:#?}");
-        from_the_frame_line(&reports[2]);
-        assert!(
-            !reports[2].iter().any(|l| l.contains("Reflex")),
-            "{reports:#?}"
-        );
-    }
-
-    #[test]
-    fn reflex_sleeps_are_not_said_while_reflex_is_off_nor_later() {
-        alone(
-            "reflex_sleeps_are_not_said_while_reflex_is_off_nor_later",
-            reflex_off_body,
-        );
-    }
-
-    fn reflex_off_body() {
-        let _serial = serial();
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::DEBUG), || {
-            let hwnd = window();
-            let mut meter = Meter::new();
-            {
-                // On with no game tick: counted for the diagnostics' line only.
-                let _on = crate::reflex::testing::On::new();
-                second(&mut meter, hwnd, 10, Duration::from_secs(5));
-            }
-            let on = texts(&std::mem::take(&mut *lines.lock().unwrap()));
-            let counted = line(&on, "Reflex since the last line: ");
-            let none = "0 sleeps before a game tick, 0.0 ms on average, the longest 0.0 ms;";
-            assert!(counted.contains(none), "{counted}");
-            assert!(!on.iter().any(|l| l.starts_with("  Reflex")), "{on:#?}");
-            // Off: sleeps counted all the same are not said,
-            crate::reflex::testing::slept(3_000);
-            second(&mut meter, hwnd, 10, Duration::from_secs(5));
-            let off = texts(&std::mem::take(&mut *lines.lock().unwrap()));
-            from_the_frame_line(&off);
-            assert!(!off.iter().any(|l| l.contains("Reflex")), "{off:#?}");
-            // nor once it is on again: they are not of the time since
-            // the last line.
-            let _on = crate::reflex::testing::On::new();
-            second(&mut meter, hwnd, 10, Duration::from_secs(5));
-        });
-        let lines = texts(&lines.lock().unwrap());
-        let counted = line(&lines, "Reflex since the last line: ");
-        assert!(
-            counted.contains("0 sleeps before a game tick, 0.0 ms on average, the longest 0.0 ms;"),
-            "{counted}"
-        );
-        assert!(
-            !lines.iter().any(|l| l.starts_with("  Reflex")),
-            "{lines:#?}"
-        );
-    }
-
-    #[test]
-    fn the_card_memory_line_says_use_and_budget_in_megabytes() {
-        let mb = |n: u64| n << 20;
-        assert_eq!(
-            card_memory_line([[mb(10_300), mb(9_012), 1, 2], [mb(15_000), mb(312), 3, 4]]),
-            "  card memory, the system's count: the card's own in use 9012 MB of a budget of 10300 MB, the PC's \
-             shared with the card in use 312 MB of 15000 MB"
-        );
-    }
-
-    #[test]
-    #[ignore = "requires a D3D12 adapter"]
-    fn the_card_memory_line_follows_the_frame_line_at_info() {
-        let _serial = serial();
-        host().expect("a D3D12 device");
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
-            let mut meter = Meter::new();
-            second(&mut meter, window(), 10, Duration::from_secs(5));
-        });
-        let lines = texts_at(&lines.lock().unwrap(), tracing::Level::INFO);
-        let memory = &from_the_frame_line(&lines)[1];
-        let start = "  card memory, the system's count: the card's own in use ";
-        assert!(
-            memory.starts_with(start) && memory.contains(" MB of a budget of "),
-            "{lines:#?}"
-        );
-    }
-
-    #[test]
-    fn counters_taken_by_logged_lines_are_per_frame_since_the_last_line() {
-        alone(
-            "counters_taken_by_logged_lines_are_per_frame_since_the_last_line",
-            counters_taken_by_logged_lines_body,
-        );
-    }
-
-    fn counters_taken_by_logged_lines_body() {
-        let _serial = serial();
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::DEBUG), || {
-            let hwnd = window();
-            let mut meter = Meter::new();
-            // 400 of each over the 40 frames of two seconds, the first
-            // of which logs no line.
-            for _ in 0..400 {
-                crate::allocators::skipped();
-                crate::made::at("probe", 0);
-            }
-            crate::shadow::SMALL[1].fetch_add(400, Ordering::Relaxed);
-            crate::shadow::SMALL[2].fetch_add(800, Ordering::Relaxed);
-            for (i, n) in [40, 80, 120, 160].into_iter().enumerate() {
-                crate::shadow::MERGE_SETTLES[i].fetch_add(n, Ordering::Relaxed);
-            }
-            for (i, n) in [400, 800, 1200, 1600, 2000].into_iter().enumerate() {
-                crate::draw::HEAP_PASS_WHY[i].fetch_add(n, Ordering::Relaxed);
-            }
-            for (i, n) in [400, 800].into_iter().enumerate() {
-                crate::descriptor::host::FREED_SLOTS[i].fetch_add(n, Ordering::Relaxed);
-            }
-            second(&mut meter, hwnd, 30, Duration::ZERO);
-            lines.lock().unwrap().clear();
-            // Taken every second: 20 passes over the 10 frames of the last.
-            CARD_PASSES[0].fetch_add(20, Ordering::Relaxed);
-            second(&mut meter, hwnd, 10, Duration::from_secs(5));
-            let first = texts(&std::mem::take(&mut *lines.lock().unwrap()));
-            for (prefix, want) in [
-                ("command allocators a frame:", "held nothing 10.0"),
-                ("host objects made a frame: 10.0", "probe at host.rs"),
-                (
-                    "small title buffers' copies",
-                    "per frame: 10 asked for in the card's memory, 20 in the PC's",
-                ),
-                (
-                    "small title buffers' copies",
-                    "not write-watched 1.00, the journal could not say 2.00, no snapshot 3.00",
-                ),
-                (
-                    "small title buffers' copies",
-                    "copies in the card's memory 4.00",
-                ),
-                (
-                    "buffer views picked by index, looked at",
-                    ": 10 written, 20 whose",
-                ),
-                (
-                    "buffer views picked by index, looked at",
-                    "30 whose memory's host copies changed, 40 in a pass",
-                ),
-                (
-                    "buffer views picked by index, looked at",
-                    "the title freed per frame: 10, 20 of them",
-                ),
-                (
-                    "our passes over copies in the card's memory per frame:",
-                    " 2 hash passes",
-                ),
-            ] {
-                let l = line(&first, prefix);
-                assert!(l.contains(want), "{want:?} not in {l}");
-            }
-            // The next line counts the frames since this one, not all.
-            for _ in 0..50 {
-                crate::allocators::skipped();
-            }
-            second(&mut meter, hwnd, 5, Duration::from_secs(5));
-        });
-        let lines = texts(&lines.lock().unwrap());
-        let allocators = line(&lines, "command allocators a frame:");
-        assert!(allocators.contains("held nothing 10.0"), "{allocators}");
+        assert_eq!(Headline::default().figures().0, 0.0);
     }
 }
 
@@ -15871,13 +14051,6 @@ impl Host {
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
-                tracing::debug!(
-                    first = ?own,
-                    over = ?over.iter().map(|plane| (plane.2, plane.3)).collect::<Vec<_>>(),
-                    picture = ?(width, height),
-                    frame,
-                    "present: the title presents more than one plane; the later ones are blended over the first"
-                );
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
@@ -15921,10 +14094,6 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
-                    OUTPUT_SIZE.store(
-                        u64::from(width) << 32 | u64::from(height),
-                        Ordering::Relaxed,
-                    );
                     tracing::info!(
                         width,
                         height,
@@ -15932,7 +14101,7 @@ impl Host {
                         frame,
                         "swap chain: buffers made again for another size or format"
                     );
-                    self.log_video_memory("right after the swap chain's buffers were made again");
+                    self.log_video_memory();
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, width, height, "swap chain: not resized");
@@ -15950,10 +14119,8 @@ impl Host {
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
-            let mut air = 0;
             let slot = if late() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
-                air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
                     list.close();
@@ -16042,13 +14209,9 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            {
-                let called = std::time::Instant::now();
-                presented(p.swap_chain.Present(0, present_flags()));
-                if flown != 0 {
-                    present_ahead(flown, air, called.elapsed());
-                    note_present_wait(flown);
-                }
+            presented(p.swap_chain.Present(0, present_flags()));
+            if flown != 0 {
+                note_present_wait(flown);
             }
             p.meter.frame(p.hwnd);
             Some(false)
@@ -16065,7 +14228,7 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
-        self.log_video_memory("right before the swap chain is made");
+        self.log_video_memory();
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
@@ -16118,11 +14281,6 @@ impl Host {
                 }
             };
             OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
-            PRESENT_WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
-            OUTPUT_SIZE.store(
-                u64::from(width) << 32 | u64::from(height),
-                Ordering::Relaxed,
-            );
             TEARING.store(
                 !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
                 Ordering::Relaxed,
@@ -16189,7 +14347,7 @@ impl Host {
                 tearing = TEARING.load(Ordering::Relaxed),
                 "swap chain: presenting to a window"
             );
-            self.log_video_memory("right after the swap chain is made");
+            self.log_video_memory();
             Ok(Presenter {
                 swap_chain,
                 width,
@@ -16356,16 +14514,7 @@ impl Host {
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
-            tracing::debug!(
-                "card memory: the system changed its budget from {} MB to {} MB (frame {}); at the last look {} MB of \
-                 the card's and {} MB of the PC's shared memory were in use",
-                last[0] >> 20,
-                own.Budget >> 20,
-                crate::frame::current(),
-                last[1] >> 20,
-                last[2] >> 20
-            );
-            self.log_video_memory("right after that change");
+            self.log_video_memory();
         }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
@@ -16467,24 +14616,10 @@ impl Host {
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.
-    pub(crate) fn log_video_memory(&self, when: &str) {
-        let Some([own, shared]) = self.video_memory_groups() else {
+    pub(crate) fn log_video_memory(&self) {
+        let Some([_, _]) = self.video_memory_groups() else {
             return;
         };
-        tracing::debug!(
-            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be \
-             reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be \
-             reserved, {} MB reserved",
-            when,
-            own[0] >> 20,
-            own[1] >> 20,
-            own[2] >> 20,
-            own[3] >> 20,
-            shared[0] >> 20,
-            shared[1] >> 20,
-            shared[2] >> 20,
-            shared[3] >> 20
-        );
     }
 
     /// A buffer in system memory that the CPU maps (write-back, so reading
@@ -17212,7 +15347,6 @@ fn switch_borderless(hwnd: HWND) {
                 (None, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
             };
             let _ = SetWindowPos(hwnd, after, 0, 0, 0, 0, flags);
-            tracing::debug!("Alt+Enter: the window is back as it was");
             return;
         }
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
@@ -17275,13 +15409,6 @@ fn switch_borderless(hwnd: HWND) {
             placement,
             topmost: short,
         });
-        tracing::debug!(
-            left = m.left,
-            top = m.top,
-            width = m.right - m.left,
-            height = m.bottom - m.top,
-            "Alt+Enter: the window covers its monitor, without a frame"
-        );
     }
 }
 
@@ -17965,7 +16092,6 @@ pub(crate) mod pix_test_support {
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),
             repeat: std::sync::atomic::AtomicU8::new(0),
-            hudless: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),
             card_declared: Mutex::default(),
             card_closed: Mutex::default(),

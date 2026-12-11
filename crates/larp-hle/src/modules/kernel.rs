@@ -365,7 +365,6 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     let host_dll = HostPolicy::default().allows(&file);
     if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
         if load {
-            tracing::debug!(dll = file, "pseudo module: loaded");
         }
         return Some(handle(m));
     }

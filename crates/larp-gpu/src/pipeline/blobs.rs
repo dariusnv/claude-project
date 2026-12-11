@@ -18,7 +18,7 @@
 //!   or keeps blobs in process if that identity is unavailable.
 //!   Each file has a header of ours (a tag, the blob's length and a hash
 //!   of it), then the host's blob. A file that is short, of another tag or
-//!   whose hash does not match is counted as damaged and taken as absent.
+//!   whose hash does not match is taken as absent.
 //! - Entries are written once, by one writer thread below normal priority
 //!   fed by a channel, to a temporary name and renamed when complete: a
 //!   file under an entry's name is always whole. The one lock shared with
@@ -40,7 +40,7 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
@@ -244,7 +244,6 @@ impl Pack {
         let shard = key[0] & ((PACK_SHARDS - 1) as u8);
         let hdr = header(blob);
         let hash16: [u8; 16] = hdr[16..HEADER].try_into().unwrap();
-        let began = Instant::now();
         let written = {
             let mut writers = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
             let _ = std::fs::create_dir_all(&self.dir);
@@ -265,7 +264,6 @@ impl Pack {
                 Ok(end + HEADER as u64)
             })
         };
-        COUNTS.write.add(began.elapsed());
         match written {
             Ok(payload_offset) => {
                 {
@@ -282,7 +280,6 @@ impl Pack {
                     guard.dirty = true;
                 }
                 COUNTS.written.fetch_add(1, Relaxed);
-                COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
                 true
             }
             Err(e) => {
@@ -450,8 +447,7 @@ fn store() -> Option<&'static Store> {
             }
         };
         let store = Store::new(dir, scope, retained_cap_now());
-        if let Some(entries) = &store.entries {
-            tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
+        if let Some(_) = &store.entries {
         } else {
             tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
         }
@@ -542,14 +538,14 @@ fn vkd3d_host() -> Option<&'static str> {
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
     match super::created::save() {
-        Some(Ok((new, listed))) if new > 0 => {
-            tracing::debug!(new, listed, "pipeline creations: listed for the next start")
+        Some(Ok((new, _))) if new > 0 => {
+            ()
         }
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
         _ => {}
     }
     match super::manifest::flush() {
-        Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
+        Some(Ok(_)) => (),
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
         None => {}
     }
@@ -828,11 +824,9 @@ fn read(store: &Store, name: &str) -> Found {
         return Found::Blob(blob.clone());
     }
     let Some(dir) = &store.entries else { return Found::Absent };
-    let began = Instant::now();
     if let Some(pack) = &store.pack
         && let Some(found) = pack.read_blob(name)
     {
-        COUNTS.read.add(began.elapsed());
         return found;
     }
     let bytes = std::fs::read(path_of(dir, name));
@@ -859,7 +853,6 @@ fn read(store: &Store, name: &str) -> Found {
             }
         }
     };
-    COUNTS.read.add(began.elapsed());
     found
 }
 
@@ -882,63 +875,31 @@ impl Timed {
     fn n(&self) -> u64 {
         self.0[0].load(Relaxed)
     }
-
-    /// "<n> in <total> ms, longest <longest> ms".
-    fn text(&self) -> String {
-        let ms = |i: usize| self.0[i].load(Relaxed) as f64 / 1e3;
-        format!("{} in {:.1} ms, longest {:.1} ms", self.n(), ms(1), ms(2))
-    }
 }
 
-/// The kinds of pipeline [`pipeline`] is given.
-const KINDS: [&str; 3] = ["compute", "graphics", "mesh"];
-
 struct Counts {
-    /// Pipelines whose entry was not on disk, was damaged, or was refused
-    /// by the host (and created without it).
-    absent: AtomicU64,
-    damaged: AtomicU64,
-    /// Entries written, and their bytes (header included); writes that
-    /// failed; `GetCachedBlob` calls that failed.
+    /// Entries written; writes that failed; `GetCachedBlob` calls that
+    /// failed.
     written: AtomicU64,
-    written_bytes: AtomicU64,
     write_failed: AtomicU64,
     blob_failed: AtomicU64,
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
-    write: Timed,
-    get_blob: Timed,
-    read: Timed,
-    /// Creation by kind ([`KINDS`]): with a blob (accepted), and without.
-    with_blob: [Timed; 3],
-    without: [Timed; 3],
     /// Creation by a title thread that waited for it ([`in_play`]): with its
     /// blob, and compiled without one.
     in_play_from_blob: Timed,
     in_play_compiled: Timed,
-    /// The bytes of the blobs pipelines were created with, by kind: what a
-    /// pipeline kept alive holds on the host's side is about its blob.
-    blob_bytes: [AtomicU64; 3],
 }
 
 static COUNTS: Counts = Counts {
-    absent: AtomicU64::new(0),
-    damaged: AtomicU64::new(0),
     written: AtomicU64::new(0),
-    written_bytes: AtomicU64::new(0),
     write_failed: AtomicU64::new(0),
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
-    write: Timed::new(),
-    get_blob: Timed::new(),
-    read: Timed::new(),
-    with_blob: [const { Timed::new() }; 3],
-    without: [const { Timed::new() }; 3],
     in_play_from_blob: Timed::new(),
     in_play_compiled: Timed::new(),
-    blob_bytes: [const { AtomicU64::new(0) }; 3],
 };
 
 /// In-play creations of one kind (with a blob or compiled without one), with
@@ -959,9 +920,6 @@ pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
     };
     (one(&COUNTS.in_play_from_blob), one(&COUNTS.in_play_compiled))
 }
-
-/// Blobs the host refused at creation, by result code.
-static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 
 /// Pipelines not created because their entry was there ([`unless_on_disk`])
 /// and nothing asked for them: counted by `super::make` once released, so one
@@ -990,7 +948,6 @@ fn pipeline_in<T>(
     if kind != "compute" && skip_if_on_disk_in(store, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
-    let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
@@ -1002,9 +959,7 @@ fn pipeline_in<T>(
             match made {
                 Ok(pso) => {
                     let driver = created.elapsed();
-                    COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
-                    COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
                         format!(
@@ -1015,31 +970,11 @@ fn pipeline_in<T>(
                     });
                     return Ok(pso);
                 }
-                Err(e) => {
-                    let first = {
-                        let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-                        let first = refused.is_empty();
-                        *refused.entry(e.code().0).or_default() += 1;
-                        first
-                    };
-                    if first {
-                        tracing::debug!(
-                            error = %e,
-                            "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
-                             build, or a damaged blob), the pipeline is made without it and its entry replaced; the \
-                             counts line has them by code"
-                        );
-                    }
-                    (format!("its blob refused: {e}"), true)
-                }
+                Err(e) => (format!("its blob refused: {e}"), true),
             }
         }
-        Found::Absent => {
-            COUNTS.absent.fetch_add(1, Relaxed);
-            ("no blob".to_owned(), false)
-        }
+        Found::Absent => ("no blob".to_owned(), false),
         Found::Damaged => {
-            COUNTS.damaged.fetch_add(1, Relaxed);
             ("its blob damaged".to_owned(), true)
         }
     };
@@ -1049,7 +984,6 @@ fn pipeline_in<T>(
         create(None)?
     };
     let driver = created.elapsed();
-    COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
@@ -1060,9 +994,7 @@ fn pipeline_in<T>(
         )
     });
     let Some(store) = store else { return Ok(pso) };
-    let asked = Instant::now();
     let blob = cached_blob(&pso);
-    COUNTS.get_blob.add(asked.elapsed());
     match blob {
         Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
         Ok(_) => {
@@ -1098,7 +1030,7 @@ enum Job {
     PackMigrate { pack: Arc<Pack>, name: String, blob: Arc<[u8]> },
     /// Flushes the pack index to disk.
     FlushIndex(Arc<Pack>),
-    /// The list of the title's creations, and the counts' line after it.
+    /// The list of the title's creations.
     Created,
 }
 
@@ -1183,7 +1115,6 @@ fn send(job: Job) -> bool {
                             pack.flush_index();
                         }
                         save_created();
-                        say("a save of the list");
                     }
                 }
             }
@@ -1208,7 +1139,6 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     if !replace && path.is_file() {
         return;
     }
-    let began = Instant::now();
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let written = path
         .parent()
@@ -1220,11 +1150,9 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
             file.write_all(blob)
         })
         .and_then(|()| std::fs::rename(&tmp, &path));
-    COUNTS.write.add(began.elapsed());
     match written {
         Ok(()) => {
             COUNTS.written.fetch_add(1, Relaxed);
-            COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -1238,7 +1166,7 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
 /// Called once a second by the host's sweep: at most
 /// every 20 s, when the title created pipelines the list lacks or
 /// entries were written since the last time, the writer appends to the
-/// list and says the counts.
+/// list.
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
@@ -1256,7 +1184,7 @@ pub(crate) fn save_soon() {
 }
 
 /// At the end (`end_title`): waits up to 2 s for the
-/// writer's queue to be written, then says the counts.
+/// writer's queue to be written.
 pub(crate) fn end() {
     if let Some(store) = store()
         && let Some(pack) = &store.pack
@@ -1272,52 +1200,5 @@ pub(crate) fn end() {
     {
         pack.flush_index();
     }
-    say("the end");
-}
-
-/// The counts' line, said `at` a save of the list, the end, or the
-/// diagnostics report.
-fn say(at: &str) {
-    let refused = {
-        let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-        let n: u64 = refused.values().sum();
-        let codes: Vec<String> = refused.iter().map(|(code, n)| format!("{n} with {:#x}", *code as u32)).collect();
-        if codes.is_empty() { "0".to_owned() } else { format!("{n} ({})", codes.join(", ")) }
-    };
-    let by_kind = |timed: &[Timed; 3]| {
-        KINDS.iter().zip(timed).map(|(kind, t)| format!("{kind} {}", t.text())).collect::<Vec<_>>().join("; ")
-    };
-    let blob_mb = KINDS
-        .iter()
-        .zip(&COUNTS.blob_bytes)
-        .map(|(kind, b)| format!("{kind} {:.0}", b.load(Relaxed) as f64 / 1e6))
-        .collect::<Vec<_>>()
-        .join("; ");
-    let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
-    let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
-    tracing::debug!(
-        at,
-        loaded_with_blob = loaded,
-        made_without = made,
-        no_entry = COUNTS.absent.load(Relaxed),
-        damaged = COUNTS.damaged.load(Relaxed),
-        refused = %refused,
-        written = COUNTS.written.load(Relaxed),
-        written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
-        write_failed = COUNTS.write_failed.load(Relaxed),
-        no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
-        queue_now = COUNTS.queue.load(Relaxed),
-        queue_peak = COUNTS.queue_peak.load(Relaxed),
-        writes = %COUNTS.write.text(),
-        get_cached_blob = %COUNTS.get_blob.text(),
-        reads = %COUNTS.read.text(),
-        create_with_blob = %by_kind(&COUNTS.with_blob),
-        create_without = %by_kind(&COUNTS.without),
-        blob_mb = %blob_mb,
-        "pipeline blobs since the start: pipelines created with their blob and made without one (no entry \
-         on disk, a damaged entry, or a blob the host refused, by result code), entries written by the writer \
-         thread and their MB, its queue now and at most, and the times: writes, GetCachedBlob, reads, creation \
-         with a blob and without by kind, and the MB of the blobs created with by kind"
-    );
 }
 

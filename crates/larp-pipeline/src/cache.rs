@@ -52,7 +52,6 @@ impl Cache {
         let path = self.path_for(&key);
         let found = path.is_file();
         if found {
-            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
             return Ok(path);
         }
         // Skip the registry on hits; coalesce only concurrent misses for this path.

@@ -47,7 +47,6 @@ pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::reflex;
 pub use modules::xmem::alias_pool_pages;
-pub use larp_gpu::title_wc_heap;
 pub use larp_gpu::wcdemand;
 pub use larp_gpu::descriptor::view_slot_freed;
 pub use larp_gpu::descriptor::view_slot_freeing;

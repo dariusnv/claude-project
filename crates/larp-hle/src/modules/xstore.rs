@@ -67,8 +67,7 @@ static QUERY_CALL: u8 = 0;
 static LICENSE_CALL: u8 = 0;
 static GAME_LICENSE: u8 = 0;
 
-fn offline(block: *mut AsyncBlock, what: &str) -> HRESULT {
-    tracing::debug!(what, "store call: offline");
+fn offline(block: *mut AsyncBlock) -> HRESULT {
     xasync::finished(block, (&raw const FAILED).cast(), NETWORK_ERROR)
 }
 /// The result functions of calls that failed: their status.
@@ -88,7 +87,7 @@ extern "system" fn associated_products_async(
     _per_page: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    offline(block, "associated products")
+    offline(block)
 }
 
 /// The user owns no add-ons: an empty query.
@@ -247,7 +246,7 @@ extern "system" fn consumable_balance_async(
     _store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    offline(block, "consumable balance")
+    offline(block)
 }
 extern "system" fn report_fulfillment_async(
     _: This,
@@ -257,7 +256,7 @@ extern "system" fn report_fulfillment_async(
     _tracking_id: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    offline(block, "consumable fulfillment")
+    offline(block)
 }
 /// Collections and purchase ids alike.
 extern "system" fn user_id_async(
@@ -267,7 +266,7 @@ extern "system" fn user_id_async(
     _publisher_user_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    offline(block, "user store id")
+    offline(block)
 }
 extern "system" fn size_status(_: This, block: *mut AsyncBlock, _out: *mut usize) -> HRESULT {
     xasync::XAsyncGetStatus(block, false)
@@ -300,7 +299,7 @@ extern "system" fn purchase_ui_async(
     _json: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    offline(block, "purchase page")
+    offline(block)
 }
 extern "system" fn product_page_ui_async(
     _: This,
@@ -308,7 +307,7 @@ extern "system" fn product_page_ui_async(
     _store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    offline(block, "product page")
+    offline(block)
 }
 extern "system" fn redeem_ui_async(
     _: This,
@@ -319,10 +318,10 @@ extern "system" fn redeem_ui_async(
     _disallow_csv: bool,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    offline(block, "redeem page")
+    offline(block)
 }
 extern "system" fn updates_async(_: This, _: Handle, block: *mut AsyncBlock) -> HRESULT {
-    offline(block, "update check")
+    offline(block)
 }
 /// Installing updates or packages by id alike.
 extern "system" fn install_async(
@@ -332,7 +331,7 @@ extern "system" fn install_async(
     _count: usize,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    offline(block, "package download")
+    offline(block)
 }
 
 /// The game's own store id maps to its installation; nothing else is

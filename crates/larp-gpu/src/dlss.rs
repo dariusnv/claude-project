@@ -967,9 +967,7 @@ fn parse_negate_jitter(value: Option<&str>) -> bool {
 pub fn mode_picked(picked: u32, answered: u32) {
     static SAID: AtomicBool = AtomicBool::new(false);
     if picked != answered && !SAID.swap(true, Relaxed) {
-        tracing::debug!(picked, answered, "upscaler: the title's mode pick answered with FidelityFX in place of its own, run by DLSS");
     }
-    FORCED.fetch_add(u64::from(picked != answered), Relaxed);
 }
 
 /// A DLSS feature and the parameter map it is evaluated with. Released
@@ -1048,17 +1046,8 @@ struct Context {
 /// were not the title's.
 static CREATED: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
-static FORCED: AtomicU64 = AtomicU64::new(0);
-/// Since the last report: evaluations, failed evaluations or creations,
-/// resets asked, dispatches with nothing recorded (no host list or
-/// resource), dispatches without an exposure texture, queries by type
-/// (phase count, jitter, memory, other), and descriptions not known.
-static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
-static RESETS: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
-static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
-static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last dispatch's render and output size.
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 /// The jitter passed since the last report: x and y, least and most.
@@ -1120,7 +1109,6 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
-    tracing::debug!("upscaler: the title destroyed its FidelityFX context");
     FFX_OK
 }
 
@@ -1144,7 +1132,6 @@ pub extern "system" fn query(_context: *mut *mut c_void, desc: *mut u8) -> u32 {
     let desc = desc.cast_const();
     match header_type(desc) {
         QUERY_PHASE_COUNT => {
-            QUERIES[0].fetch_add(1, Relaxed);
             let render: u32 = read(desc, 0x10);
             let display: u32 = read(desc, 0x14);
             let out: *mut i32 = read(desc, 0x18);
@@ -1158,7 +1145,6 @@ pub extern "system" fn query(_context: *mut *mut c_void, desc: *mut u8) -> u32 {
             FFX_OK
         }
         QUERY_JITTER_OFFSET => {
-            QUERIES[1].fetch_add(1, Relaxed);
             let index: i32 = read(desc, 0x10);
             let count: i32 = read(desc, 0x14);
             let (x, y): (*mut f32, *mut f32) = (read(desc, 0x18), read(desc, 0x20));
@@ -1174,7 +1160,6 @@ pub extern "system" fn query(_context: *mut *mut c_void, desc: *mut u8) -> u32 {
             FFX_OK
         }
         QUERY_GPU_MEMORY => {
-            QUERIES[2].fetch_add(1, Relaxed);
             let out: *mut u64 = read(desc, 0x10);
             if out.is_null() {
                 return FFX_PARAMETER;
@@ -1187,7 +1172,6 @@ pub extern "system" fn query(_context: *mut *mut c_void, desc: *mut u8) -> u32 {
             FFX_OK
         }
         other => {
-            QUERIES[3].fetch_add(1, Relaxed);
             once_unknown("query", other);
             FFX_UNKNOWN_DESCTYPE
         }
@@ -1284,9 +1268,9 @@ fn make_feature(
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
-    let memory = |when| {
+    let memory = |_| {
         if let Some(host) = crate::host::host() {
-            host.log_video_memory(when);
+            host.log_video_memory();
         }
     };
     memory("right before the DLSS feature is made");
@@ -1394,17 +1378,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
-            tracing::debug!(
-                render = format_args!("{}x{}", render[0], render[1]),
-                upscale = format_args!("{}x{}", upscale[0], upscale[1]),
-                jitter = format_args!("{} {}", jitter[0], jitter[1]),
-                motion_scale = format_args!("{} {}", scale[0], scale[1]),
-                frame_ms,
-                pre_exposure,
-                reset,
-                exposure_given = !exposure.is_null(),
-                "upscaler: the title's first upscaler dispatch"
-            );
         }
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
@@ -1431,7 +1404,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         let exposure = input(list, exposure);
         if exposure.is_none() {
-            NO_EXPOSURE.fetch_add(1, Relaxed);
         }
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
@@ -1478,7 +1450,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-        let (result, reset) = {
+        let (result, _) = {
             let _held = lock();
             if feature.history.skipped(dispatch) && !reset {
                 // Said for the first few: a release build counts resets nowhere else.
@@ -1517,8 +1489,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
         if succeeded(result) {
-            EVALUATED.fetch_add(1, Relaxed);
-            RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
         } else {
             once_failed("evaluating", result);

@@ -1220,11 +1220,9 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
 /// kept.
 fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants> {
     let Some(from) = crate::pieces::readable_unwritten(address) else {
-        crate::host::CARD_CONSTANTS[10].fetch_add(1, Ordering::Relaxed);
         return None;
     };
     let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
-        crate::host::CARD_CONSTANTS[11].fetch_add(1, Ordering::Relaxed);
         return None;
     };
     // SAFETY: `size` bytes of the list's scratch memory, which it holds
@@ -1272,7 +1270,6 @@ fn table_constants(
     {
         if let Some(units) = host.heap_view(address, size) {
             shadow.refresh(list, address, u64::from(size));
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
             return Some(Constants::InHeap(units));
         }
         // No heap view: on 256 bytes with the view's room, bound in the card
@@ -1293,48 +1290,23 @@ fn table_constants(
     // into the list's constants buffer, a copy between two transitions
     // behind a wait for every earlier store; or, inside a piece no program
     // writes, read on the CPU from its system copy.
-    let on_card = |shadow: &std::sync::Arc<crate::shadow::Shadow>, which: usize| {
+    let on_card = |shadow: &std::sync::Arc<crate::shadow::Shadow>, _: usize| {
         shadow.refresh(list, address, u64::from(size));
         let gpu = shadow.gpu(address);
-        let reason = if !gpu.is_multiple_of(256) {
-            if address.is_multiple_of(256) {
-                crate::host::CARD_CONSTANTS[7].fetch_add(1, Ordering::Relaxed);
-            }
+        if !gpu.is_multiple_of(256) {
             // Inside a piece: its system copy's bytes, read on the CPU with
             // no copy on the card where no program writes the piece
             // ([`piece_constants`]).
-            if shadow.pieces_buffer() {
-                crate::host::CARD_CONSTANTS[8].fetch_add(1, Ordering::Relaxed);
-                if let Some(at) = piece_constants(list, address, size) {
-                    crate::host::CARD_CONSTANTS[9].fetch_add(1, Ordering::Relaxed);
-                    return Some(at);
-                }
+            if shadow.pieces_buffer()
+                && let Some(at) = piece_constants(list, address, size)
+            {
+                return Some(at);
             }
-            crate::host::CARD_CONSTANTS[which + 1].fetch_add(1, Ordering::Relaxed);
-            "not on 256 bytes of the host buffer"
-        } else if shadow.room(address) < u64::from(size).next_multiple_of(256) {
-            crate::host::CARD_CONSTANTS[which + 2].fetch_add(1, Ordering::Relaxed);
-            "no room for the view in the host buffer"
-        } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
-            crate::host::CARD_CONSTANTS[which].fetch_add(1, Ordering::Relaxed);
+        } else if shadow.room(address) >= u64::from(size).next_multiple_of(256)
+            && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
+        {
             return Some(Constants::At(shadow.buffer.clone(), offset));
-        } else {
-            "not on 256 bytes of the host buffer's own bytes"
-        };
-        // The first copies in each 64 KiB of title memory, named: what the
-        // title keeps there says what would let the view be bound.
-        static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
-        let (start, len) = shadow.span();
-        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-        if named.len() < 32 && !named.contains(&(address >> 16)) {
-            named.push(address >> 16);
-            tracing::debug!(
-                "constant view: copied on the card ({reason}): title {address:#x}, {size} bytes, {:#x} bytes into \
-                 the copy of {start:#x}+{len:#x}",
-                address - start,
-            );
         }
-        drop(named);
         list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at))
     };
     if crate::host::late()
@@ -1369,22 +1341,10 @@ pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
 }
 
-/// Draws, mesh dispatches and dispatches recorded but not run on the host
-/// (no host pipeline) since the last call.
-pub(crate) fn take_dropped() -> u64 {
-    DROPPED.swap(0, Ordering::Relaxed)
-}
-
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 
 
-/// Passes over the view heap's buffer views for shaders that pick them by
-/// index ([`State::heap_buffers`]), and the microseconds they took.
-pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
-pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
-/// Buffer views the pass looked at, and the host copies it refreshed.
-pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Of the views looked at, by what named them: the slot was written; a
 /// release ended its view; the host copies of its memory changed; a pass
 /// over every slot (a heap's first, or after more releases or changes than
@@ -1897,9 +1857,6 @@ fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
 }
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
-/// Dispatches run on the host so far.
-static DISPATCHED: AtomicU64 = AtomicU64::new(0);
-
 /// The host address of a root constant buffer view: its buffer's host
 /// copy, or for a constant buffer not 256-byte aligned there (the console
 /// needs 16) a copy in upload memory.
@@ -1926,7 +1883,6 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64) -> Option<u64> {
     if shadow.owned() {
         shadow.refresh(list, address, len);
         if let Some(gpu) = list.card_constants(&shadow, address, len) {
-            crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
             return Some(gpu);
         }
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
@@ -2901,7 +2857,6 @@ impl State {
         }
         self.depth_view = crate::descriptor::dsv_record(depth);
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
-            crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
         self.targets_viewed(list);
     }
@@ -3893,7 +3848,6 @@ impl State {
         if FRAME.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }
-        let started = std::time::Instant::now();
         // Per host heap: what each slot's buffer view reads, kept from pass
         // to pass ([`Picks`]; to look at all 83,000 slots takes 0.1 s at
         // best). A pass looks again at the slots something named since the
@@ -4137,23 +4091,11 @@ impl State {
         };
         drop(kept);
         list.defer_heap_refreshes(&spans);
-        HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
-        HEAP_PASS_VIEWS[1].fetch_add(span_count as u64, Ordering::Relaxed);
-        HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
-        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);
         if u64::from(views) > seen + seen / 2 {
             LOGGED.store(u64::from(views), Ordering::Relaxed);
-            tracing::debug!(
-                slots = slots.len(),
-                views,
-                copies = span_count,
-                mb = spans.iter().map(|s| s.2).sum::<u64>() >> 20,
-                ms = started.elapsed().as_millis(),
-                "buffer views picked by index: those of the heap made ready"
-            );
         }
         Some(gpu)
     }
@@ -4211,7 +4153,6 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
     }
 
     /// What a draw or dispatch runs, for the device-removed report of a
@@ -5726,7 +5667,6 @@ impl State {
             }
         };
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

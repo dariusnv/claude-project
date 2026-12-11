@@ -98,11 +98,9 @@ pub use host::{
     on_failure, on_frame_thread, on_recording_thread, on_report, set_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
-pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 pub use watch::{
-    ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
-    title_memory_remapping,
-    title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
+    kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped, title_memory_remapping,
+    title_memory_view_again,
 };
 

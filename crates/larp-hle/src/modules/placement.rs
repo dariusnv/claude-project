@@ -487,10 +487,7 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
     match bound_to() {
         Some(bound) => {
             SAID.call_once(|| {
-                tracing::debug!(
-                    asked = listed(mask as u64),
-                    "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
-                )
+                ()
             });
             bound
         }
@@ -557,7 +554,7 @@ fn placed(mask: u64) -> Placed {
 
 /// Says each mask of console processors the title places threads with once,
 /// with what became of it.
-fn said(mask: u64, host: Option<u64>, done: bool) {
+fn said(mask: u64, host: Option<u64>) {
     static SAID: Mutex<Vec<u64>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.contains(&mask) {
@@ -565,13 +562,8 @@ fn said(mask: u64, host: Option<u64>, done: bool) {
     }
     said.push(mask);
     match host {
-        Some(host) => tracing::debug!(
-            console = listed(mask),
-            host = listed(host),
-            accepted = done,
-            "thread placement: the title places a thread on console processors; it runs on the host's"
-        ),
-        None => tracing::debug!(console = listed(mask), "thread placement: the title places a thread on console processors; not passed on"),
+        Some(_) => (),
+        None => (),
     }
 }
 
@@ -596,11 +588,11 @@ pub extern "system" fn SetThreadGroupAffinity(
             // first, and the cores are all of group 0.)
             let host = GroupAffinity { mask: mask as usize, ..asked };
             let done = set(thread, &host, previous);
-            said(asked.mask as u64, Some(mask), done != 0);
+            said(asked.mask as u64, Some(mask));
             done
         }
         Placed::Dropped => {
-            said(asked.mask as u64, None, true);
+            said(asked.mask as u64, None);
             if previous.is_null() {
                 return 1;
             }

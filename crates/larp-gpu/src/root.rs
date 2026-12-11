@@ -75,10 +75,6 @@ fn host_export(cache: &OnceLock<Option<usize>>, name: &CStr) -> Option<usize> {
 
 fn without_console_flags(desc: Desc) -> Desc {
     if desc.flags & CONSOLE_FLAGS != 0 {
-        tracing::debug!(
-            flags = format_args!("{:#x}", desc.flags),
-            "root signature: the console's flags dropped"
-        );
     }
     Desc {
         flags: desc.flags & !CONSOLE_FLAGS,
@@ -182,7 +178,6 @@ pub(crate) extern "system" fn create(
     }
     // SAFETY: the title passes `size` bytes.
     let blob = unsafe { std::slice::from_raw_parts(blob, size) }.to_vec();
-    tracing::debug!(size, "root signature: created");
     let root = Box::new(RootSignature {
         object: Object::new(&FUNCTIONS),
         blob,

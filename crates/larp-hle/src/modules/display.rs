@@ -5,7 +5,7 @@
 use std::ffi::{c_char, c_void};
 
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, add_ref, missing, put, text,
+    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, add_ref, missing, put,
 };
 
 /// HDR mode; asked for with this interface id since 2020.
@@ -58,15 +58,13 @@ pub const INTERFACES: &[Interface] = &[
 type This = *const Object;
 
 /// 2: disabled (the presentation is SDR).
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
-    tracing::debug!(preference, "HDR mode: disabled (SDR presentation)");
+extern "system" fn try_enable_hdr(_: This, _preference: u32, _info: *mut c_void) -> u32 {
     2
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app
 /// exists here, and the console's are online services.
-extern "system" fn launch_uri(_: This, _user: *const c_void, uri: *const c_char) -> HRESULT {
-    tracing::debug!(uri = text(uri).unwrap_or_default(), "URI: not launched");
+extern "system" fn launch_uri(_: This, _user: *const c_void, _uri: *const c_char) -> HRESULT {
     NOT_SUPPORTED
 }
 
@@ -126,7 +124,6 @@ fn last_error() -> HRESULT {
 // row pitch, bytes) on request, e.g. `larp_gpu::last_frame() ->
 // Option<Frame>`, copied from the back buffer after `PresentX`.
 extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
-    tracing::debug!("screenshot: not taken");
     NOT_SUPPORTED
 }
 

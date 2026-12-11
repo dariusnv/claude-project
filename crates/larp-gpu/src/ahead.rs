@@ -310,7 +310,6 @@ pub(crate) mod counter {
     /// found no room, kept empty, released (by the worker), trimmed for RAM.
     pub(crate) const UPLOAD_HEAP_AHEAD: usize = 6;
     pub(crate) const UPLOAD_HEAP_INLINE: usize = 7;
-    pub(crate) const UPLOAD_KEPT: usize = 8;
     pub(crate) const UPLOAD_RELEASED: usize = 9;
     pub(crate) const UPLOAD_RELEASED_AHEAD: usize = 10;
     pub(crate) const UPLOAD_TRIMMED: usize = 11;
@@ -357,15 +356,6 @@ pub(crate) fn count(what: usize) {
     COUNTS[what].fetch_add(1, Relaxed);
 }
 
-/// Figures [`sample`] took: per pool of `crate::texheap`, its heaps and
-/// their MB; the card's use and target in MB; bytes of heaps waiting for
-/// their release; whether a sample was taken.
-static SAMPLED: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
-const POOL_BLOCKS: usize = 0;
-const CARD_USED_MB: usize = 6;
-const CARD_TARGET_MB: usize = 7;
-const PENDING_RELEASE_MB: usize = 8;
-const TAKEN: usize = 9;
 
 /// `Job::Stats`: the figures whose reading takes locks (D3D12 Memory
 /// Allocator's pools, the card's budget), taken here so that the presenting
@@ -377,60 +367,19 @@ fn sample() -> Step {
     }
     // Below the floor: kept empty upload heaps go, one a pass.
     let trimmed = crate::perf_flags::upload_ahead() && !ram_ok() && crate::heaps::trim_one();
-    SAMPLED[PENDING_RELEASE_MB].store(crate::heaps::handed_bytes() >> 20, Relaxed);
     if let Some(pools) = crate::texheap::pool_blocks() {
-        for (p, [count, bytes]) in pools.iter().enumerate() {
-            SAMPLED[POOL_BLOCKS + 2 * p].store(*count, Relaxed);
-            SAMPLED[POOL_BLOCKS + 2 * p + 1].store(bytes >> 20, Relaxed);
+        for (_, [_, _]) in pools.iter().enumerate() {
         }
     }
-    if let Some(f) = crate::cardmem::figures() {
-        SAMPLED[CARD_USED_MB].store(f.used >> 20, Relaxed);
-        SAMPLED[CARD_TARGET_MB].store(f.target() >> 20, Relaxed);
+    if let Some(_) = crate::cardmem::figures() {
     }
-    SAMPLED[TAKEN].store(1, Relaxed);
     if trimmed { Step::More } else { Step::Done }
 }
 
-/// The line of what was made ahead, inline and committed, said by the
-/// presenting thread's line of times between presents (every few seconds).
-/// It reads atomics only, and asks the thread for the next sample.
-pub(crate) fn line() {
+/// Asks the worker for its next sample (the RAM floor, kept upload heaps
+/// trimmed below it): every few seconds, from the frame meter.
+pub(crate) fn sample_soon() {
     want(Job::Stats);
-    let c = |i: usize| COUNTS[i].load(Relaxed);
-    let s = |i: usize| SAMPLED[i].load(Relaxed);
-    use counter::*;
-    let jobs = (0..N)
-        .map(|i| {
-            let r = &RUNS[i];
-            let runs = r[0].load(Relaxed);
-            let mean = r[1].load(Relaxed).checked_div(runs).unwrap_or(0);
-            format!("{:?} {runs}/{mean}/{} ms, {} failed", JOBS[i].0, r[2].load(Relaxed), r[3].load(Relaxed))
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    tracing::info!(
-        "memory made ahead (since the start; worker {}): upload arenas ahead {} (taken {}, surplus {}, waited for a heap \
-         {}) inline {} own buffers {}; upload heaps ahead {} inline {} kept empty {} released {} (by the worker {}, \
-         pending {} MB, trimmed {}); buffer-object copies placed {} committed {} (of them fallbacks {}, over 1 MiB {}); owned \
-         copies placed {} committed {}; copy heaps made ahead: at the start {}, early {}, after a buffer object's miss \
-         {}, after an owned miss {}; inline {}, refused by the budget {} times ({} retries), not made for want of \
-         figures {}, reservations given back {}, surplus {}; card copies committed {}; texture heaps per pool {}/{}/{} \
-         ({}/{}/{} MB){}, made past the target {}, of their own {}; the card's use {} MB of a target of {} MB; RAM {}; \
-         jobs (runs/mean/most from ask to done): {jobs}",
-        if running() { "running" } else { "none" },
-        c(ARENA_AHEAD), c(ARENA_TAKEN), c(ARENA_SURPLUS), c(ARENA_WAITED), c(ARENA_INLINE), c(OWN_UPLOAD),
-        c(UPLOAD_HEAP_AHEAD), c(UPLOAD_HEAP_INLINE), c(UPLOAD_KEPT), c(UPLOAD_RELEASED), c(UPLOAD_RELEASED_AHEAD),
-        s(PENDING_RELEASE_MB), c(UPLOAD_TRIMMED),
-        c(BO_PLACED), c(BO_COMMITTED), c(BO_FALLBACK), c(BO_LARGE), c(OWNED_PLACED), c(OWNED_COMMITTED),
-        c(COPY_HEAP_PREWARM), c(COPY_HEAP_EARLY), c(COPY_HEAP_UPLOADED_MISS), c(COPY_HEAP_OWNED_MISS),
-        c(COPY_HEAP_INLINE), c(COPY_REFUSED), c(COPY_REFUSED_RETRIES), c(COPY_NO_FIGURES), c(COPY_CANCELLED),
-        c(COPY_HEAP_SURPLUS), c(CARD_COPY),
-        s(POOL_BLOCKS), s(POOL_BLOCKS + 2), s(POOL_BLOCKS + 4), s(POOL_BLOCKS + 1), s(POOL_BLOCKS + 3), s(POOL_BLOCKS + 5),
-        if s(TAKEN) == 0 { " (not sampled yet)" } else { "" },
-        c(TEX_PAST_TARGET), c(TEX_OWN_HEAP), s(CARD_USED_MB), s(CARD_TARGET_MB),
-        if RAM_OK.load(Relaxed) { "above its floor" } else { "below its floor" },
-    );
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ use std::ffi::{c_char, c_void};
 
 use super::xasync::{self, AsyncBlock};
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, add_ref, missing, put, text, token,
+    Guid, HRESULT, Interface, Methods, Object, add_ref, missing, put, token,
 };
 
 pub const PROVIDER: Guid = Guid::new(
@@ -82,13 +82,9 @@ static SECURITY: u8 = 0;
 /// The allow list comes from the service: unreachable offline.
 extern "system" fn security_info_async(
     _: This,
-    url: *const c_char,
+    _url: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        url = text(url).unwrap_or_default(),
-        "security information: offline"
-    );
     xasync::finished(block, (&raw const SECURITY).cast(), UNREACHABLE)
 }
 extern "system" fn security_info_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {

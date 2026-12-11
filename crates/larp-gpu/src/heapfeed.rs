@@ -218,16 +218,6 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     cards_own: Vec::new(),
 });
 
-/// The transient pool's title range `[from, to)` ([`transient_pool`]).
-static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// The title's transient pool is `[range.0, range.1)` of title memory: the
-/// check leaves it out ([`flipped`]).
-pub fn transient_pool(range: (usize, usize)) {
-    TRANSIENT[0].store(range.0 as u64, Ordering::Relaxed);
-    TRANSIENT[1].store(range.1 as u64, Ordering::Relaxed);
-}
-
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -238,7 +228,6 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
         Err(_) => return,
     };
     if !released.is_empty() {
-        tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
     }
 }
 
@@ -935,99 +924,6 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
 
 
 
-/// For the frame line, when the heap is fed: per frame, the copies queued
-/// and their megabytes by [`Event`], the ranges refused and dropped, and
-/// the microseconds announcements held the feed's lock. (What the copy
-/// queue was sent, and the submissions put behind it: `crate::host`
-/// `copy_line`.)
-pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
-    if !made() {
-        return;
-    }
-    let n = |v: u64| v as f64 / frames;
-    let mb = |v: u64| v as f64 / 1e6 / frames;
-    let e = |event: Event| (n(c[2 * event as usize]), mb(c[2 * event as usize + 1]));
-    let [w, f, r, k, t, m, p, i, l] = [
-        Event::WriteBack,
-        Event::Flip,
-        Event::TransientRelease,
-        Event::TransientKick,
-        Event::TransientRetired,
-        Event::Material,
-        Event::RecordPool,
-        Event::InstanceLists,
-        Event::Layer,
-    ]
-    .map(e);
-    tracing::debug!(
-        "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
-         {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
-         enqueue {:.1} ({:.2}), the material constants {:.1} \
-         ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
-         memory {:.2} ({:.3} MB), dropped before \
-         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
-         title memory that faulted {:.2}",
-        w.0,
-        w.1,
-        f.0,
-        f.1,
-        r.0,
-        r.1,
-        k.0,
-        k.1,
-        t.0,
-        t.1,
-        m.0,
-        m.1,
-        p.0,
-        p.1,
-        i.0,
-        i.1,
-        l.0,
-        l.1,
-        n(c[REFUSED]),
-        mb(c[REFUSED + 1]),
-        n(c[DROPPED]),
-        mb(c[DROPPED + 1]),
-        n(c[HELD_US]),
-        n(c[FAULTED]),
-    );
-    lie_line(frames);
-}
-
-/// How the copies of the sends since the last line lie in the card buffer
-/// ([`lie`]): sends, their copies; of the copies, sorted by where they go
-/// in their send and each held against the furthest byte those before it
-/// reach, those that begin before it, at it (and of these, those whose
-/// upload piece also begins where that copy's ends), within [`LIE_NEAR`]
-/// bytes behind it and those bytes, within [`LIE_CLOSE`] and those bytes,
-/// and further.
-static LIE: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
-const LIE_NEAR: u64 = 64;
-const LIE_CLOSE: u64 = 4096;
-
-/// Behind [`line`], where sends were counted ([`lie`]).
-fn lie_line(frames: f64) {
-    let c = LIE.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
-    if c[0] == 0.0 {
-        return;
-    }
-    tracing::info!(
-        "the fed graphics heap's copies by where they lie (LARP_CARD_TIMES), per frame: {:.1} sends of {:.1} copies; sorted by where they go in their send, each against the furthest byte those before it reach: {:.1} begin          before it, {:.1} at it ({:.1} of them with their upload pieces touching too), {:.1} within {LIE_NEAR} bytes          behind it ({:.0} bytes between), {:.1} within {LIE_CLOSE} ({:.1} KB between), {:.1} further; the first of          each send and those further make {:.1} blocks",
-        c[0],
-        c[1],
-        c[2],
-        c[3],
-        c[4],
-        c[5],
-        c[6],
-        c[7],
-        c[8] / 1e3,
-        c[9],
-        c[0] + c[9],
-    );
-}
 
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {

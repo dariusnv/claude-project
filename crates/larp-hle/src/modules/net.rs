@@ -71,7 +71,6 @@ fn once(what: &'static str, destination: String) {
     static SEEN: Mutex<Vec<(&str, String)>> = Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.iter().any(|(w, d)| *w == what && *d == destination) {
-        tracing::debug!(%destination, "network: {what}");
         seen.push((what, destination));
     }
 }

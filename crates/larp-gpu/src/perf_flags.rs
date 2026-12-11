@@ -112,13 +112,6 @@ pub(crate) fn opt_record_priority() -> u8 {
 /// [`opt_record_priority`]'s mode, read once.
 static RECORD_PRIORITY: OnceLock<u8> = OnceLock::new();
 
-/// [`opt_record_priority`]'s mode if it has been read (at the first reset of
-/// a title list), else 0, without reading it: a report line asks this and
-/// says nothing of the setting before the title has recorded anything.
-pub(crate) fn record_priority_if_read() -> u8 {
-    RECORD_PRIORITY.get().copied().unwrap_or(0)
-}
-
 /// The mode a value of `LARP_OPT_RECORD_PRIORITY` asks for: see
 /// [`opt_record_priority`].
 fn record_priority_mode(value: Option<&str>) -> u8 {

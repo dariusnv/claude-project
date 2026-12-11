@@ -274,7 +274,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
     use windows::Win32::Graphics::Direct3D12::*;
     static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
     let refused = REFUSED.get_or_init(|| {
-        STAND_INS.map(|(f, stand_in)| {
+        STAND_INS.map(|(f, _)| {
             let Some(host) = crate::host::host() else {
                 return false;
             };
@@ -294,11 +294,6 @@ pub(crate) fn target_format(format: u32) -> u32 {
                 | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
             let refused = asked.is_err() || support.Support1.0 & both != both;
             if refused {
-                tracing::debug!(
-                    format = f,
-                    stand_in,
-                    "formats: the host does not render to this one: another stands in (28: 8-bit RGBA, 10: 16-bit float RGBA)"
-                );
             }
             refused
         })
@@ -321,15 +316,6 @@ pub(crate) fn stands_in(this: This) -> bool {
             // SAFETY: a live resource.
             .is_some_and(|host| unsafe { host.GetDesc() }.Format.0 as u32 == target_format(own))
 }
-
-/// Depth textures the title also asks unordered access for (the console
-/// allows both; the host copy loses the unordered access): how many were
-/// made, and how often such a texture was bound as the depth target,
-/// cleared as depth, and asked for an unordered access view the host could
-/// not give. Measured to decide what such textures need (a colour twin, or
-/// to be colour textures altogether).
-pub(crate) static DEPTH_UNORDERED: [std::sync::atomic::AtomicU64; 4] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Whether the title asked for both depth and unordered access for `this`.
 pub(crate) fn depth_and_unordered(this: This) -> bool {
@@ -369,24 +355,6 @@ pub(crate) struct Twin {
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
 }
-
-impl Drop for Twin {
-    fn drop(&mut self) {
-        TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-/// Colour twins alive, depth textures with unordered access left without
-/// one, and the copies recorded into depth textures and into twins since
-/// the last frame-rate line.
-pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
-/// Depth planes drawn from their twins by the pass since the last
-/// frame-rate line; and since the start, how often a depth plane's twin
-/// lacked what was written to the plane (not given to it).
-pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The twin's texture, for the unordered access views of `this`.
 pub(crate) fn twin_resource<'a>(
@@ -429,7 +397,6 @@ fn twin_texture(
     desc: &ResourceDesc,
     depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
 ) -> Option<std::sync::Arc<Twin>> {
-    use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Direct3D12::*;
     const DEPTH_AND_UNORDERED: u32 = 6;
     const UNORDERED: u32 = 4;
@@ -446,7 +413,6 @@ fn twin_texture(
     let typeless = family(pc_format(desc.format));
     let stencil = WITH_STENCIL.contains(&typeless);
     if !(stencil || ONE_PLANE.contains(&typeless)) || desc.sample_count > 1 {
-        TWINS[1].fetch_add(1, Relaxed);
         return None;
     }
     let host = crate::host::host()?;
@@ -476,7 +442,6 @@ fn twin_texture(
         tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
     }
     let Some(texture) = texture else {
-        TWINS[1].fetch_add(1, Relaxed);
         return None;
     };
     crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
@@ -508,7 +473,6 @@ fn twin_texture(
             );
         }
         let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes) else {
-            TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
         (Some(buffer), rows.into_boxed_slice())
@@ -550,7 +514,6 @@ fn twin_texture(
     } else {
         None
     };
-    TWINS[0].fetch_add(1, Relaxed);
     Some(std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
@@ -995,7 +958,7 @@ fn place(
         alignment: KIB_64,
     };
     for (i, desc) in descs.enumerate() {
-        let Some((desc, one)) = desc.and_then(|desc| {
+        let Some((_, one)) = desc.and_then(|desc| {
             let Some(one) = footprint(&desc) else {
                 tracing::warn!(?desc, "no size for this resource");
                 return None;
@@ -1015,7 +978,6 @@ fn place(
                 alignment: 0,
             };
         };
-        tracing::trace!(?desc, ?one, "allocation info");
         let offset = total.size.next_multiple_of(one.alignment);
         each(
             i,
@@ -1111,7 +1073,6 @@ impl Memory {
         // allocations by size, and these are the title's memory given out
         // of ours (a heap it made through the device, a descriptor heap).
         if info.size >= 32 << 20 {
-            tracing::debug!(mb = info.size >> 20, at = ?ptr, "memory for the title from our allocator (a heap or a descriptor heap)");
         }
         Ok(Memory {
             ptr,
@@ -1148,12 +1109,6 @@ pub(crate) extern "system" fn create_heap(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    tracing::debug!(
-        size = desc.size,
-        kind = desc.properties.kind,
-        flags = format_args!("{:#x}", desc.flags),
-        "heaps: the title makes one"
-    );
     if desc.alignment != 0 && !desc.alignment.is_power_of_two() {
         return E_INVALIDARG;
     }
@@ -1480,10 +1435,6 @@ fn within(placed: This, size: u64) -> bool {
     footprint(&resource(placed).desc).is_some_and(|f| f.size <= size)
 }
 
-/// For the memory line: host copies of title textures made since the
-/// start.
-pub(crate) static COPIES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// Every title texture alive (not buffers), by address: for the statements
 /// that find a texture by address after the fact ([`host_copy_stated`]) and
 /// the memory line. A texture leaves the table before it is freed.
@@ -1732,12 +1683,6 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // the one target dumps and the captured frame's list of commands
         // name.
         if r.desc.flags & 6 == 6 {
-            tracing::debug!(
-                resource = ?this,
-                desc = ?r.desc,
-                twin = twin.is_some(),
-                "depth textures: one with unordered access made"
-            );
         }
         let mut host = HostTexture::new(texture, layout);
         host.filled = fills(&r.desc);
@@ -1748,7 +1693,6 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             add(N::AliveBytes, host.bytes);
             host.casts = casts;
         }
-        COPIES_MADE.fetch_add(1, Relaxed);
         let host = std::sync::Arc::new(host);
         // A texture of the title's events: filled whole from title memory
         // now (what its last event left there), ahead of the next
@@ -1781,11 +1725,6 @@ pub(crate) fn host_copy_stated(resource: This) -> bool {
         && hosted(resource, true).is_some()
 }
 
-/// Host textures alive (the title's and the twins) and the bytes the host
-/// gives them, for the memory line.
-pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
 /// The bytes the host allocates for a texture described by `desc`.
 fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u64 {
     let Some(host) = crate::host::host() else {
@@ -1798,12 +1737,9 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 impl HostTexture {
     /// The host copy of a title texture, made in host layout `layout`.
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
-        use std::sync::atomic::Ordering::Relaxed;
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { texture.GetDesc() };
         let bytes = host_bytes(desc);
-        HOST_TEXTURES[0].fetch_add(1, Relaxed);
-        HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts::new(layout)),
             shape: shape_of(&texture, &desc),
@@ -1831,9 +1767,7 @@ impl HostTexture {
     /// ([`HostTexture::rest`]). Its bytes on the card are counted with the
     /// handle's texture (`crate::texevents`), not here.
     fn at_handle(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
-        use std::sync::atomic::Ordering::Relaxed;
         let mut own = HostTexture::own(texture, rest);
-        HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
         own.bytes = 0;
         own
     }
@@ -1904,8 +1838,6 @@ impl HostTexture {
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
-        HOST_TEXTURES[0].fetch_sub(1, Relaxed);
-        HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         if !self.casts.is_empty() {
             use crate::formatviews::{N, sub};
             sub(N::Alive, 1);
@@ -1959,12 +1891,6 @@ pub(crate) fn shape_of(
         }
     }
     texture_shape_with_planes(desc, info.PlaneCount)
-}
-
-/// How many textures placed in title memory have a resource of ours
-/// (never released), for the memory lines.
-pub(crate) fn placed_textures() -> u64 {
-    PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
 
 /// The host GPU's copy of a title resource, if it has one: made now if
@@ -2092,7 +2018,6 @@ fn host_texture(
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
     if desc.flags & DEPTH != 0 && desc.flags & UNORDERED != 0 {
-        DEPTH_UNORDERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     // The clear value names the format too: format, then color or depth
     // and stencil (5 words).
@@ -2461,12 +2386,6 @@ fn committed(
         tracing::warn!(?desc, "no size for this resource");
         return E_INVALIDARG;
     };
-    tracing::trace!(
-        dimension = desc.dimension,
-        size = info.size,
-        heap = heap.kind,
-        "committed resource"
-    );
     let memory = match Memory::for_resource(info, heap.kind) {
         Ok(memory) => memory,
         Err(hr) => return hr,
@@ -2537,11 +2456,6 @@ pub(crate) extern "system" fn create_committed3(
         crate::formatviews::add(crate::formatviews::N::TitleLists, 1);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
-            tracing::debug!(
-                ?desc,
-                ?casts,
-                "format views: the title made a committed resource with a castable list (said once; counted)"
-            );
         });
     }
     let desc_ptr = desc.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
@@ -2596,13 +2510,6 @@ pub(crate) extern "system" fn create_at_address(
     if !this.is_null() && desc.dimension != BUFFER && crate::pager::in_arena(address as usize, 1) {
         crate::mips::arena_texture(address, false, &words);
     }
-    tracing::trace!(
-        address = format_args!("{address:#x}"),
-        dimension = desc.dimension,
-        width = desc.width,
-        layout,
-        "resource at an address"
-    );
     const DEFAULT: HeapProperties = HeapProperties {
         kind: 1,
         cpu_pages: 0,
@@ -3082,7 +2989,7 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
-    crate::texture::placed_in_host_written(address, desc);
+    crate::texture::placed_in_host_written(address);
     resource(out)
         .host
         .placed

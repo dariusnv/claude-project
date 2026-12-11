@@ -216,19 +216,6 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     Some([heaps, taken])
 }
 
-/// The pools' heaps, their count and bytes, and the bytes of all the
-/// allocator's heaps (the rest are heaps of one texture); `None` before
-/// the first texture. A pass over the heaps: for a line, not a frame.
-pub(crate) fn blocks() -> Option<[u64; 3]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
-    let pools = pool_blocks()?;
-    let (mut all, mut taken) = (0u64, 0u64);
-    // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe { larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken) };
-    let (count, pooled) = pools.iter().fold((0, 0), |(c, b), [pc, pb]| (c + pc, b + pb));
-    Some([count, pooled, all])
-}
-
 /// Per pool (textures that are no targets, targets, textures on 4 KiB): its
 /// heaps and their bytes; `None` before the first texture (the allocator is
 /// never made for this). A pass over each pool's heaps under its lock: for

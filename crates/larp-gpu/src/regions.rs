@@ -414,7 +414,7 @@ fn taken_met(at: usize, len: usize) -> String {
 }
 
 /// How many of a kind of read of bytes the GPU does not keep in title
-/// memory are said one by one ([`stale_read`], [`window_over_taken`]);
+/// memory are said one by one ([`stale_read`]);
 /// after them, each one that doubles the count.
 const SAID_EACH: u64 = 16;
 
@@ -688,11 +688,6 @@ fn wc_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
     if !WC_HEAPS.add(base, len) {
         return;
     }
-    tracing::debug!(
-        base = format_args!("{base:#x}"),
-        len = format_args!("{len:#x}"),
-        "write-combined heap: its reservation (its buffers' final ranges)"
-    );
 }
 
 /// The console's "GPU coherent" label in a reservation's protection. The
@@ -886,32 +881,16 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
             // ranges of an earlier one are free addresses by now.
             let gone: Vec<(usize, usize)> =
                 owned.map.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&b, v)| (b, v.0)).collect();
-            for (b, e) in gone {
+            for (b, _) in gone {
                 owned.map.remove(&b);
-                tracing::debug!(
-                    base = format_args!("{b:#x}"),
-                    len = format_args!("{:#x}", e - b),
-                    "alias pool: a reservation of it was given back: the title reserved its next pool"
-                );
             }
             owned.map.insert(base, (end, Owner::Pool));
             changed = true;
-            tracing::debug!(
-                base = format_args!("{base:#x}"),
-                len = format_args!("{len:#x}"),
-                "alias pool: its reservation (its memory is the GPU's)"
-            );
         }
     } else if owned.pool_count > 0 {
         let cut: Vec<(usize, usize)> =
             meeting(&owned.map, base, end).filter(|r| r.2 == Owner::Pool).map(|r| (r.0, r.1)).collect();
         for (b, e) in cut {
-            tracing::debug!(
-                base = format_args!("{b:#x}"),
-                len = format_args!("{:#x}", e - b),
-                by = format_args!("{base:#x}+{len:#x}"),
-                "alias pool: a reservation of it was given back: another reservation lies over it"
-            );
             owned.map.remove(&b);
             if b < base {
                 owned.map.insert(b, (base, Owner::Pool));
@@ -1106,16 +1085,15 @@ pub(crate) fn graphics_heap() -> Vec<(u64, u64)> {
 /// What still went through title memory where the GPU
 /// owns it, by kind ([`REFUSED_WORDS`]): left undone, or done as before
 /// where nothing else can be. Counted in every build, said once each.
-pub(crate) static REFUSED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+pub(crate) static REFUSED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
-const REFUSED_WORDS: [&str; 9] = [
+const REFUSED_WORDS: [&str; 8] = [
     "rectangle lists whose vertices lie in it not drawn",
     "read backs into it not made (a pitch or offset the host cannot copy to)",
     "bottom-of-pipe writes into it made in title memory only",
     "constants in it read from title memory (no room on the card for the list)",
     "title copies over it not made (no host copy)",
     "windows of title memory outside buffers made in it",
-    "windows of title memory made partly over a taken buffer (mirrored: their bytes there are title memory's)",
     "windows of title memory already over a buffer when it was taken (mirrored as before)",
     "title copies partly over it made in title memory (a side neither wholly the GPU's nor wholly not)",
 ];
@@ -1129,8 +1107,6 @@ pub(crate) enum Refused {
     Constants,
     Copy,
     Window,
-    /// A window outside buffers made partly over a taken buffer.
-    WindowPart,
     /// A window outside buffers that lay over a buffer when it was taken.
     WindowBefore,
     /// A title copy with a side partly in memory the GPU owns.
@@ -1148,28 +1124,6 @@ pub(crate) fn refused(kind: Refused, at: usize, len: usize) {
             REFUSED_WORDS[kind as usize]
         );
     }
-}
-
-/// A window of title memory outside buffers, `[start, start + bytes)` for
-/// an ask of `[at, at + len)` made at `asker`, lies partly over a taken
-/// buffer: it is mirrored as any window, so on the card it shows title
-/// memory's bytes there and not what the GPU wrote into the buffer.
-/// Counted with [`REFUSED`]. Harmless while no ask reads those bytes (an
-/// ask inside the buffer gets the buffer's copy, and a view through the
-/// window reads only its own range), so said only at the debug level; an
-/// ask that reads them is [`ask_reaches_taken`].
-#[cold]
-pub(crate) fn window_over_taken(at: usize, len: usize, start: usize, bytes: usize, asker: &'static std::panic::Location<'static>) {
-    let nth = REFUSED[Refused::WindowPart as usize].fetch_add(1, Relaxed) + 1;
-    tracing::debug!(
-        at = format_args!("{at:#x}"),
-        len,
-        window = format_args!("{start:#x}+{bytes:#x}"),
-        asker = %asker,
-        nth,
-        "memory the GPU owns: a window of title memory outside buffers is made partly over a buffer the GPU \
-         owns (harmless unless an ask through it reads there)"
-    );
 }
 
 /// Asks through windows of title memory that read part of a taken buffer,

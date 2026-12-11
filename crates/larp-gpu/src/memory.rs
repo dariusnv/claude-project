@@ -130,14 +130,6 @@ struct HeapRun {
 /// a fault, and it gets a number again).
 const IDLE_FRAMES: u64 = 8;
 
-/// Per frame: numbers given back, pages left without a copy for want of a
-/// number (diagnostics).
-static GIVEN_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static NO_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Copies let go because only this table still held them
-/// ([`Memory::orphans`]), since the start, and their bytes.
-static ORPHANS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether a numbered copy is let go: only this table holds it (`holders`,
 /// the strong count of its `Arc`, is 1) and nothing named it for
@@ -172,29 +164,6 @@ impl Drop for LetGo {
             crate::host::retire(shadow);
         }
     }
-}
-
-/// For the memory line (`crate::shadow::memory_line`): the copies numbered
-/// now and their bytes, of them those nothing named in the last
-/// [`IDLE_FRAMES`] frames and their bytes, and [`ORPHANS`].
-pub(crate) fn held() -> [u64; 6] {
-    use std::sync::atomic::Ordering::Relaxed;
-    let mut out = [0u64; 6];
-    if let Some(m) = memory().as_ref() {
-        let now = crate::frame::current();
-        for c in m.copies.iter().flatten() {
-            let (_, len) = c.span();
-            out[0] += 1;
-            out[1] += len;
-            if c.used.get() + IDLE_FRAMES <= now {
-                out[2] += 1;
-                out[3] += len;
-            }
-        }
-    }
-    out[4] = ORPHANS[0].load(Relaxed);
-    out[5] = ORPHANS[1].load(Relaxed);
-    out
 }
 
 /// Per frame, what the lists of shaders that read title memory by address
@@ -240,7 +209,6 @@ impl Memory {
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             Some((buffer, data.cast::<u32>(), gpu))
         };
-        tracing::debug!("title memory by address: a shader reads or writes through raw addresses");
         let dwords = u64::from(MEMORY_PAGES) * 2;
         // The directory is in the card's memory where the host can map it
         // there: every access of a shader that walks a structure reads it
@@ -253,13 +221,9 @@ impl Memory {
                 unsafe { std::ptr::write_bytes(data, 0, (dwords * 4) as usize) };
                 // SAFETY: a live buffer.
                 let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-                tracing::debug!("title memory by address: the directory is in the card's memory");
                 (buffer, data.cast::<u32>(), gpu)
             }
             None => {
-                tracing::debug!(
-                    "title memory by address: the host maps no buffer in the card's memory; the directory is in the PC's"
-                );
                 make(dwords, "directory")?
             }
         };
@@ -336,7 +300,6 @@ impl Memory {
             Some(&n) => usize::from(n),
             None => {
                 let Some(n) = self.number() else {
-                    NO_NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
                         tracing::warn!(
@@ -495,7 +458,6 @@ impl Memory {
         self.by_shadow.remove(&c.key());
         self.free
             .push(CopyNumber::try_from(n).expect("copy index is bounded by COPIES"));
-        GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(c)
     }
 
@@ -521,8 +483,6 @@ impl Memory {
             // show the null view from their next look on (`ready`): a slot
             // keeps the buffer it views.
             self.handed += 1;
-            ORPHANS[0].fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            ORPHANS[1].fetch_add(gone.iter().map(|s| s.span().1).sum::<u64>(), std::sync::atomic::Ordering::Relaxed);
         }
         gone
     }

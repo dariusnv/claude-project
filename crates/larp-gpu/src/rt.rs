@@ -462,7 +462,6 @@ fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
         Some(Arc::new(r))
     });
     if r.is_none() {
-        POS[if array { X_ARRAYS_REFUSED } else { X_REFUSED }].fetch_add(1, Ordering::Relaxed);
     }
     r
 }
@@ -486,21 +485,6 @@ fn copy_len(geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> (u64, u64) {
     (4 * (geometries.len() as u64 + 2) + 36 * triangles, triangles)
 }
 
-/// Positions' counts ([`POS`]): copies written (and of them in their own range again), their
-/// triangles, copies refused (no room), copies of a copy, instance arrays written, arrays
-/// refused (no room: the top level gets no host structure), and (diagnostics builds, counted
-/// on the CPU from the instance descriptions the call read) instances whose bottom level has a
-/// copy and instances whose bottom level has a host structure without one.
-const X_WRITTEN: usize = 0;
-const X_IN_PLACE: usize = 1;
-const X_TRIANGLES: usize = 2;
-const X_REFUSED: usize = 3;
-const X_COPIED: usize = 4;
-const X_ARRAYS: usize = 5;
-const X_ARRAYS_REFUSED: usize = 6;
-/// Instance arrays made anew at another place for a top level that had one ([`instance_array`]).
-const X_ARRAYS_MOVED: usize = 9;
-static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// The empty top level, built on a list of ours and run now.
 fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
@@ -680,9 +664,6 @@ const C_UPDATE_RESIZED: usize = 52;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
 const C_REFUSED: usize = 53;
-/// Structure buffers made before streamed memory's range was reserved that meet it
-/// ([`window_opened`]; a total, not a count since the last report).
-static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
 const C_PREBUILD_ZERO: usize = C_REFUSED + Refusal::ALL.len();
 static C: [AtomicU64; C_PREBUILD_ZERO + Refusal::ALL.len()] = [const { AtomicU64::new(0) }; C_PREBUILD_ZERO + Refusal::ALL.len()];
 
@@ -705,8 +686,6 @@ fn count(hash: &str, what: usize) {
         return;
     }
 }
-/// Bytes of the layer's own scratch (a rehydrate call's builds) of one call, the most.
-static SCRATCH_MOST: AtomicU64 = AtomicU64::new(0);
 
 /// Why a structure gets no host structure. Those [`header`] and [`describe`] find (a format, a
 /// stride, procedural, the layout, a description that cannot be read) are of the description
@@ -1441,7 +1420,6 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
     let (gpu, width) = unsafe { (resource.GetGPUVirtualAddress(), resource.GetDesc().Width) };
     blocks().by_gpu.insert(gpu, Block { resource, sparse, len: size, width, arena: false });
     C[C_BLOCKS_MADE].fetch_add(1, Ordering::Relaxed);
-    tracing::trace!(at = format_args!("{gpu:#x}"), size, "host ray tracing: a block of the title's structure memory made");
     gpu
 }
 
@@ -1585,7 +1563,6 @@ pub(crate) fn window_opened(base: u64, len: u64) {
     let slabs = slabs().by_id.values().filter(|b| meets(b.gpu, b.len)).count();
     let n = (blocks + slabs) as u64;
     if n > 0 {
-        MET_AT_OPEN.fetch_add(n, Ordering::Relaxed);
         tracing::warn!(
             n,
             "host ray tracing: structure buffers made before streamed memory's range was reserved meet it"
@@ -2202,7 +2179,6 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             }
             l.hold(Box::new([f.clone(), r.clone()]));
             state.host_compute_lost();
-            POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
         }
         // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
         unsafe {
@@ -2920,7 +2896,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
-        POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
         tables.push((k, (out.clone(), holds, ranges)));
         written.push(out);
@@ -3080,7 +3055,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 let range = if triangles == 0 {
                     None
                 } else if let Some(own) = own {
-                    POS[X_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                     Some(own)
                 } else {
                     allocate(len, triangles, false)
@@ -3147,8 +3121,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if descs.is_empty() {
         return passes;
     }
-    // The layer's scratch, for a rehydrate call's builds.
-    SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
     let scratch = if scratch_len == 0 {
         None
     } else {
@@ -3350,7 +3322,6 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
     match &made {
         Some(r) => {
             if arrays().insert(job.dest, r.clone()).is_some() {
-                POS[X_ARRAYS_MOVED].fetch_add(1, Ordering::Relaxed);
             }
         }
         None => {
@@ -3418,8 +3389,6 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             first += triangles;
         }
         l.hold(Box::new(range.clone()));
-        POS[X_WRITTEN].fetch_add(1, Ordering::Relaxed);
-        POS[X_TRIANGLES].fetch_add(u64::from(first), Ordering::Relaxed);
     }
 }
 

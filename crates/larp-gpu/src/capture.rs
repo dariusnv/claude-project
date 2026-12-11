@@ -54,7 +54,6 @@ pub fn key() {
     }
     let frame = crate::queue::presented() + 3;
     NOW.store(frame, std::sync::atomic::Ordering::Relaxed);
-    tracing::debug!(frame, "capture key: this frame is captured with its targets");
 }
 
 /// Frames listed in `LARP_CAPTURE_FRAMES` (comma-separated): saved
@@ -109,7 +108,6 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
         && drawn.saturating_sub(before) >= 500
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
     {
-        tracing::debug!(frame, "capture: the first frame of 500 draws or more; frames {} and {} are captured", frame + 2, frame + 6);
     }
 }
 
@@ -173,7 +171,7 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
         chunk(&mut png, b"IDAT", idat);
         chunk(&mut png, b"IEND", &[]);
         match std::fs::write(&path, png) {
-            Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
+            Ok(()) => (),
             Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
         }
     };

@@ -10,7 +10,7 @@
 use std::ffi::{c_char, c_void};
 
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text,
+    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put,
 };
 
 /// Closed captions, high contrast, speech to text and synthesis.
@@ -67,10 +67,9 @@ extern "system" fn set_custom_voice(_: This, _: *const u8, _voice: *const c_char
 extern "system" fn create_stream(
     _: This,
     _: *const u8,
-    words: *const c_char,
+    _words: *const c_char,
     out: *mut *const u8,
 ) -> HRESULT {
-    tracing::debug!(text = text(words).unwrap_or_default(), "speech: silent");
     put(out, &raw const STREAM)
 }
 extern "system" fn stream_size(_: This, _: *const u8, out: *mut usize) -> HRESULT {

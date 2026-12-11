@@ -17,26 +17,14 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (constant buffer uploads): tables' constant views are copied");
         return;
     };
-    let placed = hooks
-        .constant_alignments
-        .iter()
+    for &rva in hooks.constant_alignments.iter() {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet; `mov r8d, 10h` becomes
         // `mov r8d, 100h`.
-        .filter(|&&rva| match unsafe {
-            larp_loader::patch(base + rva, &[0x41, 0xB8, 0x10, 0, 0, 0], &[0x41, 0xB8, 0, 1, 0, 0])
-        } {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!("hook: constant alignment at title+{rva:#x} not patched: {e}");
-                false
-            }
-        })
-        .count();
-    tracing::debug!(
-        "hook: {placed} of {} constant buffer uploads allocate on 256 bytes of the transient pool (bound in place)",
-        hooks.constant_alignments.len()
-    );
+        if let Err(e) = unsafe { larp_loader::patch(base + rva, &[0x41, 0xB8, 0x10, 0, 0, 0], &[0x41, 0xB8, 0, 1, 0, 0]) } {
+            tracing::warn!("hook: constant alignment at title+{rva:#x} not patched: {e}");
+        }
+    }
 }
 
 /// Whether the title is in its mode without an audio output, as the last
@@ -98,7 +86,7 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     // SAFETY: as above, and no title code runs yet; a `je rel32` becomes
     // one of the same length to another exit of the same function.
     match unsafe { larp_loader::patch(base + p.rva, &p.bytes, &new) } {
-        Ok(()) => tracing::debug!("hook: the audio mix gives the stream lock back when it has no output stream"),
+        Ok(()) => (),
         Err(e) => tracing::warn!("hook: audio mix lock at title+{:#x} not patched: {e}", p.rva),
     }
 }
@@ -109,16 +97,12 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
 /// Call before the title runs.
 pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
     let Some(spec) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.spatial_audio_init.as_ref()) else {
-        tracing::debug!("hook: none for this build (spatial audio fallback)");
         return;
     };
     // SAFETY: `spec` is looked up by this image's BLAKE3 hash and no title
     // thread runs yet.
     match unsafe { larp_hle::spatial_fallback::install(base, spec) } {
-        Ok(()) => tracing::debug!(
-            "hook: spatial audio initializer at title+{:#x} hooked for COM diagnostics and endpoint fallback",
-            spec.init.rva
-        ),
+        Ok(()) => (),
         Err(e) => tracing::warn!(
             "hook: spatial audio initializer at title+{:#x} not hooked: {e}",
             spec.init.rva
@@ -266,7 +250,6 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
         return;
     };
-    larp_hle::title_wc_heap(base + c.wc_heap_allocator);
     // The heap committed as it is used: both entries hooked, or the heap
     // stays the title's own commit (at the size patched below).
     let entries = [
@@ -294,30 +277,17 @@ pub fn capacities(blake3_hex: &str, base: usize) {
             });
             if placed {
                 larp_hle::wcdemand::arm(base + c.wc_heap_allocator);
-                tracing::debug!("hook: write-combined heap reserved, committed as the title allocates from it");
             }
         }
     }
     // SAFETY (every patch below): the table is for this exact image (its
     // hash), mapped at `base`; each patch replaces bytes it compares
     // first with as many, and no title code runs yet.
-    let heap = c
-        .wc_heap
-        .iter()
-        .filter(|&&(rva, size)| match unsafe {
-            larp_loader::patch(base + rva, &size.to_le_bytes(), &WC_HEAP.to_le_bytes())
-        } {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!("hook: write-combined heap size at title+{rva:#x} not patched: {e}");
-                false
-            }
-        })
-        .count();
-    tracing::debug!(
-        "hook: write-combined heap of {WC_HEAP:#x} bytes in {heap} of {} rows of the title's sizes",
-        c.wc_heap.len()
-    );
+    for &(rva, size) in c.wc_heap.iter() {
+        if let Err(e) = unsafe { larp_loader::patch(base + rva, &size.to_le_bytes(), &WC_HEAP.to_le_bytes()) } {
+            tracing::warn!("hook: write-combined heap size at title+{rva:#x} not patched: {e}");
+        }
+    }
 
     let table = match larp_loader::near_data(base + c.alias_page_table, ALIAS_PAGES as usize * 8) {
         Ok(table) => table,
@@ -378,11 +348,6 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     if pages > 0 {
         larp_hle::alias_pool_pages(ALIAS_PAGES as usize);
     }
-    tracing::debug!(
-        "hook: alias pool of {ALIAS_PAGES:#x} pages ({} MiB) in {pages} of {} console models' counts, its page table moved to {table:#x}",
-        ALIAS_PAGES as usize >> 4,
-        c.alias_pages.len()
-    );
 }
 
 /// `sub_140BC0380(this, size, slot)` as it was.
@@ -581,7 +546,6 @@ static RECORD_SET_KILL: AtomicUsize = AtomicUsize::new(0);
 static RECORD_SET_COMPACT: AtomicUsize = AtomicUsize::new(0);
 static RECORD_SET_INTERVENTIONS: AtomicU64 = AtomicU64::new(0);
 static RECORD_SET_BROKEN_SETS: AtomicU64 = AtomicU64::new(0);
-static RECORD_SET_AFTER_BAD: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static RECORD_SET_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -784,7 +748,6 @@ unsafe fn handle_near_record_set_overflow(c: u64) {
         let ok = walk_record_set(&after, |at| unsafe { std::ptr::read_volatile(at as *const [u8; 16]) }).is_some()
             && u32::from(after.used) + RECORD_SET_PUSH_BYTES <= RECORD_SET_NEAR;
         if !ok {
-            RECORD_SET_AFTER_BAD.fetch_add(1, Ordering::Relaxed);
         }
         let n = RECORD_SET_INTERVENTIONS.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= RECORD_SET_LOG_LIMIT || n.is_power_of_two() || !ok {
@@ -1229,7 +1192,7 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (streamed chunks)", f.rva),
+            Ok(()) => (),
             Err(e) => tracing::warn!(
                 "hook: {name} at title+{:#x} not placed: {e}; vertex copies it fills keep the bytes \
                  they were made with (streamed chunks)",
@@ -1247,7 +1210,7 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (streamed chunks)", f.rva),
+            Ok(()) => (),
             Err(e) => {
                 tracing::warn!(
                     "hook: {name} at title+{:#x} not placed: {e}; no streamed chunk is final \
@@ -1262,10 +1225,7 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
     // SAFETY: as above; the function is replaced for good (its entry is
     // compared first).
     match unsafe { larp_loader::replace(base + f.rva, f.entry, chunks_placed as *const () as usize) } {
-        Ok(()) => tracing::debug!(
-            "hook: xmem_pager_writeback_ranges_if_unaliased_q at title+{:#x} replaced (streamed chunks)",
-            f.rva
-        ),
+        Ok(()) => (),
         Err(e) => {
             tracing::warn!(
                 "hook: xmem_pager_writeback_ranges_if_unaliased_q at title+{:#x} not replaced: {e}; no \
@@ -1535,7 +1495,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, its entries compared above, and no title code runs yet.
         match unsafe { larp_loader::replace(base + f.rva, f.entry, hook) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} replaced (stream pager)", f.rva),
+            Ok(()) => (),
             // With some replaced and not all, hand-outs and releases would
             // go to two allocators.
             Err(e) => panic!("{name} at title+{:#x} not replaced after its entry was compared: {e}; the pager would be \
@@ -1575,7 +1535,7 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
         Ok(()) => {
             larp_hle::modules::d3d12x::render_phases_hooked();
-            tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva)
+            ()
         }
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
@@ -1636,7 +1596,6 @@ pub fn reflex(blake3_hex: &str, base: usize) {
         // `base`, and no title code runs yet.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, replacement, original) } {
             Ok(()) => {
-                tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     larp_hle::dlss::render_thread_hooked();
                 }
@@ -1694,11 +1653,6 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
         Err(std::sync::TryLockError::WouldBlock) => {
             let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
             if waited.is_power_of_two() {
-                tracing::debug!(
-                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
-                     first binds",
-                    GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
-                );
             }
             GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
         }
@@ -1739,7 +1693,7 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (global tables)", f.rva),
+            Ok(()) => (),
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT} (global tables)", f.rva),
         }
     }
@@ -1797,7 +1751,7 @@ pub fn descriptor_tables(blake3_hex: &str, base: usize) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (descriptor tables)", f.rva),
+            Ok(()) => (),
             Err(e) => tracing::error!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
         }
     }
@@ -1966,7 +1920,7 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (write-combined heap)", f.rva),
+            Ok(()) => (),
             Err(e) => {
                 tracing::warn!(
                     "hook: {name} at title+{:#x} not placed: {e}; the hooks after it are not placed \
@@ -1992,7 +1946,7 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
     for ((f, hook), original) in writes.taken_rings.iter().zip(hooks).zip(&TAKEN_RINGS) {
         // SAFETY: as above.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-            Ok(()) => tracing::debug!("hook: a creation of taken rings at title+{:#x} (write-combined heap)", f.rva),
+            Ok(()) => (),
             Err(e) => tracing::warn!(
                 "hook: a creation of taken rings at title+{:#x} not placed: {e}; its rings' members are \
                  mirrored (write-combined heap)",
@@ -2007,7 +1961,7 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
     for ((f, hook), original) in writes.object_rings.iter().zip(hooks).zip(&OBJECT_RINGS) {
         // SAFETY: as above.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-            Ok(()) => tracing::debug!("hook: a creation of object rings at title+{:#x} (write-combined heap)", f.rva),
+            Ok(()) => (),
             Err(e) => tracing::warn!(
                 "hook: a creation of object rings at title+{:#x} not placed: {e}; its rings' members are \
                  mirrored (write-combined heap)",
@@ -2026,7 +1980,6 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &BUFFER_RELEASE) } {
         Ok(()) => {
             larp_hle::wcheap::borrowed_releases_seen();
-            tracing::debug!("hook: gbuf_release at title+{:#x} (write-combined heap; a piece's end)", f.rva);
         }
         Err(e) => tracing::warn!(
             "hook: gbuf_release at title+{:#x} not placed: {e}; no buffer on borrowed memory is registered \
@@ -2146,10 +2099,6 @@ pub fn upscaler_mode_pick_only(base: usize, mode: &larp_game::hooks::UpscalerMod
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
         Ok(()) => {
-            tracing::debug!(
-                "hook: frame_upscaler_pick_mode at title+{:#x}: fallback to the title's own upscaler when PC upscalers are off",
-                f.rva
-            );
             true
         }
         Err(e) => {
@@ -2171,10 +2120,7 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &FSR_RENDER_SIZE) } {
-        Ok(()) => tracing::debug!(
-            "hook: frame_upscaler_fsr_render_size at title+{:#x} (LARP_UPSCALER): the settings' part of the output size",
-            f.rva
-        ),
+        Ok(()) => (),
         Err(e) => {
             println!("dlss           not used: frame_upscaler_fsr_render_size at title+{:#x} not placed: {e}", f.rva);
             larp_hle::dlss::not_used("a hook of the title's upscaler was not placed");
@@ -2187,10 +2133,6 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
         Ok(()) => {
-            tracing::debug!(
-                "hook: frame_upscaler_pick_mode at title+{:#x} (LARP_UPSCALER): the FidelityFX path, answered by DLSS or FSR",
-                f.rva
-            );
             // The frame reset last: a change of the settings while the
             // title runs needs it, the start does not.
             let f = &mode.reset_sizes;
@@ -2199,11 +2141,6 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
             match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &RESET_SIZES) } {
                 Ok(()) => {
                     larp_hle::dlss::reset_hooked(base + mode.reset_request);
-                    tracing::debug!(
-                        "hook: frame_reset_cb_output_render_size at title+{:#x} (LARP_UPSCALER): the settings' \
-                         upscaler and render size taken at the title's frame reset",
-                        f.rva
-                    );
                 }
                 Err(e) => tracing::warn!(
                     "upscaler: frame_reset_cb_output_render_size at title+{:#x} not placed: {e}; a change of upscaler \
@@ -2273,7 +2210,7 @@ pub fn bvh_memory(blake3_hex: &str, base: usize) -> bool {
         tracing::warn!("hook: {name} at title+{:#x} is not the code the table names", f.rva);
         return false;
     }
-    larp_hle::bvh::arena_at(base + arena, hooks.and_then(|h| h.bvh_alloc_fail).map(|rva| base + rva));
+    larp_hle::bvh::arena_at(base + arena);
     let placed = [
         ("xmem_alloc_wc_256_or_break", alloc, bvh_alloc as *const () as usize, &BVH_ALLOC),
         ("xmem_free_bvh", free, bvh_freed as *const () as usize, &BVH_FREE),
@@ -2283,7 +2220,7 @@ pub fn bvh_memory(blake3_hex: &str, base: usize) -> bool {
         // compared above, and no title code runs yet. A detour placed before the other fails
         // runs the function as it was until the imports are hooked, which they then are not.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (host ray tracing)", f.rva),
+            Ok(()) => (),
             Err(e) => {
                 tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
                 return false;
@@ -2327,7 +2264,6 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, view_pool_freed as *const () as usize, &VIEW_POOL_FREE) } {
         Ok(()) => {
             larp_hle::slotfree::placed(VIEW_POOL_FREE.load(Ordering::Acquire));
-            tracing::debug!("hook: desc_view_pool_free at title+{:#x} (freed view slots, held back from the pool)", f.rva);
         }
         Err(e) => tracing::warn!("hook: desc_view_pool_free at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
@@ -2377,8 +2313,6 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     // the call; the replacement has the function's signature and no title code runs yet.
     match unsafe { larp_loader::replace(base + f.rva, f.entry, stream_band as *const () as usize) } {
         Ok(()) => {
-            larp_hle::cardmem::texture_drop_placed();
-            tracing::debug!("hook: tex_stream_band_from_thresholds at title+{:#x} replaced (texture detail)", f.rva);
         }
         Err(e) => tracing::warn!("hook: tex_stream_band_from_thresholds at title+{:#x} not replaced: {e}; {WITHOUT}", f.rva),
     }
@@ -2464,7 +2398,7 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
     match unsafe {
         larp_loader::detour(base + f.rva, f.entry, f.rip_relative, rain_collision_prepared as *const () as usize, &RAIN_PREPARE)
     } {
-        Ok(()) => tracing::debug!("hook: pass_rain_collision_render_prepare_q at title+{:#x} (the height range copied with the view)", f.rva),
+        Ok(()) => (),
         Err(e) => {
             tracing::warn!("hook: pass_rain_collision_render_prepare_q at title+{:#x} not placed: {e}; {WITHOUT}", f.rva);
             return;
@@ -2474,7 +2408,7 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
         // SAFETY: a direct call of this exact image, compared above; the hook has the called
         // function's signature; no title code runs yet.
         match unsafe { larp_loader::call_site(base + site.rva, &site.bytes, rain_height_range_read as *const () as usize) } {
-            Ok(()) => tracing::debug!("hook: the height map build's call at title+{:#x} reads the copied height range", site.rva),
+            Ok(()) => (),
             Err(e) => panic!(
                 "the height map build's call at title+{:#x} not changed after it was compared: {e}; its two reads would \
                  be of different ranges",
@@ -2501,7 +2435,7 @@ pub fn settings(blake3_hex: &str, base: usize) {
     match unsafe {
         larp_loader::detour(base + f.rva, f.entry, f.rip_relative, settings_applied as *const () as usize, &SETTINGS_APPLY)
     } {
-        Ok(()) => tracing::debug!("hook: frame_settings_mgr_apply at title+{:#x} (settings)", f.rva),
+        Ok(()) => (),
         Err(e) => {
             tracing::warn!("settings: frame_settings_mgr_apply at title+{:#x} not placed: {e}; the title's settings are not changed", f.rva);
             return;
@@ -2513,7 +2447,6 @@ pub fn settings(blake3_hex: &str, base: usize) {
         larp_loader::detour(base + f.rva, f.entry, f.rip_relative, settings_asked as *const () as usize, &SETTINGS_ASK)
     } {
         Ok(()) => {
-            tracing::debug!("hook: frame_settings_mgr_needs_update at title+{:#x} (settings changed while the title runs)", f.rva);
             true
         }
         Err(e) => {
@@ -2658,7 +2591,7 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     match unsafe {
         larp_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
     } {
-        Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
+        Ok(()) => (),
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
     }
 }
@@ -2777,7 +2710,7 @@ pub fn video_planes(blake3_hex: &str, base: usize) {
     match unsafe {
         larp_loader::detour(base + f.rva, f.entry, f.rip_relative, planes_written_back as *const () as usize, &WRITEBACK)
     } {
-        Ok(()) => tracing::debug!("hook: tex_bink_writeback_frame_planes at title+{:#x} (texture events)", f.rva),
+        Ok(()) => (),
         Err(e) => tracing::warn!(
             "hook: tex_bink_writeback_frame_planes at title+{:#x} not placed: {e}; video planes get no \
              statement of their write-back (texture events)",

@@ -55,8 +55,6 @@ const COMMITS: usize = 4;
 const COMMIT_NS: usize = 5;
 const DECOMMITS: usize = 6;
 const DECOMMIT_NS: usize = 7;
-/// Frames presented when [`figures`] last took the per-frame counts.
-static FIGURES_FRAME: AtomicU64 = AtomicU64::new(0);
 
 /// The detours on the allocator's entries are in place for the allocator
 /// object at `allocator`: from now on the heap's reservation is not
@@ -142,25 +140,6 @@ pub fn freeing(allocator: usize, at: usize) {
         COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         COUNTS[DECOMMITS].fetch_add(1, Relaxed);
     }
-}
-
-/// Bytes of the heap committed for live allocations now and at most (a
-/// page two allocations share counted for each), pages the handler
-/// committed for an access outside a live allocation, and commits the host
-/// refused; then per frame since the last call, commits, milliseconds in
-/// them, decommits and milliseconds in them. `None` while the heap is the
-/// title's own commit.
-pub(crate) fn figures() -> Option<([u64; 4], [f64; 4])> {
-    if RANGE[0].load(Relaxed) == 0 {
-        return None;
-    }
-    let now = crate::queue::presented();
-    let frames = now.saturating_sub(FIGURES_FRAME.swap(now, Relaxed)).max(1) as f64;
-    let per_frame = [COMMITS, COMMIT_NS, DECOMMITS, DECOMMIT_NS].map(|i| {
-        let n = COUNTS[i].swap(0, Relaxed) as f64 / frames;
-        if i == COMMIT_NS || i == DECOMMIT_NS { n / 1e6 } else { n }
-    });
-    Some((std::array::from_fn(|i| COUNTS[i].load(Relaxed)), per_frame))
 }
 
 /// Installs the handler for an access of the heap outside a live

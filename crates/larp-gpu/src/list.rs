@@ -544,7 +544,6 @@ fn cut_with(
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-        tracing::debug!(parts = list.earlier.len() + 2, "command lists: a list is cut at a wait for a memory value");
     }
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
@@ -659,11 +658,6 @@ fn end_at_write_with(
     current.close();
     static ENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-        tracing::debug!(
-            parts = list.earlier.len() + 2,
-            address = format_args!("{address:#x}"),
-            "command lists: a host list ends at a bottom-of-pipe write a queue may wait for"
-        );
     }
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::take(&mut list.gate);
@@ -915,7 +909,6 @@ pub(crate) extern "system" fn create_list_x(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    tracing::debug!(?desc, "command lists: console command list made");
     new_list(desc.kind, allocator, pipeline, iid, out)
 }
 
@@ -931,7 +924,6 @@ fn new_list(
     if allocator.is_null() {
         return E_INVALIDARG;
     }
-    tracing::debug!(kind, "command lists: made");
     let list = Box::new(List {
         object: if crate::device::newer() {
             Object::new(&NEWER_LIST_FUNCTIONS)
@@ -1158,21 +1150,6 @@ mod record_priority_tests {
         assert!(!with_phase(false, || record_priority_wanted(2)));
         assert!(with_phase(true, || record_priority_wanted(2)));
     }
-}
-
-/// At each frame-rate line of the log: with `LARP_OPT_RECORD_PRIORITY=ab`,
-/// says how the recording threads ran over its frames and switches for the
-/// next ones (each thread follows at its next list reset).
-pub(crate) fn record_priority_line() {
-    if crate::perf_flags::record_priority_if_read() != 2 {
-        return;
-    }
-    let was = RECORD_PRIORITY_PHASE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
-    tracing::info!(
-        "recording threads (LARP_OPT_RECORD_PRIORITY=ab): {} over the frames of the line above, {} from now",
-        if was { "raised" } else { "as the title made them" },
-        if was { "as the title made them" } else { "raised" },
-    );
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and
@@ -1522,30 +1499,7 @@ extern "system" fn copy_texture_region(
         // The title reads two tiny float targets back every frame (5x1
         // and 1x1 RGBA32F, 80 and 16 bytes: one run), and read a buffer
         // nobody wrote.
-        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let made = read_back(list, dst, x, y, z, src, source_box);
-        if n <= 16 || n.is_multiple_of(4096) || made.is_err() {
-            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            if made.is_err() && REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {
-                return;
-            }
-            let source = crate::resource::host_resource(src.resource).map(|r| {
-                // SAFETY: a live resource.
-                let d = unsafe { r.GetDesc() };
-                format!("{}x{} f{} mips {}", d.Width, d.Height, d.Format.0, d.MipLevels)
-            });
-            tracing::debug!(
-                copies = n,
-                made = ?made,
-                source = ?source,
-                source_kind = src.kind,
-                destination_kind = dst.kind,
-                destination_offset = dst.footprint.offset,
-                destination_bytes = ?dst.footprint.bytes(),
-                "copies: a texture to buffer copy (a read back)"
-            );
-        }
+        let _ = read_back(list, dst, x, y, z, src, source_box);
         return;
     };
     if unlike(dst.resource, src.resource) {
@@ -1922,7 +1876,6 @@ extern "system" fn clear_dsv(
     const DEPTH_WRITE: u32 = 0x10;
     uses(list, record.resource, DEPTH_WRITE);
     if crate::resource::depth_and_unordered(record.resource) {
-        crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let clear_flags = flags as i32 & 3;
     if clear_flags == 0 {
@@ -2402,7 +2355,6 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
-    crate::pipeline::bound(pipeline);
     with_state(this, |_, state| state.set_pipeline(pipeline));
 }
 
@@ -2802,7 +2754,6 @@ extern "system" fn execute_indirect(
     if ran {
         return;
     }
-    INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&(signature as usize)) {
@@ -2817,12 +2768,6 @@ extern "system" fn execute_indirect(
         );
     }
 }
-
-/// Indirect executions dropped since the last call.
-pub(crate) fn take_indirect() -> u64 {
-    INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
-}
-static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A GPU wait for a memory value: the list's commands after it run when
 /// the value at `address` compares as asked with `reference`. Only
@@ -2910,14 +2855,6 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Opt
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
-        tracing::debug!(
-            address = format_args!("{address:#x}"),
-            comparison,
-            reference,
-            ?mask,
-            met = wait.met(),
-            "command lists: a list waits for a memory value"
-        );
     }
     // The list is cut here, and the wait stands before what follows.
     cut(this, wait);

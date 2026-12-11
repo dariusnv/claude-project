@@ -289,7 +289,6 @@ pub(crate) fn load() {
                 CAPTURING.store(true, Ordering::Relaxed);
             }
             mark_attached();
-            tracing::debug!(path = %path.display(), "PIX (LARP_PIX): capture library loaded; PIX can attach to the process");
         }
     }
 }

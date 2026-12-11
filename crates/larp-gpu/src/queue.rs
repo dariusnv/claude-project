@@ -162,22 +162,10 @@ pub(crate) enum Releaser {
     Watcher = 4,
 }
 
-/// Since the last frame-rate line: microseconds spent waiting to take
-/// [`RELEASING`], by [`Releaser`].
-static RELEASE_WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-
 /// [`RELEASING`], taken for `by`, its wait counted.
-fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, ()> {
-    let waiting = std::time::Instant::now();
+fn releasing() -> std::sync::MutexGuard<'static, ()> {
     let one = lock(&RELEASING);
-    RELEASE_WAITED[by as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
     one
-}
-
-/// For the frame-rate line: [`RELEASE_WAITED`] since the last one, and
-/// zeroed.
-pub(crate) fn release_waited() -> [u64; 5] {
-    RELEASE_WAITED.each_ref().map(|w| w.swap(0, Ordering::Relaxed))
 }
 
 /// Whether a queue stands at a wait for a memory value that is not met
@@ -227,10 +215,6 @@ fn watch_values() {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
             if seen <= 4 || seen.is_power_of_two() {
-                tracing::debug!(
-                    times = seen,
-                    "queues: a memory value a queue stood at was stored with no call behind it; the queues are looked at"
-                );
             }
             release_held(false, Releaser::Watcher);
         }
@@ -326,14 +310,6 @@ fn submit_cut(this: This, lists: &[This]) {
         let parts = crate::list::detach_parts(&lists[first..]);
         static SEEN: AtomicU64 = AtomicU64::new(0);
         if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
-            tracing::debug!(
-                kind = queue(this).kind,
-                lists = lists.len(),
-                run_at_once = first,
-                parts = parts.len(),
-                waits = parts.iter().map(|p| p.0.len()).sum::<usize>(),
-                "queues: a submission is given to its queue part by part (its lists wait for memory values)"
-            );
         }
         {
             let mut held = lock(&queue(this).held);
@@ -573,7 +549,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
             Err(std::sync::TryLockError::WouldBlock) => return,
         }
     } else {
-        releasing(by)
+        releasing()
     };
     loop {
         RECHECK.store(false, Ordering::SeqCst);
@@ -597,7 +573,7 @@ fn release_held_at_present(late: bool) {
     if lock(waiting_queues()).is_empty() {
         return;
     }
-    let guard = releasing(Releaser::Present);
+    let guard = releasing();
     RECHECK.store(false, Ordering::SeqCst);
     if late {
         drain_held(false);
@@ -696,7 +672,6 @@ pub(crate) extern "system" fn create(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    tracing::debug!(?desc, "queues: command queue made");
     let queue = Box::new(Queue {
         object: if crate::device::newer() {
             Object::new(&NEWER_FUNCTIONS)
@@ -735,7 +710,6 @@ pub(crate) extern "system" fn create_x(
     let Some(&x) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    tracing::debug!(desc = ?x, "queues: console command queue made");
     let desc = QueueDesc {
         kind: x.kind,
         priority: 0,
@@ -764,7 +738,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     let mut held_releasing = false;
     let count = object::release_boxed_held::<Queue, _>(this, || {
-        let one = releasing(Releaser::Queue);
+        let one = releasing();
         held_releasing = true;
         let mut waiting = lock(waiting_queues());
         if waiting.contains(&(this as usize)) {
@@ -983,7 +957,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         {
             static CALLS: AtomicU64 = AtomicU64::new(0);
             if CALLS.fetch_add(1, Ordering::Relaxed) < 8 {
-                tracing::debug!(kind = queue(this).kind, now, value, "queues: a queue is told to wait for a fence");
             }
         }
         let behind = {
@@ -997,12 +970,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
-                tracing::debug!(
-                    kind = queue(this).kind,
-                    now,
-                    value,
-                    "queues: a queue waits for a fence not reached yet"
-                );
             }
         }
         if behind {
@@ -1699,7 +1666,7 @@ mod tests {
 
         let mut drained: Vec<(PixOp, u64)> = Vec::new();
         {
-            let _guard = releasing(Releaser::Fence);
+            let _guard = releasing();
 
             // While gate1 is still 0, nothing drains.
             drain_held_with(false, |_, op| {
@@ -1802,7 +1769,7 @@ mod tests {
 
         crate::fence::set(gate, 1);
         {
-            let _guard = releasing(Releaser::Fence);
+            let _guard = releasing();
             drain_held_with(false, |_, _| {});
         }
         assert_eq!(crate::fence::value(signalled), 3);

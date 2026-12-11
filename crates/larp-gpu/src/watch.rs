@@ -612,13 +612,6 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
 /// changes for a page nothing writes).
 pub(crate) const MANY_VIEWS: usize = 64;
 
-/// Diagnostics, since the start: blocks found to have other views when
-/// they were guarded (those views were made read-only), guarded blocks
-/// noted written because a view of their bytes was mapped
-/// ([`views_mapped`]), and pages left to one view because they have more
-/// than [`MANY_VIEWS`].
-pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-
 /// Whether block `block` is known view memory: memory found to be a view
 /// stays known as one until the runtime changes its mapping.
 ///
@@ -659,9 +652,7 @@ fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
             let _noted = crate::stall::doing(crate::stall::Doing::JournalLock, 0);
             let g = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;
-            LOCK_WAITS[1].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
             if us >= 100 {
-                LOCK_WAITS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             g
         }
@@ -680,9 +671,7 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
             let _noted = crate::stall::doing(crate::stall::Doing::JournalLock, 0);
             let g = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;
-            LOCK_WAITS[1].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
             if us >= 100 {
-                LOCK_WAITS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             g
         }
@@ -690,11 +679,6 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
     crate::stall::took(1);
     g
 }
-
-/// Diagnostics, since the last frame-rate line: the time threads waited
-/// for the guards' lock and the journal's (microseconds), and the waits of
-/// 100 us or more.
-pub(crate) static LOCK_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// `lock`'s guard, the wait counted in [`LOCK_WAITS`] (`which`: 0 the
 /// guards, 1 the journal) when it is not free at once.
@@ -708,9 +692,7 @@ fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'st
             let _noted = crate::stall::doing(what, 0);
             let g = lock.lock().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;
-            LOCK_WAITS[which].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
             if us >= 100 {
-                LOCK_WAITS[2 + which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             g
         }
@@ -1007,7 +989,6 @@ pub(crate) fn views_mapped(at: usize, len: usize) {
     crate::titleviews::aliases_of_range(at, len, MANY_VIEWS, |a| {
         let block = a / BLOCK;
         if g.protected.contains(&block) && g.clean.remove(&block) {
-            ALIASES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     });
 }
@@ -1073,11 +1054,9 @@ fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
         }
         let aliases = crate::titleviews::aliases_of_block(block * BLOCK);
         if aliases.len() >= MANY_VIEWS {
-            ALIASES[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             continue;
         }
         if !aliases.is_empty() && !g.alias_of.contains_key(&block) {
-            ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         for alias in aliases {
             let a = alias / BLOCK;
@@ -1480,73 +1459,10 @@ impl Drop for Span {
     }
 }
 
-/// Since the last frame-rate line: changes of title memory's mapping, the
-/// microseconds they waited for reads in place, and those they were under
-/// way.
-pub(crate) static REMAPS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-
-/// Since the last frame-rate line: views of title memory mapped and the
-/// pages they show, views taken away and their pages, of those the views
-/// taken away for a part of them only (the rest mapped again) and the
-/// pages mapped again; then the faults of title threads in such a view's
-/// gap, waited out and run again, and those that found the change ended
-/// and the address mapped again ([`install_gap`]); then the views that
-/// ended where the next page was of another section, where it was not at
-/// the next place of the same section, and the pages mapped one by one
-/// for lying over placeholders that could not be joined; then the views
-/// taken away to be mapped again as part of a longer one.
-pub(crate) static VIEW_CALLS: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 /// The lowest and the end of the highest address a change of mapping ever
 /// held: a fault outside is not a gap's.
 static CHANGED: [std::sync::atomic::AtomicUsize; 2] =
     [std::sync::atomic::AtomicUsize::new(usize::MAX), std::sync::atomic::AtomicUsize::new(0)];
-
-/// Why a view of title memory ended short of the pages asked for
-/// ([`title_memory_view_short`]).
-#[derive(Clone, Copy)]
-pub enum ViewShort {
-    /// The next page is of another section (another allocation).
-    Section,
-    /// The next page is of the same section, not at the next place.
-    Place,
-    /// The pages lie over placeholders that could not be joined: mapped
-    /// one by one.
-    Placeholders,
-    /// Not short: a neighbouring view was taken away and mapped again as
-    /// part of this one.
-    Joined,
-}
-
-/// A view of title memory ended short `n` times (or pages) for `why`.
-pub fn title_memory_view_short(why: ViewShort, n: usize) {
-    let i = match why {
-        ViewShort::Section => 8,
-        ViewShort::Place => 9,
-        ViewShort::Placeholders => 10,
-        ViewShort::Joined => 11,
-    };
-    VIEW_CALLS[i].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-}
-/// The runtime's views of title memory alive now.
-pub(crate) static VIEWS_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// The runtime mapped (`map`) or took away a view of `pages` pages of
-/// title memory, and `alive` views are mapped now.
-pub fn title_memory_view_call(map: bool, pages: usize, alive: usize) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let i = if map { 0 } else { 2 };
-    VIEW_CALLS[i].fetch_add(1, Relaxed);
-    VIEW_CALLS[i + 1].fetch_add(pages as u64, Relaxed);
-    VIEWS_ALIVE.store(alive as u64, Relaxed);
-}
-
-/// The runtime took a view away for a part of it only and maps `again`
-/// pages of it again where they were.
-pub fn title_memory_view_cut(again: usize) {
-    use std::sync::atomic::Ordering::Relaxed;
-    VIEW_CALLS[4].fetch_add(1, Relaxed);
-    VIEW_CALLS[5].fetch_add(again as u64, Relaxed);
-}
 
 thread_local! {
     /// The changes of mapping this thread has under way or waits to make.
@@ -1593,14 +1509,12 @@ fn install_gap() {
                 s = spans_wait(s, crate::stall::Doing::Handler, at);
             }
             drop(s);
-            VIEW_CALLS[6].fetch_add(1, Relaxed);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         // Looked at under the spans' lock: no change begins meanwhile.
         let again = accessible(at, what == WRITE);
         drop(s);
         if again {
-            VIEW_CALLS[7].fetch_add(1, Relaxed);
             EXCEPTION_CONTINUE_EXECUTION
         } else {
             EXCEPTION_CONTINUE_SEARCH
@@ -1617,12 +1531,10 @@ fn install_gap() {
 /// ([`title_memory_remapping`]).
 pub struct Remapping {
     _held: Span,
-    since: std::time::Instant,
 }
 
 impl Drop for Remapping {
     fn drop(&mut self) {
-        REMAPS[2].fetch_add(self.since.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         CHANGING.set(CHANGING.get().saturating_sub(1));
     }
 }
@@ -1644,7 +1556,6 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     CHANGED[0].fetch_min(at, Relaxed);
     CHANGED[1].fetch_max(at.saturating_add(len), Relaxed);
     CHANGING.set(CHANGING.get() + 1);
-    let started = std::time::Instant::now();
     let held = {
         let end = at.saturating_add(len);
         let mut s = spans();
@@ -1661,11 +1572,8 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         }
         Span(id, true)
     };
-    REMAPS[0].fetch_add(1, Relaxed);
-    REMAPS[1].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
     Remapping {
         _held: held,
-        since: std::time::Instant::now(),
     }
 }
 

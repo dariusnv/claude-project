@@ -299,10 +299,6 @@ struct SetInner {
     framed: Vec<Arc<Framed>>,
 }
 
-/// Sets not yet ended, now (the slots they hold are counted from
-/// [`OPEN_SETS`] when asked, not at each view made); sets given back after
-/// they ended and slots they held, since the start.
-static SETS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static SERIALS: AtomicU64 = AtomicU64::new(1);
 /// The sets not ended: what a change looks through ([`changed`]).
 static OPEN_SETS: Mutex<Vec<Weak<FrameSet>>> = Mutex::new(Vec::new());
@@ -314,7 +310,6 @@ static FRAMED_TO: AtomicU64 = AtomicU64::new(0);
 
 impl FrameSet {
     fn new() -> Arc<Self> {
-        SETS[0].fetch_add(1, Relaxed);
         let set = Arc::new(FrameSet { serial: SERIALS.fetch_add(1, Relaxed), inner: Mutex::default() });
         let mut open = OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner());
         open.retain(|s| s.strong_count() > 0);
@@ -360,7 +355,6 @@ impl Drop for FrameSet {
     /// only then do they wait, with its views and resources ([`retire`]).
     fn drop(&mut self) {
         let inner = std::mem::take(self.inner.get_mut().unwrap_or_else(|e| e.into_inner()));
-        SETS[0].fetch_sub(1, Relaxed);
         if let Some(heap) = heap() {
             for &slot in &inner.slots {
                 heap.owner[slot as usize].store(0, Release);
@@ -447,8 +441,6 @@ impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
         let SetInner { slots, resources, framed } = std::mem::take(inner);
-        SETS[2].fetch_add(1, Relaxed);
-        SETS[3].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
             && !slots.is_empty()
         {

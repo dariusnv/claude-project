@@ -809,16 +809,10 @@ impl Xma {
             *ring = Taken::default();
             context.snapshot(&ring)
         };
-        tracing::debug!(
-            index,
-            words = ?words.0[..10].iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>(),
-            "XMA voice enabled"
-        );
         // Going on from the context before it, if that one kept its carry.
         let channels = words.channels();
         let decoder = resume_carry(words, channels, words.rate());
         if decoder.is_some() {
-            tracing::debug!(index, "XMA voice goes on from its overlap buffer");
         }
         *voice = Some(Voice {
             decoder,
@@ -846,31 +840,15 @@ impl Xma {
             return;
         };
         let slot = &self.slots[index as usize];
-        let (voice, taken, words) = {
+        let (voice, _, _) = {
             let mut voice = lock(&slot.voice);
             let ring = lock(&slot.ring);
             slot.state.store(SLOT_INACTIVE, Ordering::Release);
             (voice.take(), *ring, context.snapshot(&ring))
         };
-        let Some(voice) = voice else {
+        let Some(_) = voice else {
             return;
         };
-        let t = &voice.trace;
-        tracing::debug!(
-            index,
-            ms = t.since.elapsed().as_millis(),
-            produced = t.produced,
-            taken = taken.blocks * SAMPLES_PER_BLOCK / words.channels(),
-            takes = taken.takes,
-            partial_takes = taken.partial_takes,
-            frames = t.frames,
-            bad_frames = t.bad_frames,
-            peak = t.peak,
-            input_ended_ms = ?t.ended_ms,
-            read_bit = words.field(2, 0, 26),
-            input_bits = words.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
-            "XMA voice disabled"
-        );
     }
 
     /// Moves the title's read block on, which frees output space.
@@ -943,7 +921,6 @@ impl Xma {
         }
         let took = start.elapsed();
         if took.as_millis() >= 4 {
-            tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
     }
 }
@@ -1070,16 +1047,9 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
     voice.scratch.clear();
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&voice.frame_buf, frame.bits, &mut voice.scratch) {
+    if let Err(_) = decoder.decode(&voice.frame_buf, frame.bits, &mut voice.scratch) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
-            tracing::debug!(
-                at,
-                bits = frame.bits,
-                head = ?&voice.frame_buf[..voice.frame_buf.len().min(8)],
-                %e,
-                "XMA frame did not decode"
-            );
         }
     }
     let mut next = frame.next.unwrap_or(0);
@@ -1263,7 +1233,6 @@ impl State {
         }
         if self.messages.len() >= self.capacity {
             self.dropped = self.dropped.saturating_add(1);
-            tracing::debug!(kind, dropped = self.dropped, "coprocessor message dropped");
             return;
         }
         let mut message = Message {

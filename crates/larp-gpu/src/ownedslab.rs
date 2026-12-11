@@ -454,11 +454,6 @@ fn make() -> Option<ID3D12Heap> {
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
     crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
     crate::host::name(&heap, || "host copies of title memory".to_owned());
-    tracing::debug!(
-        live_mb = COUNTS.live.load(Relaxed) >> 20,
-        kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
-        "host copies: a heap made for copies of title memory"
-    );
     Some(heap)
 }
 

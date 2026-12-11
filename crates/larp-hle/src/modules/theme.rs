@@ -87,7 +87,6 @@ mod imp {
                     | wm::SWP_NOACTIVATE,
             );
         }
-        tracing::debug!(dark, "title bar theme applied");
     }
 
     pub(crate) fn apply_for_setting(hwnd: HWND, lparam: LPARAM) {

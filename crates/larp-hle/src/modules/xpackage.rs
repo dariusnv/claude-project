@@ -229,21 +229,13 @@ extern "system" fn mount_path(_: This, _: *const c_void, _: usize, _: *mut u8) -
 extern "system" fn close_mount(_: This, _: *const c_void) {}
 
 /// Only other packages are uninstalled this way, and none is installed.
-extern "system" fn uninstall_package(_: This, id: *const c_char) -> bool {
-    tracing::debug!(
-        id = text(id).unwrap_or_default(),
-        "package uninstall: refused"
-    );
+extern "system" fn uninstall_package(_: This, _id: *const c_char) -> bool {
     false
 }
 
 static MOUNT: u8 = 0;
 
-extern "system" fn mount_async(_: This, id: *const c_char, block: *mut AsyncBlock) -> HRESULT {
-    tracing::debug!(
-        id = text(id).unwrap_or_default(),
-        "package mount: not installed"
-    );
+extern "system" fn mount_async(_: This, _id: *const c_char, block: *mut AsyncBlock) -> HRESULT {
     xasync::finished(block, (&raw const MOUNT).cast(), NO_PACKAGE)
 }
 extern "system" fn mount_result(
@@ -259,12 +251,11 @@ extern "system" fn mount_result(
 // The title enumerates only content (kind 1, title+0x2937bf0).
 extern "system" fn enumerate(
     _: This,
-    kind: u32,
+    _kind: u32,
     _scope: u32,
     _context: *mut c_void,
     _callback: *const c_void,
 ) -> HRESULT {
-    tracing::debug!(kind, "packages: enumerated, none installed");
     S_OK
 }
 

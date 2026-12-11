@@ -466,10 +466,6 @@ thread_local! {
 
 /// Exceptions handled (diagnostics).
 static EMULATED: AtomicU64 = AtomicU64::new(0);
-/// Questions to Windows about memory (diagnostics).
-static QUERIES: AtomicU64 = AtomicU64::new(0);
-/// Bytes the zeroing loops zeroed (diagnostics).
-static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
 static LOGGED: AtomicU32 = AtomicU32::new(0);
 /// A thread is replacing a `clwb` (see [`jump_over`]).
@@ -502,21 +498,11 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     if !unsafe { apply(ctx, op, decoded.next) } {
         return 0;
     }
-    let (name, bit) = op.kind();
+    let (_, bit) = op.kind();
     if LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
-        tracing::debug!(
-            at = format_args!("{rip:#x}"),
-            "console instruction: emulating {name}"
-        );
     }
     let count = EMULATED.fetch_add(1, Relaxed) + 1;
     if count >= REPORT_FROM && count.is_power_of_two() {
-        tracing::debug!(
-            emulated = count,
-            memory_queries = QUERIES.load(Relaxed),
-            zeroed_mib = ZEROED.load(Relaxed) >> 20,
-            "console instructions"
-        );
     }
     -1
 }
@@ -656,7 +642,6 @@ unsafe fn zero(ctx: &mut CONTEXT, limit: u64, end: u64) -> bool {
         }
     }
     let Some(flags) = flags else { return false };
-    ZEROED.fetch_add(zeroed, Relaxed);
     ctx.Rax = rax;
     ctx.EFlags = (ctx.EFlags & !ARITHMETIC) | flags;
     if done {
@@ -690,7 +675,6 @@ fn gpr(ctx: &mut CONTEXT, number: usize) -> Option<&mut u64> {
 
 /// What Windows says of the region that holds `at`.
 fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
-    QUERIES.fetch_add(1, Relaxed);
     // SAFETY: the structure is plain data, which VirtualQuery fills.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();

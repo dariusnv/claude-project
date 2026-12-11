@@ -381,7 +381,6 @@ pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, Move
             FlushInstructionCache(GetCurrentProcess(), start as *const _, section.len());
         }
     }
-    tracing::debug!(ranges = moved.len(), references = aimed.len(), block = format_args!("{block:#x}"), bytes = total, "title data: moved");
     Ok(homes)
 }
 

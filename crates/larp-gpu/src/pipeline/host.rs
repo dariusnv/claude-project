@@ -564,9 +564,6 @@ pub(crate) struct HostPipeline {
     /// (`crate::draw::State::quad_class`).
     pub(crate) samples: u32,
     pub(crate) sample_mask: u32,
-    /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
-    /// no pixel stage, which it was given (`super::quad_mask_stage`).
-    pub(crate) quad_stage: bool,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -859,9 +856,6 @@ impl HostPipeline {
                 ..Default::default()
             };
             let name = super::blobs::name("compute", &root_blob, &[dxil(0)], "");
-            // Before the host compiles it: a crash in the driver's compiler
-            // leaves this line without the "made" line after it.
-            tracing::trace!(?shaders, "host pipeline: creating");
             let made = super::blobs::pipeline(
                 &name,
                 "compute",
@@ -879,7 +873,6 @@ impl HostPipeline {
                     return None;
                 }
             };
-            tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,
@@ -893,7 +886,6 @@ impl HostPipeline {
                 rects: false,
                 samples: 1,
                 sample_mask: u32::MAX,
-                quad_stage: false,
             });
         }
         let Some(g) = g else {
@@ -927,9 +919,6 @@ impl HostPipeline {
                 return None;
             }
             let root = make_root()?;
-            // Before the host compiles it: a crash in the driver's compiler
-            // leaves this line without the "made" line after it.
-            tracing::trace!(?shaders, "host pipeline: creating");
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
@@ -940,7 +929,6 @@ impl HostPipeline {
                     return None;
                 }
             };
-            tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
@@ -954,7 +942,6 @@ impl HostPipeline {
                 rects: false,
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
-                quad_stage: quad_stage.is_some(),
             });
         }
 
@@ -1038,9 +1025,6 @@ impl HostPipeline {
                 },
             )
         };
-        // Before the host compiles it: a crash in the driver's compiler
-        // leaves this line without the "made" line after it.
-        tracing::trace!(?shaders, "host pipeline: creating");
         let made = with_rect_fallback(
             rect_gs.is_some(),
             |with_gs| {
@@ -1074,18 +1058,7 @@ impl HostPipeline {
                 return None;
             }
         };
-        tracing::trace!(?shaders, "host pipeline: made");
         crate::host::name(&pso, || format!("{shaders:?}"));
-        tracing::trace!(
-            ?shaders,
-            depth = ?g.depth,
-            depth_bounds,
-            dsv = g.depth_format.0,
-            targets = ?&g.targets.RTFormats[..g.targets.NumRenderTargets.min(8) as usize],
-            blend = ?g.blend.RenderTarget[0],
-            cull = g.rasterizer.CullMode.0,
-            "host pipeline: graphics state"
-        );
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -1098,7 +1071,6 @@ impl HostPipeline {
             rects: rect_gs.is_some(),
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
-            quad_stage: quad_stage.is_some(),
         })
     }
 }

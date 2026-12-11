@@ -215,7 +215,6 @@ extern "system" fn flipping() -> u64 {
         unsafe { flip_ranges(t, *image) };
         let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
         if flips % FLIPS_PER_LINE == 0 {
-            print_seen();
         }
     }
     original()
@@ -289,29 +288,6 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
     if pool != 0 && bytes != 0 {
         parts.push(heapfeed::Region { name: "the gpupool region", from: pool, to: pool + bytes });
     }
-    let tp = &t.transient;
-    // SAFETY: by the contract.
-    let (pool, bytes) = unsafe { (global::<usize>(image + tp.pool_base), global::<u64>(image + tp.pool_size) as usize) };
-    heapfeed::transient_pool((pool, pool + bytes));
-}
-
-/// The line of what the detours saw ([`SEEN`]).
-fn print_seen() {
-    let n = |i: usize| SEEN[i].load(Ordering::Relaxed);
-    tracing::debug!(
-        "heap events: since the start: page walks stopped at the pool's length {}, pages or cursors outside the \
-         pool {}, marks of a page's earlier lifetime {}; bytes below the trimmed cursor at the nested enqueue: \
-         kicks {}, ends of phase {}; transient bytes allocated inside an async kick {}; material binds ended while a \
-         material setter ran {}, waiting for a setter of the bound material {}",
-        n(WALK_STOPPED),
-        n(OUTSIDE),
-        n(STALE_MARK),
-        n(KICK_BELOW_TRIM),
-        n(END_PHASE_BELOW_TRIM),
-        n(ASYNC_KICK_ALLOCATED),
-        n(BIND_WHILE_SETTING),
-        n(BIND_WAITED),
-    );
 }
 
 /// Each page on the freed chains of a batch's entries, the pages the title
@@ -1482,7 +1458,7 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row]) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (heap events)", f.rva),
+            Ok(()) => (),
             Err(e) => {
                 tracing::warn!(
                     "hook: {name} at title+{:#x} not placed: {e}; the hooks after it are not placed and the \
@@ -1494,5 +1470,4 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         }
     }
     heapfeed::hooked();
-    tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
 }

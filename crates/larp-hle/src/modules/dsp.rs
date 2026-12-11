@@ -130,13 +130,6 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
     if out.is_null() {
         return E_POINTER;
     }
-    tracing::debug!(
-        base_length,
-        ir_seconds,
-        max_streams,
-        max_channels,
-        "audio DSP: connected"
-    );
     let dsp = Box::new(Dsp {
         max_streams,
         active: Mutex::new(0),
@@ -185,14 +178,6 @@ pub extern "system" fn XDspActivate(
     if !valid(desc) {
         return E_INVALIDARG;
     }
-    let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
-    tracing::trace!(
-        kind,
-        options,
-        frames,
-        channels,
-        "audio DSP stream: activated"
-    );
     {
         // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
         let dsp = unsafe { &*dsp };

@@ -357,7 +357,6 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
         commit(&dir, 1, name, &display, &sources).ok()?;
     }
     std::fs::remove_dir_all(old).ok()?;
-    tracing::debug!(container = name, "game save: moved to the versioned layout");
     Some(dir)
 }
 

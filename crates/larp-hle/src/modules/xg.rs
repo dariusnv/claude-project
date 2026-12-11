@@ -113,14 +113,6 @@ pub extern "system" fn XGCreateTextureComputer(
         tracing::warn!(?desc, "texture computer: no layout for the description");
         return E_INVALIDARG;
     };
-    tracing::trace!(
-        width = desc.width,
-        height = desc.height,
-        format = desc.format,
-        layout = format_args!("{:#x}", desc.layout),
-        size = texture.size,
-        "texture computer: made"
-    );
     let mips = texture.planes[0].layout.mips.len() as u32;
     let computer = Box::new(Computer {
         vtable: &VTABLE,

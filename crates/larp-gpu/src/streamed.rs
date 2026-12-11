@@ -87,12 +87,6 @@ fn note_windows(w: Windows) {
     WINDOWS[0].store(w.cpu, Relaxed);
     WINDOWS[2].store(w.gpu, Relaxed);
     WINDOWS[1].store(w.size, Relaxed);
-    tracing::debug!(
-        cpu = format_args!("{:#x}", w.cpu),
-        gpu = format_args!("{:#x}", w.gpu),
-        size = format_args!("{:#x}", w.size),
-        "streamed chunks: the pager's windows (a chunk's range is kept at its window-B address, which the GPU is given)"
-    );
 }
 
 /// The window-B address of title address `at` if it lies in window A (a
@@ -149,7 +143,7 @@ fn give_up(pages: &[(usize, usize)]) {
     if pages.is_empty() {
         return;
     }
-    let (mut discarded, mut reset, mut refused) = (0u64, 0u64, 0u64);
+    let mut refused = 0u64;
     for &(a, b) in pages {
         let len = b - a;
         // SAFETY: committed pages of a chunk the title just placed that
@@ -157,18 +151,15 @@ fn give_up(pages: &[(usize, usize)]) {
         // which nothing reads here again (above).
         let done = unsafe { DiscardVirtualMemory(a as *mut _, len) } == 0;
         if done {
-            discarded += len as u64;
             continue;
         }
         // SAFETY: as above; the protection is ignored for a reset.
         let done = !unsafe { VirtualAlloc(a as *const _, len, MEM_RESET, PAGE_NOACCESS) }.is_null();
-        if done {
-            reset += len as u64;
-        } else {
+        if !done {
             refused += len as u64;
         }
     }
-    crate::mips::given_up(discarded, reset, refused);
+    crate::mips::given_up(refused);
 }
 
 /// The title finished writing the vertices of a vertex-buffer editor copy

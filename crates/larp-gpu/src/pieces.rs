@@ -154,17 +154,9 @@ pub fn open(base: usize, len: usize) {
     let slots = len as u64 / LARGE;
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
-    {
-        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
-        *shadows = vec![None; slots as usize];
-        SHADOWS_EPOCH.fetch_add(1, Ordering::Release);
-    }
-    tracing::debug!(
-        base = format_args!("{base:#x}"),
-        len = format_args!("{:#x}", slots * LARGE),
-        slots,
-        "pieces: buffers of streamed memory are named by addresses in this range"
-    );
+    let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+    *shadows = vec![None; slots as usize];
+    SHADOWS_EPOCH.fetch_add(1, Ordering::Release);
 }
 
 /// The address range could not be reserved: no buffer gets a piece (said).

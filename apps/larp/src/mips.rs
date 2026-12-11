@@ -1509,7 +1509,6 @@ extern "system" fn readback_once() -> u64 {
         }
         let Some(image) = layer::cpu_image(handle) else {
             if NO_IMAGE.fetch_add(1, Ordering::Relaxed) == 0 {
-                tracing::debug!("mips: the CPU reader's texture has no plain image yet; it is asked again at the next call");
             }
             return 0;
         };
@@ -1595,10 +1594,6 @@ extern "system" fn readback_once() -> u64 {
         }
         drop(plain);
         finish_readback(t, item);
-        tracing::debug!(
-            "mips: the CPU reader's texture read ({width}x{height}) after {} calls with no image",
-            NO_IMAGE.load(Ordering::Relaxed)
-        );
     }
     0
 }
@@ -2680,7 +2675,7 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         // SAFETY: a direct call of this exact image, compared above; the
         // hook has the called function's signature; no title code runs yet.
         match unsafe { larp_loader::call_site(base + site.rva, &site.bytes, hook) } {
-            Ok(()) => tracing::debug!("hook: the colour ramp's call of {name} at title+{:#x} calls the layer (mips)", site.rva),
+            Ok(()) => (),
             Err(e) => panic!("the colour ramp's call of {name} at title+{:#x} not changed after it was compared: {e}", site.rva),
         }
     }
@@ -2688,7 +2683,7 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, its entries compared above, and no title code runs yet.
         match unsafe { larp_loader::replace(base + f.rva, f.entry, hook) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} replaced (mips)", f.rva),
+            Ok(()) => (),
             // With some replaced and not all, a handle would reach title
             // code that takes it for an address.
             Err(e) => panic!("{name} at title+{:#x} not replaced after its entry was compared: {e}; mip streaming \

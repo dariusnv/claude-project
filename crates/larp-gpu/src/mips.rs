@@ -2240,7 +2240,7 @@ mod store_tests {
     }
 
     fn plenty() -> Option<Figures> {
-        Some(Figures { budget: 8 << 30, system: 8 << 30, used: 2 << 30 })
+        Some(Figures { budget: 8 << 30, used: 2 << 30 })
     }
 
     fn plenty_heaps() -> Option<[u64; 2]> {
@@ -2345,11 +2345,6 @@ mod store_tests {
         assert!(!store.has_finer(later_coarse));
     }
 }
-/// The bytes of the kept textures (`crate::hostmem`'s line), under the
-/// handles' lock.
-pub(crate) fn kept_bytes() -> u64 {
-    with_mips(|m| m.store.kept_bytes)
-}
 
 /// The store's look at the card's memory once a frame (`Host::mips_send`),
 /// skipping per-submission mutex contention when nothing was queued since.
@@ -2384,7 +2379,6 @@ fn compare(check: &Check, handle: u64, hashes: &[((u32, u32), u64)]) {
             )
         };
         if DIFFERENCES.fetch_add(1, Relaxed) < DIFFERENCES_SAID {
-            tracing::debug!("kept mip textures: the check: {}", what());
         }
         premise(KEPT_DIFFERENT, what);
     }
@@ -3399,11 +3393,6 @@ fn in_chunk(address: u64, view: bool, desc: &[u32; 14]) {
     premise(ARENA, || format!("a texture {kind} at {address:#x}, in a resource's chunk, of description {desc:x?}"));
     let mut seen = ARENA_SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if seen.len() < ARENA_SAID && seen.insert((view, *desc)) {
-        tracing::debug!(
-            "mip handles: a texture {kind} in a resource's chunk of a description not seen there before \
-             (number {} of at most {ARENA_SAID} said): at {address:#x}, description {desc:x?}",
-            seen.len()
-        );
     }
 }
 
@@ -3717,23 +3706,13 @@ pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
     pages
 }
 
-/// Bytes of loaded textures' pages given up since the start ([`given_up`]),
-/// in every build.
-static GIVEN_UP: AtomicU64 = AtomicU64::new(0);
-
 /// The pages [`placed_pages`] gave were given up to the system: `discarded`
 /// bytes by `DiscardVirtualMemory`, `reset` by `MEM_RESET`, `refused` by
 /// neither (said once).
-pub(crate) fn given_up(discarded: u64, reset: u64, refused: u64) {
-    GIVEN_UP.fetch_add(discarded + reset, Relaxed);
+pub(crate) fn given_up(refused: u64) {
     if refused > 0 {
         premise(NOT_GIVEN, || format!("{refused:#x} bytes of loaded textures' pages the system would not take back"));
     }
-}
-
-/// [`GIVEN_UP`].
-pub(crate) fn given_up_bytes() -> u64 {
-    GIVEN_UP.load(Relaxed)
 }
 
 /// The premises ([`premise`]): a handle not known (not of a handle's

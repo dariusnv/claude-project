@@ -276,36 +276,6 @@ fn runs(layout: &larp_formats::texture::Layout, first: u32) -> Option<Vec<(u64, 
     Some((0..u64::from(layout.slices)).map(|s| (s * layout.slice_size, end)).collect())
 }
 
-/// The textures the title placed in `[base, base + len)`, for the line of
-/// the allocator whose arena that is (the textures of resources' chunks:
-/// a mip texture is at a handle, not an address): how many, the bytes their
-/// levels take there, and the bytes of the 4 KiB pages that lie wholly
-/// inside them, textures that touch taken as one run.
-pub(crate) fn placed_in(base: u64, len: u64) -> (u64, u64, u64) {
-    fn pages((start, end): (u64, u64)) -> u64 {
-        (end & !0xFFF).saturating_sub((start + 0xFFF) & !0xFFF)
-    }
-    with_registry(|r| {
-        let (mut textures, mut bytes, mut whole) = (0u64, 0u64, 0u64);
-        let mut run: Option<(u64, u64)> = None;
-        for (&at, e) in r.entries.range(base..base.saturating_add(len)) {
-            let end = at + e.shape.size as u64;
-            textures += 1;
-            bytes += e.shape.size as u64;
-            run = match run {
-                Some((start, reached)) if at <= reached => Some((start, reached.max(end))),
-                Some(closed) => {
-                    whole += pages(closed);
-                    Some((at, end))
-                }
-                None => Some((at, end)),
-            };
-        }
-        whole += run.map_or(0, pages);
-        (textures, bytes, whole)
-    })
-}
-
 /// The shape of a mip handle's texture of description `key` that holds the
 /// levels from `first` on (`crate::mips`).
 pub(crate) fn handle_shape(key: &[u32; 14], first: u32) -> Option<Arc<Shape>> {
@@ -338,11 +308,6 @@ fn unaligned_blocks() -> bool {
             host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, (&raw mut o).cast(), size_of_val(&o) as u32)
         };
         let on = asked.is_ok() && o.UnalignedBlockTexturesSupported.as_bool();
-        tracing::debug!(
-            unaligned_blocks = on,
-            "texture events: block-compressed host textures that start at a level smaller than the block{}",
-            if on { " are made with that level on top" } else { " keep the title's top level" }
-        );
         on
     })
 }
@@ -486,7 +451,6 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// another description than the one their footprints were worked out from
 /// (must be 0).
 static MADE_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 
 /// A thing made early, ahead of the one that needs it
 /// ([`Hosted::make_early`]): that one takes it ([`Early::close`]), waiting
@@ -528,26 +492,10 @@ impl<T> Early<T> {
     /// The one made early, if any (waiting for one being made); none is
     /// made early from now on.
     pub(crate) fn close(&self) -> Option<T> {
-        self.close_timed().0
-    }
-
-    /// As [`Early::close`], with how long it waited for a making under
-    /// way (`None`: it did not wait).
-    pub(crate) fn close_timed(&self) -> (Option<T>, Option<std::time::Duration>) {
-        let (mut state, waited) = match self.0.try_lock() {
-            Ok(state) => (state, None),
-            Err(std::sync::TryLockError::Poisoned(e)) => (e.into_inner(), None),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                let started = std::time::Instant::now();
-                let state = lock(&self.0);
-                (state, Some(started.elapsed()))
-            }
-        };
-        let made = match std::mem::replace(&mut *state, EarlyState::Closed) {
+        match std::mem::replace(&mut *lock(&self.0), EarlyState::Closed) {
             EarlyState::Made(made) => Some(made),
             _ => None,
-        };
-        (made, waited)
+        }
     }
 }
 
@@ -631,18 +579,6 @@ static UNDRAINED: Undrained = Undrained::new();
 /// [`Undrained::has_room`] of [`UNDRAINED`].
 pub(crate) fn early_has_room(bytes: u64, most: u64, bytes_most: u64) -> bool {
     UNDRAINED.has_room(bytes, most, bytes_most)
-}
-
-/// Drains that waited for a making early under way ([`Early::close_timed`]):
-/// how many, and their nanoseconds in all and at most, since the last
-/// [`early_waits`].
-static EARLY_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-
-fn early_waited(waited: std::time::Duration) {
-    let ns = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
-    EARLY_WAITS[0].fetch_add(1, Relaxed);
-    EARLY_WAITS[1].fetch_add(ns, Relaxed);
-    EARLY_WAITS[2].fetch_max(ns, Relaxed);
 }
 
 /// Where making one thing early stands, for an [`Undrained`]: not given
@@ -838,16 +774,11 @@ impl Hosted {
         get_or_init_serialized(&self.made, &self.make_lock, || {
             // One made early is taken; one being made early is waited
             // for. From here on none is made early.
-            let (early, waited) = self.early.close_timed();
-            if let Some(waited) = waited {
-                early_waited(waited);
-            }
-            if let Some(made) = early {
+            if let Some(made) = self.early.close() {
                 return Some(made);
             }
             let made = self.make_texture(by);
             if made.is_none() {
-                NOT_MADE.fetch_add(1, Relaxed);
             }
             made
         })
@@ -2970,10 +2901,6 @@ fn with_objects<R>(f: impl FnOnce(&mut Objects) -> R) -> R {
     f(g.get_or_insert_with(Objects::default))
 }
 
-/// Whether a host copy has ever been fed by an event: until then
-/// [`serves`] answers without a lock.
-static ANY_FED: AtomicBool = AtomicBool::new(false);
-
 /// The lock mode `rage_tex_lock` +60 calls read (`tex_lock` never passes it
 /// to Map).
 const READ_LOCK: u8 = 1;
@@ -3081,7 +3008,7 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
     }
     if host_side {
         if stated {
-            lock_written(resource, mode, flagged, wrote);
+            lock_written(resource, mode, wrote);
         }
         return;
     }
@@ -3125,17 +3052,11 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
 /// a write state with no writer behind it counts too), the first named.
 /// Depth and multisampled textures are left out
 /// ([`crate::resource::lock_excluded`]).
-fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: bool) {
+fn lock_written(resource: crate::object::This, mode: u8, wrote: bool) {
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return };
-    if let Some(why) = crate::resource::lock_excluded(resource) {
+    if let Some(_) = crate::resource::lock_excluded(resource) {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Relaxed) < 16 {
-            tracing::debug!(
-                resource = ?resource,
-                shape = %crate::resource::shape(resource),
-                mode,
-                "texture events: a lock wrote a {why} texture the host writes; not uploaded (left out by design)"
-            );
         }
         return;
     }
@@ -3153,25 +3074,6 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
     if first {
         static NAMED: AtomicU64 = AtomicU64::new(0);
         if NAMED.fetch_add(1, Relaxed) < 64 {
-            let seen = "(its creation chain: diagnostics builds)";
-            tracing::debug!(
-                resource = ?resource,
-                at = format_args!("{address:#x}"),
-                shape = %crate::resource::shape(resource),
-                condition = match (flagged, wrote) {
-                    (true, true) => "its flags (target or unordered access) and a host copy or resolve into it",
-                    (true, false) => "its flags (target or unordered access)",
-                    _ => "a host copy or resolve into it (host_wrote)",
-                },
-                mode,
-                host_copy = %host.as_ref().map_or_else(
-                    || "none yet (its making fills it)".to_string(),
-                    |h| format!("made, in host layouts {:?}", h.layouts())
-                ),
-                seen = %seen,
-                "texture events: the first lock that writes a texture the host writes or wrote: its lock writes go into \
-                 its host copy from now on"
-            );
         }
     }
     if list_wrote {
@@ -3373,7 +3275,6 @@ fn feed_made(
     }
     for (_resource, host) in fed {
         if !host.feed() {
-            ANY_FED.store(true, Relaxed);
         }
     }
     let frame = crate::frame::current();
@@ -3963,25 +3864,19 @@ mod early_tests {
         let drain = {
             let (early, made, makings) = (early.clone(), made.clone(), makings.clone());
             std::thread::spawn(move || {
-                let mut waited = None;
-                let made = *made.get_or_init(|| {
-                    let (early, w) = early.close_timed();
-                    waited = w;
-                    early.or_else(|| {
+                *made.get_or_init(|| {
+                    early.close().or_else(|| {
                         makings.fetch_add(1, Relaxed);
                         Some(9)
                     })
-                });
-                (made, waited)
+                })
             })
         };
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!drain.is_finished(), "the drain waits for the making early");
         go.send(()).unwrap();
         assert_eq!(maker.join().unwrap(), MadeEarly::Made);
-        let (made, waited) = drain.join().unwrap();
-        assert_eq!(made, Some(5), "the drain took the one made early");
-        assert!(waited.is_some_and(|w| w >= std::time::Duration::from_millis(40)), "its wait is timed: {waited:?}");
+        assert_eq!(drain.join().unwrap(), Some(5), "the drain took the one made early");
         assert_eq!(makings.load(Relaxed), 1, "made once");
     }
 }

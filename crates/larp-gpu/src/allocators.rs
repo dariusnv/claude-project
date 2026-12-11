@@ -339,20 +339,3 @@ pub(crate) fn skipped() {
     COUNTS[SKIPPED].fetch_add(1, Relaxed);
 }
 
-/// The report's line, per frame (every build, beside the host objects
-/// made).
-pub(crate) fn log(frames: f64) {
-    let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
-    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
-    let untouched = "";
-    tracing::debug!(
-        "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
-        used as f64 / frames,
-        lists as f64 / frames,
-        lists as f64 / used.max(1) as f64,
-        reset as f64 / frames,
-        COUNTS[ALIVE].load(Relaxed),
-        skipped as f64 / frames,
-    );
-}

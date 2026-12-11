@@ -62,8 +62,6 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Instant;
-
 use windows::core::Interface;
 
 /// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
@@ -296,17 +294,8 @@ fn submitting() -> std::sync::MutexGuard<'static, Submitting> {
     SUBMITTING.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Since the last line: sleeps, their microseconds and the longest; presents
-/// that carried a tick's number and those that carried their own; built
-/// frames the render thread did not begin and posted ones the submit thread
-/// did not; calls NVAPI refused.
-static SLEEPS: AtomicU64 = AtomicU64::new(0);
-static SLEPT_US: AtomicU64 = AtomicU64::new(0);
-static LONGEST_US: AtomicU64 = AtomicU64::new(0);
 static OF_A_TICK: AtomicU64 = AtomicU64::new(0);
 static OF_THEIR_OWN: AtomicU64 = AtomicU64::new(0);
-static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
-static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: &Api, frame: u64, kind: Kind) {
@@ -345,23 +334,14 @@ pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
     if sleep_enabled() {
-        let before = Instant::now();
         // SAFETY: the host device.
         let refused = unsafe { (api.sleep)(api.device as *mut c_void) != 0 };
         if refused {
             REFUSED.fetch_add(1, Relaxed);
         }
-        slept(before.elapsed().as_micros() as u64);
     }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
-}
-
-/// Counts a sleep before a game tick of `us` microseconds, for [`line`].
-fn slept(us: u64) {
-    SLEEPS.fetch_add(1, Relaxed);
-    SLEPT_US.fetch_add(us, Relaxed);
-    LONGEST_US.fetch_max(us, Relaxed);
 }
 
 /// The game tick [`tick_begin`] opened has returned.
@@ -380,7 +360,6 @@ pub fn tick_end() {
 pub fn frame_built() {
     let frame = TICK.load(Relaxed);
     if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
-        NOT_BEGUN.fetch_add(1, Relaxed);
     }
 }
 
@@ -391,7 +370,6 @@ pub fn frame_built() {
 pub fn frame_posted(token: u64) {
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
-        NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
         return;
     }
     if !ACTIVE.load(Relaxed) {
@@ -402,7 +380,6 @@ pub fn frame_posted(token: u64) {
     submitting.posted.push_back(frame);
     while submitting.posted.len() > POSTED {
         submitting.posted.pop_front();
-        NOT_RUN.fetch_add(1, Relaxed);
     }
 }
 
@@ -427,13 +404,8 @@ pub(crate) fn present_begin() -> u64 {
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
     mark(api, frame, Kind::SubmitEnd);
     mark(api, frame, Kind::PresentStart);
-    PRESENTING.store(frame, Relaxed);
     frame
 }
-
-/// The number of the frame being presented (0: none, Reflex inactive), for
-/// Streamline's tags of it (`crate::slfg`).
-static PRESENTING: AtomicU64 = AtomicU64::new(0);
 
 /// The present [`present_begin`] opened has been made.
 pub(crate) fn present_end(frame: u64) {
@@ -441,74 +413,6 @@ pub(crate) fn present_end(frame: u64) {
         && let Some(api) = api()
     {
         mark(api, frame, Kind::PresentEnd);
-    }
-}
-
-/// The log's lines of what was counted since the last, while the mode is
-/// on, right after the frame line (`crate::host`'s meter): the sleeps for a
-/// release build too, indented as that line's continuation, where there
-/// were any (none with `LARP_REFLEX_SLEEP=0` or without a game tick).
-pub(crate) fn line() {
-    // Taken while the mode is off too: sleeps from before it went off are
-    // not of the time since the last line once it is on again.
-    let sleeps = SLEEPS.swap(0, Relaxed);
-    let slept = SLEPT_US.swap(0, Relaxed);
-    let longest = LONGEST_US.swap(0, Relaxed);
-    if !ACTIVE.load(Relaxed) {
-        return;
-    }
-    if sleeps != 0 {
-        tracing::info!(
-            "  Reflex: {} sleeps before a game tick since the last line, {:.1} ms on average, the longest {:.1} ms",
-            sleeps,
-            slept as f64 / 1e3 / sleeps as f64,
-            longest as f64 / 1e3,
-        );
-    }
-    tracing::debug!(
-        "Reflex since the last line: {} sleeps before a game tick, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}",
-        sleeps,
-        slept as f64 / 1e3 / sleeps.max(1) as f64,
-        longest as f64 / 1e3,
-        OF_A_TICK.swap(0, Relaxed),
-        OF_THEIR_OWN.swap(0, Relaxed),
-        NOT_BEGUN.swap(0, Relaxed),
-        NOT_RUN.swap(0, Relaxed),
-        REFUSED.swap(0, Relaxed),
-    );
-}
-
-/// For tests of [`line`] through the frame meter (`crate::host`'s
-/// `meter_tests`, under their lock: the mode and the counts are
-/// process-wide).
-#[cfg(test)]
-pub(crate) mod testing {
-    use super::{ACTIVE, LONGEST_US, Relaxed, SLEEPS, SLEPT_US};
-
-    /// The mode on, as if the driver had taken it, until dropped; then off
-    /// with no sleeps counted.
-    pub(crate) struct On;
-
-    impl On {
-        pub(crate) fn new() -> Self {
-            ACTIVE.store(true, Relaxed);
-            On
-        }
-    }
-
-    impl Drop for On {
-        fn drop(&mut self) {
-            ACTIVE.store(false, Relaxed);
-            for count in [&SLEEPS, &SLEPT_US, &LONGEST_US] {
-                count.store(0, Relaxed);
-            }
-        }
-    }
-
-    /// A sleep before a game tick of `us` microseconds, counted as
-    /// `tick_begin` counts the driver's.
-    pub(crate) fn slept(us: u64) {
-        super::slept(us);
     }
 }
 

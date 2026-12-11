@@ -771,8 +771,6 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
             return;
         }
     };
-    let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
-    tracing::debug!("hook: recording threads: {} arrays moved, {sites} instructions aimed at them", s.tables.len());
     let live = LIVE.get_or_init(|| Live { table: s, base, homes, added });
     for (i, t) in s.tables.iter().enumerate() {
         if t.fill == Fill::Ones {

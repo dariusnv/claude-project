@@ -163,10 +163,6 @@ pub(crate) fn is_texture_view(view: &View) -> bool {
     }
 }
 
-/// Buffer views left null because the host would refuse them
-/// ([`buffer_view_ok`]), since the start.
-pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// Whether the host device is gone, and why (the first time it is asked
 /// after that): for passes that make many views, to name the one that did
 /// it.
@@ -177,15 +173,6 @@ pub(crate) fn device_removed() -> Option<String> {
     reason.err().map(|e| e.to_string())
 }
 
-/// Writes of title view-heap slots with a placed texture view and with a
-/// view of a texture object, since the start (diagnostic counts).
-pub(crate) static PLACED_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Slots of a view heap the title gave back to its pool
-/// ([`HostHeap::buffer_slot_freed`]), and those of them that held a buffer
-/// view, since the last frame-rate line.
-pub(crate) static FREED_SLOTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Bytes per element of a buffer view, as the console's descriptor holds
 /// them for indexed reads (structured: the stride; raw: 1, the index is the
@@ -320,11 +307,6 @@ pub(crate) fn probe_view_limit() {
         );
         larp_shader::emit::set_view_heap_limit(views - 1);
         let end = title_end(views);
-        tracing::debug!(
-            title_slots = end,
-            "descriptor tables as lists of view slots: the title's slots end at {end}, a null slot; {SINGLES} single \
-             slots and {STAGED} staged views follow"
-        );
         larp_shader::emit::set_view_title_limit(end);
     });
 }
@@ -376,7 +358,7 @@ impl HostHeap {
             // (A view heap's memory is in no pool of the account: the
             // system's figures around its making say what it takes.)
             if !sampler {
-                host.log_video_memory(&format!("right before a view heap of {count} is made"));
+                host.log_video_memory();
             }
             // SAFETY: plain heap creation.
             let heap = unsafe {
@@ -389,7 +371,7 @@ impl HostHeap {
                     })
             };
             if !sampler {
-                host.log_video_memory("right after that view heap is made");
+                host.log_video_memory();
             }
             heap
         };
@@ -477,7 +459,6 @@ impl HostHeap {
                 host.device.GetDescriptorHandleIncrementSize(kind),
             )
         };
-        tracing::debug!(count, sampler, "host descriptor heap: made");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
         GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -565,15 +546,9 @@ impl HostHeap {
                 .collect(),
             changed: Mutex::default(),
         };
-        // A slot never written is undefined: shaders reading one (a slot
-        // the title wrote in a way we do not know, or a table entry no
-        // used-resource entry names) read a wild address. Every slot starts
-        // null instead.
-        let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
-        tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.2.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
@@ -741,11 +716,6 @@ impl HostHeap {
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
         self.raw_at(self.dynamic_base, &buffer, 0, len);
-        tracing::debug!(
-            "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
-             view heap slot {}; tables' constants there are read through it by offset",
-            self.dynamic_base
-        );
         range[0].store(from, Release);
         range[1].store(from + len, Release);
         within(from, from + len)
@@ -910,15 +880,12 @@ impl HostHeap {
     /// the pass over heap buffers clears it; when `queue_change` is false,
     /// `slotfree` defers clearing until `view_slot_returning`.
     pub(crate) fn buffer_slot_freed(&self, index: u32, queue_change: bool) {
-        use std::sync::atomic::Ordering::Relaxed;
-        FREED_SLOTS[0].fetch_add(1, Relaxed);
         let in_buffers = if queue_change {
             self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
         } else {
             self.is_buffer_slot(index)
         };
         if in_buffers {
-            FREED_SLOTS[1].fetch_add(1, Relaxed);
             if queue_change {
                 self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
             }
@@ -937,10 +904,8 @@ impl HostHeap {
         // view of a texture object.
         match view {
             Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
-                PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
-                OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             _ => {}
         }
@@ -2276,7 +2241,6 @@ fn buffer_srv_on(
         return None;
     }
     if !buffer_srv_view_ok(desc.Format, buffer, width) {
-        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
             format = desc.Format.0,
             first,
@@ -2382,7 +2346,6 @@ fn buffer_uav(
         return None;
     }
     if !buffer_uav_view_ok(desc.Format, buffer, width) {
-        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
             format = desc.Format.0,
             first,
@@ -2488,7 +2451,6 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     let own = d.Format.0 as u32;
     if !allowed || DEPTH_FORMATS.iter().any(|&(typed, _)| typed == own) {
         if unordered {
-            crate::resource::DEPTH_UNORDERED[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         once!(
             unordered,
@@ -2759,11 +2721,6 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
             if crate::resource::depth_and_unordered(resource) {
                 static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 512 {
-                    tracing::debug!(
-                        ?resource,
-                        view = ?desc,
-                        "unordered texture view: of a depth texture"
-                    );
                 }
             }
             let mut desc = desc.as_ref().map(uav_desc);

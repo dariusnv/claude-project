@@ -249,12 +249,6 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
     drop(map);
     add(MADE + usize::from(coherent), 1);
     add(MADE_BYTES + usize::from(coherent), len as u64);
-    tracing::debug!(
-        start = format_args!("{start:#x}"),
-        len,
-        heap = if coherent { "coherent" } else { "write-combined" },
-        "a readback object: the GPU's, copied back behind its writers"
-    );
 }
 
 /// The readback object that starts at `start`.
@@ -511,11 +505,6 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
         add(WRITE_LOCKS, 1);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
-            tracing::debug!(
-                start = format_args!("{:#x}", rb.start),
-                len = rb.len,
-                "readback objects: a lock that may write on one (its close sends a CPU write up; said once; counted)"
-            );
         });
         return;
     }

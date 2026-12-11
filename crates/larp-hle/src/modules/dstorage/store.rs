@@ -83,19 +83,10 @@ static PENDING: AtomicU64 = AtomicU64::new(0);
 
 // Counts since the last report (the last two are the store's size).
 static HITS: AtomicU64 = AtomicU64::new(0);
-static HIT_BYTES: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
-static BAD: AtomicU64 = AtomicU64::new(0);
 static MEMORY: AtomicU64 = AtomicU64::new(0);
-static UNREADY: AtomicU64 = AtomicU64::new(0);
-static UNKNOWN_FILE: AtomicU64 = AtomicU64::new(0);
-static STORED: AtomicU64 = AtomicU64::new(0);
-static STORED_BYTES: AtomicU64 = AtomicU64::new(0);
-static DUPLICATES: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
-static OVER_CAP: AtomicU64 = AtomicU64::new(0);
 static ENTRIES: AtomicU64 = AtomicU64::new(0);
-static DATA_END: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct KeyHasher(u64);
@@ -396,7 +387,6 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         data.set_len(data_end)?;
     }
     ENTRIES.store(map.len() as u64, Relaxed);
-    DATA_END.store(data_end, Relaxed);
     tracing::info!(
         dir = %dir.display(),
         entries = map.len(),
@@ -485,10 +475,7 @@ fn append_entry(
         index.insert(entry.key, loc);
         index.len()
     };
-    STORED.fetch_add(1, Relaxed);
-    STORED_BYTES.fetch_add(u64::from(loc.len), Relaxed);
     ENTRIES.store(entries as u64, Relaxed);
-    DATA_END.store(files.data_end, Relaxed);
     Ok(WriteOutcome::Stored)
 }
 
@@ -523,22 +510,15 @@ fn write(store: &Store, mut files: Files) {
                     "dstorage store: its drive is nearly full; nothing more is stored"
                 );
             }
-            OVER_CAP.fetch_add(1, Relaxed);
             continue;
         }
         match append_entry(store, &mut files, &entry, &mut write_buf) {
             Ok(WriteOutcome::Stored) => {}
             Ok(WriteOutcome::Duplicate) => {
-                DUPLICATES.fetch_add(1, Relaxed);
             }
             Ok(WriteOutcome::OverCap) => {
                 if !FULL.swap(true, Relaxed) {
-                    tracing::debug!(
-                        cap_gb = store.cap >> 30,
-                        "dstorage store: full (LARP_DSTORAGE_CACHE_GB); nothing more is stored"
-                    );
                 }
-                OVER_CAP.fetch_add(1, Relaxed);
             }
             Ok(WriteOutcome::Oversized) => {
                 DROPPED.fetch_add(1, Relaxed);
@@ -644,7 +624,6 @@ fn wanted_in<'a>(state: u8, request: &Request, file: Option<&'a FileId>) -> Opti
         return None;
     }
     let Some(file) = file else {
-        UNKNOWN_FILE.fetch_add(1, Relaxed);
         return None;
     };
     Some(Wanted {
@@ -739,7 +718,6 @@ impl Wanted<'_> {
     /// The stored result, checked, if there is one.
     pub(crate) fn get(&self) -> Option<Stored> {
         if STATE.load(Acquire) != READY {
-            UNREADY.fetch_add(1, Relaxed);
             return None;
         }
         let store = STORE.get()?;
@@ -754,15 +732,12 @@ impl Wanted<'_> {
         match self.read(store, loc) {
             Ok(stored) => {
                 HITS.fetch_add(1, Relaxed);
-                HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
                 Some(stored)
             }
             Err(Unread::NoReader) => {
-                UNREADY.fetch_add(1, Relaxed);
                 None
             }
             Err(Unread::Bad) => {
-                BAD.fetch_add(1, Relaxed);
                 let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
                 if index.get(&self.key) == Some(&loc) {
                     index.remove(&self.key);
@@ -814,7 +789,6 @@ impl Wanted<'_> {
             return None;
         }
         if FULL.load(Relaxed) {
-            OVER_CAP.fetch_add(1, Relaxed);
             return None;
         }
         let n = bytes.len() as u64;

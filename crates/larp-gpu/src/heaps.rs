@@ -194,7 +194,6 @@ fn create(device: &ID3D12Device, kind: Kind, latch: bool) -> Option<ID3D12Heap> 
         return None;
     };
     crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
     crate::residency::set_heap(
         device,
         &heap,
@@ -395,8 +394,6 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
 /// A heap of ours let go (out of `POOLS`, every piece free): dropped here, then counted.
 fn release(heap: ID3D12Heap, kind: usize) {
     drop(heap);
-    let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-    crate::hostmem::heap_of_pieces_gone(place, HEAP);
     COUNT[3].fetch_add(1, Ordering::Relaxed);
     if kind == Kind::Upload as usize {
         crate::ahead::count(crate::ahead::counter::UPLOAD_RELEASED);
@@ -467,12 +464,6 @@ pub(crate) fn release_one() -> crate::ahead::Step {
     release(heap, Kind::Upload as usize);
     crate::ahead::count(crate::ahead::counter::UPLOAD_RELEASED_AHEAD);
     if handed().queue.is_empty() { crate::ahead::Step::Done } else { crate::ahead::Step::More }
-}
-
-/// The bytes of upload heaps waiting for their release or being released.
-pub(crate) fn handed_bytes() -> u64 {
-    let h = handed();
-    (h.queue.len() + h.releasing) as u64 * HEAP
 }
 
 /// Under the host's RAM floor: one empty upload heap beyond the kind's one spare is taken out and
@@ -620,7 +611,6 @@ pub(crate) fn trim_idle() {
         if kind == Kind::Upload as usize {
             hand_or_release(h.heap);
         } else {
-            crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Pc, HEAP);
             COUNT[3].fetch_add(1, Ordering::Relaxed);
             drop(h);
         }
@@ -645,7 +635,6 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         } else if kind == Kind::Upload as usize {
             hand_or_release(h.heap);
         } else {
-            crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Pc, HEAP);
             COUNT[3].fetch_add(1, Ordering::Relaxed);
             drop(h.heap);
         }
@@ -877,19 +866,6 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     let (heap, number, at) = take(device, kind, len, true)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
-}
-
-/// For the line of `crate::made`: buffers placed and given back since the
-/// start, pieces lost, heaps held, heaps released since the start.
-pub(crate) fn counts() -> [u64; 5] {
-    let heaps = pools().iter().map(|p| p.heaps.iter().flatten().count() as u64).sum();
-    [
-        COUNT[0].load(Ordering::Relaxed),
-        COUNT[1].load(Ordering::Relaxed),
-        COUNT[2].load(Ordering::Relaxed),
-        heaps,
-        COUNT[3].load(Ordering::Relaxed),
-    ]
 }
 
 #[cfg(test)]

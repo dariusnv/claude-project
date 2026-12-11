@@ -171,12 +171,6 @@ unsafe fn detour_in(
         VirtualProtect(target as *const _, len, target_old, &mut target_old);
         FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
     }
-    tracing::trace!(
-        target = format_args!("{target:#x}"),
-        relay = format_args!("{relay:#x}"),
-        hook = format_args!("{hook:#x}"),
-        "detour: placed"
-    );
     Ok(())
 }
 
@@ -263,11 +257,6 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
         VirtualProtect(target as *const _, len, old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
     }
-    tracing::trace!(
-        target = format_args!("{target:#x}"),
-        hook = format_args!("{hook:#x}"),
-        "replacement: placed"
-    );
     Ok(())
 }
 

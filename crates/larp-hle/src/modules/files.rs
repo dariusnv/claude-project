@@ -81,7 +81,6 @@ pub fn mount(root: &Path) -> Option<char> {
         host >> idx & 1 == 0 && drives[idx].is_none()
     })?;
     let idx = usize::from(letter - b'A');
-    tracing::debug!(drive = %char::from(letter), root = %root.display(), "virtual drive: mounted");
     drives[idx] = Some(wide);
     MOUNTED_MASK.fetch_or(1u32 << idx, Ordering::Release);
     Some(letter.into())
@@ -98,9 +97,6 @@ pub fn mount_at(letter: char, root: &Path) {
     else {
         return;
     };
-    // SAFETY: no arguments.
-    let hides_host_drive = unsafe { GetLogicalDrives() } >> index & 1 != 0;
-    tracing::debug!(drive = %letter, root = %root.display(), hides_host_drive, "virtual drive: mounted");
     let mut drives = drives_write();
     drives[index as usize] = Some(root_wide(root));
     MOUNTED_MASK.fetch_or(1u32 << index, Ordering::Release);
@@ -227,17 +223,7 @@ fn wide(path: *const u16) -> Wide {
         std::slice::from_raw_parts(path, len)
     };
     let host = translate(path_slice);
-    trace(path_slice, host.as_deref());
     Wide(path, host)
-}
-
-/// Every title path at trace level, with the host path if rewritten.
-fn trace(path: &[u16], host: Option<&[u16]>) {
-    tracing::trace!(
-        path = %String::from_utf16_lossy(path),
-        host = host.map(|h| String::from_utf16_lossy(&h[..h.len() - 1])),
-        "title path: passed to the host"
-    );
 }
 
 /// A narrow path (ANSI code page, as the host decodes it) on a virtual
@@ -253,7 +239,6 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
         [letter, b':', ..] if drive_index(*letter).is_some_and(is_mounted) => {}
         _ => {
-            tracing::trace!(path = %String::from_utf8_lossy(bytes), "title path: passed to the host");
             return None;
         }
     }
@@ -266,7 +251,6 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
         wide
     };
     let host = translate(&wide);
-    trace(&wide, host.as_deref());
     host
 }
 

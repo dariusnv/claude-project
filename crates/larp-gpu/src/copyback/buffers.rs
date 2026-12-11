@@ -190,9 +190,6 @@ pub(crate) struct Kept {
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     /// The frames the copies in the air were sent in, oldest first.
     in_air: Mutex<VecDeque<u64>>,
-    /// The frame the last copy that has run was sent in, plus one (0:
-    /// none has run).
-    ran_sent: AtomicU64,
 }
 
 /// An item's block.
@@ -367,7 +364,6 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         size: block.size,
         footprint,
         in_air: Mutex::default(),
-        ran_sent: AtomicU64::new(0),
     });
     let data = k.data;
     {
@@ -386,14 +382,6 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     }
     add(MADE_BY + case as usize, 1);
     add(MADE_BYTES_BY + case as usize, total);
-    tracing::debug!(
-        resource,
-        ?case,
-        ?desc,
-        bytes = total,
-        row_pitch = footprint.Footprint.RowPitch,
-        "readback buffers: made for a texture the card writes and the CPU reads"
-    );
     Ok(data)
 }
 
@@ -492,7 +480,6 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
 /// nothing else to do.
 pub(super) fn ran(k: &Kept, frame: u64) {
     k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-    k.ran_sent.store(frame + 1, Relaxed);
     let waited = crate::frame::current().saturating_sub(frame);
     add(RAN, 1);
     add(LATENCY_FRAMES, waited);

@@ -202,12 +202,6 @@ pub extern "system" fn configure_virtual_memory(config: *mut VirtualMemory) -> H
     let Some(config) = (unsafe { config.as_mut() }) else {
         return E_INVALIDARG;
     };
-    tracing::debug!(
-        flags = config.flags,
-        page_table_pages = config.page_table_pages,
-        preserved_bytes = config.preserved_bytes,
-        "device: the title's graphics virtual memory configuration"
-    );
     (config.lowest, config.highest) = user_space();
     S_OK
 }

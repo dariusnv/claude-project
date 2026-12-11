@@ -173,11 +173,10 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
                 tracing::info!(error = %e, "residency: SetResidencyPriority unsupported; leaving default priorities");
             }
         }
-        Err(e) => {
+        Err(_) => {
             COUNTS[3].fetch_add(1, Ordering::Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
-                tracing::debug!(error = %e, ?priority, "residency: SetResidencyPriority failed (said once)");
             }
         }
     }

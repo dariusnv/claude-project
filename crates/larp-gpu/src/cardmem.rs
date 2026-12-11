@@ -44,51 +44,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use crate::hostmem::Pool;
-
-/// What may be done with a pool's memory when the use nears the target
-/// (module comment), in the order it is done.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(usize)]
-pub(crate) enum Class {
-    /// Held to save work, made again from what the title or the layer still
-    /// has: dropped first.
-    Cache = 0,
-    /// On the card for speed, with a variant in the PC's memory.
-    Placeable,
-    /// What the title streams, bounded by its own stream budget.
-    TitleDemand,
-    /// What the title's frame cannot do without.
-    Required,
-}
-
-/// Every class, in [`Class`]'s order, with its name in the line.
-pub(crate) const CLASSES: [(Class, &str); 4] = [
-    (Class::Cache, "cache"),
-    (Class::Placeable, "placeable"),
-    (Class::TitleDemand, "the title's streaming"),
-    (Class::Required, "required"),
-];
-
-/// The class of `pool`'s memory on the card. The streamed textures are two
-/// classes in one pool: the kept ones are a cache, counted apart by the
-/// caller (`crate::mips::kept_bytes`).
-pub(crate) fn class(pool: Pool) -> Class {
-    match pool {
-        Pool::Streamed | Pool::Geometry => Class::TitleDemand,
-        Pool::Copies | Pool::Bind => Class::Placeable,
-        Pool::Textures
-        | Pool::FedHeap
-        | Pool::RayTracing
-        | Pool::FrameGen
-        | Pool::Sharpen
-        | Pool::Upload
-        | Pool::ReadBack
-        | Pool::Diagnostics
-        | Pool::AliasPool => Class::Required,
-    }
-}
-
 /// The budget the launch asked for, in bytes; 0: the system's.
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
@@ -107,8 +62,6 @@ pub fn ask(budget: Option<u64>) {
 pub(crate) struct Figures {
     /// The budget: the system's, or the launch's where that is lower.
     pub(crate) budget: u64,
-    /// The system's own budget.
-    pub(crate) system: u64,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
 }
@@ -190,7 +143,6 @@ fn refresh(l: &mut Look, host: &crate::host::Host) {
     let asked = ASKED.load(Relaxed);
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
-        system,
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
@@ -231,9 +183,6 @@ pub(crate) fn figures() -> Option<Figures> {
 /// whole with their resource have no bands and keep every level.
 static TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the title's band choice is the layer's (`stream_band` placed).
-static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// The player's texture detail: `levels` below the title's choice.
 pub fn ask_texture_drop(levels: u32) {
     let levels = levels.min(MOST_TEXTURE_DROP);
@@ -250,11 +199,6 @@ const MOST_TEXTURE_DROP: u32 = 2;
 /// chooses.
 pub fn texture_drop() -> u32 {
     TEXTURE_DROP.load(Relaxed) as u32
-}
-
-/// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
-pub fn texture_drop_placed() {
-    TEXTURE_DROP_PLACED.store(true, Relaxed);
 }
 
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
@@ -408,63 +352,13 @@ pub(crate) fn add(what: usize, n: u64) {
     COUNT[what].fetch_add(n, Relaxed);
 }
 
-/// The budget's part of the account's line (`crate::hostmem` `line`), with
-/// `kept` bytes of kept textures and the account `a`; the counts are since
-/// the last call.
-pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
-    let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
-    let mb = |b: u64| b >> 20;
-    let Some(f) = figures() else {
-        return "; the card's budget: the system reports no figures, so nothing is bounded".to_owned();
-    };
-    let mut by = [0u64; CLASSES.len()];
-    for (pool, bytes) in a.largest(crate::hostmem::Place::Card) {
-        by[class(pool) as usize] += bytes;
-    }
-    // The kept textures are the streamed pool's cache; the heaps' free
-    // space is nobody's.
-    let kept = kept.min(by[Class::TitleDemand as usize]);
-    by[Class::TitleDemand as usize] -= kept;
-    by[Class::Cache as usize] += kept + a.free[crate::hostmem::Place::Card as usize];
-    let named: u64 = by.iter().sum();
-    by[Class::Required as usize] += f.used.saturating_sub(named);
-    let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
-    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
-        format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
-            mb(all.saturating_sub(pooled))
-        )
-    });
-    format!(
-        "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
-         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
-        mb(f.target()),
-        mb(f.budget),
-        if f.budget < f.system { " (--card-budget)" } else { "" },
-        if f.used > f.target() { "over" } else { "under" },
-        mb(f.used.abs_diff(f.target())),
-        c[LOOKS_OVER],
-        c[LOOKS],
-        c[KEPT_DROPPED],
-        mb(c[KEPT_DROPPED_BYTES]),
-        c[PAST_TARGET],
-        c[OWN_HEAP],
-        c[PLACED],
-        c[PLACED_SMALL],
-        mb(c[PLACED_SMALL_SAVED]),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// A look with a budget of 1,000 MB, 700 MB in use: four fifths leave 100 MB.
     fn look() -> Look {
-        let figures = Some(Figures { budget: 1000 << 20, system: 1000 << 20, used: 700 << 20 });
+        let figures = Some(Figures { budget: 1000 << 20, used: 700 << 20 });
         Look { frame: 0, at: None, figures, heaps: 0, placed_since: 0, in_flight: 0 }
     }
 

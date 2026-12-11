@@ -182,14 +182,9 @@ pub fn now_hooked(console_prebuild: usize) {
 /// allocator object or null), in the image (0: not known for this build).
 static ARENA: AtomicUsize = AtomicUsize::new(0);
 
-/// The title's allocation-failure counts of structure memory (`g_mem_bvh_alloc_fail_count_q`,
-/// two qwords), in the image (0: not known for this build).
-static FAILURES: AtomicUsize = AtomicUsize::new(0);
-
 /// The addresses of the title's `g_mem_bvh_arena_q` and `g_mem_bvh_alloc_fail_count_q`.
-pub fn arena_at(global: usize, failures: Option<usize>) {
+pub fn arena_at(global: usize) {
     ARENA.store(global, Ordering::Release);
-    FAILURES.store(failures.unwrap_or(0), Ordering::Release);
 }
 
 /// The title's arena object and its vtable entry at `slot`; `None` without one (not known for

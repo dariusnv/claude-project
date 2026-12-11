@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::ffi::{CString, c_void};
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -24,7 +24,6 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct LoadedImage {
     module: HMODULE,
-    path: PathBuf,
     info: ImageInfo,
 }
 
@@ -76,7 +75,6 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     }
     let loaded = LoadedImage {
         module,
-        path,
         info: prepared.info.clone(),
     };
     // A DLL indexes its TLS properly; only an exe assumes index 0.
@@ -84,12 +82,6 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
-    tracing::debug!(
-        base = format_args!("{:#x}", loaded.base()),
-        preferred = format_args!("{:#x}", loaded.info.image_base),
-        path = %loaded.path.display(),
-        "image mapped"
-    );
     crate::threads::mapped(&loaded);
     Ok(loaded)
 }

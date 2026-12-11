@@ -3,7 +3,7 @@
 //! nowhere.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{c_char, c_void};
 
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text, token,
@@ -146,15 +146,10 @@ extern "system" fn write_event(
     _user: *const c_void,
     _service_config: *const c_char,
     _session: *const c_char,
-    name: *const c_char,
+    _name: *const c_char,
     _dimensions: *const c_char,
     _measurements: *const c_char,
 ) -> HRESULT {
-    if !name.is_null() {
-        // SAFETY: a non-null name is a NUL-terminated string.
-        let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
-        tracing::trace!(%name, "game event: dropped");
-    }
     S_OK
 }
 

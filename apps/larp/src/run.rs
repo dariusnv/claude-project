@@ -319,7 +319,6 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
         if symbol == PREBUILD {
             console_prebuild = original.unwrap_or(0);
         }
-        tracing::debug!("hook: {symbol} (host ray tracing)");
     }
     bvh::now_hooked(console_prebuild);
     Ok(())
@@ -374,7 +373,6 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     // never called.
     for (symbol, entry) in imports {
         image.hook_import(DLL, symbol, entry)?;
-        tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
     }
     crate::hooks::upscaler_mode(image.base(), &mode);
     Ok(())

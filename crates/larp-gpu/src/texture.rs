@@ -135,16 +135,6 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
                     )
                 });
-                tracing::debug!(
-                    view = ?placed,
-                    texture = ?source,
-                    width = of_from.Width,
-                    height = of_from.Height,
-                    parts,
-                    written_as = of_from.Format.0,
-                    read_as = of_to.Format.0,
-                    "alias copies: a view placed in the memory of a texture the host writes, in another format, is read from that texture by a copy on the host"
-                );
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
@@ -242,7 +232,7 @@ static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u3
 /// copied into ([`host_written`]). Its own host copy is not where the copy
 /// wrote: the copied texels are on the card in the other texture, and only
 /// [`alias`] brings them to this view.
-pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
+pub(crate) fn placed_in_host_written(address: u64) {
     let hit = {
         let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
         map.range(..=address)
@@ -250,24 +240,9 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
             .filter(|(at, d)| address < **at + d.0)
             .map(|(at, d)| (*at, *d))
     };
-    if let Some((at, (bytes, width, height, layers_levels, format, _))) = hit {
+    if let Some((_, (_, _, _, _, _, _))) = hit {
         static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
-            tracing::debug!(
-                view_address = format_args!("{address:#x}"),
-                view_offset = address - at,
-                view_width = desc[4],
-                view_height = desc[6],
-                view_layers_levels = format_args!("{:#x}", desc[7]),
-                view_format = desc[8],
-                copied_address = format_args!("{at:#x}"),
-                copied_bytes = bytes,
-                copied_width = width,
-                copied_height = height,
-                copied_layers_levels = format_args!("{layers_levels:#x}"),
-                copied_format = format,
-                "placed textures: a view lies in the memory of a texture the host copied into: its own host copy holds none of what the copy wrote (the first 200)"
-            );
         }
     }
 }
