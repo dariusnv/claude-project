@@ -291,29 +291,15 @@ impl Pending {
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
         let expected = if warming { super::manifest::expected(&self.key) } else { None };
-        let decision = super::manifest::warm_decision(
-            super::manifest::mode(),
-            warming,
-            expected.is_some(),
-            expected.as_deref().is_some_and(super::blobs::on_disk),
-        );
-        let skip = decision == super::manifest::Warm::Skip;
+        let skip = expected.as_deref().is_some_and(super::blobs::on_disk);
         let warmed = warm_or_make(
             skip,
             || {
                 forget_described();
                 let (made, passed) = super::blobs::unless_on_disk(warming, host);
                 let name = super::blobs::take_last_name();
-                let checked = match (decision, expected.as_deref()) {
-                    (super::manifest::Warm::Verify, Some(expected)) => {
-                        super::manifest::verified(&self.key, expected, name.as_deref())
-                    }
-                    _ => true,
-                };
                 if made.is_some() || passed {
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
-                } else if !checked {
-                    super::manifest::forget(&self.key);
                 }
                 (made, passed)
             },
@@ -502,7 +488,7 @@ fn drawn_before(key: &str) -> bool {
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
 /// if it was passed over for its blob and released ([`Pending::release_if_unasked`]).
 ///
-/// `skip`: the warm manifest passes it over (`super::manifest::Warm::Skip`)
+/// `skip`: the warm manifest passes it over (`super::manifest`)
 /// without describing it; otherwise `describe` makes it, loads it or passes
 /// it over for its blob on disk (`super::blobs::unless_on_disk`), returning
 /// what it made and whether it passed it over. Passed over either way, it is
@@ -3000,9 +2986,8 @@ mod tests {
         let p = pending("pixel", "warm");
         let warming = p.needs_blob_only(false);
         assert!(warming);
-        let skip = super::super::manifest::warm_decision(super::super::manifest::Mode::On, warming, true, true)
-            == super::super::manifest::Warm::Skip;
-        assert!(skip);
+        // Listed by the manifest, its blob on disk.
+        let skip = warming;
         // A draw asks after the decision ([`ready`]).
         p.asked.store(3, Ordering::Relaxed);
         let made = warm_or_make(
@@ -3065,16 +3050,11 @@ mod tests {
     /// the commit guard clears retention.
     #[test]
     fn a_kept_pipeline_is_never_passed_over_by_the_manifest() {
-        use super::super::manifest::{Mode, Warm, warm_decision};
         let p = pending("pixel", "kept");
         let kept = kept_under_commit_guard(true, false);
         assert!(!p.needs_blob_only(kept));
-        for mode in [Mode::Off, Mode::On, Mode::Verify] {
-            assert_eq!(warm_decision(mode, p.needs_blob_only(kept), true, true), Warm::Normal, "{mode:?}");
-        }
         let under_pressure = kept_under_commit_guard(true, true);
         assert!(p.needs_blob_only(under_pressure));
-        assert_eq!(warm_decision(Mode::On, p.needs_blob_only(under_pressure), true, true), Warm::Skip);
     }
 
     #[test]
