@@ -1985,10 +1985,10 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
             (at.cast::<u64>().read_unaligned(), at.add(8).cast::<u32>().read_unaligned())
         };
         if allocate != 0 && buffer != 0 {
-            present.push((plane as u32, buffer as usize));
+            present.push(buffer as usize);
         }
     }
-    larp_hle::texevents::video_written(pager_windows(), set, &present);
+    larp_hle::texevents::video_written(pager_windows(), &present);
     result
 }
 

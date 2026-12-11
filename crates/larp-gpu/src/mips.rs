@@ -1018,31 +1018,26 @@ enum Given {
 /// order given, with at most a set number waiting ([`made_ahead`]).
 struct Ahead<T> {
     to: std::sync::mpsc::SyncSender<T>,
-    name: &'static str,
-    /// It was said that the thread stopped.
-    stop_said: std::sync::atomic::AtomicBool,
 }
 
 impl<T: Send + 'static> Ahead<T> {
     /// The thread, named `name`, doing `work` with each thing given, at
-    /// most `most` waiting; `None`, said once, if it could not be started.
-    /// A panic in `work` is said once and counted, and the thread goes on
-    /// to the next thing.
+    /// most `most` waiting; `None` if it could not be started. The first
+    /// panic in `work` is logged, and the thread goes on to the next thing.
     fn start(name: &'static str, most: usize, work: impl Fn(T) + Send + 'static) -> Option<Ahead<T>> {
         let (to, from) = std::sync::mpsc::sync_channel::<T>(most);
         let run = move || {
-            let mut panics = 0u64;
+            let mut said = false;
             while let Ok(thing) = from.recv() {
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err() {
-                    panics += 1;
-                    if panics == 1 {
-                        tracing::error!("{name}: its work panicked; it goes on with the next (said once; counted)");
-                    }
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err()
+                    && !std::mem::replace(&mut said, true)
+                {
+                    tracing::error!("{name}: its work panicked; it goes on with the next");
                 }
             }
         };
         match std::thread::Builder::new().name(name.into()).spawn(run) {
-            Ok(_) => Some(Ahead { to, name, stop_said: Default::default() }),
+            Ok(_) => Some(Ahead { to }),
             Err(e) => {
                 tracing::warn!(error = %e, "{name}: no thread of its own: its work is left undone");
                 None
@@ -1055,13 +1050,7 @@ impl<T: Send + 'static> Ahead<T> {
         match self.to.try_send(thing) {
             Ok(()) => Given::Queued,
             Err(std::sync::mpsc::TrySendError::Full(_)) => Given::Full,
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                if !self.stop_said.swap(true, Relaxed) {
-                    let name = self.name;
-                    tracing::error!("{name}: its thread stopped: its work is left undone from here on (said once)");
-                }
-                Given::Stopped
-            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Given::Stopped,
         }
     }
 }
@@ -2131,10 +2120,7 @@ fn send_detile(job: Job) -> Result<(), Job> {
         };
         match std::thread::Builder::new().name("larp-detile".into()).spawn(work) {
             Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("mips: no detile thread, loaded textures detile on the placing thread: {e}");
-                None
-            }
+            Err(_) => None,
         }
     });
     match thread {

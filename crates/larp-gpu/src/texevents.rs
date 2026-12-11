@@ -1110,10 +1110,7 @@ fn send_late(late: &Arc<Late>) {
             };
             match std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work) {
                 Ok(_) => spawned += 1,
-                Err(e) => {
-                    tracing::warn!(worker = i, "texture events: could not spawn texture worker: {e}");
-                    break;
-                }
+                Err(_) => break,
             }
         }
         (spawned > 0).then_some(shared)
@@ -2613,11 +2610,6 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
     let flagged = !crate::resource::title_fills(resource);
     let wrote = crate::texture::host_wrote(resource as usize);
     let host_side = flagged || wrote;
-    match mode {
-        0 => {},
-        READ_LOCK => {},
-        _ => {}
-    }
     let written = mode != READ_LOCK;
     let stated = mode != 0 && mode != READ_LOCK;
     let frame = crate::frame::current();
@@ -2902,40 +2894,23 @@ fn stated(address: u64, told: bool, from: u32) {
     });
 }
 
-/// The video player wrote back the set `set` of `player`
+/// The video player wrote back a set of `player`
 /// (`tex_bink_writeback_frame_planes` 0x14532F140, at the end of
 /// `tex_bink_decode_frame` after the decode was waited for): `planes` are
-/// its present planes, (index in the set, pointer in window A). Each plane
+/// its present planes, each a pointer in window A. Each plane
 /// is read whole at its window-B address, where the title created its
 /// texture, and detiled into upload memory for every title texture there
 /// that has a host copy (the title's own object, and the textures placed
 /// views of its memory show); the copies go ahead of the next submission's
 /// lists ([`take_objects`]). No event is skipped as a repeat.
-pub fn video_written(windows: crate::streamed::Windows, set: u32, planes: &[(u32, usize)]) {
-    for &(plane, at) in planes {
+pub fn video_written(windows: crate::streamed::Windows, planes: &[usize]) {
+    for &at in planes {
         let address = windows.bound(at) as u64;
-        video_plane(address, at, plane, set);
-    }
-}
-
-/// One plane of [`video_written`], at window-B `address` (window-A `at`).
-fn video_plane(address: u64, at: usize, plane: u32, set: u32) {
-    let found = crate::resource::textures_at(address);
-    if found.is_empty() {
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Relaxed) < 16 {
-            tracing::warn!(
-                window_b = format_args!("{address:#x}"),
-                window_a = format_args!("{at:#x}"),
-                plane,
-                set,
-                object_at_window_a = !crate::resource::textures_at(at as u64).is_empty(),
-                "texture events: a video plane written back with no texture the title fills at its address"
-            );
+        let found = crate::resource::textures_at(address);
+        if !found.is_empty() {
+            feed(address, found, true, false, 0);
         }
-        return;
     }
-    feed(address, found, true, false, 0);
 }
 
 /// The uploads into title texture objects' host copies that wait (`Host::

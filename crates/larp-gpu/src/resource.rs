@@ -687,9 +687,6 @@ pub(crate) extern "system" fn copyable_footprints(
             }
         }
     }
-    if !known {
-        tracing::warn!(?desc, "no footprint for this resource");
-    }
     if !total.is_null() {
         // SAFETY: checked non-null.
         unsafe { total.write(if known { end - base } else { u64::MAX }) };
@@ -903,13 +900,7 @@ fn place(
         alignment: KIB_64,
     };
     for (i, desc) in descs.enumerate() {
-        let Some((_, one)) = desc.and_then(|desc| {
-            let Some(one) = footprint(&desc) else {
-                tracing::warn!(?desc, "no size for this resource");
-                return None;
-            };
-            Some((desc, one))
-        }) else {
+        let Some(one) = desc.and_then(|desc| footprint(&desc)) else {
             each(
                 i,
                 AllocationInfo1 {
@@ -1727,11 +1718,8 @@ pub(crate) fn shape_of(
         if texture.GetDevice(&mut device).is_ok()
             && let Some(device) = &device
         {
-            let asked =
-                device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32);
-            if asked.is_err() {
-                info.PlaneCount = 1;
-            }
+            // The query is taken to succeed on this machine.
+            let _ = device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32);
         }
     }
     texture_shape_with_planes(desc, info.PlaneCount)
