@@ -82,9 +82,9 @@ struct LruEntry {
 
 static LRU_ENTRIES: Mutex<Vec<LruEntry>> = Mutex::new(Vec::new());
 
-fn lru_max_graphics_psos() -> usize {
-    if total_ram_gib().is_some_and(|gb| gb <= 16) { 2560 } else { 4096 }
-}
+/// The most graphics pipelines kept before the coldest go (the owner's
+/// machine has 32 GiB of RAM).
+const LRU_MAX_GRAPHICS_PSOS: usize = 4096;
 
 fn lru_record(p: &Arc<Pending>, frame: u64) {
     if p.computes() || p.lasting() {
@@ -453,7 +453,7 @@ fn refresh_drawn_commit_guard() {
     if commit_low || ram_low {
         lru_evict_cold(1024, frame);
     } else {
-        lru_evict_cold(lru_max_graphics_psos(), frame);
+        lru_evict_cold(LRU_MAX_GRAPHICS_PSOS, frame);
     }
 }
 
@@ -1546,36 +1546,16 @@ fn next(worker: usize) -> Arc<Pending> {
     }
 }
 
-/// How many workers make pipelines: three quarters of the CPU's threads
-/// (2 to 24).
-fn worker_count() -> usize {
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let workers = (logical * 3 / 4).clamp(2, 24);
-    tracing::info!(workers, logical, "host pipeline workers: started");
-    workers
-}
+/// How many workers make pipelines: three quarters of the 7800X3D's 16
+/// threads.
+const WORKERS: usize = 12;
 
-/// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
-fn total_ram_gib() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut mem = MEMORYSTATUSEX {
-        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-        ..unsafe { std::mem::zeroed() }
-    };
-    // SAFETY: `dwLength` is initialized to the struct's exact size.
-    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
-        Some(mem.ullTotalPhys >> 30)
-    } else {
-        None
-    }
-}
-
-/// Starts the workers ([`worker_count`]) on first use.
+/// Starts the workers ([`WORKERS`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        for i in 0..worker_count() {
+        for i in 0..WORKERS {
             let builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             let spawned = builder.spawn(move || {
                     register_worker(i);

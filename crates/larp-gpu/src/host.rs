@@ -1075,26 +1075,12 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     }
 }
 
-/// The machine's physical RAM, if the system says.
-fn total_physical_ram() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullTotalPhys)
-}
-
-/// The least free physical RAM, in MiB, for making new host copies: 1,536
-/// on a machine of 16 GiB or less, else 768. Ported from Kelvaroq's 0091
-/// host RAM floor: a run there died `E_OUTOFMEMORY` with commit still
-/// showing 1,682 MB free but only 147 MB of RAM resident — commit charge is
-/// not the resource that ran out.
-fn host_ram_floor_mb() -> u64 {
-    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *FLOOR.get_or_init(|| if total_physical_ram().is_some_and(|b| b <= 16 << 30) { 1536 } else { 768 })
-}
+/// The least free physical RAM, in MiB, for making new host copies (the
+/// owner's machine has 32 GiB). Ported from Kelvaroq's 0091 host RAM floor:
+/// a run there died `E_OUTOFMEMORY` with commit still showing 1,682 MB free
+/// but only 147 MB of RAM resident — commit charge is not the resource that
+/// ran out.
+const HOST_RAM_FLOOR_MB: u64 = 768;
 
 /// Whether new host copies may be made with `avail` bytes of free
 /// physical RAM: always when RAM could not be asked (an unanswerable host
@@ -1108,7 +1094,7 @@ fn host_ram_ok_for(avail: Option<u64>, floor_mb: u64) -> bool {
 /// where a copy is *optional* (a card-side shadow copy): paths that
 /// return host memory (uploads) are never gated on it.
 pub(crate) fn host_ram_ok() -> bool {
-    host_ram_ok_for(available_physical_ram(), host_ram_floor_mb())
+    host_ram_ok_for(available_physical_ram(), HOST_RAM_FLOOR_MB)
 }
 
 #[cfg(test)]
