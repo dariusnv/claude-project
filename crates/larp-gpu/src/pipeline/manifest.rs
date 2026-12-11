@@ -253,10 +253,8 @@ struct Parts {
     translation: [u8; 32],
     /// The shader replacements (`crate::shader_replace::identity`).
     replacements: [u8; 32],
-    /// The NVIDIA driver's version and whether the GPU is a Blackwell
-    /// (they choose a replacement's variant).
+    /// The NVIDIA driver's version.
     driver: Option<u32>,
-    blackwell: bool,
     /// What the static samplers' places in a name are this run
     /// (`super::samplers::identity`): the list's, none, or this run's own.
     samplers: &'static [u8],
@@ -278,7 +276,6 @@ impl Parts {
         part(&self.replacements);
         let mut driver = vec![u8::from(self.driver.is_some())];
         driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
-        driver.push(u8::from(self.blackwell));
         part(&driver);
         part(self.samplers);
         for module in &self.modules {
@@ -304,7 +301,6 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         translation: translation_settings(),
         replacements: crate::shader_replace::identity(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
-        blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
@@ -393,7 +389,6 @@ mod tests {
             translation: [2; 32],
             replacements: [3; 32],
             driver: Some(61664),
-            blackwell: false,
             samplers: b"title places",
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
         }
@@ -402,14 +397,13 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 11] = [
+        let flips: [(&str, Flip); 10] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
             ("replacements", |p| p.replacements[5] ^= 1),
             ("driver version", |p| p.driver = Some(61665)),
             ("driver unknown", |p| p.driver = None),
-            ("blackwell", |p| p.blackwell = true),
             // The static samplers' places: a refused list, or no order kept.
             ("samplers refused", |p| p.samplers = b"this run's places"),
             ("samplers unordered", |p| p.samplers = b"unordered"),

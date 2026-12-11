@@ -651,9 +651,6 @@ impl HostPipeline {
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
-        }
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
             if quad { s.quad_translated() } else { s.translated() }
         }
@@ -870,22 +867,7 @@ impl HostPipeline {
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
         };
-        let depth_bounds = if g.depth_bounds {
-            if host.depth_bounds() {
-                true
-            } else {
-                static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-                    tracing::warn!(
-                        "depth bounds test: a pipeline enables it and the host GPU does not support it, its draws pass \
-                         at every depth"
-                    );
-                }
-                false
-            }
-        } else {
-            false
-        };
+        let depth_bounds = g.depth_bounds;
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };

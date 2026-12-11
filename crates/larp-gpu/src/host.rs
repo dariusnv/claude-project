@@ -1451,10 +1451,6 @@ pub(crate) fn host_if_initialized() -> Option<&'static Host> {
     initialized(&HOST)
 }
 
-pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
-    &HOST
-}
-
 pub(crate) fn host() -> Option<&'static Host> {
     let host = HOST
         .get_or_init(|| match create() {
@@ -1475,62 +1471,6 @@ pub(crate) fn host() -> Option<&'static Host> {
     host
 }
 
-/// Whether the device runs mesh shaders at shader model 6.6
-/// (`D3D12_OPTIONS7.MeshShaderTier` and `D3D12_FEATURE_SHADER_MODEL`), `None`
-/// if a required query fails.
-pub(crate) fn mesh_shaders_supported(device: &ID3D12Device) -> Option<bool> {
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
-    // SAFETY: a plain query into a struct of its size.
-    unsafe {
-        device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS7,
-            (&raw mut options).cast(),
-            size_of_val(&options) as u32,
-        )
-    }
-    .ok()?;
-    if options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
-        return Some(false);
-    }
-    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
-        HighestShaderModel: D3D_SHADER_MODEL_6_6,
-    };
-    // SAFETY: a plain query into a struct of its size.
-    let asked = unsafe {
-        device.CheckFeatureSupport(
-            D3D12_FEATURE_SHADER_MODEL,
-            (&raw mut model).cast(),
-            size_of_val(&model) as u32,
-        )
-    };
-    asked.is_ok().then_some(model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0)
-}
-
-/// The device's ray-tracing tier (`D3D12_OPTIONS5.RaytracingTier`), `None`
-/// if the query fails.
-pub(crate) fn raytracing_tier(device: &ID3D12Device) -> Option<i32> {
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
-    // SAFETY: a plain query into a struct of its size.
-    let asked = unsafe {
-        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut options).cast(), size_of_val(&options) as u32)
-    };
-    asked.is_ok().then_some(options.RaytracingTier.0)
-}
-
-/// A ray-tracing tier as it is written, `1.1` for 11.
-pub(crate) fn tier_text(tier: i32) -> String {
-    format!("{}.{}", tier / 10, tier % 10)
-}
-
-
-#[cfg(test)]
-#[test]
-fn tiers_are_written_as_their_version() {
-    assert_eq!(tier_text(D3D12_RAYTRACING_TIER_1_1.0), "1.1");
-    assert_eq!(tier_text(D3D12_RAYTRACING_TIER_1_0.0), "1.0");
-    assert_eq!(tier_text(0), "0.0");
-}
-
 /// Native driver blob compatibility for the adapter selected by D3D12.
 pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3) -> Option<WindowsIdentity> {
     // SAFETY: the live adapter fills a descriptor with value fields.
@@ -1548,35 +1488,16 @@ pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3) -> Option<Windo
     };
     // SAFETY: the header starts a writable packet of its declared size.
     let status = unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) };
-    let display_path = (status == 0).then_some(name.adapterDevicePath.as_slice());
-    let identity_name = adapter_identity_name(&desc, display_path);
+    if status != 0 {
+        return None;
+    }
+    let end = name.adapterDevicePath.iter().position(|&unit| unit == 0).filter(|&end| end != 0)?;
+    let identity_name = &name.adapterDevicePath[..=end];
     // SAFETY: DXGI accepts this IID to report the selected adapter's driver
     // package version, shared by its D3D9, D3D11 and D3D12 UMDs since WDDM 2.3.
     let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
         .ok()? as u64;
-    adapter_identity(&desc, &identity_name, driver)
-}
-
-// A display-less adapter still has a stable DXGI description. Prefix it so
-// it cannot collide with a display path; the identity also hashes its PCI IDs.
-fn adapter_identity_name(
-    desc: &DXGI_ADAPTER_DESC1,
-    display_path: Option<&[u16]>,
-) -> Vec<u16> {
-    if let Some(path) = display_path
-        && let Some(end) = path.iter().position(|&unit| unit == 0).filter(|&end| end != 0)
-    {
-        return path[..=end].to_vec();
-    }
-    let mut name: Vec<u16> = "desc:".encode_utf16().collect();
-    name.extend(
-        desc.Description
-            .iter()
-            .copied()
-            .take_while(|&unit| unit != 0),
-    );
-    name.push(0);
-    name
+    adapter_identity(&desc, identity_name, driver)
 }
 
 fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64) -> Option<WindowsIdentity> {
@@ -1617,39 +1538,6 @@ fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
     assert!(adapter_identity(&desc, &[65, 0], 0).is_none());
 }
 
-#[cfg(test)]
-#[test]
-fn headless_adapters_are_named_by_their_description() {
-    let mut desc = DXGI_ADAPTER_DESC1 {
-        VendorId: 0x10de,
-        DeviceId: 0x1f0b,
-        ..Default::default()
-    };
-    desc.Description[..4].copy_from_slice(&[78, 86, 73, 0]);
-
-    let fallback = adapter_identity_name(&desc, None);
-    let expected: Vec<u16> = "desc:NVI".encode_utf16().chain([0]).collect();
-    assert_eq!(fallback, expected);
-    assert_eq!(adapter_identity_name(&desc, Some(&[0, 0])), fallback);
-    assert_eq!(adapter_identity_name(&desc, Some(&[65])), fallback);
-    let path = [65, 0];
-    assert_eq!(adapter_identity_name(&desc, Some(&path)), path);
-
-    let identity = adapter_identity(&desc, &fallback, 1).unwrap();
-    desc.AdapterLuid.LowPart = 3;
-    desc.AdapterLuid.HighPart = 4;
-    let restarted = adapter_identity(&desc, &adapter_identity_name(&desc, None), 1).unwrap();
-    assert_eq!(identity.adapter, restarted.adapter);
-
-    desc.Description[0] = 110;
-    let recased = adapter_identity(&desc, &adapter_identity_name(&desc, None), 1).unwrap();
-    assert_eq!(identity.adapter, recased.adapter);
-
-    let other = DXGI_ADAPTER_DESC1 { VendorId: 0x10de, DeviceId: 0x1f02, ..desc };
-    let other_identity = adapter_identity(&other, &adapter_identity_name(&other, None), 1).unwrap();
-    assert_ne!(identity.adapter, other_identity.adapter);
-}
-
 fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
@@ -1657,16 +1545,9 @@ fn create() -> windows::core::Result<Host> {
         let device = create_host_device()?;
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
-        // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
-        // cross-lane code stays in 32-lane halves translated for waves of 32
-        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-        if device
-            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
-            .is_ok()
-        {
-            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
-            larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
-        }
+        // The card runs waves of 32: console wave64 compute programs keep
+        // their cross-lane code in 32-lane halves.
+        larp_shader::emit::set_host_max_wave(32);
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
@@ -1688,27 +1569,10 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let is_software = adapter.as_ref().is_some_and(|a| {
-            a.GetDesc1()
-                .is_ok_and(|d| d.VendorId == 0x1414 || (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0)
-        });
-        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
-        let native_f16 = !is_software
-            && device
-                .CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS4,
-                    (&raw mut o4).cast(),
-                    size_of_val(&o4) as u32,
-                )
-                .is_ok()
-            && o4.Native16BitShaderOpsSupported.as_bool();
-        larp_shader::emit::set_host_uses_native_f16(native_f16);
-        tracing::info!(native_f16, "host device: native 16-bit shader ops");
-        // NVIDIA's graphics stages read user data at rows the driver cannot know
-        // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen.
-        larp_shader::emit::set_host_nvidia(
-            adapter.as_ref().and_then(|a| a.GetDesc1().ok()).is_some_and(|d| d.VendorId == 0x10de),
-        );
+        // Native 16-bit shader ops, and NVIDIA's graphics stages read user
+        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
+        larp_shader::emit::set_host_uses_native_f16(true);
+        larp_shader::emit::set_host_nvidia(true);
         set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter)));
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
@@ -1736,117 +1600,13 @@ fn create() -> windows::core::Result<Host> {
     }
 }
 
-/// Selects the first high-performance hardware D3D12 adapter that supports
-/// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
-/// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
-/// default adapter if `IDXGIFactory6` enumeration yields none.
+/// The device on the high-performance adapter (the owner's RTX 5080).
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
-    let mut last_err: Option<windows::core::Error> = None;
-    if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
-        let mut idx = 0u32;
-        while let Ok(adapter) = unsafe {
-            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
-        } {
-            idx += 1;
-            let desc = unsafe { adapter.GetDesc1() }.ok();
-            if let Some(ref d) = desc
-                && (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
-            {
-                continue;
-            }
-            let name = desc
-                .as_ref()
-                .map(|d| {
-                    let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
-                    String::from_utf16_lossy(&d.Description[..end])
-                })
-                .unwrap_or_else(|| format!("adapter #{idx}"));
-            let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
-            let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
-            let mut candidate: Option<ID3D12Device> = None;
-            let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
-                .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
-            match created {
-                Ok(dev) => match enhanced_barriers(&dev) {
-                    Ok(()) => {
-                        tracing::info!(
-                            adapter = %name,
-                            vendor = format_args!("{vendor:#06x}"),
-                            vram_mb,
-                            "host device: selected high-performance adapter"
-                        );
-                        return Ok(dev);
-                    }
-                    Err(e) => {
-                        tracing::info!(
-                            adapter = %name,
-                            vendor = format_args!("{vendor:#06x}"),
-                            vram_mb,
-                            error = %e,
-                            "host device: skipping adapter without enhanced barriers"
-                        );
-                        last_err = Some(e);
-                    }
-                },
-                Err(e) => {
-                    tracing::info!(
-                        adapter = %name,
-                        vendor = format_args!("{vendor:#06x}"),
-                        vram_mb,
-                        error = %e,
-                        "host device: skipping adapter (D3D12CreateDevice failed)"
-                    );
-                    last_err = Some(e);
-                }
-            }
-        }
-    }
+    let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }?;
+    let adapter = unsafe { factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }?;
     let mut device: Option<ID3D12Device> = None;
-    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
-    let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
-    enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
-    Ok(device)
-}
-
-/// What the host device must have for the layer's barriers: D3D12 enhanced
-/// barriers (`D3D12_OPTIONS12.EnhancedBarriersSupported`), and its lists as
-/// `ID3D12GraphicsCommandList7`, whose `Barrier` records them. The title's
-/// barrier groups and the layer's own waits go to the host as enhanced
-/// barriers (`crate::barriers`), and a title texture's host texture is
-/// made in the layout the title names, which `ID3D12Device10` takes. The
-/// error names the missing one; a device without it is no host device.
-fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
-    // SAFETY: writes `options` of the given size.
-    let ok = unsafe {
-        device
-            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut options).cast(), size_of_val(&options) as u32)
-            .is_ok()
-    };
-    if !ok || !options.EnhancedBarriersSupported.as_bool() {
-        return Err(windows::core::Error::new(
-            DXGI_ERROR_UNSUPPORTED,
-            "the host device has no D3D12 enhanced barriers (D3D12_OPTIONS12.EnhancedBarriersSupported), which \
-             the layer requires",
-        ));
-    }
-    device.cast::<ID3D12Device10>().map_err(|e| {
-        windows::core::Error::new(
-            e.code(),
-            "the host device is no ID3D12Device10 (D3D12 enhanced barriers: a texture made in a layout), which the \
-             layer requires",
-        )
-    })?;
-    crate::allocators::closed_list(crate::allocators::DIRECT, device)?
-        .cast::<ID3D12GraphicsCommandList7>()
-        .map(drop)
-        .map_err(|e| {
-            windows::core::Error::new(
-                e.code(),
-                "the host device's command lists are no ID3D12GraphicsCommandList7 (D3D12 enhanced barriers), \
-                 which the layer requires",
-            )
-        })
+    unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }?;
+    device.ok_or_else(windows::core::Error::empty)
 }
 
 /// Places of a list's `held_lately`.
@@ -3598,33 +3358,6 @@ mod release_range_tests {
     }
 }
 
-#[cfg(test)]
-mod nvidia_blackwell_tests {
-    use super::is_nvidia_blackwell_description;
-
-    #[test]
-    fn is_nvidia_blackwell_description_distinguishes_blackwell_from_ada_and_ampere() {
-        for blackwell in [
-            "NVIDIA GeForce RTX 5060 Laptop GPU",
-            "NVIDIA GeForce RTX 5070 Ti",
-            "NVIDIA GeForce RTX 5080",
-            "NVIDIA GeForce RTX 5090",
-            "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
-        ] {
-            assert!(is_nvidia_blackwell_description(blackwell), "{blackwell}");
-        }
-        for other in [
-            "NVIDIA GeForce RTX 4070 Ti SUPER",
-            "NVIDIA GeForce RTX 4060 Ti",
-            "NVIDIA GeForce RTX 3070 Ti",
-            "Quadro RTX 5000",
-            "NVIDIA RTX 5000 Ada Generation",
-        ] {
-            assert!(!is_nvidia_blackwell_description(other), "{other}");
-        }
-    }
-}
-
 /// A landed flight's declared ranges released: each declared range of a
 /// copy once ([`crate::shadow::Shadow::copy_back_done`]), whether its
 /// shaders write it (`back`), its card copies do ([`Closed`]), or both.
@@ -5239,70 +4972,11 @@ fn hand_back(back: &[Declared]) {
 }
 
 impl Host {
-    /// Whether the host runs mesh shaders at shader model 6.6 (translated
-    /// mesh shaders need both); logged once.
-    pub(crate) fn mesh_shaders(&self) -> bool {
-        static MESH: OnceLock<bool> = OnceLock::new();
-        *MESH.get_or_init(|| {
-            let mesh = mesh_shaders_supported(&self.device).unwrap_or(false);
-            tracing::info!(supported = mesh, "host device: mesh shaders");
-            mesh
-        })
-    }
-
-    /// The host device as `ID3D12Device10` if it reports relaxed format
-    /// casting (`D3D12_OPTIONS12.RelaxedFormatCastingSupported`): what makes
-    /// a texture castable to formats outside its family
-    /// (`crate::formatviews`); with the answer and whether the device has
-    /// that interface. Asked once.
-    pub(crate) fn format_casting(&self) -> (Option<&'static ID3D12Device10>, bool, bool) {
-        static CASTING: OnceLock<(Option<ID3D12Device10>, bool, bool)> = OnceLock::new();
-        let (device, relaxed, device10) = CASTING.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
-            // SAFETY: writes `options` of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS12,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-            };
-            let relaxed = ok && options.RelaxedFormatCastingSupported.as_bool();
-            let device = self.device.cast::<ID3D12Device10>().ok();
-            let device10 = device.is_some();
-            (device.filter(|_| relaxed), relaxed, device10)
-        });
-        (device.as_ref(), *relaxed, *device10)
-    }
-
     /// The host device as `ID3D12Device10`, whose creation calls take a
     /// texture's first layout (`crate::resource` `host_texture`).
     pub(crate) fn device10(&self) -> Option<&'static ID3D12Device10> {
         static DEVICE: OnceLock<Option<ID3D12Device10>> = OnceLock::new();
         DEVICE.get_or_init(|| self.device.cast().ok()).as_ref()
-    }
-
-    /// Whether the host GPU supports the depth bounds test; logged once.
-    pub(crate) fn depth_bounds(&self) -> bool {
-        static BOUNDS: OnceLock<bool> = OnceLock::new();
-        *BOUNDS.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
-            // SAFETY: writes `options` of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS2,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-            };
-            let supported = ok && options.DepthBoundsTestSupported.as_bool();
-            tracing::info!(supported, "host device: depth bounds test");
-            supported
-        })
     }
 
     /// A new list, open for recording on one of this thread's allocators.
@@ -12132,31 +11806,6 @@ impl Host {
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
-    /// Whether the active adapter is an NVIDIA Blackwell GPU
-    /// (used to scope `#249`'s `ptxas` OOM workaround away from Ada/Ampere `#1201`).
-    pub(crate) fn is_nvidia_blackwell(&self) -> bool {
-        static BLACKWELL: OnceLock<bool> = OnceLock::new();
-        *BLACKWELL.get_or_init(|| {
-            let Some(adapter) = self.adapter.as_ref() else {
-                return false;
-            };
-            // SAFETY: plain DXGI descriptor query on live adapter.
-            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
-                return false;
-            };
-            if desc.VendorId != 0x10de {
-                return false;
-            }
-            let len = desc
-                .Description
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(desc.Description.len());
-            let name = String::from_utf16_lossy(&desc.Description[..len]);
-            is_nvidia_blackwell_description(&name)
-        })
-    }
-
     /// Converts the UMD version returned by DXGI to NVIDIA's public driver version.
     fn nvidia_driver_version_from_umd(umd: u64) -> u32 {
         let build = ((umd >> 16) & 0xffff) as u32;
@@ -12637,22 +12286,6 @@ fn pump() {
             DispatchMessageW(&message);
         }
     }
-}
-
-pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {
-    let upper = description.to_ascii_uppercase();
-    if upper.contains("BLACKWELL") {
-        return true;
-    }
-    if upper.contains("QUADRO")
-        || upper.contains("RTX 5000")
-        || upper
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|w| w == "ADA")
-    {
-        return false;
-    }
-    upper.contains("RTX 50")
 }
 
 #[cfg(test)]

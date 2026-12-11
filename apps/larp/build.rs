@@ -180,13 +180,7 @@ fn replacements() {
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
-        let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
-        let variants: Vec<(PathBuf, Option<u32>, &str)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
-        ]
-        .into_iter()
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od")))
-        .collect();
+        let variants: Vec<(PathBuf, Option<u32>, &str)> = vec![(out.clone(), uses_layout.then_some(1_000_000), "-O3")];
         for (dir, heap_size, opt_flag) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));

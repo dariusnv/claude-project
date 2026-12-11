@@ -5863,10 +5863,8 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
-    if crate::host::host().is_some_and(|h| h.depth_bounds()) {
-        // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1) on a device that supports depth bounds.
-        unsafe { list.list7.OMSetDepthBounds(min, max) };
-    }
+    // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1); the card has the depth bounds test.
+    unsafe { list.list7.OMSetDepthBounds(min, max) };
 }
 
 fn emit_topology(list: &HostList, topology: u32) {

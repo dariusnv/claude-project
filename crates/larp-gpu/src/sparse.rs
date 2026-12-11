@@ -65,7 +65,7 @@
 //! [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -87,18 +87,6 @@ pub(crate) enum Class {
     Structures = 1,
     /// The buffers of streamed geometry's pieces.
     Geometry = 2,
-}
-
-impl Class {
-    /// The least tiled resources tier a buffer of it is reserved at: where nothing touches a
-    /// chunk that is not mapped, the first; where a read or a late write may (module comment,
-    /// the pieces' buffers), the second.
-    fn tier(self) -> i32 {
-        match self {
-            Class::Positions | Class::Structures => D3D12_TILED_RESOURCES_TIER_1.0,
-            Class::Geometry => D3D12_TILED_RESOURCES_TIER_2.0,
-        }
-    }
 }
 
 /// A reserved buffer, mapped where it is used. Its memory is let go when the last holder drops
@@ -167,39 +155,6 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 /// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
 static PENDING: AtomicBool = AtomicBool::new(false);
 
-/// The device's tiled resources tier, asked once (-1: not yet).
-static TIER: AtomicI32 = AtomicI32::new(-1);
-
-
-/// The device's tiled resources tier (0 where it is not known).
-fn tier(device: &ID3D12Device) -> i32 {
-    let known = TIER.load(Ordering::Relaxed);
-    if known >= 0 {
-        return known;
-    }
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-    // SAFETY: a plain query into a struct of its size.
-    let asked = unsafe {
-        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32)
-    };
-    let tier = if asked.is_ok() { options.TiledResourcesTier.0 } else { 0 };
-    TIER.store(tier, Ordering::Relaxed);
-    if tier < D3D12_TILED_RESOURCES_TIER_1.0 {
-        tracing::warn!(
-            tier,
-            "no tiled resources on the host device: ray tracing's structure memory and positions' pool and the buffers of \
-             streamed geometry are made whole"
-        );
-    } else {
-        tracing::info!(
-            tier,
-            "tiled resources on the host device: ray tracing's structure memory and positions' pool are reserved buffers, \
-             mapped where they are used; the buffers of streamed geometry too from tier 2"
-        );
-    }
-    tier
-}
-
 /// Round a non-empty byte width up to whole chunks without overflowing.
 fn round_up_to_chunk(size: u64, chunk: u64) -> Option<u64> {
     if chunk == 0 {
@@ -233,7 +188,7 @@ impl Sparse {
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
-        if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
+        if chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
         let width = round_up_to_chunk(size, chunk)?;

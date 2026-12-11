@@ -1914,9 +1914,6 @@ fn host_texture(
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
-    if !casts.is_empty() && crate::formatviews::casting().is_none() {
-        casts.clear();
-    }
     // SAFETY: the description has the host layout (checked size, same
     // fields).
     let plain = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };

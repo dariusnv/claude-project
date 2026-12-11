@@ -30,8 +30,6 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// `ID3D12Device15`.
 const DEVICE15: GUID = GUID::from_u128(0x76cff76f_1e9b_4450_8cdc_34f1af788e5b);
-/// `D3D12_FEATURE_D3D12_OPTIONS22`.
-const OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
 /// `D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`.
 const BYTE_OFFSET: D3D12_SRV_DIMENSION = D3D12_SRV_DIMENSION(12);
 
@@ -66,13 +64,6 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
     static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();
     BY_OFFSET
         .get_or_init(|| {
-            // `D3D12_FEATURE_DATA_D3D12_OPTIONS22`: BOOL ShaderExecutionReorderingActuallyReorders,
-            // BOOL CreateByteOffsetViewsSupported, UINT Max1DDispatchSize, UINT Max1DDispatchMeshSize.
-            let mut options = [0i32; 4];
-            // SAFETY: writes `options` of the given size.
-            let asked =
-                unsafe { device.CheckFeatureSupport(OPTIONS22, options.as_mut_ptr().cast(), size_of_val(&options) as u32) };
-            let supported = asked.is_ok() && options[1] != 0;
             let mut raw: *mut c_void = std::ptr::null_mut();
             // SAFETY: a live device; `raw` takes a reference of its own.
             let device15 = unsafe { device.query(&DEVICE15, &mut raw) }
@@ -81,14 +72,7 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
                 .filter(|()| !raw.is_null())
                 // SAFETY: the reference `query` gave.
                 .map(|()| unsafe { IUnknown::from_raw(raw) });
-            tracing::info!(
-                device15 = device15.is_some(),
-                asked = ?asked.as_ref().err(),
-                supported,
-                "buffer views by byte offset (ID3D12Device15, D3D12_OPTIONS22): without them a view ending past a \
-                 buffer's first 4 GiB is refused by Microsoft's runtime, which removes the device"
-            );
-            let device = device15.filter(|_| supported)?;
+            let device = device15?;
             // `ID3D12Device15` adds RegisterTrimNotificationCallback,
             // UnregisterTrimNotificationCallback and then
             // TryCreateShaderResourceView to `ID3D12Device14`'s methods.

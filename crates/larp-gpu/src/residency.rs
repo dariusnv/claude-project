@@ -26,9 +26,6 @@
 //! Note: D3D12 requires `SetResidencyPriority` to be called on committed
 //! resources or on the owning `ID3D12Heap` (never on placed resources).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW,
     ID3D12Device, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
@@ -62,22 +59,7 @@ impl Priority {
             Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
         }
     }
-
-    #[inline]
-    const fn bucket(self) -> usize {
-        match self {
-            Self::Critical => 0,
-            Self::Elevated => 1,
-            Self::Low => 2,
-        }
-    }
 }
-
-/// Applied residency priority calls by tier (`[Critical, Elevated, Low]`) plus failures.
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-
-/// Cleared once if the runtime reports `ID3D12Device1` / `SetResidencyPriority` unsupported.
-static SUPPORTED: AtomicBool = AtomicBool::new(true);
 
 /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
 /// residency tier, or `None` to leave read-only/streamed textures at WDDM's
@@ -105,9 +87,6 @@ pub(crate) const fn for_texture_flags(flags: u32) -> Option<Priority> {
 /// Must not be called on placed resources (call [`set_heap`] on their owning
 /// `ID3D12Heap` instead).
 pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, priority: Priority) {
-    if !SUPPORTED.load(Ordering::Relaxed) {
-        return;
-    }
     if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
         set_pageable(device, &pageable, priority);
     }
@@ -116,64 +95,27 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
 /// Sets the WDDM residency priority of an `ID3D12Heap` (covering all resources
 /// placed inside it).
 pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
-    if !SUPPORTED.load(Ordering::Relaxed) {
-        return;
-    }
     if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
         set_pageable(device, &pageable, priority);
     }
 }
 
 fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
-    let Ok(device1) = device.cast::<ID3D12Device1>() else {
-        if SUPPORTED.swap(false, Ordering::Relaxed) {
-            tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
-        }
-        return;
-    };
+    let Ok(device1) = device.cast::<ID3D12Device1>() else { return };
     let objects = [Some(pageable.clone())];
     let priorities = [priority.raw()];
     // SAFETY: `objects` and `priorities` are valid 1-element arrays backed by a live pageable.
-    let result = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
-    match result {
-        Ok(()) => {
-            COUNTS[priority.bucket()].fetch_add(1, Ordering::Relaxed);
-        }
-        Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
-            if SUPPORTED.swap(false, Ordering::Relaxed) {
-                tracing::info!(error = %e, "residency: SetResidencyPriority unsupported; leaving default priorities");
-            }
-        }
-        Err(_) => {
-            COUNTS[3].fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn counts() -> [u64; 4] {
-    [
-        COUNTS[0].load(Ordering::Relaxed),
-        COUNTS[1].load(Ordering::Relaxed),
-        COUNTS[2].load(Ordering::Relaxed),
-        COUNTS[3].load(Ordering::Relaxed),
-    ]
+    let _ = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
 }
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-        D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESIDENCY_PRIORITY_HIGH,
-        D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_MAXIMUM, D3D12_RESIDENCY_PRIORITY_MINIMUM,
-        D3D12_RESIDENCY_PRIORITY_NORMAL, D3D12_RESOURCE_DESC,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
-        D3D12_RESOURCE_STATE_GENERIC_READ, D3D12CreateDevice, ID3D12Device,
-        ID3D12Heap, ID3D12Resource,
+        D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_MAXIMUM,
+        D3D12_RESIDENCY_PRIORITY_MINIMUM, D3D12_RESIDENCY_PRIORITY_NORMAL,
     };
 
-    use super::{Priority, counts, for_texture_flags, set_heap, set_resource};
+    use super::{Priority, for_texture_flags};
 
     #[test]
     fn priority_ordering_stays_within_d3d12_guaranteed_range() {
@@ -206,71 +148,5 @@ mod tests {
         assert_eq!(for_texture_flags(0x2 | 0x4), Some(Priority::Critical));
         // Compute UAV-only texture -> Elevated.
         assert_eq!(for_texture_flags(0x4), Some(Priority::Elevated));
-    }
-
-    #[test]
-    #[ignore = "requires a D3D12 device"]
-    fn set_residency_priority_succeeds_for_all_tiers_on_hardware() {
-        let mut device: Option<ID3D12Device> = None;
-        // SAFETY: plain device creation on the default adapter.
-        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
-            .expect("D3D12CreateDevice failed");
-        let device = device.expect("D3D12 device missing");
-
-        let before = counts();
-
-        // 1. Committed DEFAULT UAV buffer -> Elevated.
-        let default_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let uav_desc = crate::host::buffer_desc(65536, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        let mut uav_buf: Option<ID3D12Resource> = None;
-        // SAFETY: plain committed buffer creation.
-        unsafe {
-            device.CreateCommittedResource(
-                &default_heap,
-                D3D12_HEAP_FLAG_NONE,
-                &uav_desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut uav_buf,
-            )
-        }
-        .expect("CreateCommittedResource (default) failed");
-        set_resource(&device, uav_buf.as_ref().unwrap(), Priority::Elevated);
-
-        // 2. Committed UPLOAD buffer -> Low.
-        let upload_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
-        let upload_desc = D3D12_RESOURCE_DESC { Flags: Default::default(), ..uav_desc };
-        let mut upload_buf: Option<ID3D12Resource> = None;
-        // SAFETY: plain committed upload buffer creation.
-        unsafe {
-            device.CreateCommittedResource(
-                &upload_heap,
-                D3D12_HEAP_FLAG_NONE,
-                &upload_desc,
-                D3D12_RESOURCE_STATE_GENERIC_READ,
-                None,
-                &mut upload_buf,
-            )
-        }
-        .expect("CreateCommittedResource (upload) failed");
-        set_resource(&device, upload_buf.as_ref().unwrap(), Priority::Low);
-
-        // 3. Card ID3D12Heap -> Critical.
-        let heap_desc = D3D12_HEAP_DESC {
-            SizeInBytes: 65536,
-            Properties: default_heap,
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-        };
-        let mut card_heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain heap creation.
-        unsafe { device.CreateHeap(&heap_desc, &mut card_heap) }.expect("CreateHeap failed");
-        set_heap(&device, card_heap.as_ref().unwrap(), Priority::Critical);
-
-        let after = counts();
-        assert_eq!(after[0] - before[0], 1, "Critical heap priority should succeed");
-        assert_eq!(after[1] - before[1], 1, "Elevated resource priority should succeed");
-        assert_eq!(after[2] - before[2], 1, "Low resource priority should succeed");
-        assert_eq!(after[3] - before[3], 0, "no SetResidencyPriority errors expected");
     }
 }
