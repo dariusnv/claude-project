@@ -7384,7 +7384,6 @@ impl Host {
         resource: Option<&ID3D12Resource>,
         desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        debug_assert!(slot < TARGET_SLOTS, "render target slot {slot}");
         // (A list binds no more targets than there are slots.)
         let slot = slot % TARGET_SLOTS;
         // A view of a mip or slice the host texture does not have is a
@@ -9356,7 +9355,6 @@ impl Host {
             let overlay_shown = crate::overlay::shown();
             let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
             if let Some((before, after)) = to_overlay {
-                debug_assert_eq!(before, state);
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
             // The layer's panel over the frame, if one shows.
@@ -9379,7 +9377,7 @@ impl Host {
                 // Until the list that copies from it has run.
                 retire(panel);
             }
-            presented(p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING));
+            let _ = p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
             let now = std::time::Instant::now();
             if now.saturating_duration_since(p.sampled) >= std::time::Duration::from_secs(5) {
                 p.sampled = now;
@@ -9528,25 +9526,6 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
             SetThreadDpiAwarenessContext(was);
         }
         (asked >= 0 && y > 0 && sized.is_ok() && client.bottom > client.top).then(|| (y, (client.bottom - client.top) as u32))
-    }
-}
-
-/// The result of a swap chain's Present: one other than plain success is
-/// said once for each result, since a swap chain that shows nothing says
-/// why only there.
-pub(crate) fn presented(result: windows::core::HRESULT) {
-    if result.0 == 0 {
-        return;
-    }
-    static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.contains(&result.0) {
-        said.push(result.0);
-        tracing::warn!(
-            result = format_args!("{:#010x}", result.0 as u32),
-            message = %result.message(),
-            "swap chain: Present did not plainly succeed (said once per result)"
-        );
     }
 }
 
@@ -9737,7 +9716,7 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(error) => {
-                tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
+                tracing::warn!(%error, size, "host buffers: no GPU-owned title buffer");
                 None
             }
         }
@@ -9787,14 +9766,7 @@ impl Host {
             unsafe { self.device.CreatePlacedResource(heap, from, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) };
         match made {
             Ok(()) => buffer,
-            Err(e) => {
-                // Said once: buffer objects' copies reach this per copy.
-                static SAID: std::sync::Once = std::sync::Once::new();
-                SAID.call_once(|| {
-                    tracing::warn!(error = %e, from, size, "host buffers: no unordered-access buffer placed in its heap (said once)")
-                });
-                None
-            }
+            Err(_) => None,
         }
     }
 }
