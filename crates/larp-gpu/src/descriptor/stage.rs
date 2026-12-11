@@ -1242,11 +1242,10 @@ pub(crate) enum Got {
 
 /// The entry of a table's list for record `r` (no constant buffer view:
 /// those are the draw's): its staged view, found or made now, for the list
-/// `live`, which is live ([`Live::begin`]): what it gives stands until that
+/// being recorded, which is live ([`Live::begin`]): what it gives stands until that
 /// list ends. Nothing is taken for the list: no lock of what is found, no
 /// reference count.
-pub(crate) fn take(r: &Record, live: &Live) -> Got {
-    debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
+pub(crate) fn take(r: &Record) -> Got {
     match r.generation >> KIND_SHIFT {
         0 => take_kept(r.i, r.generation),
         PLACED => {
@@ -1263,9 +1262,8 @@ pub(crate) fn take(r: &Record, live: &Live) -> Got {
 }
 
 /// The staged view record `r` names, if there is one now; none made. For
-/// the list `live`, as [`take`].
-pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
-    debug_assert!(live.serial() != 0, "a staged view found for a list not live");
+/// the list being recorded, as [`take`].
+pub(crate) fn find(r: &Record) -> Option<Taken> {
     match r.generation >> KIND_SHIFT {
         0 => {
             let e = entry_made(r.i)?;

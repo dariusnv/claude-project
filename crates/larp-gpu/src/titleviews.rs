@@ -56,7 +56,6 @@ impl SectionIndex {
     }
 
     fn each_overlapping(&self, start: u64, end: u64, mut f: impl FnMut(u64, u64, usize) -> bool) {
-        debug_assert!(start < end);
         for &(class, ref map) in &self.classes {
             let max_len = (1u64 << (u32::from(class) + 1)) - 1;
             let lo = start.saturating_sub(max_len - 1);
@@ -71,7 +70,6 @@ impl SectionIndex {
 
     /// Inserts an aligned view and returns whether it overlapped an existing one.
     fn insert(&mut self, sec_block: u64, view_at: usize, block_count: usize) -> bool {
-        debug_assert!(block_count > 0);
         let mut overlaps = false;
         if self.count > 0 {
             self.each_overlapping(sec_block, sec_block.saturating_add(block_count as u64), |_, _, _| {

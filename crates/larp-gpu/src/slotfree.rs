@@ -51,7 +51,7 @@
 //! The pool has no count of its own and `desc_view_pool_alloc` returns 0
 //! from an empty list, untested by its callers. More than [`LIMIT`] slots
 //! waiting is taken as a fault of this module's: the oldest are pushed
-//! early, their holds ended first all the same, counted and said once.
+//! early, their holds ended first all the same.
 //!
 //! What the push calls is the title's function as it was, which is a
 //! compare-and-exchange loop on the pool's globals and may run on any
@@ -59,7 +59,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 /// Frames the submit thread must have begun since a free before its stamp
 /// is taken (module comment).
@@ -101,9 +101,9 @@ impl Queue {
 
     /// Stamps newly eligible entries starting at `self.stamped` and drains all
     /// entries whose wait is over (or that exceed `LIMIT`).
-    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64) {
+    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> Vec<u64> {
         if self.entries.is_empty() {
-            return (Vec::new(), 0);
+            return Vec::new();
         }
         // Oldest first, so the frames and the stamps rise along the queue.
         let stamp_value = started.max(1);
@@ -115,21 +115,19 @@ impl Queue {
             self.stamped += 1;
         }
         let mut ready = Vec::new();
-        let mut early = 0u64;
         while let Some(w) = self.entries.front() {
             let over = self.entries.len() > LIMIT;
             if !over && (w.stamp == 0 || finished < w.stamp) {
                 break;
             }
             let was_stamped = w.stamp != 0;
-            early += u64::from(over && (!was_stamped || finished < w.stamp));
             ready.push(w.slot);
             self.entries.pop_front();
             if was_stamped {
                 self.stamped -= 1;
             }
         }
-        (ready, early)
+        ready
     }
 }
 
@@ -142,9 +140,6 @@ static HAS_WAITING: AtomicBool = AtomicBool::new(false);
 /// 0 until the detour is placed.
 static PUSH: AtomicUsize = AtomicUsize::new(0);
 
-/// Slots pushed back before their lists had finished ([`LIMIT`]).
-static EARLY: AtomicU64 = AtomicU64::new(0);
-static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
 /// The slots in [`QUEUE`], by their record's address, so host descriptor
 /// mirroring keeps showing a freed slot's view (including buffer views) until
 /// [`send`] finishes waiting for in-flight GPU submissions.
@@ -208,7 +203,7 @@ pub fn defer(slot: u64) {
         unsafe { (slot as *mut u32).write_unaligned(0) };
     }
     let push = PUSH.load(Relaxed);
-    let (ready, early) = {
+    let ready = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let frame = crate::frame::current();
         q.push(slot, frame);
@@ -216,13 +211,13 @@ pub fn defer(slot: u64) {
             let (started, finished) = crate::host::submissions();
             q.take_ready(frame, started, finished)
         } else {
-            (Vec::new(), 0)
+            Vec::new()
         };
         HAS_WAITING.store(!q.entries.is_empty(), Release);
         out
     };
     if push != 0 {
-        finish_send(push, ready, early);
+        finish_send(push, ready);
     }
 }
 
@@ -235,7 +230,7 @@ pub(crate) fn send() {
     if push == 0 || !HAS_WAITING.load(Acquire) {
         return;
     }
-    let (ready, early) = {
+    let ready = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if q.entries.is_empty() {
             HAS_WAITING.store(false, Release);
@@ -249,19 +244,10 @@ pub(crate) fn send() {
         }
         out
     };
-    finish_send(push, ready, early);
+    finish_send(push, ready);
 }
 
-fn finish_send(push: usize, ready: Vec<u64>, early: u64) {
-    if early > 0 {
-        EARLY.fetch_add(early, Relaxed);
-        if EARLY_SAID.swap(1, Relaxed) == 0 {
-            tracing::warn!(
-                "freed view slots: more than {LIMIT} wait to go back to the title's pool; the oldest go back before \
-                 their lists have finished (said once)"
-            );
-        }
-    }
+fn finish_send(push: usize, ready: Vec<u64>) {
     if ready.is_empty() {
         return;
     }

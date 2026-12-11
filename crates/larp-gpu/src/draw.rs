@@ -3923,7 +3923,7 @@ impl State {
             let twins = if table_plan.half_dwords.is_empty() {
                 Vec::new()
             } else {
-                half_twins(heap, &self.live, table, &table_plan.half_dwords)
+                half_twins(heap, table, &table_plan.half_dwords)
             };
             let built = self.built_ref(compute, at);
             let len = built.words.len();
@@ -4346,7 +4346,7 @@ impl State {
             {
                 return Some(lasts);
             }
-            if let Some(taken) = stage::find(&r, &self.live)
+            if let Some(taken) = stage::find(&r)
                 && taken.index() == word
             {
                 return match readable(list, kind, taken.view(), Some(&taken)) {
@@ -4531,7 +4531,7 @@ impl State {
         let null_read = |_view: &View| {
         };
         let view = match record {
-            Some(r) if staged_here => match stage::take(&r, &self.live) {
+            Some(r) if staged_here => match stage::take(&r) {
                 Got::Staged(taken) => {
                     let why = 0;
                     let index = taken.index();
@@ -5208,7 +5208,6 @@ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
 /// place's view is looked at by its format (`crate::halves::looked`).
 fn half_twins(
     heap: &crate::descriptor::Heap,
-    live: &crate::descriptor::stage::Live,
     table: u64,
     halves: &[u32],
 ) -> Vec<(u32, View, View)> {
@@ -5220,7 +5219,7 @@ fn half_twins(
         let view = if heap.index(handle).is_none() {
             None
         } else if let Some(r) = crate::descriptor::staged_record(handle)
-            && let Some(taken) = crate::descriptor::stage::find(&r, live)
+            && let Some(taken) = crate::descriptor::stage::find(&r)
         {
             Some(taken.view().clone())
         } else {

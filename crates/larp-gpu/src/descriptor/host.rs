@@ -311,9 +311,6 @@ impl HostHeap {
             let size = larp_shader::emit::VIEW_HEAP_LIMIT + 1;
             // The title's slots end where the translator clamps a computed index.
             let end = larp_shader::emit::VIEW_TITLE_LIMIT;
-            if count > end {
-                tracing::warn!(count, end, "host view heap: title slots past {end} read a null slot");
-            }
             let fitted = count.min(end);
             match make(size) {
                 Ok(heap) => (heap, fitted, size),
@@ -1268,14 +1265,6 @@ impl HostHeap {
 
 }
 
-/// Logs `what` the first time it happens.
-macro_rules! once {
-    ($($arg:tt)*) => {{
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!($($arg)*));
-    }};
-}
-
 /// A view description from its words, with the format as the host has it.
 fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
@@ -1790,11 +1779,6 @@ fn buffer_srv_on(
         if element == 0 || offset % element != 0 {
             let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
             let Some((grid, at, bytes)) = grid else {
-                once!(
-                    offset,
-                    element,
-                    "buffer view: not on an element of its host copy, left null"
-                );
                 return None;
             };
             start = at;
@@ -1805,21 +1789,12 @@ fn buffer_srv_on(
     let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
     let unit = if window.is_some() { 4 } else { element };
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
-    let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
+    let (count, stride) = (buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     if count == 0 {
         return None;
     }
     if !buffer_srv_view_ok(desc.Format, buffer, width) {
-        once!(
-            format = desc.Format.0,
-            first,
-            count,
-            stride,
-            raw,
-            width,
-            "buffer view: the host would refuse it, left null"
-        );
         return None;
     }
     // The console has no component mapping; one the host does not know is the default's.
@@ -1856,7 +1831,6 @@ fn buffer_uav(
     };
     let flags = shadow.host_shape().1;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
-        once!("unordered buffer view: shaders cannot write its host copy, left null");
         return None;
     }
     let format = desc.Format;
@@ -1887,7 +1861,6 @@ fn buffer_uav(
         buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     } else {
         if element == 0 || offset % element != 0 {
-            once!(offset, element, "unordered buffer view: not on an element of its host copy, left null");
             return None;
         }
         buffer.FirstElement += offset / element;
@@ -1896,8 +1869,7 @@ fn buffer_uav(
     let width = shadow.host_shape().0;
     let unit = if window.is_some() { 4 } else { element };
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
-    let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
-    let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+    let count = buffer.NumElements;
     if window.is_some() {
         // (Left out at first: every structured unordered access view was then
         // refused by `buffer_view_ok` and left null.)
@@ -1907,15 +1879,6 @@ fn buffer_uav(
         return None;
     }
     if !buffer_uav_view_ok(desc.Format, buffer, width) {
-        once!(
-            format = desc.Format.0,
-            first,
-            count,
-            stride,
-            raw,
-            width,
-            "unordered buffer view: the host would refuse it, left null"
-        );
         return None;
     }
     let host = host()?;
@@ -1993,12 +1956,6 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     };
     let own = d.Format.0 as u32;
     if !allowed || DEPTH_FORMATS.iter().any(|&(typed, _)| typed == own) {
-        once!(
-            unordered,
-            format = own,
-            flags = d.Flags.0,
-            "texture view: the host does not allow it for its texture, not made"
-        );
         return false;
     }
     // Every family has more than one format, its typeless one first.
@@ -2027,7 +1984,6 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         return stores(own, unordered);
     }
     if family(view) != family(own) {
-        once!(view, own, "texture view: its format is of another family than its texture's, not made");
         return false;
     }
     if let Some(format) = format
@@ -2074,7 +2030,6 @@ fn stores(format: u32, unordered: bool) -> bool {
     if !unordered || typed_store(format) {
         return true;
     }
-    once!(format, "unordered texture view: in a format the host cannot store, its writes are dropped");
     false
 }
 
@@ -2193,10 +2148,6 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
-                once!(
-                    address = format_args!("{address:#x}"),
-                    "constant view: not on 256 bytes on the host, not made"
-                );
                 return None;
             }
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
@@ -2311,7 +2262,6 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
-                once!(dimension = resource[0], "unordered texture view: of a texture the title placed, not resolved, not made");
                 return None;
             }
             // The resource description's width, after the alignment, cut

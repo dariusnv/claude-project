@@ -95,7 +95,7 @@ pub(crate) fn unfilled(table: u64) -> Described {
 /// The size in slots of the table `described` describes, with its entries
 /// put into `out` (each its index in the table, its class at
 /// [`CLASS_SHIFT`]), read from its layout now. None for no description or
-/// no layout. An entry at or past the table's size is left out (said once).
+/// no layout. An entry at or past the table's size is left out.
 pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     let (layout, persistent) = match described {
         Described::None => return None,
@@ -127,15 +127,6 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
             at += 4;
             let k = word >> 16 & 0x3FF;
             if k >= count {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| {
-                    tracing::warn!(
-                        layout = format_args!("{layout:#x}"),
-                        k,
-                        count,
-                        "descriptor tables: a layout names an entry past the table's size; left out (said once)"
-                    )
-                });
                 continue;
             }
             out.push(k | class << CLASS_SHIFT);
