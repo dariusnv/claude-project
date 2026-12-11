@@ -3,7 +3,7 @@
 This fork of larp is cut down to one supported setup. Keep it that way unless the owner asks otherwise.
 
 ## The supported setup
-- One machine: Windows 11, an RTX 5080 (16 GB, Resizable BAR on, driver 621 or later), a Ryzen 7 7800X3D (16 threads), 32 GB RAM, NVMe drives; the game's Xbox Series executable (the one build in `larp_game::KNOWN_BUILDS`). Code assumes this machine: no checks or fallbacks for other GPUs, drivers, OS versions, core counts or memory sizes.
+- One machine: Windows 11, an RTX 5080 (16 GB, Resizable BAR on, driver 621 or later), a Ryzen 7 7800X3D (16 threads), 32 GB RAM, NVMe drives; the game's Xbox Series executable (build `b99f876b…`, 1.0.2.1; its hooks are in `larp_game::hooks`). Code assumes this machine: no checks or fallbacks for other GPUs, drivers, OS versions, core counts or memory sizes.
 - Launch: `bin\larp.exe run <game exe> --console series-x --execute` (`docs\launchers\4-Play-SeriesX-Gamepad-Xbox.bat`). The CLI has `run` and `nv-profile` only (`apps/larp/src/main.rs`).
 - An Xbox controller over XInput, with rumble. The keyboard is used only for the F10 settings menu and the mod menu key.
 - Series X profile, DLSS (DLAA = `native`), borderless window, a frame-rate cap. F10 menu: `crates/larp-hle/src/settings/`, options in `crates/larp-game/src/settings.rs`.
