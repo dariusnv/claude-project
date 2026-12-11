@@ -3289,7 +3289,6 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
             list.keep(&p.pso);
             list.keep(&p.root);
@@ -3898,7 +3897,6 @@ impl State {
                     .map(|s| s.chars().take(200).collect())
                     .collect();
                 tracing::error!(why, "host device: removed while buffer views of the heap were made; perhaps one of: {last:#?}");
-                crate::host::log_removal_context();
             }
             let mut merged = Vec::with_capacity(slots.len());
             for cell in results.iter() {
@@ -3922,7 +3920,6 @@ impl State {
                             .map(|s| s.chars().take(200).collect())
                             .collect();
                         tracing::error!(why, slot = index, "host device: removed while buffer views of the heap were made; one of: {last:#?}");
-                        crate::host::log_removal_context();
                     }
                     look_one(heap, host, index, n >= named, stale_taken.contains(&index))
                 })

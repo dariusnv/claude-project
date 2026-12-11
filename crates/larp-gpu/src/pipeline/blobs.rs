@@ -381,11 +381,6 @@ pub(crate) fn label(text: String) {
     LABEL.with(|l| *l.borrow_mut() = text);
 }
 
-/// The pipeline this thread is making ([`label`]).
-fn label_now() -> String {
-    LABEL.with(|l| l.borrow().clone())
-}
-
 /// A creation of this thread, listed in [`CALLS`] until dropped.
 struct Call(u32, u64);
 
@@ -408,26 +403,6 @@ impl Drop for Call {
     }
 }
 
-/// For the report when the host device is removed: the pipeline creations
-/// running at that moment.
-pub(crate) fn removal_note() -> String {
-    use std::fmt::Write;
-    let now = crate::host::now_us();
-    let mut text = String::from("pipelines: ");
-    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
-    if calls.is_empty() {
-        text.push_str("no creation running");
-    }
-    for (i, (thread, what, name, since)) in calls.iter().enumerate() {
-        let _ = write!(
-            text,
-            "{}{what} of {name} running for {:.1} ms on thread {thread}",
-            if i == 0 { "" } else { ", " },
-            now.saturating_sub(*since) as f64 / 1000.0
-        );
-    }
-    text
-}
 
 /// A pipeline's name on disk: the hash of what its host
 /// description holds.
@@ -678,8 +653,7 @@ fn pipeline_in<T>(
     if kind != "compute" && skip_if_on_disk_in(store, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
-    let began = Instant::now();
-    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+    let replace = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
@@ -691,22 +665,13 @@ fn pipeline_in<T>(
                     let driver = created.elapsed();
                     note_in_play(true, driver);
                     LOADED.fetch_add(1, Relaxed);
-                    crate::host::trail(|| {
-                        format!(
-                            "pipeline blobs: created {} from its blob in {:.1} ms",
-                            label_now(),
-                            began.elapsed().as_secs_f64() * 1e3
-                        )
-                    });
                     return Ok(pso);
                 }
-                Err(e) => (format!("its blob refused: {e}"), true),
+                Err(_) => true,
             }
         }
-        Found::Absent => ("no blob".to_owned(), false),
-        Found::Damaged => {
-            ("its blob damaged".to_owned(), true)
-        }
+        Found::Absent => false,
+        Found::Damaged => true,
     };
     let created = Instant::now();
     let pso = {
@@ -716,13 +681,6 @@ fn pipeline_in<T>(
     let driver = created.elapsed();
     note_in_play(false, driver);
     MADE.fetch_add(1, Relaxed);
-    crate::host::trail(|| {
-        format!(
-            "pipeline blobs: made {} in {:.1} ms ({found})",
-            label_now(),
-            began.elapsed().as_secs_f64() * 1e3
-        )
-    });
     let Some(store) = store else { return Ok(pso) };
     let blob = cached_blob(&pso);
     match blob {

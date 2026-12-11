@@ -1327,12 +1327,6 @@ pub(crate) fn let_go_idle() {
     if gone.is_empty() {
         return;
     }
-    let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
-    crate::host::trail(|| {
-        format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
-    });
-    for _ in &gone {
-    }
     // Hand off release-only Shadow drops in <=16 MiB batches to bounded
     // larp-reaper once in-flight submissions complete.
     batch_shadow_chunks(gone, |s| s.len, |batch_bytes, batch| {

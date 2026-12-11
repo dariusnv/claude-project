@@ -743,11 +743,6 @@ pub(crate) fn save_lists_soon() {
     blobs::save_soon();
 }
 
-/// The pipelines' part of the report when the host device is removed
-/// (`blobs::removal_note`).
-pub(crate) fn removal_note() -> String {
-    blobs::removal_note()
-}
 
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title

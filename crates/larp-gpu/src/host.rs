@@ -1213,7 +1213,6 @@ fn retire_into<T, E>(
     #[cfg(test)]
     run_retire_entry_hook();
     if let Some(_gate) = try_enter_idle_retire_gate() {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
     }
@@ -1221,14 +1220,12 @@ fn retire_into<T, E>(
         let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
         let last_token = REGISTERING.load(Ordering::SeqCst) & REG_TOKEN_MASK;
         if last_token > win.retired_contiguous {
-            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
             pend(&mut win, last_token, object);
             return;
         }
         STARTED.load(Ordering::SeqCst)
     };
     if started <= FINISHED.load(Ordering::SeqCst) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
     }
@@ -1237,14 +1234,12 @@ fn retire_into<T, E>(
         if started <= FINISHED.load(Ordering::SeqCst) {
             Some(object)
         } else {
-            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
             retired.push(entry(started, object));
             RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
             None
         }
     };
     if let Some(object) = drop_now {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
     }
 }
@@ -1371,10 +1366,6 @@ fn reap(bytes: usize, batch: Vec<ReleaseEntry>) {
     drop(batch);
 }
 
-/// Objects [`retire`] dropped at once (no submission was running) and
-/// kept until a running submission finished, since the start.
-static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
 /// For tests: the objects that wait for a submission to finish now
 /// ([`RETIRED`], [`RETIRED_RELEASE`], and any pre-[`STARTED`]
 /// [`SUBMIT_WINDOW`] items).
@@ -1408,18 +1399,6 @@ pub(crate) fn retired_waiting() -> usize {
     retired + release + pending
 }
 
-/// What the layer did to the host's objects lately, newest last (sweeps
-/// that let host copies go, pipeline creations and trims): said
-/// once when the host device is removed ([`log_removal_context`]), with
-/// what the submitting thread and the pipeline workers were doing at that
-/// moment. A device the driver removes "internally" names no command, and
-/// the pass that happens to notice first names only the view it was at:
-/// such losses each came within a few ms of a pipeline creation that no
-/// line of the log tied to them.
-static TRAIL: Mutex<std::collections::VecDeque<(u64, u32, String)>> = Mutex::new(std::collections::VecDeque::new());
-/// The entries kept.
-const TRAIL_MOST: usize = 96;
-
 /// Microseconds since the first call.
 pub(crate) fn now_us() -> u64 {
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
@@ -1430,94 +1409,6 @@ pub(crate) fn now_us() -> u64 {
 pub(crate) fn thread_id() -> u32 {
     // SAFETY: a plain query.
     unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
-}
-
-/// Notes something done to the host's objects ([`TRAIL`]).
-pub(crate) fn trail(what: impl FnOnce() -> String) {
-    let entry = (now_us(), thread_id(), what());
-    let mut trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
-    if trail.len() >= TRAIL_MOST {
-        trail.pop_front();
-    }
-    trail.push_back(entry);
-}
-
-/// What the submitting thread is doing (0 nothing: between submissions,
-/// 1 preparing one, 2 waiting for the card to run it, 3 copying back what
-/// it wrote), the lists of that submission, and since when ([`now_us`]).
-static SUBMITTING: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-
-fn submitting(phase: u64, lists: usize) {
-    SUBMITTING[1].store(lists as u64, Ordering::Relaxed);
-    SUBMITTING[2].store(now_us(), Ordering::Relaxed);
-    SUBMITTING[0].store(phase, Ordering::Relaxed);
-}
-
-/// What was going on when the host device went: whether a submission was
-/// on the card, the pipeline creations running,
-/// and the trail.
-pub(crate) fn removal_context() -> String {
-    use std::fmt::Write;
-    let now = now_us();
-    let ms = |at: u64| now.saturating_sub(at) as f64 / 1000.0;
-    let phase = SUBMITTING[0].load(Ordering::Relaxed);
-    // Submissions sent ahead ([`Host::execute_late`]) run on the card whatever the
-    // submitting thread is doing.
-    let open = STARTED.load(Ordering::Relaxed).saturating_sub(FINISHED.load(Ordering::Relaxed));
-    let card = match (phase, open) {
-        (2, _) => String::new(),
-        (_, 0) => " (nothing of ours was running on the card)".to_owned(),
-        (_, n) => format!(" ({n} submissions started and not finished)"),
-    };
-    let phase = match phase {
-        0 => "between submissions",
-        1 => "preparing a submission",
-        2 => "waiting for the card to run a submission",
-        _ => "copying back what a submission wrote",
-    };
-    let mut text = format!(
-        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; retirement requests since startup {} immediate and {} deferred; retirement entries queued for numbered submissions now {}; submissions started {} finished {}",
-        SUBMITTING[1].load(Ordering::Relaxed),
-        ms(SUBMITTING[2].load(Ordering::Relaxed)),
-        crate::pipeline::removal_note(),
-        RETIREMENTS[0].load(Ordering::Relaxed),
-        RETIREMENTS[1].load(Ordering::Relaxed),
-        RETIRED_QUEUED.load(Ordering::Relaxed),
-        STARTED.load(Ordering::Relaxed),
-        FINISHED.load(Ordering::Relaxed),
-    );
-    let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = write!(text, "; the last {} things done, newest last:", trail.len());
-    for (at, thread, what) in trail.iter() {
-        let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
-    }
-    text
-}
-
-/// Says [`removal_context`] in the log, once: called by whoever finds the
-/// host device removed. Then the flights still in the line, with their
-/// lists' pipelines (those the relay took out of it to land are said
-/// where it finds the removal, [`Host::relay_land`]); not waited for if
-/// another thread holds the line.
-pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if SAID.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    tracing::error!("device removal: {}", removal_context());
-    crate::tdr::note_removal();
-    let line = match LINE.try_lock() {
-        Ok(line) => line,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            tracing::error!("device removal: the line of flights sent ahead was held by another thread; its flights are not said");
-            return;
-        }
-    };
-    let flights = flights_of(&line);
-    if !flights.is_empty() {
-        say_flights(&flights, "in the line at the removal", true);
-    }
 }
 
 
@@ -1538,7 +1429,6 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             text.push_str(&format!("; device removed: {e}"));
-            log_removal_context();
         }
     }
     tracing::error!("{text}");
@@ -1767,7 +1657,6 @@ fn create() -> windows::core::Result<Host> {
         let device = create_host_device()?;
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
-        crate::tdr::log();
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -2039,8 +1928,6 @@ pub(crate) struct HostList {
     /// is opened again, given back ([`HostList::release`]) or dropped. The
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
-    /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: Mutex<std::collections::BTreeSet<String>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -5517,7 +5404,6 @@ impl Host {
             prelude,
             behind: OnceLock::new(),
             leases: Mutex::new([lease, None, None]),
-            pipelines: Mutex::default(),
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             indirect_args: Mutex::default(),
@@ -7121,7 +7007,6 @@ impl Host {
                     // every flight the line held, the ones the card finished
                     // before the fault among them: which one it stood in is
                     // not known here, so all are named.
-                    say_flights(&flights, "landing at the removal", true);
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
                     fail(format_args!(
                         "host GPU device removed after {} submissions sent ahead of {} lists",
@@ -7846,7 +7731,6 @@ impl Host {
         self.sweep(true);
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        submitting(1, 1);
         let number = active.advance_started();
         self.object_send(number);
         let from = submitted[crate::queues::GRAPHICS];
@@ -7864,7 +7748,6 @@ impl Host {
             Ok(fence) => fence,
             Err(e) => fail(format_args!("the present's copy could not be sent and followed by a signal ({e})")),
         };
-        submitting(0, 0);
         {
             let mut line = line();
             line.lists += 1;
@@ -7942,7 +7825,6 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        submitting(1, runs.len());
         // Flights in the air ([`Host::execute_late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -8329,7 +8211,6 @@ impl Host {
                     writes.push((at, what, bytes, mark));
                 }
             }
-            submitting(0, 0);
             let sent = Sent {
                 number: this_submission,
                 queue,
@@ -8344,7 +8225,6 @@ impl Host {
             return Some((submitted, sent));
         }
         let groups = [&lists[..]];
-        submitting(2, runs.len());
         // Behind every copy the copy queue was sent so far, as above.
         self.behind_copies(crate::queues::GRAPHICS);
         for group in groups.iter() {
@@ -8368,23 +8248,12 @@ impl Host {
         let gpu = prepared.elapsed();
         // The host resets a device whose submission runs for about 2 s.
         if gpu > std::time::Duration::from_millis(250) {
-            let pipelines: std::collections::BTreeSet<String> = runs
-                .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
-                .collect();
-            tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
+            tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), "host submission: slow, over 250 ms");
         }
         // SAFETY: a plain query.
         if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-            // Flights sent ahead were settled before this submission was
-            // sent: the card stood in one of these lists.
-            for (n, run) in runs.iter().enumerate() {
-                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
-            }
             fail(format_args!("host GPU device removed after a submission of {} lists", runs.len()));
         }
-        submitting(3, runs.len());
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
@@ -8402,7 +8271,6 @@ impl Host {
                 what.write(at as *mut u8, bytes);
             }
         }
-        submitting(0, 0);
         // With the relay: nothing is in the air now, so no fetch still to
         // be merged is older than the sends to card copies so far, and
         // their notes can go.
@@ -8618,7 +8486,6 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -8993,14 +8860,6 @@ impl HostList {
         !self.has_barrier.load(Ordering::Relaxed)
             && !self.queries.has_work()
             && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-    }
-
-    /// Notes a pipeline the list binds.
-    pub(crate) fn used_pipeline(&self, name: &str) {
-        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
-        }
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -10108,48 +9967,6 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize, in_place: bool) {
     });
 }
 
-/// The flights in `line`, oldest first.
-fn flights_of(line: &Line) -> Vec<&Flight> {
-    line.line
-        .iter()
-        .filter_map(|l| match l {
-            Late::Run(flight) => Some(flight),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Says `flights` (oldest first, the order they land in; each host queue
-/// runs its own in that order): their numbers, then each one's lists in
-/// the order they run, each with its
-/// pipelines (the title's programs it binds, and of the layer's own passes
-/// the host ray-tracing builds and position copies). `what` heads every
-/// line; `error` says them as errors, else as warnings.
-fn say_flights(flights: &[&Flight], what: &str, error: bool) {
-    macro_rules! say {
-        ($($t:tt)*) => {
-            if error { tracing::error!($($t)*) } else { tracing::warn!($($t)*) }
-        };
-    }
-    let numbers: Vec<u64> = flights.iter().map(|f| f.number).collect();
-    say!("{what}: {} flights, oldest first (the order they land in): submissions {numbers:?}", flights.len());
-    for f in flights.iter() {
-        for (k, &n) in f.order.iter().enumerate() {
-            let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
-            let pipelines = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let count = "";
-            say!(
-                "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {count}pipelines {pipelines:?}",
-                f.number,
-                crate::queues::name(f.queue),
-                f.fence,
-                k + 1,
-                f.order.len()
-            );
-        }
-    }
-}
-
 /// Maximum time [`wait_card`] waits for a GPU fence before treating it as a
 /// hung card or unsignaled fence and ending the run.
 const CARD_WAIT_TIMEOUT_SECS: u32 = 60;
@@ -10929,12 +10746,12 @@ mod execute_own_retirement_tests {
         retire_release(64, FlagOnDrop(retired_release.clone()));
         assert!(!retired.load(Ordering::SeqCst));
         assert!(!retired_release.load(Ordering::SeqCst));
-        assert!(removal_context().contains("retirement entries queued for numbered submissions now 0;"));
+        assert_eq!(RETIRED_QUEUED.load(Ordering::Relaxed), 0);
 
         // Advancing `STARTED` to 11 drains pending items and stamps them 11.
         assert_eq!(guard.advance_started(), 11);
         assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
-        assert!(removal_context().contains("retirement entries queued for numbered submissions now 2;"));
+        assert_eq!(RETIRED_QUEUED.load(Ordering::Relaxed), 2);
 
         // `bury(10)` must keep items stamped for submission 11; `bury(11)` drops them.
         bury(10);
@@ -13075,7 +12892,6 @@ pub(crate) mod list_test_support {
             prelude: OnceLock::new(),
             behind: OnceLock::new(),
             leases: Mutex::new([None, None, None]),
-            pipelines: Mutex::default(),
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             indirect_args: Mutex::default(),

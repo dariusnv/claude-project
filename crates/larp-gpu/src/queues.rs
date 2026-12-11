@@ -92,11 +92,6 @@ pub(crate) const fn other(queue: usize) -> usize {
     1 - queue
 }
 
-/// A host queue's name for the log.
-pub(crate) fn name(queue: usize) -> &'static str {
-    if queue == COMPUTE { "compute" } else { "graphics" }
-}
-
 /// Why a host queue was told to wait for the other ([`waited`]): a value
 /// wait of the title's met by a flight's bottom-of-pipe write.
 pub(crate) const WHY_TITLE: usize = 0;
