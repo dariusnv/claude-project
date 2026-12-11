@@ -666,12 +666,6 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
     let whole = !pool && !handle.is_null();
     if !whole && !pool {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(
-            n,
-            %error,
-            "physical pages: a section could not be committed whole, made reserved with its pages committed as they are mapped"
-        );
         handle = make(SEC_RESERVE);
     }
     if handle.is_null() {

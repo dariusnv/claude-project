@@ -996,11 +996,7 @@ impl Layout {
         // a depth pitch shorter than a slice's rows would make them.
         let ordered = depth == 1 || depth_pitch >= (m.height as usize - 1) * row_pitch + bytes;
         let workers = if DETILE && ordered && units >= 8 && total >= PARALLEL_MIN_BYTES {
-            std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .min(4)
-                .min(total / (2 << 20))
-                .min(units)
+            4
         } else {
             1
         };

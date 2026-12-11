@@ -127,11 +127,6 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     let backslash = u16::from(b'\\');
     let mut out = if root.starts_with(&VERBATIM) {
         root.to_vec()
-    } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
-        let mut out = VERBATIM.to_vec();
-        out.extend("UNC\\".encode_utf16());
-        out.extend_from_slice(unc);
-        out
     } else {
         [&VERBATIM[..], root].concat()
     };
@@ -724,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_verbatim_and_unc_roots_without_double_prefix() {
+    fn rewrite_verbatim_roots_without_double_prefix() {
         // Already-verbatim host root must not become `\\?\\\?\C:\...`.
         let vroot = utf16(r"\\?\C:\Games\Title");
         assert_eq!(
@@ -734,17 +729,6 @@ mod tests {
                 &utf16(r"\data/sub\file.bin")
             )),
             r"\\?\C:\Games\Title\data\sub\file.bin"
-        );
-
-        // UNC host root must become `\\?\UNC\server\share\...`, not `\\?\\\server\...`.
-        let unc_root = utf16(r"\\server\share\Title");
-        assert_eq!(
-            from_zutf16(&rewrite_with_root(
-                &unc_root,
-                true,
-                &utf16(r"\data\file.bin")
-            )),
-            r"\\?\UNC\server\share\Title\data\file.bin"
         );
 
         // Bare drive root in verbatim mode must preserve the trailing `\` so it names

@@ -264,7 +264,7 @@ extern "system" fn window_proc(
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title("window closed", Box::new(|| {}));
+        end_title(Box::new(|| {}));
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
@@ -308,12 +308,11 @@ extern "system" fn window_proc(
 
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
-pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
+pub(crate) fn end_title(then: Box<dyn FnOnce() + Send>) {
     static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
-    tracing::info!("title: constraining then suspending ({why})");
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
@@ -367,9 +366,8 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
         }
         command.spawn()
     });
-    match spawned {
-        Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
-        Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
+    if let Err(e) = spawned {
+        tracing::warn!(%e, "relaunch: failed, the title just ends");
     }
 }
 

@@ -157,9 +157,7 @@ fn owned_ids() -> &'static [String] {
             let exe = std::env::current_exe().ok()?;
             std::fs::read_to_string(exe.parent()?.join("owned.txt")).ok()
         });
-        let ids = parse_owned(&list.unwrap_or_default());
-        tracing::info!(owned = ?ids, "store: add-ons the user owns (LARP_OWNED)");
-        ids
+        parse_owned(&list.unwrap_or_default())
     })
 }
 

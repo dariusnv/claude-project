@@ -23,7 +23,7 @@ mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -124,8 +124,6 @@ static LOD_WANT: AtomicU32 = AtomicU32::new(0);
 /// Where the title keeps that scale in the image (the table's global; `0`
 /// until `apps/larp` `hooks.rs` `lod_scale` installed it).
 static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
-/// Corrections said so far, to the log's sixteen lines a run.
-static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the settings menu is open (read without the state's lock).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
@@ -176,9 +174,6 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&new, path)
 }
 
-/// Reads the settings file at `path`, writing it with its defaults first
-/// if there is none, and says in the log what it changes. Call before the
-/// title runs.
 /// Returns the explicitly requested output resolution `(width, height)` from
 /// `settings.ini`, or `None` when left at default.
 pub fn requested_resolution() -> Option<(u32, u32)> {
@@ -194,20 +189,18 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+/// Reads the settings file at `path`, writing it with its defaults first
+/// if there is none. Call before the title runs.
 pub fn load(path: PathBuf) {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
-            match save(&path, &text) {
-                Ok(()) => println!(
-                    "settings       {} written with its defaults",
-                    path.display()
-                ),
-                Err(e) => tracing::warn!(
+            if let Err(e) = save(&path, &text) {
+                tracing::warn!(
                     "settings: {} not written ({e}), the defaults are used",
                     path.display()
-                ),
+                );
             }
             text
         }
@@ -262,35 +255,11 @@ pub fn load(path: PathBuf) {
         o.running = o.wanted;
         ours(o.def.target, o.written());
     }
-    let set: Vec<String> = opts
-        .iter()
-        .filter(|o| o.wanted.is_some())
-        .map(|o| format!("{}={}", o.def.key, o.text(o.wanted)))
-        .collect();
-    println!(
-        "settings       {}: {}",
-        path.display(),
-        if set.is_empty() {
-            "every option at default (the title's own values)".to_owned()
-        } else {
-            format!(
-                "{} of {} options set: {}",
-                set.len(),
-                opts.len(),
-                set.join(", ")
-            )
-        }
-    );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         if let Some(value) = o.written() {
             let (width, height) = size_of(value);
             larp_gpu::set_present_size(width, height);
         }
-        let given = match o.running {
-            Some(i) => format!("{} from {}", o.def.choices[i].text, path.display()),
-            None => "the title's own, its saved setting".to_owned(),
-        };
-        println!("resolution     the title's output size this run: {given}");
     }
     *state() = Some(State {
         path,
@@ -352,16 +321,6 @@ fn lod_hold(want: u32, at: usize) -> Option<u32> {
     Some(was)
 }
 
-/// Whether a correction may be said: sixteen lines a run, then silence.
-fn lod_say(said: &AtomicU8) -> bool {
-    let n = said.load(Ordering::Relaxed);
-    if n >= 16 {
-        return false;
-    }
-    said.store(n + 1, Ordering::Relaxed);
-    true
-}
-
 /// One hold of the title's world LOD scale: what the `lod_scale` option
 /// asked for is put back whenever the title has replaced it (its LOD
 /// start-up stores 1.0 at +0x1df504d, a subsystem init 0.0 at +0x5c7c855,
@@ -373,16 +332,7 @@ fn lod_say(said: &AtomicU8) -> bool {
 /// (no hook of it in this build).
 pub fn lod_scale_once() {
     let want = LOD_WANT.load(Ordering::Relaxed);
-    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
-        return;
-    };
-    if lod_say(&LOD_SAID) {
-        tracing::info!(
-            "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
-            f32::from_bits(want),
-            f32::from_bits(was)
-        );
-    }
+    lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed));
 }
 
 /// Reads a field of a settings block.
@@ -478,7 +428,6 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
-    let mut ours = Vec::new();
     for o in &mut s.opts {
         if o.def.key == "object_detail_distance" {
             lod_want(o.written());
@@ -495,26 +444,8 @@ pub unsafe fn applying(block: *mut u8) {
                 }
                 // SAFETY: as above, and writable (the caller).
                 unsafe { put(block, o.def.target, v) };
-                if first {
-                    ours.push(format!(
-                        "{} {} (the title's {})",
-                        o.def.key,
-                        o.number(v),
-                        o.number(was)
-                    ));
-                }
             }
         }
-    }
-    if first {
-        println!(
-            "settings       the title's first settings apply: {}",
-            if ours.is_empty() {
-                "nothing of ours in it".to_owned()
-            } else {
-                format!("ours put in: {}", ours.join(", "))
-            }
-        );
     }
 }
 
@@ -566,7 +497,7 @@ pub unsafe fn asking(manager: usize) {
     unsafe {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
-    let mut given = Vec::new();
+    let mut given = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
@@ -577,52 +508,34 @@ pub unsafe fn asking(manager: usize) {
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
-            given.push(format!("{}={}", o.def.key, o.number(v)));
+            given = true;
         }
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
-    if given.is_empty() {
+    if !given {
         return;
     }
     // SAFETY: the manager's vtable and its set slot (the table); the set
     // reads the copy (frame_settings_copy into its pending block) and does
     // not keep it.
-    let changed = unsafe {
+    unsafe {
         let vtable = *(manager as *const usize);
         let set: extern "system" fn(usize, usize) -> u8 =
             std::mem::transmute(*((vtable + m.set_slot) as *const usize));
-        set(manager, block as usize)
-    };
-    println!(
-        "settings       given at once to the title's settings manager ({}): {}{}",
-        thread(),
-        given.join(", "),
-        if changed & 1 != 0 {
-            ""
-        } else {
-            "; it took no change"
-        }
-    );
+        set(manager, block as usize);
+    }
     drop(copy);
-}
-
-/// The calling thread, for the log.
-fn thread() -> String {
-    // SAFETY: a plain query.
-    let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-    format!("thread {id}")
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::atomic::Ordering;
 
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Target, size_of};
 
     use super::{
-        Opt, Pick, State, applying, file, get, lod_hold, lod_say, menu,
+        Opt, Pick, State, applying, file, get, lod_hold, menu,
         parse, put, state,
     };
 
@@ -643,30 +556,23 @@ mod tests {
     }
 
     /// The hold writes only when the title's value differs from what was
-    /// asked for: a correction says its line once, an equal value and a run
-    /// with nothing asked for are silent, and the log stops at sixteen.
+    /// asked for: an equal value and a run with nothing asked for are left
+    /// as they are.
     #[test]
-    fn the_lod_hold_corrects_only_a_differing_value_and_says_it_sixteen_times() {
+    fn the_lod_hold_corrects_only_a_differing_value() {
         let mut cell = 1.0f32.to_bits();
         let at = std::ptr::addr_of_mut!(cell) as usize;
         let read = || unsafe { (at as *const u32).read_volatile() };
         // The title's LOD start-up stored 1.0: the asked 2.0 goes back, once.
         assert_eq!(lod_hold(2.0f32.to_bits(), at), Some(1.0f32.to_bits()));
         assert_eq!(f32::from_bits(read()), 2.0);
-        // Already the asked value: nothing written, nothing said.
+        // Already the asked value: nothing written.
         assert_eq!(lod_hold(2.0f32.to_bits(), at), None);
         // Nothing asked for: the title's own value stays as it is.
         assert_eq!(lod_hold(0, at), None);
         assert_eq!(f32::from_bits(read()), 2.0);
         // No global installed yet: nothing.
         assert_eq!(lod_hold(2.0f32.to_bits(), 0), None);
-        let said = std::sync::atomic::AtomicU8::new(0);
-        for i in 0..16 {
-            assert!(lod_say(&said), "line {i}");
-        }
-        assert_eq!(said.load(Ordering::Relaxed), 16);
-        assert!(!lod_say(&said), "sixteen lines a run");
-        assert_eq!(said.load(Ordering::Relaxed), 16);
     }
 
     /// The title's first [`applying`] of a block holding its own `taa`:

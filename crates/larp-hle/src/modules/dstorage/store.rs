@@ -204,13 +204,8 @@ pub(crate) fn open(dir: PathBuf) {
                 }
             }
         });
-    if started.is_err() {
-        if let Some(store) = STORE.get() {
-            fail_open_with(store, &STATE, &WRITING);
-        } else {
-            STATE.store(FAILED, Release);
-            WRITING.store(false, Release);
-        }
+    if started.is_err() && let Some(store) = STORE.get() {
+        fail_open_with(store, &STATE, &WRITING);
     }
 }
 
@@ -476,13 +471,7 @@ fn write(store: &Store, mut files: Files) {
             continue;
         }
         match append_entry(store, &mut files, &entry, &mut write_buf) {
-            Ok(WriteOutcome::Stored) => {}
-            Ok(WriteOutcome::Duplicate) => {
-            }
-            Ok(WriteOutcome::OverCap) => {
-            }
-            Ok(WriteOutcome::Oversized) => {
-            }
+            Ok(_) => {}
             Err(error) => {
                 tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
                 stop_writing_with(store, &WRITING);
@@ -688,12 +677,8 @@ impl Wanted<'_> {
             return None;
         };
         match self.read(store, loc) {
-            Ok(stored) => {
-                Some(stored)
-            }
-            Err(Unread::NoReader) => {
-                None
-            }
+            Ok(stored) => Some(stored),
+            Err(Unread::NoReader) => None,
             Err(Unread::Bad) => {
                 let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
                 if index.get(&self.key) == Some(&loc) {

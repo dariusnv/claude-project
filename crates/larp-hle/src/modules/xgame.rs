@@ -75,14 +75,12 @@ extern "system" fn launch_new_game(
     _user: *const c_void,
 ) {
     let (exe, args) = (text(exe).unwrap_or_default(), text(args).unwrap_or_default());
-    tracing::info!(exe, args, "XLaunchNewGame: relaunching");
     let current = runtime::main_image()
         .and_then(runtime::image_path)
         .unwrap_or_default();
     let ours: Vec<_> = std::env::args_os().skip(1).collect();
     let command = relaunch_args(ours, current.as_os_str(), &exe, &args);
     super::lifecycle::end_title(
-        "XLaunchNewGame",
         Box::new(move || super::lifecycle::relaunch(command)),
     );
     loop {
@@ -140,7 +138,7 @@ extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
     true
 }
 
-/// Accepted and dropped; the name goes to the debug log.
+/// Accepted and dropped.
 extern "system" fn write_event(
     _: This,
     _user: *const c_void,

@@ -302,7 +302,7 @@ fn find_module(path: &str) -> Option<*mut c_void> {
     if let Some(base) = runtime::image_named(&file) {
         return Some(base as *mut c_void);
     }
-    // DLLs the host has too are real host modules, whatever `--strict` says.
+    // DLLs the host has too are real host modules.
     let host_dll = HostPolicy::default().allows(&file);
     if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
         return Some(handle(m));

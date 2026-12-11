@@ -155,14 +155,13 @@ fn apply(s: &mut State) {
         (0, later) => format!("Saved {later} for the next start{saved}"),
         (now, later) => format!("Applied {now}, saved {later} for the next start{saved}"),
     };
-    println!("settings       menu: {}", s.menu.note);
 }
 
 /// The file's value of option `o` becomes `to`, and goes to the title at
 /// once where the option takes it; when it takes effect.
 fn change(s: &mut State, o: usize, to: Pick) -> When {
     let opt = &mut s.opts[o];
-    let (was, def) = (opt.text(opt.wanted), opt.def);
+    let def = opt.def;
     opt.wanted = to;
     s.file.set(def.key, to.map_or("default", |i| def.choices[i].text), def.page);
     let when = opt.when(s.live);
@@ -177,7 +176,6 @@ fn change(s: &mut State, o: usize, to: Pick) -> When {
         }
         When::Start(_) => {}
     }
-    println!("settings       menu: {} {was} -> {}, {}", def.key, opt.text(to), super::file::when(when));
     when
 }
 
