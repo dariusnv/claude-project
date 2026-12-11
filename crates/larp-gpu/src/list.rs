@@ -246,8 +246,8 @@ unsafe impl Send for Idle {}
 /// submission, and the title's list needs another. Each was made new and
 /// thrown away after its run: a hundred a frame in gameplay, each two
 /// command allocators and two lists, and for four in ten a budget and an
-/// argument buffer (one run: "104 host lists made 21.2 ms" a frame, and the
-/// graphics kernel's time to free them).
+/// argument buffer (milliseconds a frame of making, and the graphics
+/// kernel's time to free them).
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
 /// The most host lists kept idle, and the most upload memory they may keep
@@ -256,10 +256,8 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// here is made again at the next need, with its prelude's list and its
 /// budget and argument buffers, and on Microsoft's runtime each
 /// of those is an allocation of the graphics kernel's own, mapped into the
-/// card's address space and unmapped again (one run, native Windows, at
-/// 128: 45 host lists made a frame, 250 allocations a second, the card
-/// running packets 8% of the time; under vkd3d-proton they are pieces of
-/// larger allocations and 7 lists a frame were made).
+/// card's address space and unmapped again (at 128, dozens of host lists
+/// were made a frame).
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 
 /// Draw states of lists that have run, cleared (`State::clear`), for the
@@ -531,7 +529,7 @@ fn waited(address: u64, bytes: usize) -> bool {
 /// With nothing recorded since a part that ended at a write, and no wait
 /// between, the write joins that part: nothing lies between the two
 /// places. Without a new host list the write stays in the host list it was
-/// recorded in and counts when that one has run (said once, counted).
+/// recorded in and counts when that one has run (said once).
 fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
@@ -925,19 +923,14 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
 ///
 /// The title runs its fourteen job threads at `HIGHEST` and the threads
 /// that record its lists at `NORMAL`. On the console each has a processor
-/// of its own; on a host with fewer cores than the title keeps busy (an
-/// 8-core Ryzen 7 3700X: the process held ~92% of all 16 hardware threads
-/// in the city) the scheduler lets any ready job thread go first, and the
-/// long recording tasks at the end of a frame wait. Measured there
-/// (RTX 3080, A/B/A/B, frame time against draws): 2.3 ms less a frame
-/// (+-0.45). Only the recording threads are touched: a thread already at
-/// `HIGHEST` or above (the render thread) is left as it is, and nothing is
-/// ever lowered below where it was.
+/// of its own; on a host with fewer cores than the title keeps busy the
+/// scheduler lets any ready job thread go first, and the long recording
+/// tasks at the end of a frame wait. Only the recording threads are
+/// touched: a thread already at `HIGHEST` or above (the render thread) is
+/// left as it is, and nothing is ever lowered below where it was.
 ///
-/// On native Windows D3D12 (RTX 4070, Ryzen 5 7600) the card's busy share
-/// went from 78% to 91%, and the frame from 35.6 ms to 34.0 ms, in the
-/// same scene (7,185 and 7,855 draws a frame); before it the card sat
-/// idle about 9 ms a frame waiting for a submission the CPU had not sent.
+/// Before it the card sat idle several milliseconds a frame waiting for a
+/// submission the CPU had not sent.
 fn recording_priority() {
     use std::cell::Cell;
     use windows::Win32::System::Threading::{
@@ -1312,7 +1305,7 @@ extern "system" fn copy_texture_region(
         // into a host buffer of ours; once it has run they go to the
         // title's buffer (`HostList::defer_read_back`).
         // The title reads two tiny float targets back every frame (5x1
-        // and 1x1 RGBA32F, 80 and 16 bytes: one run), and read a buffer
+        // and 1x1 RGBA32F, 80 and 16 bytes), and read a buffer
         // nobody wrote.
         let _ = read_back(list, dst, x, y, z, src, source_box);
         return;
@@ -1339,8 +1332,8 @@ extern "system" fn copy_texture_region(
             let Some((buffer, staging)) = list.upload(host, bytes) else {
                 return;
             };
-            // The list owns this mapped D3D12 upload buffer. Wine can report
-            // its address as MEM_FREE, so use the host-upload path.
+            // The list owns this mapped D3D12 upload buffer: the host-upload
+            // path.
             list.defer_fill(staging, data, bytes as usize, false);
             (buffer, 0)
         };
@@ -2602,12 +2595,10 @@ impl ValueWait {
     /// read, `crate::host::copy_mapped`). Asking Windows first whether the
     /// memory is committed (`VirtualQuery`) walks the page tables to the
     /// end of the region: the title keeps these values in a 1.1 GB
-    /// allocation (0xd00000000), where one question took about 8 ms, and a
+    /// allocation (0xd00000000), where one question took milliseconds, and a
     /// queue asks at every submission and every signal, for each queue that
-    /// stands at a wait (the title has five queues). That was
-    /// 1.0-2.2 s of every cutscene frame on the thread that submits (several
-    /// runs: "between its submissions ... kernel"; 47 of 110 looks at
-    /// that thread in one run found it in this question).
+    /// stands at a wait (the title has five queues). That was a second or
+    /// more of every cutscene frame on the thread that submits.
     pub(crate) fn met(&self) -> bool {
         let met = self.holds();
         met
@@ -2745,7 +2736,7 @@ fn write_value(this: This, address: u64, what: Written, bytes: usize) {
 }
 
 /// The title wrote a value at the bottom of the pipe (not a timestamp, not
-/// a query result): listed (diagnostics).
+/// a query result).
 fn value_written(this: This, address: u64) {
     if address == 0 || this.is_null() {
         return;

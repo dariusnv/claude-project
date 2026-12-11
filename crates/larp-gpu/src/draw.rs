@@ -455,8 +455,7 @@ impl Memo {
 }
 
 /// The temporaries of a bind, kept with the list's state so that a bind
-/// allocates none (a run's profile: heap allocation 6% of the recording
-/// threads' samples). Each is emptied where it is filled; what one holds
+/// allocates none. Each is emptied where it is filled; what one holds
 /// between binds is never read.
 #[derive(Default)]
 struct Scratch {
@@ -1274,8 +1273,7 @@ type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 /// Of the views looked at, by what named them: the slot was written; a
 /// release ended its view; the host copies of its memory changed; a pass
 /// over every slot (a heap's first, or after more releases or changes than
-/// their logs keep); in a diagnostics build, the sweep's share
-/// (`SWEEP_PASSES`).
+/// their logs keep).
 pub(crate) static HEAP_PASS_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// What the pass over the buffer views shaders pick by index
@@ -1842,7 +1840,7 @@ fn view_bias(
 /// for a draw: with a `size` from the engine's setter (`crate::rootsize`)
 /// that many bytes, copied whole at submission with nothing asked of the
 /// guards (`Shadow::refresh_exact`); without one `len` bytes from there,
-/// as root views always were. Counted either way (diagnostics).
+/// as root views always were.
 fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, size: u64, len: u64) {
     let left = shadow.left(address);
     if size != 0 {
@@ -1943,10 +1941,7 @@ struct Had {
 /// and root parameter, as the binds sent them under the root signature set
 /// there ([`State::host_roots`]): a bind sends an argument only if it is
 /// another than the list has. A list keeps its root arguments from draw to
-/// draw while the root signature stays, and vkd3d-proton does not compare
-/// them: every set marks its parameter dirty, and the next draw sends the
-/// driver what is dirty (the constants, the tables' offsets, the root
-/// descriptors), equal or not.
+/// draw while the root signature stays.
 ///
 /// Known from the root signature's set on ([`Sent::begin`]). Whatever else
 /// sets root arguments on the list, a pass of the layer's, sets its own
@@ -3614,10 +3609,10 @@ impl State {
     /// bounds the shader's reads; the copy reaches to its buffer's end.
     /// shortcut: a root view has no size; without the engine's
     /// (`crate::rootsize`) all that is left of its buffer is brought up to
-    /// date. (Root views were taken as 1 MiB: 1,452 of the 2,021 mesh vertex
-    /// streams of a cutscene frame reach further, and what lay past the
-    /// first megabyte was never brought up to date - meshes without bodies,
-    /// exploded triangles.)
+    /// date. (Root views were taken as 1 MiB: most mesh vertex streams of a
+    /// cutscene frame reach further, and what lay past the first megabyte
+    /// was never brought up to date - meshes without bodies, exploded
+    /// triangles.)
     fn root_srv(&mut self, list: &HostList, address: u64, size: u64, biased: bool) -> Option<u64> {
         if crate::shadow::in_null_page(address) {
             return None;
@@ -4843,9 +4838,6 @@ impl State {
         let (staged_kind, constant_kind, single_kind, null_kind, elsewhere_kind, constant_made_kind) = (0, 0, 0, 0, 0, 0);
         // The word kept for the entry, if it was of this kind.
         let kept_as = |own: Own| kept.and_then(|(was, word)| (was == own).then_some(word));
-        // Diagnostics: an entry the layout names as constants whose record
-        // is another view's (the stage reads that view's slot as a raw view
-        // of constants).
         let as_constants = || {
         };
         if title.is_none() {
@@ -5141,9 +5133,7 @@ impl State {
     }
 
     /// A title draw on `list`, recorded on the host if `ran`: the title's
-    /// occlusion queries open there note it (`crate::query::drawn`), with
-    /// the host pipeline's depth, stencil and blend state and the targets
-    /// it drew into (diagnostics).
+    /// occlusion queries open there note it (`crate::query::drawn`).
     pub(crate) fn queried(&self, list: &HostList, ran: bool) {
         if !list.queries().open() {
             return;
@@ -5555,7 +5545,7 @@ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
 /// For the table at `table`, the entries among the shader's half places
 /// there (`halves`, their dwords, `HostShader::half_views`) whose view has
 /// an unsigned twin (`crate::halves::twin`): (entry, view, twin). Each half
-/// place's view is counted by its format (`crate::halves::looked`).
+/// place's view is looked at by its format (`crate::halves::looked`).
 fn half_twins(
     heap: &crate::descriptor::Heap,
     live: &crate::descriptor::stage::Live,

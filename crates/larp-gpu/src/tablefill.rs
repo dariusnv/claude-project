@@ -71,8 +71,8 @@ thread_local! {
 /// The transient fill reads the shader resource views' words by the count
 /// at +11 and the unordered access views' by +13; the persistent tables'
 /// writer adds +10 and +12 to those runs. A transient layout with either
-/// set would be read in the wrong words by the title's own fill: counted,
-/// and the first said.
+/// set would be read in the wrong words by the title's own fill: the first
+/// is said.
 pub fn filled(table: u64, layout: u64) {
     if layout != 0 {
         // SAFETY: the layout the title's fill has just read, title data.

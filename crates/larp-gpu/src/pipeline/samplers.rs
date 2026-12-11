@@ -7,11 +7,11 @@
 //! whatever the places are then: the pipeline samples through other samplers,
 //! with no error. The pipeline workers' order differs from run to run, so a
 //! first start was right and the next ones showed blocky shadows and dark
-//! skin (gamingwithhomie/larp #1554, #1607; Linux: #1007).
+//! skin (gamingwithhomie/larp #1554, #1607).
 //!
-//! Measured on an RTX 5080, driver 617.42: a compute pipeline loaded from its
-//! blob read 0.800 for 0.500 with one to thirty other samplers made before
-//! its own, and 0.500 with its samplers made first in a fixed order.
+//! On an RTX 5080 a compute pipeline loaded from its blob read wrong values
+//! with other samplers made before its own, and right ones with its
+//! samplers made first in a fixed order.
 //!
 //! So the title's samplers ([`TITLE`]) are made right after the device, in
 //! the table's order, and kept ([`prime`]). The places are part of a blob's

@@ -564,9 +564,8 @@ pub(crate) fn ready(
     //
     // Not every numbered copy: not one nothing named in the last
     // [`IDLE_FRAMES`] frames (by a root view, a constant or a fault). Before,
-    // every list with such a shader brought all of them up to date: the 1,023
-    // copies of one run, over 4 GB a list, most of the 31 GB a frame asked of
-    // the refreshes.
+    // every list with such a shader brought all of them up to date:
+    // gigabytes a list, most of what a frame asked of the refreshes.
     // shortcut: a shader that reaches a page of an idle copy through a
     // pointer it read (no root view, no constant, no fault: the page has its
     // copy) reads it as it stands; the copy is brought up to date again once

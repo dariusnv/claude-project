@@ -8,7 +8,7 @@
 //! at byte `4 * (N - 16)` of that table. The code reads it with
 //! `s_load_dword*` through that pointer. (Every compute program of the
 //! console's ray-tracing structure builder, `XboxBvhBuilder.dll`, is of this
-//! kind; measured there: 118 of 118 such loads land on a declared parameter.)
+//! kind; there every such load lands on a declared parameter.)
 //!
 //! Those programs never run (their pipelines get no host pipeline: `larp-gpu`
 //! `pipeline`), so [`build`] refuses them; [`is_spilled`] is how the host

@@ -5,9 +5,7 @@
 //! (`crate::host::copy_mapped`, `ReadProcessMemory` of our own process) so
 //! that a page that is not there (the runtime remapping it, a streamed
 //! texture's missing mips) makes the read fail instead of faulting. That is
-//! a system call per range: 19,592 a frame in the refresh phase of one run,
-//! 75.9 ms with their bytes, and under Wine each one also takes the lock
-//! over the process's memory map.
+//! a system call per range, thousands a frame in the refresh phase.
 //!
 //! Here the bytes are copied by one AVX2 routine, only where the source is
 //! known readable from our own notes, decided before the copy
@@ -17,8 +15,8 @@
 //! (`crate::watch::title_memory_reading_now`). Only into memory of ours
 //! (`crate::host::read_to`). Anything else (write-watched heaps, whose
 //! protection is the title's; blocks open for writing; memory that is no
-//! title memory, such as the thread stack beside title memory that one run
-//! read through its guard page) goes through the kernel, as before.
+//! title memory, such as the thread stack beside title memory and its guard
+//! page) goes through the kernel, as before.
 //!
 //! Two kinds of memory are read in place with the guards not asked:
 //! - a range that lies whole in one of the title's heaps committed at their
@@ -201,8 +199,8 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// ([`crate::watch::read_only_why`]) knows readable only what they made
 /// read-only themselves; memory nothing guards would go to the kernel. A
 /// view the runtime mapped and told of (`crate::titleviews::title_memory_view`) is
-/// committed (`xmem` commits a reserved section's pages before it tells;
-/// under Wine the section is committed whole) and read-write, or read-only
+/// committed (`xmem` commits a reserved section's pages before it tells)
+/// and read-write, or read-only
 /// by the guards' hand; it stays so until the runtime changes the mapping,
 /// which it does only under [`crate::watch::title_memory_remapping`] and
 /// after taking the view out of the table
@@ -213,7 +211,7 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// What it assumes, as the guards do: the title changes view memory's
 /// mapping and protection only through the runtime. If not, the copy
 /// faults, the vectored handler sends it to the failure return, and the
-/// kernel reads the range (counted as "the copy faulted").
+/// kernel reads the range.
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     install();
     // A heap the title committed at its reservation: no view of the

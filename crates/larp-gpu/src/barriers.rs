@@ -63,7 +63,7 @@
 //!
 //! What the layer records of its own on a title texture outside these: at
 //! a submission, ahead of or behind its lists (uploads, the copy back of
-//! written textures, the capture, the present), bracketed from and to the
+//! written textures, the present), bracketed from and to the
 //! layout each subresource has there ([`bracket`]), which each list's
 //! entries are applied to when the list is submitted
 //! (`crate::host::HostList::layouts_submitted`).
@@ -76,9 +76,6 @@
 //! and D3D12 finishes and flushes a call's work at its completion
 //! (DirectX-Specs `D3D12EnhancedBarriers.md`). The layer orders only what it
 //! writes itself, the clamp's scratch ([`Wait::ClampAfter`]).
-//!
-//! With diagnostics each call and each wait of the layer's own is a line of
-//! the frame dump's ops file, and the diagnostics report counts them.
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
@@ -540,7 +537,7 @@ pub(crate) struct Read {
 /// The groups of a title call `(count, groups)`, read into `read` (emptied
 /// first). A group of an unknown type or with a record count outside
 /// 1..=1024, a call of more than 256 groups, and an entry with a value
-/// outside the title's mappings, become [`FULL`] (counted).
+/// outside the title's mappings, become [`FULL`].
 pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.kept.clear();
     read.textures.clear();
@@ -592,8 +589,6 @@ impl Read {
     /// the clamp's read of the record, a compute shader's (`crate::indirect`)
     /// that stands between them and the fetch: SyncAfter EXECUTE_INDIRECT gets
     /// COMPUTE_SHADING, AccessAfter INDIRECT_ARGUMENT gets SHADER_RESOURCE.
-    /// (vkd3d-proton's mapping of the two has both already; D3D12 does not
-    /// promise it.)
     fn widen(&mut self) {
         for g in &mut self.kept {
             if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
@@ -718,11 +713,10 @@ impl Wait {
     /// - Between the two copies through a list buffer: the first copy's
     ///   read of a range the second writes.
     /// - After a copy: its reads and writes before; anything after.
-    /// - Before the dump's copies: anything before; the copies after.
     ///
     /// A global barrier whose access before is any (COMMON) has any after:
-    /// D3D12 refuses another (the list does not close; vkd3d-proton takes
-    /// it), so such a wait names what follows by its sync.
+    /// D3D12 refuses another (the list does not close), so such a wait
+    /// names what follows by its sync.
     fn global(self) -> Global {
         match self {
             Wait::ClampAfter => Global {

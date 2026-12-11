@@ -49,10 +49,9 @@ pub(crate) struct Desc {
     nodes: u32,
 }
 
-/// A heap's answers, one per query: the answer, then (diagnostics) a word
-/// that is not 0 from the recording of the query's End until the list that
-/// ended it has run. Held by the heap and by every host list whose steps
-/// name them, until it is reset.
+/// A heap's answers, one per query: the answer, then a second word, left
+/// at 0. Held by the heap and by every host list whose steps name them,
+/// until it is reset.
 pub(crate) struct Answers {
     words: Box<[[AtomicU64; 2]]>,
 }
@@ -135,7 +134,7 @@ static FUNCTIONS: Table<24> = {
 /// The title's `ResolveQueryData(heap, OCCLUSION, first, n)` with the
 /// queries answered: the heap's answers (to be held by the resolving list)
 /// and the address of each answer of `first..first + n` that is in the heap
-/// (the rest are not resolved, counted). `None`: not one the layer answers.
+/// (the rest are not resolved). `None`: not one the layer answers.
 pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc<Answers>, Vec<usize>)> {
     if kind != OCCLUSION {
         return None;
@@ -148,8 +147,7 @@ pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc
 }
 
 /// The answer at `at` (one of [`Answers`]), as the resolving list's landing
-/// stores it into the title's buffer (`crate::queue::Written::Answer`);
-/// counted by value (diagnostics).
+/// stores it into the title's buffer (`crate::queue::Written::Answer`).
 pub(crate) fn landed(at: usize) -> u64 {
     // SAFETY: an answer of a heap the resolving list holds.
     let value = unsafe { &*(at as *const AtomicU64) }.load(Ordering::Relaxed);
@@ -421,8 +419,7 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
 }
 
 /// A title draw on `list` (`ran`: recorded on the host), with title
-/// queries open there: they note it. `what` describes the host pipeline
-/// and targets it drew with (diagnostics).
+/// queries open there: they note it.
 pub(crate) fn drawn(list: &crate::host::HostList, ran: bool) {
     if !list.queries().open() {
         return;

@@ -107,7 +107,7 @@ use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
 /// The pool's size. Not measured: the triangles alive (a copy is 36 bytes a
-/// triangle). Host structures were 144.1 MB in one run and 229.4 MB in another.
+/// triangle).
 const POOL_MB: u64 = 512;
 
 /// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
@@ -357,7 +357,7 @@ impl Runs {
     }
 }
 
-/// The pool's ranges: free ones by offset, and what is in use (for the report).
+/// The pool's ranges: free ones by offset, and what is in use.
 struct Pool {
     /// The pool's buffer where it is reserved.
     sparse: Option<Arc<Sparse>>,
@@ -922,9 +922,7 @@ pub(crate) fn released(at: usize, len: usize) {
 /// The host GPU address of the top level a structure view names, for a translated query
 /// (`draw.rs`): the host structure mapped at `title`, else our empty one; kept alive with
 /// what it holds until `list` is reset. `None` before [`Ready`] is made: the dispatch is
-/// dropped. Counted for the program `hash` (as logs name it), whose structure view `view`
-/// (its slot: `sites::view_slot` for a program of the table, the `k` a replacement's
-/// declaration gives otherwise) this is.
+/// dropped.
 ///
 /// Beside it, from the same look-up, the address of that top level's instance array
 /// ([`SLOT_INSTANCES`]): for the empty top level, or one with no instances, the pool's start
@@ -971,7 +969,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>) -> Option<(u64, u64
 /// The size of a [`Slab`]. Structures are ranges of it on 256 bytes, so a structure costs its
 /// own bytes and not the 64 KiB a buffer of its own is placed on; one slab is one piece of a heap of
 /// `crate::heaps` (made and released without the kernel's allocation). Not measured: the sizes
-/// of the prebuilt structures alive (the report gives their bytes against the slabs').
+/// of the prebuilt structures alive.
 const SLAB: u64 = 4 << 20;
 
 /// A structure over this many bytes has a slab of its own, of its size: one over half a slab
@@ -995,7 +993,7 @@ struct Slab {
 struct Slabs {
     by_id: BTreeMap<u64, Slab>,
     next: u64,
-    /// Leases alive and their bytes, for the report.
+    /// Leases alive and their bytes.
     leases: u64,
     leased: u64,
 }
@@ -3337,9 +3335,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// `dest` of u0, the threads stepping by `threads`.
 ///
 /// Uses `RWStructuredBuffer<uint>` (like `indirect.rs` and `host.rs`) instead of
-/// `RWByteAddressBuffer::Load4`: Wine's builtin `d3dcompiler_47` (vkd3d-shader) does not
-/// implement `Load4` on `RWByteAddressBuffer`, which otherwise fails compilation and disables
-/// host ray tracing on Linux/Proton unless native Microsoft `d3dcompiler_47.dll` is installed.
+/// `RWByteAddressBuffer::Load4`.
 const COPY: &str = r"
 cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
 RWStructuredBuffer<uint> pool : register(u0);
@@ -3356,12 +3352,6 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 }
 ";
-
-// ---- what the report says of the structures the committed hits' samples name ----
-
-
-
-// ---- the report ----
 
 #[cfg(test)]
 mod live_parts_tests {

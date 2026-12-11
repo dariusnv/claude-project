@@ -213,8 +213,7 @@ pub struct HostShader {
     /// a fixed place in a table ([`SLOT_TABLES`]): root parameter, dword of
     /// the view in its table, the end of the bytes it reads there at
     /// offsets fixed in its code, and the number of its reads at offsets
-    /// the code computes. For the host's diagnostics: the reads past a
-    /// view's size.
+    /// the code computes.
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// The table entries (root parameter, entry) whose dword the program
     /// takes as a view's heap slot alone: it reads the view's descriptor as
@@ -575,8 +574,8 @@ fn emit_forms(
         // Last of all: the per-lane branches around the places still stopped taken as the
         // console takes them, by the whole wave at once ([`widen`]), at two group barriers per
         // such branch, for a program every other form left at 64 lanes. It comes after every
-        // other form because it puts group barriers inside branches and loops, and four runs
-        // lost the card in a submission of two programs that had just moved to it
+        // other form because it puts group barriers inside branches and loops, and runs lost
+        // the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`); those programs are taken by an earlier
         // form and never get here. A program left at 64 lanes is refused by a host of 32-lane
         // waves (its pipeline fails, E_INVALIDARG on an RTX 5070), so it never runs either

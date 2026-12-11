@@ -83,7 +83,7 @@ pub(crate) struct Shadow {
     /// let go ([`let_go_idle`]).
     used: AtomicU64,
     /// The lowest and highest title address asked for in the copy (a
-    /// window is 4 MiB whatever was asked: measured for the memory line).
+    /// window is 4 MiB whatever was asked).
     asked: [AtomicU64; 2],
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
@@ -195,18 +195,13 @@ struct Card {
 }
 
 
-/// The host copies of big title buffers are in the card's own memory
-/// (since one run showed it holds: the BVH skinning list went from 50.5 to
-/// 4.5 ms on the card).
+/// The host copies of big title buffers are in the card's own memory.
 ///
 /// Every host copy was a buffer in the PC's memory that the card reads
 /// and writes over the bus, so that our code can fill it and compare it.
 /// The title's shaders read almost all their buffer data from a few big
-/// title buffers (in the gameplay frame of one run, 190-330 MB of distinct
-/// ranges of the 174 MB heap per list against 0-13 MB elsewhere), and a
-/// skinning dispatch of ONE group of 32 threads took 1.8 ms on the card:
-/// the time of some 170 loads one after the other, not of the
-/// arithmetic.
+/// title buffers, and a skinning dispatch took the time of its loads one
+/// after the other over the bus, not of the arithmetic.
 ///
 /// A title buffer of [`CARD_LEAST`] bytes or more has two
 /// sides. Shaders see `Shadow::buffer`, in the card's memory. The CPU's
@@ -226,11 +221,9 @@ struct Card {
 /// range holds its piece (before: never).
 ///
 /// The smallest title buffer whose copy goes to the card's memory, in
-/// bytes. One run's gameplay has ten title buffers of 16 MiB or more, 494
-/// MB, and 1,650 MB of the card's budget free. From 1 MiB up and 1,024 MB
-/// in all ([`CARD_MOST`]; it was 16 and 512): the shader writes of the
-/// smaller buffers are then found by the card's hashes too, and with that
-/// the first room's walls were drawn in every run.
+/// bytes. From 1 MiB up and 1,024 MB in all ([`CARD_MOST`]): the shader
+/// writes of the smaller buffers are then found by the card's hashes too,
+/// and with that the first room's walls are drawn.
 const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
@@ -329,10 +322,8 @@ fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, bool)> {
 /// over the large BAR): 4,096 MB.
 ///
 /// Windows hold what draws and dispatches read from the title's own
-/// allocator (root views, vertices, indices, views of memory): one run had
-/// 1,452 of them alive, 5,976 MB, every one in the PC's memory, so every
-/// such read crossed the bus (the walks' page directory, in that memory,
-/// cost the walks 71 ms a frame against 12 in the card's). A mapped window
+/// allocator (root views, vertices, indices, views of memory): with every
+/// one in the PC's memory, every such read crossed the bus. A mapped window
 /// is one buffer: the refresh copies title memory into it as before, the
 /// stores going over the bus as the card's copies do now ("sent up"), and
 /// shaders read it in the card's memory. Nothing is staged, hashed or sent.
@@ -340,9 +331,7 @@ fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, bool)> {
 /// What it needs is that the CPU never reads the copy: the refresh writes
 /// it, and the paths that read a copy are those for shader writes (the
 /// snapshot before a submission, the compare and copy-back after), which
-/// windows do not take (that run: "0.0 MB compared in 0 ranges of windows outside
-/// buffers"; counted on the memory line if one does: it works, slowly),
-/// and diagnostics.
+/// windows do not take (if one does, it works, slowly).
 ///
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
@@ -528,14 +517,13 @@ pub(crate) fn relay_fetched(number: u64) {
 /// writing: the next refresh would have put title bytes over what the
 /// second flight's shaders were writing.
 ///
-/// A map by range (one run: a list searched from the start at each of the
-/// 6,900 declarations a frame, with every flight in the air holding its
-/// ranges once the settles were gone).
+/// A map by range: a list was searched from the start at each of the
+/// thousands of declarations a frame, with every flight in the air holding
+/// its ranges.
 /// A copy's ranges shaders may be writing ([`Shadow::writing`]), in the
 /// order declared, with a set of them: whether a range is there already is
-/// asked at every declaration (6,900 a frame in that run), and a list of the
-/// ranges of every flight in the air was searched from the start each
-/// time.
+/// asked at every declaration, and a list of the ranges of every flight in
+/// the air was searched from the start each time.
 ///
 /// `closed` holds the ranges declared only by [`Shadow::closing`]: closed
 /// to refreshes and with no snapshot (nothing of them is put back).
@@ -663,8 +651,7 @@ fn merge_piece(now: &[u8], was: &[u8], title: &mut [u8], at: usize, runs: &mut V
 /// all of them inside the one hold of the guards' lock, which a title
 /// write to a guarded block anywhere waits for. A stretch of values the
 /// card changed in some bytes and not others (floats whose high byte
-/// stays) is a run every few bytes ([`STORED`] counts them). The bytes
-/// stored.
+/// stays) is a run every few bytes. The bytes stored.
 fn store_runs(start: usize, bytes: &[u8], runs: &[(usize, usize)]) -> usize {
     let (Some(&(first, _)), Some(&(last, n))) = (runs.first(), runs.last()) else {
         return 0;
@@ -707,7 +694,7 @@ static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
 /// for the big heap's, which then got another, until eight of them were
-/// reserved (1.4 GB in one run).
+/// reserved.
 fn pooled(n: usize) -> Vec<u8> {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let most = n.saturating_mul(4).max(1 << 20);
@@ -803,10 +790,9 @@ const PIECE: usize = 64 << 10;
 //
 // Both ran range by range on the submitting thread, a range on several
 // threads only if it was 16 MiB or more. The ranges left on the CPU's side
-// since the big buffers went to the card are small and many: in one run,
-// 7,024 declared ranges a frame, 375 MB of them compared after the card
-// ran in 563 pieces of work, none of 16 MiB: 51 ms a frame of snapshots
-// and 35 ms of comparing, one thread, bound by one core's memory speed.
+// since the big buffers went to the card are small and many, thousands a
+// frame, none of 16 MiB: their snapshots and compares ran on one thread,
+// bound by one core's memory speed.
 //
 // So a submission's snapshots are noted as it is prepared
 // and taken together when its refreshes are done, just before it goes to
@@ -948,8 +934,7 @@ pub(crate) fn take_snapshots() {
     wide(copy_jobs(snaps));
 }
 
-/// `m` locked; with diagnostics, the time spent waiting for it (only when
-/// it was held) counted in [`SNAP_STATS`]'s slot `slot`.
+/// `m` locked.
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     match m.try_lock() {
         Ok(g) => g,
@@ -1482,8 +1467,7 @@ impl Shadow {
         let first = list.hold_copy(self);
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
-        // noted (the open-lock count), and the first use of each list said
-        // to the open-lock diagnostic of the two watched rings.
+        // noted.
         if let Some(object) = &self.uploaded {
             if object.lock_open() {
                 list.note_open_use(object);
@@ -1838,12 +1822,10 @@ impl Shadow {
     /// put in beside it either ([`Shadow::merge_under_writes`]: the card
     /// copy would write over them).
     ///
-    /// Five runs: these ranges were declared with `writing`, and in
-    /// windows mapped in the card's memory ([`WINDOW_MAPPED_MOST`]) its
-    /// snapshot read them over the bus, write-combined:
-    /// under 1 MB a frame took the snapshots from 2.3 ms (a run that had no
-    /// such ranges) to 26-120 ms, 62% of the submitting thread (a run's
-    /// profile: `copy_jobs` in `take_snapshots`, the loads of the copy).
+    /// These ranges were declared with `writing` before, and in windows
+    /// mapped in the card's memory ([`WINDOW_MAPPED_MOST`]) its snapshot read
+    /// them over the bus, write-combined: under 1 MB a frame made the
+    /// snapshots ten times slower.
     pub(crate) fn closing(&self, address: usize, len: usize) {
         if self.owned {
             return;
@@ -2180,9 +2162,8 @@ impl Shadow {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
             // else the guards. The journal alone said nothing for copies
-            // of view memory, which is guarded and not write-watched, and
-            // those were all of one run's cases: the flights were settled
-            // 4-5 times a frame for "0 pages looked at".
+            // of view memory, which is guarded and not write-watched: the
+            // flights were settled several times a frame for nothing.
             let Some((now, written)) = crate::watch::writes(a, e) else {
                 return true;
             };
@@ -3071,7 +3052,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
     {
         let mut map = buffers_mut();
         // Another buffer registered over a buffer object in its class: its
-        // entry is not the object's (counted, must be 0).
+        // entry is not the object's (must not happen; said once).
         if !uploaded
             && crate::bufobj::any()
             && map
@@ -3499,8 +3480,8 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     lookup(address, len, end).map(Found::Shared)
 }
 
-/// The first 64 KiB of the address space: never mapped on Windows (nor
-/// under Wine), and no title memory on the console.
+/// The first 64 KiB of the address space: never mapped on Windows, and no
+/// title memory on the console.
 ///
 /// An ask for title memory there outside any buffer gets no copy, nor an
 /// ask outside buffers whose window would begin there (`loose`): the caller
@@ -3509,15 +3490,12 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
 /// buffer or shader resource view there is bound to a buffer of zeros
 /// (`crate::draw`, [`zeros`]): what a null view reads. Such an ask would
 /// otherwise make the 4 MiB window at 0, whose bytes are whatever the host
-/// has from 0x10000 on (on Wine a thread's stack, read through its guard
-/// page).
+/// has from 0x10000 on.
 ///
-/// One run: the window at 0 refreshed 0.4-3.1 times a frame, each time all
-/// 4 MiB from 0 (1.6-13 MB a frame, 1-45 ms): only a root shader
-/// resource view brings a copy up to date from its address to the copy's
-/// end (`crate::draw`'s `root_view`), so that is a root view at address 0.
-/// The asks the diagnostics named were at 0 (lengths 0, 1, 32, 80, 96 and
-/// 480), at 2 (480) and at 7 (48).
+/// The window at 0 was refreshed about every frame, each time all 4 MiB
+/// from 0: only a root shader resource view brings a copy up to date from
+/// its address to the copy's end (`crate::draw`'s `root_view`), so that is
+/// a root view at address 0.
 const NULL_PAGE: u64 = 0x1_0000;
 
 /// Whether `address` lies in the first 64 KiB, where nothing is mapped.
@@ -3671,9 +3649,8 @@ impl Seen {
 /// meanwhile, it starts over; if another thread stored a usable copy
 /// first, that one is the answer. A copy made and not stored is dropped
 /// with the table let go; no submission named it, so it is not retired.
-/// What its making counted (the host's account of its memory, the copies
-/// alive, the bytes of copies in the card's memory, the small copies) its
-/// drop takes back (`impl Drop for Shadow`).
+/// What its making counted (the host's account of its memory, the bytes of
+/// copies in the card's memory) its drop takes back (`impl Drop for Shadow`).
 #[track_caller]
 fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
     // Upload memory made for a copy's first upload ([`first_sends`]),
@@ -3828,8 +3805,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
 }
 
 /// A copy [`lookup`] made and did not store, let go with no lock of the
-/// table held (counted, diagnostics builds). The fed heap's copy is not
-/// lost: the feed holds it.
+/// table held. The fed heap's copy is not lost: the feed holds it.
 fn lost(copy: Arc<Shadow>) {
     drop(copy);
 }
@@ -3897,7 +3873,6 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
-    // A small one in the PC's memory alone: counted alive until its drop.
     shadow.card = card;
     Some(shadow)
 }
@@ -3908,9 +3883,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
 #[track_caller]
 fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, len: u64) -> Option<Arc<Shadow>> {
     drop(map);
-    // An ask in the first 64 KiB, which nothing maps (one run: a window
-    // at 0 refreshed 2.2 times a frame, 15 ms, reaching a thread's
-    // stack at 0x10000; a refresh of 0x0+0x20).
+    // An ask in the first 64 KiB, which nothing maps.
     if address < NULL_PAGE {
         return None;
     }
@@ -3921,17 +3894,12 @@ fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, 
 /// the title's interface vertices, from its own allocator). Such memory
 /// gets copies of the aligned windows it touches.
 /// A window nothing names any more is let go ([`let_go_idle`]).
-/// shortcut: a window is 4 MiB however little of it is read (the memory
-/// line says how much was ever asked for, and how much was ever copied):
-/// 803 windows held 3.3 GB in one run's gameplay, and all that was ever
-/// asked for in them lay within 1.6 GB; of one run's 3,236 MB of windows,
-/// 1,988 MB were ever copied, and 513 of its 782 windows (2,052 MB) were
-/// asked for without a length, a root view that reads from its address to
-/// the window's end. Cut on a 256 KiB grid, windows of draws that
-/// bound different ranges of the same memory each copied their range: 350
-/// MB copied per frame against 120 MB, 7,087 write-watch askings against
-/// 2,600, and 5,263 windows (4.5 GB) let go in two minutes against 393 in
-/// a whole run.
+/// shortcut: a window is 4 MiB however little of it is read: most windows
+/// are asked for without a length, a root view that reads from its address
+/// to the window's end. Cut on a 256 KiB grid, windows of draws that bound
+/// different ranges of the same memory each copied their range: about three
+/// times the bytes copied and write-watch askings a frame, and windows let
+/// go by the thousand.
 const WINDOW: u64 = 4 << 20;
 
 /// The window (start, bytes) of title memory for an ask of `[address,
@@ -3963,15 +3931,13 @@ fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let (start, len) = window_of(address, end, WINDOW);
     // A window that would begin in the first 64 KiB, for an ask above it
-    // ([`NULL_PAGE`]): none either. One run refused every ask below
-    // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,
-    // 4.6 ms): an ask at 0x10000 or a little above, outside every buffer,
+    // ([`NULL_PAGE`]): none either. Refusing every ask below 0x10000 still
+    // left the window at 0: an ask at 0x10000 or a little above, outside every buffer,
     // makes the 4 MiB window from 0 all the same. Such asks come from the
     // directory of title memory by address (`crate::memory`), which makes
     // a copy for a 64 KiB page a shader reached by a raw address (the
     // structure builder's stages reached page 0x10000) and asks for the page's start
-    // without a length; on Wine 0x10000 holds a thread's stack ("a copy of
-    // title memory spans a guard page ... copy=0x0+0x400000 region=0x11000").
+    // without a length.
     if start < NULL_PAGE {
         return None;
     }

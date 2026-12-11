@@ -5,10 +5,9 @@
 //! pass-lifetime buffers lie in one reservation, the alias pool, whose
 //! address pages show few physical pages: resources whose passes do not
 //! overlap are given the same pages.
-//! A drive as a Series S had 1,739 MiB of addresses over 360 MiB of pages.
-//! A host copy of memory of its own for each resource holds what the
-//! addresses come to, not what the pages do: 1,072 MiB for the 530
-//! resources used in one run, 1,645 for all 644.
+//! The addresses come to several times the pages. A host copy of memory of
+//! its own for each resource holds what the addresses come to, not what the
+//! pages do.
 //!
 //! Here the pool's resources are placed in one heap, and two of them
 //! overlap in it only if the title has them share a physical page. That
@@ -39,7 +38,7 @@
 //! them, and a heap of what that comes to. A host whose heaps hold one kind
 //! of resource gets a heap for targets, one for other textures and one for
 //! buffers. A member made after the layout, or whose description is not
-//! the one laid out, gets memory of its own as before (counted).
+//! the one laid out, gets memory of its own as before.
 //!
 //! A placed resource holds its heap (private data), so a layout whose
 //! reservation the title freed is dropped here and its heap goes with the

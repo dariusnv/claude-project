@@ -19,7 +19,6 @@
 //! A BCPack request from a file is served from the decoded-result store
 //! when it holds the same request's bytes, and its decoded bytes are kept
 //! there when not ([`store`]); every other request is decoded.
-//! Diagnostics builds count the requests and their time ([`stats`]).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 

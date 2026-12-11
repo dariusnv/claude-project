@@ -125,8 +125,7 @@ pub(crate) fn beside(start: u64, len: u64) {
     });
 }
 
-/// A named part of the heap's title memory, `[from, to)`, for the check's
-/// report ([`regions`]).
+/// A named part of the heap's title memory, `[from, to)`.
 #[derive(Clone, Copy, Debug)]
 pub struct Region {
     pub name: &'static str,
@@ -682,12 +681,11 @@ fn copy_parts(at: u64, len: u64, start: usize, own: &[(usize, usize)]) -> Outsid
     parts
 }
 
-/// These bytes of title memory, `[address, address + len)`, are final now
-/// (`event`: what the title's announcement was). Cut to the heap's range:
-/// their copy into the card buffer is queued, with the bytes as they are
-/// now, ahead of the next host submission; what lies in the card's own
-/// ranges ([`cards_own`]) is refused (counted). Before the card buffer is
-/// made they are dropped (counted): its first fill carries them. Called
+/// These bytes of title memory, `[address, address + len)`, are final now.
+/// Cut to the heap's range: their copy into the card buffer is queued, with
+/// the bytes as they are now, ahead of the next host submission; what lies
+/// in the card's own ranges ([`cards_own`]) is refused. Before the card
+/// buffer is made they are dropped: its first fill carries them. Called
 /// from any title thread.
 ///
 /// Where a range needs upload memory not yet made, the feed's lock is let
@@ -797,8 +795,8 @@ pub fn written(address: usize, len: usize) {
     // without allocating staging or copying per announcement. Ranges are
     // sorted, re-filtered against the latest `cards_own`, coalesced into
     // contiguous blocks, and copied outside `FEED` at submission time
-    // (`take_for_send`), collapsing ~3,855 CopyBufferRegion calls/frame into
-    // ~112 contiguous transfers.
+    // (`take_for_send`), collapsing thousands of CopyBufferRegion calls a
+    // frame into a few contiguous transfers.
     let mut feed = feed();
     let Some(heap) = &feed.heap else {
         return;

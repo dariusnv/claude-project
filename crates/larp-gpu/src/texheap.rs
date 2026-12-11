@@ -3,10 +3,8 @@
 //!
 //! A committed texture is an allocation of the graphics kernel's on
 //! Microsoft's runtime, and the title places textures by the thousand a
-//! second while it streams: a capture of a drive had 171,774 of them in
-//! 150 s at 0.31 ms each on the title's render thread, 72% of the time of
-//! its long frames. A texture placed in a heap that
-//! is there already asks the kernel for nothing.
+//! second while it streams, on its render thread. A texture placed in a
+//! heap that is there already asks the kernel for nothing.
 //!
 //! The heaps and their pieces are D3D12 Memory Allocator's (`d3d12ma/`,
 //! built by `build.rs`), behind the functions here: heaps of [`BLOCK`]
@@ -20,8 +18,8 @@
 //! at or under the target, it may; from there a texture takes free space of
 //! the heaps there are, which `crate::mips` holds free by dropping kept
 //! textures. A texture that finds no room there has a heap made all the
-//! same, counted: it is one the title shows. A texture larger than a heap
-//! has a heap of its own, counted.
+//! same: it is one the title shows. A texture larger than a heap has a heap
+//! of its own.
 //!
 //! A texture that takes 128 KiB or less at the default 64 KiB is placed
 //! on 4 KiB instead where the host allows it and it then takes less
@@ -29,7 +27,6 @@
 //! textures smaller than 64 KiB, and at the default each takes that. They
 //! have heaps of their own, so that their coming and going leaves the
 //! larger textures' heaps whole spaces.
-//! Counted with the budget's line (`crate::cardmem`).
 //!
 //! The layer lets a texture go only once the submissions that name
 //! it have finished, so a piece is not taken again while the card may use

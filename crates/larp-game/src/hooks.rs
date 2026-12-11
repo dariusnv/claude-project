@@ -1142,9 +1142,9 @@ pub struct Hooks {
     /// this one when the turn between them is above a rate (about 330
     /// degrees a second) times the frame's time. The motion vectors are made
     /// from that last camera, so a fast turn's are far too short (at 30
-    /// degrees a frame 105 pixels where 530 are true), and the upscaler and
-    /// frame generation draw things twice and break up what the camera
-    /// follows. Made nops of its length: the way of a slow turn.
+    /// degrees a frame 105 pixels where 530 are true), and the upscaler
+    /// draws things twice and breaks up what the camera follows. Made nops
+    /// of its length: the way of a slow turn.
     pub turn_limit: Option<Load>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to

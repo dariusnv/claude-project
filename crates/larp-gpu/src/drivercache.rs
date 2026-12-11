@@ -3,14 +3,13 @@
 //!
 //! NVIDIA's driver maps its disk cache of compiled shaders
 //! (`%LOCALAPPDATA%\NVIDIA\DXCache\*.nvph`) whole into the process, and the
-//! pages it has read stay in the process's working set: in one run at 1440p,
-//! views of 8 and 2 GB with 6.9 GB of them in memory, of a working set of
-//! 17.5 GB, while the PC had under 1 GB available and paged the layer's own
-//! memory out (hundreds of reads from disk a second). They are pages of a
-//! file, shared, so a task manager's private column never shows them.
+//! pages it has read stay in the process's working set: gigabytes of them,
+//! enough on a PC short of memory to page the layer's own memory out. They
+//! are pages of a file, shared, so a task manager's private column never
+//! shows them.
 //!
-//! The driver reads its whole cache file in at the start (5 of the 8 GB in
-//! the first two minutes, stale entries of earlier shader builds included)
+//! The driver reads its whole cache file in at the start (most of it in
+//! the first minutes, stale entries of earlier shader builds included)
 //! and afterwards only the entries of the pipelines it makes. So each view
 //! is taken out of the working set once, at the first look that finds it,
 //! and never again: what the start-up read and nothing used since leaves,

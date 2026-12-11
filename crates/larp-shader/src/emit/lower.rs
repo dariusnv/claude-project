@@ -12750,9 +12750,8 @@ impl<'a> Lower<'a> {
     /// loaded channels are consumed exclusively as integer values.
     ///
     /// Declaring integer textures (`R32_UINT`, `R16_UINT`, `R8_UINT`, ...) with
-    /// `ElementType::F32` (`0x409`) and `textureLoad.f32` compiles under Vulkan
-    /// (`vkd3d-proton`) to `OpTypeImage %float` + `OpImageFetch %v4float` against
-    /// a `VK_FORMAT_*_UINT` view (`VUID-vkCmdDraw-None-08611`), corrupting
+    /// `ElementType::F32` (`0x409`) and `textureLoad.f32` reads a `*_UINT` view
+    /// through a float type, corrupting
     /// integer texel reads such as local-light shadow masks and tiled light
     /// grids. When every use of the loaded value(s) is integer-only (after
     /// following type-neutral moves/selects/bitwise ops), lower the load with

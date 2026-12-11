@@ -455,10 +455,9 @@ impl Shader {
         // card under vkd3d-proton adds such an offset to the buffer's
         // address without bounding it: an MMU fault on memory that is no
         // buffer's, a submission that never ends, and the title's watchdog
-        // (its breadcrumbs named a different program every run; the base
-        // project's pull requests 526 and 542 measured the same on an RTX
-        // 5090). Clamped, the access is still past every host buffer, which
-        // is bounded as before.
+        // (the base project's pull requests 526 and 542 found the same).
+        // Clamped, the access is still past every host buffer, which is
+        // bounded as before.
         let mut bounded_stack = [V::Const(0); 16];
         let bounded_heap: Vec<V>;
         let args = match opcode {

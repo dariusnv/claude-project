@@ -5,7 +5,7 @@
 //! Microsoft's runtime (`crate::made`): made and freed every frame by the
 //! hundred, they keep the card at paging work. A placed buffer is a piece of
 //! a heap that stays: making one maps nothing, and letting it go gives its
-//! piece back for the next. vkd3d-proton cuts its buffers so by itself.
+//! piece back for the next.
 //!
 //! A piece is whole multiples of 64 KiB, the alignment D3D12 places a
 //! buffer on; it is given back when the host destroys the buffer, by a
@@ -358,7 +358,7 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
         }
     };
     match surplus {
-        // After the lock: `create` counted it, so its release is counted as any other.
+        // After the lock.
         Some((heap, room)) => {
             release(heap);
             if room {
@@ -374,7 +374,7 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
     Step::Done
 }
 
-/// A heap of ours let go (out of `POOLS`, every piece free): dropped here, then counted.
+/// A heap of ours let go (out of `POOLS`, every piece free): dropped here.
 fn release(heap: ID3D12Heap) {
     drop(heap);
 }
@@ -459,7 +459,7 @@ pub(crate) fn trim_one() -> bool {
     true
 }
 
-/// Gives a placed buffer's piece back ([`put_back`]), counted.
+/// Gives a placed buffer's piece back ([`put_back`]).
 fn give(kind: usize, heap: usize, at: u64, len: u64) {
     put_back(kind, heap, at, len);
 }

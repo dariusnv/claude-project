@@ -23,7 +23,7 @@
 //! that fails is dropped from the index and decoded again.
 //!
 //! Entries are written by one thread from a queue of at most 256 MiB of
-//! decoded bytes; a result that does not fit is not stored (counted). The
+//! decoded bytes; a result that does not fit is not stored. The
 //! store stops taking entries at 256 GiB of data, or sooner when storing more would leave its drive
 //! with less than [KEEP_FREE] free ([Room]).
 
@@ -79,8 +79,6 @@ static STATE: AtomicU8 = AtomicU8::new(OFF);
 static WRITING: AtomicBool = AtomicBool::new(true);
 static FULL: AtomicBool = AtomicBool::new(false);
 static PENDING: AtomicU64 = AtomicU64::new(0);
-
-// Counts since the last report (the last two are the store's size).
 
 #[derive(Default)]
 struct KeyHasher(u64);

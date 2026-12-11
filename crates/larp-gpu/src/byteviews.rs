@@ -7,7 +7,7 @@
 //! (measured on D3D12Core 10.0.26100.9278 and on the Agility SDK's
 //! 1.620.2; a raw view ending at byte
 //! 0xFFFFFFC0 is taken, one ending at 0xFFFFFFF0 is not; unordered access
-//! views are not held to it; vkd3d-proton takes any). A view inside a
+//! views are not held to it). A view inside a
 //! host copy longer than 4 GiB needs a byte offset; the buffers of pieces
 //! (`crate::pieces`) are far shorter.
 //!
@@ -18,8 +18,8 @@
 //! error in place of the removal. It needs the Agility SDK's runtime
 //! (`apps/larp` names it to the loader) and a driver that reports
 //! `D3D12_OPTIONS22.CreateByteOffsetViewsSupported`. Where the device has
-//! it every buffer view is made that way; where it has not (vkd3d-proton),
-//! by element as before.
+//! it every buffer view is made that way; where it has not, by element as
+//! before.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;

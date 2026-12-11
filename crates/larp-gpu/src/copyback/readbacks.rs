@@ -15,8 +15,7 @@
 //! lists of a submission declare written in it are copied behind the
 //! submission ([`copies`], in the list `super::behind` records) and land at
 //! the title's address once it has run ([`land`]), as the layer's own write.
-//! A read lock waits for nothing: it finds the newest copy landed, and is
-//! counted by what it finds ([`locked`]).
+//! A read lock waits for nothing: it finds the newest copy landed.
 //!
 //! The CPU writes one kind of them: the vfx triangle collection's members
 //! (`pass_vfx_triangle_collection_create_q`, 2000 x 4 B, GPU's kind 3),
@@ -58,7 +57,7 @@ pub(crate) struct Readback {
     in_air: Mutex<VecDeque<u64>>,
     /// The frame the last landed copy was sent in, plus one (0: none).
     landed_sent: AtomicU64,
-    /// Copies sent (not the check's compares).
+    /// Copies sent.
     sent: AtomicU64,
     /// Odd while the layer writes its title memory (a landing); moved by
     /// every landing and every upload.
@@ -173,7 +172,7 @@ fn objects_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Rea
 
 /// The title's creation of `[start, start + len)`, a readback object, was
 /// taken as the GPU's (`crate::wcheap::registering`). Another one still
-/// standing over its bytes (its release not seen) is let go (counted).
+/// standing over its bytes (its release not seen) is let go.
 pub(crate) fn created(start: usize, len: usize) {
     let rb = Arc::new(Readback {
         start,
@@ -271,9 +270,7 @@ pub(crate) struct Back {
 
 /// The ranges of readback objects the lists of `runs` declared written
 /// (`HostList::readback_writes`), joined per object generation, with one
-/// read-back buffer per object; with the check,
-/// the compares asked for at reads of objects this submission does not
-/// write.
+/// read-back buffer per object.
 pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> {
     if !ANY.load(Ordering::Acquire) {
         return Vec::new();
@@ -404,8 +401,8 @@ pub(crate) fn land(backs: Vec<Back>) {
         }
         // SAFETY: mapped above; nothing written.
         unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
-        // The whole object as the layer leaves it: what a lock's close and
-        // the check compare title memory with.
+        // The whole object as the layer leaves it: what a lock's close
+        // compares title memory with.
         rb.finish_land(title_hash(rb));
         rb.landed_sent.store(back.frame + 1, Relaxed);
     }
@@ -434,8 +431,3 @@ pub(crate) fn closing(rb: &Readback) {
     }
     crate::shadow::readback_written(rb.start as u64);
 }
-
-// ----- The check -----
-
-// ----- The report -----
-

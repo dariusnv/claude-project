@@ -27,14 +27,6 @@
 //! submission. A final range such a write touches stops being final before
 //! the write ([`written`]), and the write watch and the guards cover it as
 //! before.
-//!
-//! Diagnostics builds count all of it per class in the frame lines
-//! ([`report`]) and, with the class's check switch, check the title's
-//! statement: a checksum of each final range's title bytes is taken at its
-//! first copy, and each time a copy of it is passed over (once a frame per
-//! range), and when a lock of the title's opens over it, the title's bytes
-//! are checksummed again; a difference is counted and said once per range,
-//! with the title's callers of the event that made the range final.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}, fence};
@@ -465,8 +457,7 @@ pub(crate) fn end_origin(class: Class, origin: usize) {
 }
 
 /// `[start, end)` is final from now on, of `class`, with a new generation,
-/// in place of any final range it overlaps. `how` names the title event
-/// (diagnostics). Returns the range's generation.
+/// in place of any final range it overlaps. Returns the range's generation.
 pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize) -> u64 {
     let generation = GENERATION.fetch_add(1, Relaxed);
     let entry = Arc::new(Final {

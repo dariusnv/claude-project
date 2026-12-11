@@ -5,10 +5,9 @@
 //! The system accounts a budget of the card's own memory to the process and
 //! does not refuse what goes past it: it moves the excess to the PC's
 //! memory, the card then reads it from there, and frames take seconds until
-//! the device is removed (two release runs on a card with a budget of
-//! 7.1 GB, as a Series S: 11.8 and 13.6 GB in use at the removal). Nothing
-//! of the title's sizes itself by the host's card (its budgets are constants
-//! by console), so the bound is the layer's to keep.
+//! the device is removed. Nothing of the title's sizes itself by the host's
+//! card (its budgets are constants by console), so the bound is the layer's
+//! to keep.
 //!
 //! **The figures.** The system's budget and use ([`figures`]) are asked once
 //! a frame and held: every reader in a frame goes by the same figures, and
@@ -30,9 +29,6 @@
 //!   title retry refused loads tens of thousands of times a frame and shed
 //!   slowly, so nothing here moves it;
 //! - the rest is required and is never refused.
-//!
-//! What was given up is counted in every build and said with the account's
-//! line ([`line`]).
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -128,8 +124,7 @@ fn refresh(l: &mut Look, host: &crate::host::Host) {
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them ([`refresh`]). `None`: the system reports none,
-/// or no host is made yet (the frame line's telemetry asks too, and must
-/// not make one).
+/// or no host is made yet.
 fn look() -> (Option<Figures>, u64) {
     // Before the look is kept: a later caller with a host gets its own.
     let Some(host) = crate::host::host_if_initialized() else {

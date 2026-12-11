@@ -220,7 +220,7 @@ impl At {
     /// [`At::read`] of level entry `entry` (from `extra` bytes into it) into
     /// `handle`'s open change at `offset` of its range, `size` bytes; when
     /// `wants` is false (the layer answered the change from a texture on the
-    /// card, `layer::wants_reads`) no read is made, and that is counted.
+    /// card, `layer::wants_reads`) no read is made.
     #[allow(clippy::too_many_arguments)]
     fn read_for(&self, handle: u64, wants: bool, texinfo: usize, entry: u32, extra: u32, offset: u32, size: u32) {
         if wants {
@@ -1475,7 +1475,7 @@ fn tls_ready(t: &At) {
 /// and the item is pointed at that image in its plain-image mode (+0x4A),
 /// which the title's own texel reader (`tex_readback_item_texel_address_q`)
 /// reads in rows. While the layer has no image the reader returns and the
-/// title calls it again (counted).
+/// title calls it again.
 extern "system" fn readback_once() -> u64 {
     let t = at();
     let g = &t.m.globals;

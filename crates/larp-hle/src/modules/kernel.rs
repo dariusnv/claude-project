@@ -266,8 +266,7 @@ pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
 /// code 3 that the title's own hooks above never see, from inside a host
 /// DLL the title passes through to (its C++ runtime terminating on an
 /// exception nothing catches, a library's own fatal check) or from ours.
-/// Under Proton the title vanished this way during its first load with
-/// nothing in any log. The handler returns, and the abort goes on.
+/// The handler returns, and the abort goes on.
 pub fn report_host_aborts() {
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
     unsafe extern "C" {
@@ -444,9 +443,8 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut std::ffi::c_char {
 /// thread-local objects: taken here and not handed to the host's C runtime.
 /// That one keeps a single callback for the process and ends the process
 /// at a second (`terminate`), and the host program's own start-up may have
-/// registered one first (the build with the Tracy client does). The
-/// title's is not called: it would run at the title's return from `main`,
-/// where the process ends.
+/// registered one first. The title's is not called: it would run at the
+/// title's return from `main`, where the process ends.
 pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {}
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;

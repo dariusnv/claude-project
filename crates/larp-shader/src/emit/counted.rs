@@ -5,7 +5,7 @@
 //! (`lower::LOOP_LIMIT`) off such a loop: the limit is for a loop whose end
 //! depends on data, and it cut these short where the title counts past it
 //! (three pixel programs that take 1,024 samples a pixel were left after
-//! 128: a run's loop report).
+//! 128).
 //!
 //! The shape, on the IR's values: the header has one back edge, from a
 //! block that ends in `s_cbranch_scc0` or `s_cbranch_scc1`; SCC there is

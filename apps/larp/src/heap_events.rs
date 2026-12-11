@@ -187,8 +187,7 @@ extern "system" fn flipping() -> u64 {
     original()
 }
 
-/// The names of the frame heaps' buffers, by heap and buffer slot, for the
-/// check's report.
+/// The names of the frame heaps' buffers, by heap and buffer slot.
 const FRAME_HEAP_BUFFERS: [[&str; 3]; 6] = [
     ["frame heap 0, buffer 0", "frame heap 0, buffer 1", "frame heap 0, buffer 2"],
     ["frame heap 1, buffer 0", "frame heap 1, buffer 1", "frame heap 1, buffer 2"],
@@ -234,8 +233,8 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
         }
     }
     heapfeed::cards_own(&cards);
-    // The heap's parts by name, for the check's report: every buffer of
-    // frame heaps 1 to 5 and the gpupool region.
+    // The heap's parts by name: every buffer of frame heaps 1 to 5 and the
+    // gpupool region.
     let mut parts = Vec::with_capacity(FRAME_HEAP_BUFFERS.len() * f.buffer_slots + 1);
     for (heap, names) in FRAME_HEAP_BUFFERS.iter().enumerate().skip(1) {
         // SAFETY: by the contract, as above.
@@ -354,8 +353,8 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 /// lie at the top of a task's first page, the map's draws fill the pages
 /// after it, and the kick that follows posts the chain's lists, whose
 /// constants the card then read as the page's earlier lifetime had left
-/// them (one run: in 174 of 299 map frames, the title's bytes right at
-/// the bind and at the submission). The title names those pages at the
+/// them, though the title's bytes were right at the bind and at the
+/// submission. The title names those pages at the
 /// enqueue: every page first taken since the context's enqueue before is
 /// on a chain of the batch's entries (`transient_page_take`), and the one
 /// other page written since then is the page kept there, which the layer
@@ -637,7 +636,7 @@ extern "system" fn phase_submitting(ctx: usize) -> u64 {
 /// from its cursor at entry is final (the batch may be enqueued on another
 /// thread before the function returns); then the function, and if the
 /// cursor fell beyond the trim meanwhile on the same page, those bytes too,
-/// counted, with the mark lowered to the cursor.
+/// with the mark lowered to the cursor.
 extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(KICK_ASYNC) };

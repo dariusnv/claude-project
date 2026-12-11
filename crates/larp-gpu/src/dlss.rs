@@ -631,9 +631,9 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// The folders the registry names for NGX's core, in the order NVIDIA's
 /// own loader reads them (`nvsdk_ngx_loader.h`): the driver's keys (a
-/// driver installed into the driver store), then the older location, which
-/// is the one Wine and Proton set. The loader's first source, a query of
-/// the adapter for the same path, is not made.
+/// driver installed into the driver store), then the older location. The
+/// loader's first source, a query of the adapter for the same path, is not
+/// made.
 fn core_folders() -> Vec<String> {
     [
         (r"SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\NGXCore", "NGXPath"),
@@ -942,7 +942,7 @@ struct Context {
     refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
 }
 
-/// The jitter passed since the last report: x and y, least and most.
+/// The jitter passed: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 
 fn header_type(desc: *const u8) -> u64 {

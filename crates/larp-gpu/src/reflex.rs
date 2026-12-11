@@ -32,16 +32,7 @@
 //! A tick that builds no frame (a change of the game's state) marks a
 //! simulation whose number no present takes.
 //!
-//! The calls are NVAPI's (`nvapi64.dll`): the driver's own on Windows, and
-//! under Proton dxvk-nvapi's, which hands them to vkd3d-proton's low latency
-//! device (`VK_NV_low_latency2`). dxvk-nvapi numbers the frames anew in the
-//! order it first sees each; vkd3d-proton takes the number 0 as none,
-//! expects the presents' numbers to rise, and gives each submission the
-//! lowest number of a simulation start above the last present's end. Numbers
-//! from one counter, first marked at their ticks and presented in the ticks'
-//! order, meet all of it; where frames of ticks and frames of none mix (into
-//! and out of the loading screen) a present can come out of order, and
-//! vkd3d-proton then leaves it without a number.
+//! The calls are NVAPI's (`nvapi64.dll`), the driver's own.
 //!
 //! The mode is asked for ([`set`]: off, on, or on with boost, which also
 //! holds the card at its highest clock whatever the load) by the layer's

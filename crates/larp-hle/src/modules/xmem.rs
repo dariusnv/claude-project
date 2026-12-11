@@ -706,12 +706,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. Under
-    // Wine it is a sparse file, free until touched; on Windows it is
-    // charged to the commit limit at once, and the title asks for 6.1 GiB
-    // at a time, which a busy host may not have (errors 1450, 1455): then a
-    // reserved section, its pages committed when first mapped or written
-    // (`commit`).
+    // A pagefile-backed section of `size` bytes, committed whole. On
+    // Windows it is charged to the commit limit at once, and the title asks
+    // for 6.1 GiB at a time, which a busy host may not have (errors 1450,
+    // 1455): then a reserved section, its pages committed when first mapped
+    // or written (`commit`).
     let make = |kind| {
         // SAFETY: plain section creation.
         unsafe {
@@ -787,11 +786,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     let base = address as usize;
     let mut physical = physical();
     // Pages already shown where the title maps them are left as they are.
-    // Each change of mapping takes whole views away and maps them again,
-    // and under Wine each of those holds the lock over the process's memory
-    // map across wineserver requests, which every write-watch asking and
-    // protection change of ours waits for. Pages that stay where they are
-    // show the same bytes: nothing is told to the GPU side either.
+    // Each change of mapping takes whole views away and maps them again.
+    // Pages that stay where they are show the same bytes: nothing is told
+    // to the GPU side either.
     if !pages.is_null() && n > 0 {
         // SAFETY: the title passes `n` page numbers.
         let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
@@ -807,16 +804,14 @@ pub extern "system" fn XMemMapPhysicalPages(
     //
     // The table is held across that wait, so a change that waits for a
     // reader in place stops every other mapping call (and `mapped_pages`
-    // gives nothing) until the read ends. What that costs is the log's
-    // "ms of them waiting for reads in place" on the line of changes of
-    // title memory's mapping. No exception handler needs the table
-    // (`alias_pool_pages`), so a fault never waits on it. When
-    // that figure is no longer zero, the steps that lift it: under the table,
-    // compute the range and whether it is shown already; let the table go;
-    // wait for the readers holding nothing; take the table again and compute
-    // the range again; go on if it lies inside the range waited for, else
-    // wait again over the union of the two. The lock order is then the
-    // spans' wait before the table, never the table and then the wait.
+    // gives nothing) until the read ends. No exception handler needs the
+    // table (`alias_pool_pages`), so a fault never waits on it. If that wait
+    // ever costs, the steps that lift it: under the table, compute the range
+    // and whether it is shown already; let the table go; wait for the
+    // readers holding nothing; take the table again and compute the range
+    // again; go on if it lies inside the range waited for, else wait again
+    // over the union of the two. The lock order is then the spans' wait
+    // before the table, never the table and then the wait.
     let (from, to) = reach(&physical, base, n * PAGE);
     let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
     let _changing = larp_gpu::title_memory_remapping(from, to - from);
@@ -856,8 +851,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     address
 }
 
-/// For the alias pool's layout on the host and its diagnostics line
-/// (`larp_gpu::regions::pool_pages`, `log_pool`): each 64 KiB page of `[from, to)` a view shows now, as its address and
+/// For the alias pool's layout on the host (`larp_gpu::regions::pool_pages`):
+/// each 64 KiB page of `[from, to)` a view shows now, as its address and
 /// the physical page it shows, named by its section and its place there
 /// ([`Physical::slice`]: one place for each page, kept while the page
 /// lives). The views are what is mapped, so nothing more is kept for it.
@@ -967,11 +962,9 @@ const VIEW_MOST: usize = 64 * PAGE;
 /// section, or the view that starts at the range's end those just after,
 /// that view is taken away and one view is mapped over both, up to
 /// [`VIEW_MOST`]. So the views follow the places whatever the order the
-/// title maps its pages in: its pool at start-up goes page by page, 47,380
-/// calls, and one view a page left as many views for the system to keep,
-/// which under Wine every later change of mapping walks (the server's list
-/// of a process's views: 0.3 to 0.4 ms a call with 50,000 of them,
-/// in two runs). The caller's change of mapping holds the neighbours
+/// title maps its pages in: its pool at start-up goes page by page, tens
+/// of thousands of calls, and one view a page left as many views for the
+/// system to keep. The caller's change of mapping holds the neighbours
 /// too ([`joins`]).
 fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slice: Slice) -> bool {
     let fresh = (base, base + len);
@@ -1044,16 +1037,16 @@ fn lift(physical: &mut Physical, at: usize) {
 /// Joins the placeholders `[base, base + len)` lies over into one of
 /// exactly that range: its first and last page are split out of the
 /// placeholders that hold them, which makes the range's ends placeholder
-/// ends, and those between are joined. Whether it is one now. None of that
-/// asks the server anything under Wine.
+/// ends, and those between are joined. Whether it is one now.
 ///
 /// An end of the range known to be a placeholder's end already is not split
 /// out first. A view lifted to be joined leaves a placeholder of exactly its
 /// range ([`lift`]), so a page that joins the view before it finds the
-/// range's start known: at one frame reset the title mapped 28,700 pages one
-/// by one, each joining the view before it, and each join split a first page
-/// out that the joining put back. If the join fails without a split the
-/// belief was wrong, and the range is joined with both, as it was before.
+/// range's start known: at one frame reset the title mapped thousands of
+/// pages one by one, each joining the view before it, and each join split a
+/// first page out that the joining put back. If the join fails without a
+/// split the belief was wrong, and the range is joined with both, as it was
+/// before.
 fn join(physical: &mut Physical, base: usize, len: usize) -> bool {
     if physical.placeholders.exact(base, len) {
         return true;
@@ -1355,9 +1348,8 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = larp_gpu::console::TITLE_MEMORY;
     // "Used" was all the process has committed, the layer's own memory and
-    // the card's included (27 GB in one run's gameplay against a limit of
-    // 13.5 GB): a title that budgets its streaming from these two figures
-    // believes it is far over its limit.
+    // the card's included: a title that budgets its streaming from these
+    // two figures believes it is far over its limit.
     // What the title is told, logged at the first asking and at every 1,024th.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);

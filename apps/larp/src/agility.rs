@@ -11,7 +11,7 @@
 //! With the exports and no such folder the loader makes no device, so the
 //! two files (the package `Microsoft.Direct3D.D3D12` on nuget.org, its
 //! `build/native/bin/x64`; both redistributable) go into `D3D12\` beside
-//! `larp.exe`. vkd3d-proton reads neither export.
+//! `larp.exe`.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -65,7 +65,7 @@ fn os_runtime() -> u32 {
     std::fs::read(system.join("System32").join("D3D12Core.dll"))
         .ok()
         .and_then(|dll| exported_sdk_version(&dll))
-        // Wine's own exports the name as code, not as the version.
+        // An export that is code, not the version, reads as out of range.
         .filter(|v| (4..10_000).contains(v))
         .unwrap_or(4)
 }

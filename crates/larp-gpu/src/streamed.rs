@@ -110,10 +110,9 @@ pub(crate) fn alias(at: usize) -> Option<usize> {
 /// after the place: its bytes are textures', whose views and objects are
 /// the handles' (a view or an object in a resource's chunk is counted,
 /// `crate::mips`); the write watch counts only writes; a final range is
-/// read only by a host copy that passes over it (and by the check, at such
-/// a copy); a piece's system copy (`crate::pieces`) is a buffer's, and the
-/// page holds no buffer's byte. A later hand-out of the range writes it as
-/// ever.
+/// read only by a host copy that passes over it; a piece's system copy
+/// (`crate::pieces`) is a buffer's, and the page holds no buffer's byte. A
+/// later hand-out of the range writes it as ever.
 pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     note_windows(windows);
     let chunks: Vec<(usize, usize)> = chunks.iter().copied().filter(|&(title, size)| title != 0 && size != 0).collect();
@@ -131,10 +130,8 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
 /// The content of `pages` (title memory, committed; sorted, apart) goes back
 /// to the system, the range left committed: `DiscardVirtualMemory`, which
 /// on Windows takes the pages out of the process's working set at once;
-/// where it refuses, `VirtualAlloc` with `MEM_RESET` (under Wine both come
-/// to `madvise(MADV_DONTNEED)` on the range: the memory goes back at once
-/// and a later read finds zeros). What each did is counted
-/// (`crate::mips::given_up`).
+/// where it refuses, `VirtualAlloc` with `MEM_RESET`. What neither took is
+/// said (`crate::mips::given_up`).
 fn give_up(pages: &[(usize, usize)]) {
     use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
     if pages.is_empty() {

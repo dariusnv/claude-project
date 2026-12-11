@@ -26,7 +26,7 @@
     // rule three of them (`b4b0`, `abd7`, `d7db`) come out as approximate local waves, each
     // half-wave counting its own 32 lanes, and the other seven in MiscCB's stripped form.
     // For the three of see-through casters without PPPC (`ab54`, `31d7`, `1d44`) that form
-    // stands on an RTX 4070 SUPER (Proton) as 16 x 16-pixel stair steps where their tiles
+    // stands on an RTX 4070 SUPER as 16 x 16-pixel stair steps where their tiles
     // meet the others' (an arm against a deck, the edge of a head), gone in lane pairs
     // (#2549). All ten stay in `STRIPPED_GONE`, as MiscCB does: should lane pairs ever refuse
     // one, its stripped form keeps its marks.
@@ -256,6 +256,6 @@
     // behind the per-lane cluster loop 0x288-0x694, lost tiles on native Windows D3D12:
     // the transmission target was black in blocks of 8 x 4 tiles on
     // this program's group grid, one host wave's tiles of one list, differing from frame to
-    // frame. Under vkd3d-proton the same form lost none.
+    // frame.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
 ]

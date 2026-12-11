@@ -54,7 +54,7 @@
 //! view, and the view (its record, its resolved copy or texture) is read
 //! through a plain reference, with no lock and no reference count taken for
 //! the list ([`take`], [`find`]). A list that stays live holds back every view that
-//! ends after it was made live (the report gives the age of the oldest).
+//! ends after it was made live.
 //!
 //! A view the title made of no resource (its own null views, shown where a
 //! pass binds nothing) is staged as the host's null view of its kind.
@@ -118,8 +118,8 @@
 //! ([`carried_bytes`]), and a table's list names them by their place in the
 //! heap view (`crate::draw`'s `bytes_word`): no slot, no view, nothing to
 //! end. Typed and unordered views, views outside the fed heap, and all of
-//! them before the fed heap's card buffer is made keep the path above (counted by why,
-//! [`ways`]); so does one whose bytes a list cannot name so, and one read
+//! them before the fed heap's card buffer is made keep the path above; so
+//! does one whose bytes a list cannot name so, and one read
 //! by a stage whose program takes its entry as a slot alone, made at a bind.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -492,7 +492,7 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 }
 
 /// Lets go the ended views and sets no live list can find any more: a
-/// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
+/// burst (a sweep's, #889) on the releasing thread,
 /// not on the thread that records or submits.
 fn let_go(ready: Vec<Ended>) {
     if ready.len() >= REAPED_FROM {

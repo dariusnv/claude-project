@@ -50,10 +50,6 @@
 //! fields, J commits where the decision says so, and the edge out to X gives the committed
 //! hit's outputs and fields; each listed field load becomes a copy of its field's register.
 //!
-//! Diagnostics builds substitute as release builds do; a site with a body there also counts
-//! its lanes, candidates, commits and hits into the counters the host reads back
-//! ([`SLOT_RT_COUNTS`]), and keeps samples of the hits.
-//!
 //! The table holds offsets in the program's code and small constants read from it, as
 //! [`crate::emit`]'s rules by hash do; the comments say in words what the code does.
 
@@ -309,9 +305,8 @@ pub const RTAS_VIEWS: u8 = 4;
 /// [`USER_RTAS`]` + k` names (the shader does not read the dword).
 pub const SLOT_RTAS: u8 = 248;
 /// The root UAV `u<SLOT_RT_COUNTS>`: four dwords per site at the site's ordinal in the table
-/// times 4 ([`counter_site`]), where a site with a candidate body (diagnostics builds)
-/// counts the lanes that traced, the candidates, the commits and the lanes that left with a
-/// hit ([`has_body`]). A site without one counts nothing.
+/// times 4, for the lanes that traced, the candidates, the commits and the lanes that left
+/// with a hit of a site with a candidate body.
 pub const SLOT_RT_COUNTS: u8 = 252;
 /// Dwords of the [`SLOT_RT_COUNTS`] buffer.
 pub const RT_COUNTS: u32 = 4 * 64;
@@ -387,10 +382,7 @@ fn first_ordinal(hash: u64) -> u32 {
 }
 
 /// Of [`crate::emit::rules_for`]: the sites of the program with this hash as [`plan`] finds
-/// them, every field, and in diagnostics builds the ordinal of its first site, which places
-/// its counters and samples in the translation ([`SLOT_RT_COUNTS`]) and follows from the
-/// entries before it (a release build reads an ordinal only to find the site again). Nothing
-/// for a program not listed.
+/// them, every field. Nothing for a program not listed.
 pub(super) fn feed(hash: u64, f: &mut super::by_hash::Feed) {
     let Some(Entry { hash: _, sites }) = TABLE.iter().find(|e| e.hash == hash) else {
         return;

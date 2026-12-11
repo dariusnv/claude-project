@@ -22,11 +22,6 @@
 //! the Map would hold the recording thread until the card finished the
 //! frame before.
 //!
-//! In diagnostics builds the title's read points
-//! judge the buffer they read: a read Map, the water's samplers and the
-//! query step, whether a copy into it had run, or one two frames old or
-//! more is still in the air ([`check`], `buffers::judge_read`).
-//!
 //! **Readback objects** ([`Readback`]):
 //! the buffers the title creates with the readback mark and a
 //! GPU-write bind, in either heap (the readback rings of
@@ -74,10 +69,6 @@ fn first_pointer<T>(items: &[T], index: usize, pointer: impl Fn(&T) -> usize) ->
     !items[..index].iter().any(|item| pointer(item) == current)
 }
 
-// ----- Counts -----
-
-
-
 // ----- Read Maps -----
 
 /// The mode of the title's lock this Map of texture `resource` serves, if
@@ -118,10 +109,10 @@ fn lock_mode(resource: crate::object::This, out: *mut *mut u8) -> Option<u8> {
 /// texture, once behind the next for a write sent before. `tex_lock` adds
 /// the subresource's offset in its layout to the answer, the read range's
 /// start (0 for these: one level, one slice); a buffer holds subresource 0
-/// at its start, so a Map with another offset keeps title memory (counted,
-/// said once). A texture `buffers` refuses keeps title memory too, with no
-/// copies (counted, said once with the reason). Any other Map is answered
-/// with the texture's memory.
+/// at its start, so a Map with another offset keeps title memory (said
+/// once). A texture `buffers` refuses keeps title memory too, with no
+/// copies (said once with the reason). Any other Map is answered with the
+/// texture's memory.
 pub(crate) fn mapped(
     resource: crate::object::This,
     read: *const std::ffi::c_void,
@@ -193,7 +184,7 @@ pub(crate) fn behind(
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
-    // The readback objects the runs' lists wrote, and the check's compares.
+    // The readback objects the runs' lists wrote.
     let buffer_copies = readbacks::copies(host, runs, number);
     if kept.is_empty() && buffer_copies.is_empty() {
         return None;
@@ -242,11 +233,6 @@ pub(crate) fn ran(backs: Vec<Back>) {
         buffers::ran(&k);
     }
 }
-
-// ----- The check -----
-
-// ----- The report -----
-
 
 #[cfg(test)]
 mod source_dedup_tests {

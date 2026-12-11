@@ -38,9 +38,6 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::{HostList, host};
 
-// Written for both compilers `D3DCompile` may be: Microsoft's and, under
-// Wine, vkd3d-shader's, which lacks `ByteAddressBuffer`/`RWByteAddressBuffer`
-// methods, `[allow_uav_condition]`, and embedded `[RootSignature(...)]`.
 // Root SRVs/UAVs take structured word buffers identically.
 const SOURCE: &str = r#"
 cbuffer Record : register(b0) {
@@ -434,8 +431,7 @@ pub(crate) enum Bound {
     /// The writer adds once per 16x16 tile of the screen (at most 32,640).
     Screen = 2,
     /// No bound is read for it, and nothing read says its record can pass
-    /// the limit (it is not one of [`OVER`]); a diagnostics build checks
-    /// every such record ([`record_check`]).
+    /// the limit (it is not one of [`OVER`]).
     Unread = 3,
 }
 

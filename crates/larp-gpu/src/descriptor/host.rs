@@ -333,10 +333,9 @@ impl HostHeap {
             // count: shaders that pick a sampler by an index they compute
             // clamp it to 2,047 (`larp_shader::emit::Shader::heap_handle`),
             // and an index past a smaller heap read what the host had after
-            // it. Under vkd3d-proton that stopped the card (an MMU fault in
-            // the draw of PS_DecorationBlend, whose title heap has 128
-            // samplers; its breadcrumbs named the draw). The slots past the
-            // title's hold a plain sampler.
+            // it, which stopped the card in the draw of PS_DecorationBlend,
+            // whose title heap has 128 samplers. The slots past the title's
+            // hold a plain sampler.
             let size = count.max(SAMPLERS);
             match make(size) {
                 Ok(heap) => {
@@ -803,7 +802,7 @@ impl HostHeap {
     }
 
     /// The title gave title slot `index` back to its view pool
-    /// (`super::view_slot_freed`): counted in `FREED_SLOTS`. When
+    /// (`super::view_slot_freed`). When
     /// `queue_change` is true (i.e. `slotfree` is not active) and the slot
     /// holds a buffer view, the next [`HostHeap::buffer_changes`] gives it so
     /// the pass over heap buffers clears it; when `queue_change` is false,
@@ -2058,9 +2057,8 @@ fn buffer_uav(
 /// view), `unordered` which of the two it is. The console takes a view of
 /// a mip its texture does not have; the host makes a view of memory that
 /// is not the texture's, and a shader that reads or writes through it
-/// stops the card (under vkd3d-proton an MMU fault and a submission that
-/// never ends; breadcrumbs named a dispatch of CS_MinMaxDilate5x5 with
-/// seven unordered access views of two 128x512 textures).
+/// stops the card (a dispatch of CS_MinMaxDilate5x5 with seven unordered
+/// access views of two 128x512 textures did).
 pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -2123,8 +2121,7 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
 /// (`casts`, `crate::formatviews`) keeps it. A view of a typed texture in
 /// another format of its family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
-/// conversion; cast with castable formats if colors come out wrong
-/// (counted by pair in the format views' line).
+/// conversion; cast with castable formats if colors come out wrong.
 fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
@@ -2300,7 +2297,7 @@ fn constant_bytes(size: u32) -> u32 {
 /// A sampler's record in a heap of views: the title's view heap lies in
 /// its frame allocator memory, so a slot can hold a sampler record left
 /// from earlier use. D3D12 allows `CreateSampler` only in a sampler heap;
-/// on AMD (RX 9070 XT) it writes over a CPU descriptor entry in a
+/// elsewhere a driver may write over a CPU descriptor entry in a
 /// GPU-invisible heap, and the later copy faults. A sampler is never read
 /// through a view-heap slot, so give a null view there instead.
 /// Ported from ReVIctory c8e29fa (staticman256, 2026-12-03,
@@ -2595,7 +2592,7 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     placed_texture_with(view)
 }
 
-/// [`placed_texture`]; `making`: for the making of a slot, counted.
+/// [`placed_texture`].
 fn placed_texture_with(view: &View) -> Option<View> {
     const BUFFER: u32 = 1;
     let View::Placed(is_uav, resource, desc) = view else {

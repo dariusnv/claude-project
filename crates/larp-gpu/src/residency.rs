@@ -12,8 +12,8 @@
 //! Microsoft's D3D12 guidance because it is not guaranteed on all systems):
 //!
 //! - [`Priority::Critical`] (`D3D12_RESIDENCY_PRIORITY_HIGH`, `0xA001_0000`):
-//!   committed render targets, depth-stencil textures and depth twins, frame
-//!   generation and sharpening surfaces, card-local buffer heaps (`heaps::Kind::Card`),
+//!   committed render targets, depth-stencil textures and depth twins,
+//!   card-local buffer heaps (`heaps::Kind::Card`),
 //!   alias-pool RT/DS and Tier-2 unified heaps (`poolheap`), and D3D12MA RT/DS
 //!   texture pools and oversized RT/DS heaps (`texheap`).
 //! - [`Priority::Elevated`] (`0x9000_0000`, midpoint between `NORMAL` and `HIGH`):
@@ -44,8 +44,8 @@ const PRIORITY_ELEVATED: D3D12_RESIDENCY_PRIORITY = D3D12_RESIDENCY_PRIORITY(0x9
 /// Residency tier for a committed resource or `ID3D12Heap`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Priority {
-    /// Render targets, depth-stencil buffers, frame-gen/sharpening surfaces,
-    /// and card-local buffer heaps (`D3D12_RESIDENCY_PRIORITY_HIGH`).
+    /// Render targets, depth-stencil buffers and card-local buffer heaps
+    /// (`D3D12_RESIDENCY_PRIORITY_HIGH`).
     Critical,
     /// Shader-writable UAV textures, card UAV buffers, and CPU-visible VRAM
     /// buffers (strictly above WDDM `NORMAL`, below `Critical`).

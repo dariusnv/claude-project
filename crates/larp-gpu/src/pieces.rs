@@ -39,8 +39,7 @@
 //!   chunks of [`CHUNK`]: a piece holds the chunks it lies on from its
 //!   making until its space is free again, and a chunk no piece holds is
 //!   unmapped after the reserved buffers' idle time. So the card holds the
-//!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer: a drive as a
-//!   Series S had 611 MB of pieces in four large buffers, 1,024 MB. Pieces
+//!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer. Pieces
 //!   are placed first fit, which keeps them low and the chunks few. Where
 //!   the host cannot do it (`crate::sparse` has from which tier and why)
 //!   the buffer is committed whole.
@@ -86,8 +85,7 @@
 //!   the load, so the copies are equal; a program's write through one
 //!   object is not seen through another (the compute graph's constants,
 //!   the one place the title does that, name their source's piece:
-//!   [`alias_source`]). The makings over bytes a live piece has are
-//!   counted, with those bytes.
+//!   [`alias_source`]).
 //! - **Found** by address (a bind; the layer's reads, [`system`]), by
 //!   system range (the release, the fills) and by buffer object (the
 //!   compute graph's constants, [`alias_source`]).
@@ -102,13 +100,9 @@
 //!
 //! **Where the layer itself reads or writes memory at an address it was
 //! given**, a piece's address is not memory. A read goes to the piece's
-//! system copy ([`readable`]), counted when a program was declared to
-//! write the piece; a write is refused and counted ([`refused`]); none is
+//! system copy ([`readable`]); a write is refused ([`refused`]); none is
 //! expected. A copy to or from a piece is made on the card (`crate::list`
 //! `copy_owned`).
-//!
-//! Diagnostics builds count it in the frame lines ([`report`]), with the
-//! title's premises the design rests on.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
@@ -579,8 +573,8 @@ impl State {
     }
 
     /// Room for a piece of `len` bytes: its slot and offset, and the chunks
-    /// it holds of a reserved buffer. `None` too (counted with no buffer)
-    /// where the card has no memory for a chunk it needs.
+    /// it holds of a reserved buffer. `None` too where the card has no
+    /// memory for a chunk it needs.
     fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
         if len > OWN {
             let size = (len + TAIL).next_multiple_of(1 << 16);
@@ -791,7 +785,7 @@ fn said_once(once: &'static std::sync::Once, text: &'static str) {
 /// replaced by the front end). Memory in the arena gets a piece: its
 /// address, which the object's +0x38 holds from now on, its bytes as they
 /// are now on their way up. None for memory outside the arena, and
-/// (counted) when the card or the range has no room: the buffer is then
+/// when the card or the range has no room: the buffer is then
 /// served from title memory as any other.
 pub fn make(object: usize, system: usize, len: usize) -> Option<u64> {
     if RANGE[1].load(Relaxed) == 0 {
@@ -862,9 +856,7 @@ pub fn unmade(address: u64) {
 }
 
 /// The title ends buffer object `object`, whose memory is at `system`
-/// (`gbuf_release`, before it runs): its piece is released. An object in
-/// the arena with no piece is counted (one refused a piece, or one over a
-/// piece's address: the compute graph's).
+/// (`gbuf_release`, before it runs): its piece is released.
 pub fn ended(object: usize) {
     if RANGE[1].load(Relaxed) == 0 {
         return;
@@ -916,7 +908,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
-/// took them (at most a second, counted); then counts `len` with them.
+/// took them (at most a second); then counts `len` with them.
 fn wait_for_room(len: u64) {
     let mut g = state();
     let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
@@ -1052,9 +1044,7 @@ pub fn system(address: u64) -> Option<u64> {
 }
 
 /// Where the layer reads `[at, at + len)` (an address it was given): a
-/// piece's system copy for a piece's address (counted by reader, and apart
-/// where a program was declared to write the piece: its bytes on the card
-/// are not the system copy's), else `at`.
+/// piece's system copy for a piece's address, else `at`.
 pub(crate) fn readable(at: u64) -> u64 {
     if !holds(at) {
         return at;
@@ -1085,7 +1075,6 @@ pub(crate) fn readable_unwritten(at: u64) -> Option<u64> {
 
 /// Shaders were declared to write `[address, address + len)`, piece
 /// addresses (`Shadow::gpu_writes`): the piece is the GPU's from now on.
-/// Counted by asker, kind and bind.
 #[track_caller]
 pub(crate) fn gpu_written(address: u64) {
     let mut g = state();
@@ -1111,8 +1100,7 @@ pub(crate) enum Refused {
 
 const REFUSALS: [&str; 3] = ["post-build sizes", "list writes", "title copies in memory"];
 
-/// A write at a piece's address is refused: counted, the first of each
-/// kind said.
+/// A write at a piece's address is refused: the first of each kind said.
 pub(crate) fn refused(what: Refused, at: u64, len: u64) {
     static SAID: [std::sync::Once; 3] = [const { std::sync::Once::new() }; 3];
     SAID[what as usize].call_once(|| {
@@ -1128,8 +1116,7 @@ pub(crate) fn refused(what: Refused, at: u64, len: u64) {
 /// The compute graph's source object `object` (`gbuf_uav_alias_slot_create_q`,
 /// replaced by the front end) asks for `size` bytes over its buffer: its
 /// piece's address, the memory the title's new buffer is made at. None
-/// (counted) for a source with no piece; a size past the piece's end is
-/// counted and the piece's address given.
+/// for a source with no piece.
 pub fn alias_source(object: usize) -> Option<u64> {
     if RANGE[1].load(Relaxed) == 0 {
         return None;

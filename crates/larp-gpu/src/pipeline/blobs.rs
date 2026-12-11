@@ -8,10 +8,8 @@
 //! written once, when it is made, and nothing written is written again.
 //!
 //! The host's pipeline library, which this replaced, is written whole at
-//! every save: 5.35 GB with the pipelines of earlier translations in it,
-//! over 79 s under Proton, and a run that ended before a save did lost all
-//! it had compiled (two runs compiled the same 2,500 one after
-//! the other).
+//! every save, with the pipelines of earlier translations in it, and a run
+//! that ended before a save did lost all it had compiled.
 //!
 //! - A directory for the adapter and driver holds them in 16 packs, by the
 //!   name's first byte, with an index of where each entry is; without that
@@ -28,9 +26,8 @@
 //! - The host refuses a blob of another adapter or driver
 //!   (`D3D12_ERROR_ADAPTER_NOT_FOUND`, `D3D12_ERROR_DRIVER_VERSION_MISMATCH`,
 //!   also for a blob it finds damaged) or of another description
-//!   (`E_INVALIDARG`). The pipeline is then created without it, the code
-//!   counted, and the entry replaced. Each adapter and driver has a folder
-//!   of its own.
+//!   (`E_INVALIDARG`). The pipeline is then created without it, and the
+//!   entry replaced. Each adapter and driver has a folder of its own.
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 

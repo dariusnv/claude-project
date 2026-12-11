@@ -1,6 +1,5 @@
 //! The synthetic instructions of [`super::super::sites`](crate::emit::sites) as inline DXIL ray queries
-//! (`AllocateRayQuery`, `TraceRayInline`, `Proceed`, `CommittedStatus`), and the counting
-//! of the sites with a candidate body (diagnostics builds).
+//! (`AllocateRayQuery`, `TraceRayInline`, `Proceed`, `CommittedStatus`).
 //!
 //! The query of a site without a candidate body, under the instruction's lane guard:
 //!
@@ -220,7 +219,7 @@ impl<'a> Lower<'a> {
     }
 
     /// A site with a candidate body, at E: allocates its query and traces the ray in the
-    /// lanes of the guard whose ray is valid; diagnostics builds count them.
+    /// lanes of the guard whose ray is valid.
     fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let guard = self.guard(b, i)?;
         let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
@@ -256,7 +255,7 @@ impl<'a> Lower<'a> {
     }
 
     /// At the loop head: the proceed flag, 1 where the query has a candidate (in the lanes
-    /// that traced), else 0, in every lane; diagnostics builds count the candidates.
+    /// that traced), else 0, in every lane.
     fn ray_proceed(&mut self, inst: &Inst, s: Synthetic) -> Result<(), Why> {
         let (rq, traced, _) = self.open_query(s)?;
         let (i1, i32t) = (self.s.t.i1, self.s.t.i32);
@@ -357,7 +356,7 @@ impl<'a> Lower<'a> {
     }
 
     /// At J: `CommitNonOpaqueTriangleHit` where the decision register holds the commit
-    /// value, under J's guard; diagnostics builds count the commits.
+    /// value, under J's guard.
     fn ray_commit(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let body = site.body.as_ref().ok_or("a commit at a site without a body")?;
         let (rq, _, _) = self.open_query(s)?;
@@ -381,8 +380,7 @@ impl<'a> Lower<'a> {
     }
 
     /// At X', under the guard: the outputs and the committed field registers from the
-    /// committed hit, in lanes that traced; a miss elsewhere. Diagnostics builds count the
-    /// hits and keep samples of them.
+    /// committed hit, in lanes that traced; a miss elsewhere.
     fn ray_committed(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let (rq, traced, _) = self.open_query(s)?;
         let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);

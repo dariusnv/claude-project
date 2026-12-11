@@ -16,13 +16,11 @@
 //! is then used up. The size travels with the bound root
 //! (`crate::draw::Root::View`) to every draw or dispatch that uses it. An
 //! address-to-size map, as this module first kept, gave sizes to binds the
-//! setters never saw: the structure builder's compute binds (pulls1: 74 of
-//! its 620 slot 7 binds a frame) matched an address some other view of
-//! some other size once had. The binds are counted both ways in the report
-//! (diagnostics). What is left to chance: code of the title other than the
-//! engine's view setup binding, on the same thread, the same address
-//! between the setter and the engine's own bind; it would take the
-//! engine's size.
+//! setters never saw: the structure builder's compute binds matched an
+//! address some other view of some other size once had. What is left to
+//! chance: code of the title other than the engine's view setup binding, on
+//! the same thread, the same address between the setter and the engine's
+//! own bind; it would take the engine's size.
 //!
 //! **What it is used for.** A root shader resource view with a size is
 //! brought up to date for exactly that many bytes, copied whole from title
@@ -31,12 +29,11 @@
 //! still runs to the copy's end. Without a size (no setter ran for it,
 //! another address, a bind on another thread, an unordered access view, a
 //! constant buffer, a build without the hooks) the view is brought up to
-//! date as before, all that is left of its buffer, and counted as a
-//! fallback (diagnostics). With submissions sent ahead the checks of what
-//! flights in the air may write take the exact ranges as reads of title
-//! memory, as they take plain refreshes (`crate::host`: `blocked_by_steps`,
-//! `stale_under_flights`); they are never done on the card behind the
-//! flights.
+//! date as before, all that is left of its buffer. With submissions sent
+//! ahead the checks of what flights in the air may write take the exact
+//! ranges as reads of title memory, as they take plain refreshes
+//! (`crate::host`: `blocked_by_steps`, `stale_under_flights`); they are
+//! never done on the card behind the flights.
 //!
 //! What a size cannot cover: memory a shader reaches through a descriptor
 //! table (the title's buffer views there run to the heap's end), through an
@@ -66,8 +63,7 @@ thread_local! {
     static SET: [Cell<(u64, u64, u64)>; 2] = const { [Cell::new((0, 0, 0)), Cell::new((0, 0, 0))] };
 }
 
-/// The setters are replaced: binds take the sizes they store from here on
-/// (and binds and uses are counted, diagnostics).
+/// The setters are replaced: binds take the sizes they store from here on.
 pub fn hooked() {
     HOOKED.store(true, Relaxed);
 }

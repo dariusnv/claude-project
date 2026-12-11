@@ -133,10 +133,9 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// The title's blend state as the host takes it: blending off on integer
 /// render targets. The console ignores blending there, and titles leave it
 /// on (the world sets it on an `R8_UINT` target), but D3D12 does not allow
-/// it: vkd3d-proton refuses such a pipeline with `E_INVALIDARG` ("using
-/// integer format is not supported"), and its draws are lost. With one
-/// description for every target, each target gets its own copy so the
-/// others keep theirs.
+/// it, and a pipeline refused for it loses its draws. With one description
+/// for every target, each target gets its own copy so the others keep
+/// theirs.
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
@@ -1495,8 +1494,8 @@ mod cache_tests {
         let warp: IDXGIAdapter = unsafe { CreateDXGIFactory1::<IDXGIFactory4>().expect("factory").EnumWarpAdapter() }
             .expect("WARP");
         let warp = device(Some(&warp.cast().expect("IUnknown")));
-        // vkd3d-proton (larp under Wine) hands back the hardware device for
-        // the WARP adapter, so there is no second device to compare with.
+        // Where the WARP adapter gives back the hardware device, there is no
+        // second device to compare with.
         let two_devices = hardware.as_raw() != warp.as_raw();
         if !two_devices {
             eprintln!("WARP gave the hardware device itself; the cross-device checks are skipped");

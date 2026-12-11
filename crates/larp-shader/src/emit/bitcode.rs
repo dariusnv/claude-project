@@ -767,10 +767,7 @@ impl Module {
     /// rerouted or left undefined. dxil-spirv's structurizer (vkd3d-proton
     /// v3.1-83 and later) converts programs with several returns and loops
     /// of several exits as they are, but never finishes on a header with two
-    /// back edges. Its legacy structurizer, in older vkd3d-proton builds, got
-    /// loops leaving both to a return and to the code after them wrong, and
-    /// the NVIDIA Linux driver crashed compiling what it made of them; the
-    /// module is not reshaped for those builds.
+    /// back edges.
     pub fn single_latches(&mut self) {
         let analysis = self.analyze();
         let split = self.split_shared_latches(&analysis.0, &analysis.2);

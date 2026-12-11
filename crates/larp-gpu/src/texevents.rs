@@ -1144,7 +1144,6 @@ fn read_late(late: &Late, by_drain: bool) {
     if !detiled {
         return;
     }
-    // (Bytes not there are counted in diagnostics builds only.)
     if hash.is_some() || _missing > 0 {
         with_registry(|r| {
             if let Some(e) = r.entries.get_mut(&late.address)
@@ -1507,12 +1506,6 @@ thread_local! {
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// `f` with `size` bytes from `address` of which only the pieces `runs`
-/// (offset, length) are read from title memory (pages not there read as
-/// zeros; counted by `reader`); the bytes between them are whatever this
-/// thread's buffer held, and nothing may look at them. Also returns, in
-/// diagnostics builds, the bytes of the runs that were not there (by
-/// 64 KiB block, `crate::texture::mapped_bytes`; 0 in other builds).
 /// Maximum retained capacity of each thread's [`READ`] staging scratch when
 /// idle so multiple background detile workers cannot permanently pin
 /// multi-megabyte buffers after an outlier large texture, without reallocating
@@ -1531,6 +1524,10 @@ fn shrink_read_scratch() {
     });
 }
 
+/// `f` with `size` bytes from `address` of which only the pieces `runs`
+/// (offset, length) are read from title memory (pages not there read as
+/// zeros); the bytes between them are whatever this thread's buffer held,
+/// and nothing may look at them. The second value returned is always 0.
 fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], f: impl FnOnce(&[u8]) -> R) -> (R, u64) {
     READ.with(|read| {
         let mut read = read.borrow_mut();
@@ -1577,8 +1574,8 @@ pub(crate) fn placed(view: &View) {
         return;
     }
     // A loaded texture of a resource's chunks is at a handle: a view in a
-    // resource's chunk is counted (`crate::mips::arena_texture`, must be 0),
-    // and served as before.
+    // resource's chunk is noted (`crate::mips::arena_texture`), and served
+    // as before.
     if crate::pager::in_arena(address as usize, 1) {
         crate::mips::arena_texture(address, true, resource);
     }
@@ -1670,7 +1667,7 @@ pub(crate) fn slot_written(handle: u64) {
 }
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
-/// texture object lies at its address (counted).
+/// texture object lies at its address.
 pub(crate) fn left(view: &View) {
     if let View::Placed(false, resource, desc) = view
         && resource[0] != BUFFER
@@ -1709,16 +1706,15 @@ pub(crate) enum Miss {
 /// The host texture and view description for a record of the registry's
 /// (`View::Placed`): the entry's at the view's address if it has the
 /// view's description, with the view's levels moved to the host texture's
-/// and clamped to the levels it holds. Else why not (counted): no entry, one
-/// of another description, no memory (address 0, not counted here), a mip
-/// handle with no texture yet.
+/// and clamped to the levels it holds. Else why not: no entry, one of
+/// another description, no memory (address 0), a mip handle with no
+/// texture yet.
 pub(crate) fn lookup(view: &View) -> Result<(Arc<Hosted>, [u32; 10]), Miss> {
     with_registry(|r| find(r, view)).take()
 }
 
 /// What the registry has for a record ([`find`]): the texture and the view
-/// words, or why none; counted when a slot or a view is made from it
-/// ([`Found::take`]), not when it is only judged ([`hold`]).
+/// words, or why none.
 pub(crate) struct Found {
     texture: Result<(Arc<Hosted>, [u32; 10]), Miss>,
 }
@@ -1728,7 +1724,7 @@ impl Found {
         Found { texture: Err(miss), }
     }
 
-    /// The texture and the view words, counted.
+    /// The texture and the view words.
     pub(crate) fn take(self) -> Result<(Arc<Hosted>, [u32; 10]), Miss> {
         self.texture
     }
@@ -1861,8 +1857,7 @@ pub(crate) enum Hold {
     /// The slot keeps showing what it shows.
     Keep,
     /// The slot is made from the record now, of what the registry had for
-    /// it when that was decided ([`Found`]); with a texture of the registry
-    /// to show, counted once it is made ([`slot_made`]).
+    /// it when that was decided ([`Found`]).
     Make(Option<Making>, Found),
 }
 
@@ -1895,7 +1890,7 @@ fn exposed(early: Option<bool>) {
 }
 
 /// A making [`hold`] let through made the slot from a texture of the
-/// registry (`crate::descriptor::host` `HostHeap::mirror`): counted, once.
+/// registry (`crate::descriptor::host` `HostHeap::mirror`).
 pub(crate) fn slot_made(m: Making) {
     exposed(m.early);
 }
@@ -2421,7 +2416,7 @@ fn freed() -> std::sync::MutexGuard<'static, BTreeMap<u64, Freed>> {
 /// pool, so the record names no view and the slot is kept: lists that pick
 /// it by an index from before the free may still run, and the console's
 /// slot names the old memory for them. A view there would be the title's
-/// write into a slot it freed (counted, must be 0): the hold ends and the
+/// write into a slot it freed: the hold ends and the
 /// slot is made from it, as the console's slot shows it from the write on.
 pub(crate) fn freed_held(handle: u64, view: Option<&View>) -> bool {
     if FREED_COUNT.load(Relaxed) == 0 {
@@ -2681,7 +2676,7 @@ impl Open {
 /// Frames after which a Map still open is taken for one its title keeps
 /// (a pointer kept for reading; not read in the title): an Unmap after a
 /// write whose remaining open Maps are all older is then the event
-/// although they stay open (counted).
+/// although they stay open.
 const KEPT_OPEN: u64 = 2;
 
 #[derive(Default)]
@@ -2719,12 +2714,12 @@ pub fn unlocking(mode: Option<u8>) {
     UNLOCKING.set(mode.unwrap_or(0));
 }
 
-/// A title texture was created (`kind`); counted if the title fills it.
+/// A title texture was created (`kind`).
 pub(crate) fn object_created(resource: crate::object::This, kind: crate::resource::Creation) {
     // A new object of the title's at this memory: what an earlier object's
-    // events said of the bytes there says nothing of this one's (seen in a run:
-    // streamed textures created where another object had been filled by an
-    // event were taken as filled at their making).
+    // events said of the bytes there says nothing of this one's (streamed
+    // textures created where another object had been filled by an event
+    // were taken as filled at their making).
     if kind != crate::resource::Creation::PlacedView {
         if let Some((memory, _)) = crate::resource::texture_memory(resource) {
             with_objects(|o| {
@@ -2762,7 +2757,7 @@ pub(crate) fn object_mapped(resource: crate::object::This) {
 /// as subresource 0), so the whole texture goes, never less than was
 /// written. One the host writes or wrote goes into its own host copy if a
 /// lock among them stated a mode that may write ([`lock_written`]); with no
-/// mode stated it is not uploaded (counted).
+/// mode stated it is not uploaded.
 pub(crate) fn object_unmapped(resource: crate::object::This) {
     let mode = UNLOCKING.get();
     let flagged = !crate::resource::title_fills(resource);
@@ -2879,9 +2874,9 @@ pub(crate) fn object_made(resource: crate::object::This, host: &Arc<crate::resou
     }
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return };
     // Until an event of the title's has filled this memory, its making says
-    // nothing of when the bytes are complete (seen in a run: streamed textures
-    // made for placed views were filled at making and changed some 70 frames
-    // later with no event): the copy holds zeros until the first event.
+    // nothing of when the bytes are complete (streamed textures made for
+    // placed views were filled at making and changed frames later with no
+    // event): the copy holds zeros until the first event.
     let Some(from) = with_objects(|o| o.filled.get(&(memory as u64)).filter(|p| p.told).map(|p| p.from)) else {
         return;
     };
@@ -2998,7 +2993,7 @@ fn feed_made(
     let ((), _missing) = with_runs(address, size, &runs, |tiled| {
         for (host, layout, f, _) in jobs {
             // A host copy fed already that misses an event keeps the last
-            // one's contents: counted apart.
+            // one's contents.
             let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
                 continue;
             };

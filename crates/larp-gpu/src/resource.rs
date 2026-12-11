@@ -257,7 +257,7 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// order, every 4-bit level exact and every 5-bit level within 1/510.
 /// The console also renders to and writes R9G9B9E5 (67): the output of
 /// the title's FidelityFX path is such a texture, and no pass of its
-/// other path made one (one run: the host refused the texture, so the
+/// other path made one (the host refused the texture, so the
 /// upscaler had nothing to write). There 16-bit float RGBA stands in:
 /// every value of the format is a 16-bit float exactly (nine bits of
 /// mantissa, from 2^-24 to 65408).
@@ -2273,7 +2273,7 @@ fn committed(
 /// session, castable format count, castable formats, iid, out)`. The host
 /// copy starts in the common state, as layouts are not tracked. The
 /// castable formats are kept for the host copy (`crate::formatviews`;
-/// the title's calls read pass none: counted, the first said).
+/// the title's calls read pass none).
 #[allow(clippy::too_many_arguments)] // the method's own arguments
 pub(crate) extern "system" fn create_committed3(
     _: This,
@@ -2357,7 +2357,7 @@ pub(crate) extern "system" fn create_at_address(
     }
     // A texture object of the title's in the streaming arena: in a
     // resource's chunk, where a loaded texture's object is at its handle,
-    // it is counted (`crate::mips::arena_texture`).
+    // it is noted (`crate::mips::arena_texture`).
     if !this.is_null() && desc.dimension != BUFFER && crate::pager::in_arena(address as usize, 1) {
         crate::mips::arena_texture(address, false, &words);
     }

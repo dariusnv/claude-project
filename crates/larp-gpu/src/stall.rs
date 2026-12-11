@@ -13,7 +13,7 @@
 //! thread (its id and name), what it waits for, where, and for how long;
 //! and the state of the locks it can look at without waiting (the guards'
 //! and the journal's: held or free, and the thread that last took each).
-//! One run stopped for 4 min 30 s with nothing said; this says who waits for
+//! A run once stopped for minutes with nothing said; this says who waits for
 //! whom.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -98,8 +98,8 @@ static SLOT: [Slot; SLOTS] = [const {
 
 /// The process's clock in milliseconds ([`now_ms`]) as the thread that
 /// watches for stalls last read it (every 100 ms): what a note stores,
-/// with no clock read of its own. One run: 8,346 notes and 26,239 locks
-/// taken a frame, each with a read of the clock.
+/// with no clock read of its own: notes and locks are taken thousands of
+/// times a frame.
 static COARSE: AtomicU64 = AtomicU64::new(0);
 
 /// [`COARSE`], or the clock itself while nothing keeps it (the watching

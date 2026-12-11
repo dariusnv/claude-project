@@ -42,17 +42,6 @@
 //! entry gets a mirrored copy at the next lookup (`crate::shadow::lookup`).
 //! What the operation that found it wrote into the uploaded copy is in
 //! neither title memory nor that mirrored copy.
-//!
-//! **Counts** ([`report`], diagnostics builds): objects alive and the card's
-//! memory their copies hold, creations by heap, candidates left out by
-//! reason, uploads, objects that left by reason (each said once per reason
-//! and creation chain), the miss count (asks in the two heaps that find no
-//! registered object, by who asked and what the address is), the open-lock
-//! count (lists that used an object while a write lock on it was open, and
-//! of them those submitted with it still open) and, in diagnostics builds,
-//! the check: a hash of each object's
-//! title bytes at each event, taken again where no write lock is open; a
-//! difference is a write with no event.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}, fence};
@@ -114,7 +103,7 @@ pub(crate) struct Object {
     left: AtomicU8,
     /// Write locks open on it now.
     open: AtomicU32,
-    /// Lock openings, closes and uploads so far (the check's generation).
+    /// Lock openings, closes and uploads so far.
     events: AtomicU64,
     /// Its memory is the caller's (the creation's memory field), not
     /// allocated by the creation: its release is seen at `gbuf_release`,
@@ -157,10 +146,10 @@ impl Object {
         self.open.load(Relaxed) > 0
     }
 
-    /// It leaves the class for `why` (the first reason only): counted, said
-    /// once per reason and creation chain, and the staged views over it are
-    /// made again at their next use (`crate::descriptor::stage`), whose
-    /// lookup gives them its mirrored copy.
+    /// It leaves the class for `why` (the first reason only): the staged
+    /// views over it are made again at their next use
+    /// (`crate::descriptor::stage`), whose lookup gives them its mirrored
+    /// copy.
     pub(crate) fn leave(&self, why: Leave) {
         if self.left.compare_exchange(0, why as u8, Relaxed, Relaxed).is_err() {
             return;
@@ -677,8 +666,8 @@ pub(crate) fn decide(bind: u16, mem_flags: u16, start: usize, len: usize) -> Res
 
 /// The title's creation of `object` returned true: it is in the registry
 /// from now on, in place of any other object over its bytes (one whose
-/// release was not seen: counted, must be 0), which are returned for the
-/// caller to let their entries go. The check takes its first hash.
+/// release was not seen), which are returned for the caller to let their
+/// entries go.
 pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
     let stale = OBJECTS.insert_replacing(object);
     ANY.store(true, Release);
@@ -687,7 +676,7 @@ pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
 
 /// Another creation that allocated `[start, start + len)` and is not of the
 /// class: objects still registered over it (releases not seen) are taken
-/// out (counted with [`created`]'s) and returned.
+/// out and returned.
 pub(crate) fn allocated_over(start: usize, len: usize) -> Vec<Arc<Object>> {
     let stale = OBJECTS.allocated_over(start, len);
     stale
@@ -702,8 +691,7 @@ pub(crate) fn meets(start: usize, len: usize) -> bool {
 
 /// The title's creation of `object` on borrowed memory returned true: it is
 /// in the registry from now on, unless another object holds a byte of its
-/// memory (false: nothing is let go, the memory has a live owner). The
-/// check takes its first hash.
+/// memory (false: nothing is let go, the memory has a live owner).
 pub(crate) fn created_borrowed(object: &Arc<Object>) -> bool {
     if !OBJECTS.insert_borrowed(object) {
         return false;
@@ -819,22 +807,10 @@ pub(crate) fn closed(how: Closed) {
     }
 }
 
-/// An upload of `object` at a submission is an event of its bytes (the
-/// check's generation moves with it).
+/// An upload of `object` at a submission is an event of its bytes.
 pub(crate) fn lock_event(object: &Object) {
     object.events.fetch_add(1, Relaxed);
 }
-
-// ----- Counts -----
-
-
-// ----- The miss count -----
-
-// ----- The open-lock count -----
-
-// ----- The check -----
-
-// ----- The report -----
 
 #[cfg(test)]
 mod tests {

@@ -52,7 +52,7 @@
 //! host texture whose levels come and go in place would be a reserved
 //! (tiled) one, which Direct3D 12 guarantees at this layer's floor only for
 //! a single 2D texture (an array or cube with a full chain needs tier 4, a
-//! volume tier 3; vkd3d-proton refuses the same). One path serves every
+//! volume tier 3). One path serves every
 //! kind. The bytes are detiled on the CPU: detiling on the card would save
 //! the CPU's second pass over them, not the buffer.
 //!
@@ -194,7 +194,7 @@
 //! handle's, which a list moves for a use its resting state does not hold
 //! and back before it closes, `HostList::own_use`) to its last Release
 //! ([`object_gone`]). One that nothing names when the field is first said
-//! is released there, counted.
+//! is released there.
 //!
 //! A CPU reader's image of a level ([`level_image`]) is made when it
 //! asks, since which textures are read is known only then: from the
@@ -294,7 +294,7 @@ pub enum Kind {
 #[derive(Clone, Copy, Debug)]
 pub struct Range {
     pub kind: Kind,
-    /// The title's texinfo (its address: a name for the diagnostics).
+    /// The title's texinfo (its address).
     pub texinfo: usize,
     /// The class's key (the class table entry's first qword).
     pub class: u64,
@@ -844,8 +844,8 @@ pub unsafe extern "system" fn view(resource: *const [u32; 14], desc: *const [u32
     view_of(&resource, &desc, slot);
 }
 
-/// [`view`], also for device method 0x230 called with a handle
-/// (`via_device`: a view writer the front end does not replace; counted).
+/// [`view`], also for device method 0x230 called with a handle (a view
+/// writer the front end does not replace).
 pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64) {
     let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let first = crate::resource::first_mip(desc);
@@ -1325,7 +1325,6 @@ fn relocated(
 ///
 /// `image`: the layout the range's bytes are in and the title level its
 /// level 0 is, where that is not the texture's own ([`Range::shifted`]).
-/// The bytes detiled are counted in `count`.
 fn detile(
     shape: &Shape,
     hosted: &Arc<Hosted>,
@@ -1754,7 +1753,7 @@ impl<T: StoreTexture> Store<T> {
     }
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users; none:
-    /// not on the card (counted).
+    /// not on the card.
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<T> {
         let Some(s) = self.by_name.get_mut(&name) else {
             return None;
@@ -1900,8 +1899,8 @@ impl<T: StoreTexture> Store<T> {
         }
     }
 
-    /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
+    /// The least recently kept texture leaves the store: its bytes, none
+    /// with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.remove_entry(name)?;
@@ -2212,8 +2211,7 @@ pub(crate) fn submission() {
 /// the front end): what [`hand_out_loaded`] takes.
 #[derive(Clone, Copy, Debug)]
 pub struct Loaded {
-    /// The title's texture object (its address: a name for the
-    /// diagnostics).
+    /// The title's texture object (its address).
     pub texture: usize,
     /// The console description as it stands when the title creates the
     /// texture's resource (the level count cut to what its bytes hold).
@@ -2247,7 +2245,7 @@ struct Loading {
     /// Its detile is on the detile thread ([`send_detile`]) and has not
     /// landed: [`level_image`] waits for that landing (outside the handles'
     /// lock) before it reads. None when the detile ran on the placing
-    /// thread ([`FALLBACK`], or the older synchronous way).
+    /// thread.
     landing: Option<Arc<Land>>,
 }
 
@@ -2319,8 +2317,7 @@ thread_local! {
 /// its bytes arrive with a later drain than they used to — the same
 /// visible-but-empty window a hand-out already has until its first drain,
 /// now a few submissions long. Over the snapshot budget, or where no
-/// thread took the job, the detile runs here, as it always did (counted
-/// by `FALLBACK`).
+/// thread took the job, the detile runs here, as it always did.
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
@@ -2529,7 +2526,7 @@ const STAGED_BUDGET_SHARE: u64 = 8;
 /// The staged budget now: an eighth of the lesser of the host's available
 /// physical RAM and its commit headroom (`crate::host::
 /// available_physical_ram` and `crate::host::available_commit_headroom`;
-/// `GlobalMemoryStatusEx` under Wine numbers both — the same probe
+/// `GlobalMemoryStatusEx` numbers both — the same probe
 /// `ram_idle_ms` scales its timeouts by), under the ceiling
 /// [`STAGED_BUDGET_MAX`]. Physical free RAM alone would miss a commit
 /// charge already standing against it, which is what pushes a host into
@@ -3027,9 +3024,8 @@ pub fn is_loaded(handle: u64) -> bool {
 /// when `tex_create_d3d_resource` has returned and kept it there, false
 /// when it has not (it kept 0, or took a committed way) and from the
 /// replaced `tex_release`. The handle is released when neither the field
-/// nor an object of the layer's names it any more; one that nothing names
-/// when the front end first says is counted. Idempotent; a handle of the
-/// other kind, or one not known, is left alone.
+/// nor an object of the layer's names it any more. Idempotent; a handle of
+/// the other kind, or one not known, is left alone.
 pub fn field_names(handle: u64, names: bool) {
     with_mips(|m| {
         let Ok(r) = record(m, handle) else { return };
@@ -3514,9 +3510,9 @@ pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
     pages
 }
 
-/// The pages [`placed_pages`] gave were given up to the system: `discarded`
-/// bytes by `DiscardVirtualMemory`, `reset` by `MEM_RESET`, `refused` by
-/// neither (said once).
+/// The pages [`placed_pages`] gave were given up to the system; `refused`
+/// bytes of them neither `DiscardVirtualMemory` nor `MEM_RESET` took (said
+/// once).
 pub(crate) fn given_up(refused: u64) {
     if refused > 0 {
         premise(NOT_GIVEN, || format!("{refused:#x} bytes of loaded textures' pages the system would not take back"));
@@ -3592,10 +3588,9 @@ fn premise(kind: usize, what: impl FnOnce() -> String) {
 }
 
 
-/// The periodic line, beside the allocator's (`crate::host`): in a
-/// diagnostics build the handles' counts per frame; in every build the
-/// premises found wrong since the start, when one of the counts moved since
-/// the line last said them.
+/// The periodic line, beside the allocator's (`crate::host`): the premises
+/// found wrong since the start, when one of the counts moved since the line
+/// last said them.
 pub(crate) fn line() {
     // Said when a count moved since the line last said them: the counts
     // only rise, so their sum tells.

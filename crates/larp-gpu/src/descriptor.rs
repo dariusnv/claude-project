@@ -222,11 +222,10 @@ pub fn view_slot_freeing(handle: u64) {
 /// views (`desc_view_pool_free`), with no device call, and the first word
 /// of the slot's record, where our tag is, was cleared for it
 /// (`crate::slotfree`, which holds the slot back from the pool and lets the
-/// title's function store the free list's link there later). Always counted
-/// in `FREED_SLOTS`; when `slotfree` is active, queuing the slot as changed
-/// for `crate::draw`'s heap-buffer pass is deferred until
-/// [`view_slot_returning`] so in-flight GPU work keeps reading the live
-/// descriptor and stride entry.
+/// title's function store the free list's link there later). When
+/// `slotfree` is active, queuing the slot as changed for `crate::draw`'s
+/// heap-buffer pass is deferred until [`view_slot_returning`] so in-flight
+/// GPU work keeps reading the live descriptor and stride entry.
 pub fn view_slot_freed(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()

@@ -501,8 +501,3 @@ pub fn item_free(block: usize) -> bool {
     release(b.block);
     true
 }
-
-// ----- The check (diagnostics) -----
-
-// ----- The report -----
-

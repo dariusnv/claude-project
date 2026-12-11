@@ -33,15 +33,14 @@ static REGIONS: RwLock<Vec<Region>> = RwLock::new(Vec::new());
 /// the title's code, and no resource there gets initial data.
 /// Mirrored like other title memory, every
 /// copy-back into one resource's range marked the pages of every resource
-/// sharing them as written, and the next refresh of each read them again
-/// (128 MB a frame, with no write of the title's there).
+/// sharing them as written, and the next refresh of each read them again,
+/// with no write of the title's there.
 ///
 /// A host copy of a range wholly in the pool is a buffer in the card's
 /// memory with no CPU side: it is never refreshed from title memory,
 /// shader writes to it are not snapshotted, compared or put back, and the
 /// title's GPU copies to or from it are done on the card between host
-/// copies (`crate::list`). What still reads or writes pool bytes in title
-/// memory is counted per reservation ([`log`]).
+/// copies (`crate::list`).
 ///
 /// How the title reserves its alias pool: `XMemVirtualAlloc(0, size,
 /// MEM_RESERVE | 64 KiB pages, 0x23, 0x2404)` (`xmem_aliaspool_reserve_va`
@@ -388,7 +387,7 @@ impl OwnedIndex {
 /// go with the title's creation and release ([`take`], [`untake`]).
 static OWNED: OwnedIndex = OwnedIndex::new();
 /// Whether [`OWNED`] holds a taken buffer (mirrors `OWNED`'s taken count;
-/// diagnostics and tests inspect it directly).
+/// tests inspect it directly).
 static ANY_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Taken buffers now, and their bytes.
 static TAKEN_NOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -855,7 +854,7 @@ static MAPPED_PAGES: std::sync::OnceLock<MappedPages> = std::sync::OnceLock::new
 
 /// `larp_hle` gives the way to ask what physical pages are mapped where
 /// ([`MappedPages`]): for the alias pool's layout on the host
-/// ([`pool_pages`]) and its line ([`log_pool`]).
+/// ([`pool_pages`]).
 pub fn mapped_pages_from(pages: MappedPages) {
     let _ = MAPPED_PAGES.set(pages);
 }
@@ -1165,7 +1164,7 @@ static STALE_AT: std::sync::Mutex<Vec<(&'static std::panic::Location<'static>, u
 /// was read is not what the GPU holds, and whatever is made of it (a
 /// buffer's copy on the card, a compare) is wrong from there on. (Said
 /// once per reader as a warning, it stood unread at the second of the
-/// upscaler's level change in three runs.)
+/// upscaler's level change.)
 #[cold]
 pub(crate) fn stale_read(at: usize, len: usize, from: &'static std::panic::Location<'static>) {
     let nth = {

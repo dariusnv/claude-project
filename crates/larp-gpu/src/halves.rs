@@ -59,7 +59,7 @@ pub(crate) fn twin(view: &View) -> Option<View> {
     Some(view)
 }
 
-/// What a half place's view is, counted by [`looked`]: a 16-bit unsigned
+/// What a half place's view is, as [`looked`] tells: a 16-bit unsigned
 /// view (used as it is), a view with an unsigned twin, or another view
 /// (none at the place, or not a typed buffer view, or of another format:
 /// the integers move unconverted, where the console would convert them).

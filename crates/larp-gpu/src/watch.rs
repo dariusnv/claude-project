@@ -74,9 +74,8 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
-/// submissions refresh thousands of host copies (6,664 askings a frame,
-/// 456 ms, in one run). Ranges that are not write-watched, or lie alone, are
-/// left to `writes`.
+/// submissions refresh thousands of host copies. Ranges that are not
+/// write-watched, or lie alone, are left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     if kept() {
         return;
@@ -186,8 +185,8 @@ fn ahead_covers(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
 /// Asks about any non-view byte ranges in `ranges` not yet covered by `ahead`
 /// (already normalized), merging each successful ask into `ahead` immediately
 /// so later ranges covered by the union of earlier asks in the same batch do
-/// not trigger redundant kernel calls. Returns the raw `(first, last)` page
-/// pairs passed to `ask` for `calls::covering` diagnostics.
+/// not trigger redundant kernel calls. Returns the `(first, last)` page
+/// pairs passed to `ask`.
 fn ask_once_uncovered(
     ahead: &mut Vec<(usize, usize)>,
     ranges: &[(usize, usize)],
@@ -231,10 +230,9 @@ pub(crate) fn ask_ahead_done() {
 ///
 /// A submission's refreshes are done in groups, between the title's own
 /// buffer copies (each copy flushes the refreshes recorded before it), and
-/// every group asked the kernel again: 2,644 askings a frame, 70 a
-/// submission. The journal answers all of them from one asking made when
-/// the submission starts (one run, with card buffers: 375-450 ms a frame
-/// against 573-647, the picture unchanged over four minutes).
+/// every group asked the kernel again, thousands of askings a frame. The
+/// journal answers all of them from one asking made when the submission
+/// starts.
 ///
 /// What changes: memory the title's other threads write while the
 /// submission is being prepared is seen by the next submission's asking,
@@ -254,9 +252,9 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
-    // such range asked again at each of its 70 flushes (one run: 2,300
-    // askings a frame with the switch on, as without it). They are asked
-    // here, once; what is not write-watched stays with `writes`.
+    // such range asked again at each of its flushes, thousands of askings
+    // a frame. They are asked here, once; what is not write-watched stays
+    // with `writes`.
     let mut ahead = std::mem::take(&mut j.ahead);
     ask_once_uncovered(
         &mut ahead,
@@ -581,9 +579,7 @@ pub(crate) const MANY_VIEWS: usize = 64;
 ///
 /// Physical-page views cannot be write-watched, so every asking of the
 /// kernel about one fails, and a failing asking costs as much as one that
-/// answers: under Wine it waits for the lock over the process's memory map,
-/// which the title's changes of mapping hold (about a millisecond each in
-/// the world, `crate::vmcalls`). A texture in view memory was asked about
+/// answers. A texture in view memory was asked about
 /// twice before its guards were looked at (`texture.rs`: `writes(.., false)`
 /// then `writes(.., true)`), at every submission that samples it; a
 /// submission's one asking split runs holding a view in halves until they
@@ -636,7 +632,7 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
     g
 }
 
-/// `lock`'s guard, the wait counted in [`LOCK_WAITS`] (`which`: 0 the
+/// `lock`'s guard, the wait noted for the stall observer (`which`: 0 the
 /// guards, 1 the journal) when it is not free at once.
 fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'static, T> {
     let g = match lock.try_lock() {
@@ -829,8 +825,7 @@ fn guard_view_locked(g: &mut Guards, first: usize, last: usize) -> Vec<usize> {
 ///
 /// Looking at the first address only took such a range for "not a view":
 /// its copy was marked not watched for good and copied whole at every
-/// refresh, around its unmapped pages (one run: 300 such ranges, 570 MB
-/// copied a frame for them, 255 copies a frame reading around holes).
+/// refresh, around its unmapped pages.
 fn is_view(start: usize, end: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery,
@@ -1059,10 +1054,9 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
 /// protection change per run of adjoining blocks across all of them; the
 /// `writing` of each that follows then finds nothing to open.
 ///
-/// What shaders wrote goes back by 64 KiB piece (927 pieces a frame in
-/// one run); opened piece by piece, each protection change waited for the lock
-/// over the process's memory map that the title's changes of mapping hold
-/// under Wine (`crate::vmcalls`). What it costs: a piece opened ahead whose
+/// What shaders wrote goes back by 64 KiB piece, hundreds a frame, and
+/// opened piece by piece each was a protection change of its own. What it
+/// costs: a piece opened ahead whose
 /// bytes turn out to need no write counts as written at its copy's next
 /// refresh, which then copies it once more.
 pub(crate) fn opening(ranges: impl Iterator<Item = (usize, usize)>) {
@@ -1126,9 +1120,8 @@ fn open_into(g: &mut Guards, start: usize, end: usize, to_open: &mut Vec<usize>)
         }
         // Written: its aliases need no guard until it is guarded again.
         // Leaving them guarded for a write of ours at the block's own
-        // address made the relay's protection changes fewer (one run: about
-        // 7,000 a frame to 2,000-2,900) but their time did not fall: the
-        // calls it saved were the cheap ones.
+        // address made the relay's protection changes fewer but their time
+        // did not fall: the calls it saved were the cheap ones.
         opened |= release_aliases(g, block) > 0;
     }
     opened
@@ -1220,13 +1213,10 @@ fn write_told(at: usize, len: usize) {
 ///
 /// Between the two another thread's guarding ([`guard`]: a refresh, the
 /// submission's asking) could find the blocks just opened, report them
-/// written, and make them read-only again, before our bytes went in.
-/// Under Wine the write (a read of our own process into the title page,
-/// which checks the page is writable first) then failed, piece by piece,
-/// and what the shaders wrote never reached title memory; on Windows the
+/// written, and make them read-only again, before our bytes went in. The
 /// kernel's write goes through a read-only page and no guard sees it, so
-/// the copies that took the block before it keep the old bytes. Either
-/// way for good: the block stays clean.
+/// the copies that took the block before it keep the old bytes, for good:
+/// the block stays clean.
 struct ActiveWriteGuard(u64);
 
 impl Drop for ActiveWriteGuard {
@@ -1290,19 +1280,19 @@ pub fn kernel_wrote(at: usize, len: usize) {
 // (`xmem.rs` `unmap`), and a view it maps is a reservation until the next
 // call commits it (`map`, then `commit`). For that moment pages the title
 // never gave up are "reserved, never committed", and a thread reading
-// them in place takes an access violation: two runs, in a read of
-// a texture's memory that had asked whether it was all mapped and been
-// told yes. Asking cannot help; not changing the mapping while such a read
-// is under way does.
+// them in place takes an access violation, even a read of a texture's
+// memory that had asked whether it was all mapped and been told yes.
+// Asking cannot help; not changing the mapping while such a read is
+// under way does.
 //
 // Only where their bytes meet, not whatever memory each touches: with one
 // lock over all of title memory each read in place waited for every
 // change of mapping anywhere, and each change for the read under way.
-// While the world streams in the title changes mappings 650-1,100 times a
-// frame, many a page at a time (`XMemMapPhysicalPagesScatter` maps each
-// page on its own). With the one lock the refreshes waited 203 ms of an 801
-// ms frame for title memory to hold still; holding only the bytes touched,
-// 0 ms of a 486 ms frame (medians, a pair of runs).
+// While the world streams in the title changes mappings about a thousand
+// times a frame, many a page at a time (`XMemMapPhysicalPagesScatter` maps
+// each page on its own). With the one lock the refreshes waited a quarter
+// of the frame for title memory to hold still; holding only the bytes
+// touched, not at all.
 
 /// Reads of title memory in place under way, and changes of its mapping,
 /// by the bytes they touch.
@@ -1395,7 +1385,7 @@ thread_local! {
 /// one of them in the gap faults; this handler waits until the change over
 /// the address has ended and has the instruction run again. The change may
 /// have ended before the handler looks (the fault takes its time to get
-/// here; one run died of a read whose page was mapped again by then):
+/// here, and by then the page may be mapped again):
 /// an address inside what changes ever held that can be read, or written,
 /// now is run again too. Anything else is not ours and goes on to the
 /// next handler.
@@ -1466,9 +1456,7 @@ impl Drop for Remapping {
 ///
 /// The caller (`larp_hle` `XMemMapPhysicalPages`) holds its mapping table
 /// across this wait, so one change waiting for a reader holds up every
-/// other mapping call; the time spent here shows as "ms of them waiting for
-/// reads in place" in the mapping line of the frame report. The comment at
-/// the call has the steps that lift it.
+/// other mapping call. The comment at the call has the steps that lift it.
 pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     use std::sync::atomic::Ordering::Relaxed;
     install_gap();

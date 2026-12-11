@@ -5,9 +5,7 @@
 //! across the top of the picture ([`progress`]). Translating a shader and
 //! the host driver's compile take from milliseconds to seconds each, and
 //! the title draws with any of its 84,000 pipelines with no word before:
-//! made at the first draw, each held the title's thread for its making
-//! (one run: 1,050 first uses in 19 minutes of driving, 809 made by
-//! title threads).
+//! made at the first draw, each held the title's thread for its making.
 //!
 //! A draw or dispatch whose pipeline is still not made (a first run has no
 //! list, and the title creates its second batch 23 s before its world)
@@ -18,10 +16,9 @@
 //! cached blob on disk (`super::blobs`), compiled if the host had none or
 //! refused the one it had, and the first draw with it makes it again from
 //! that blob, in milliseconds, on the thread that asks ([`claim`]). Kept
-//! alive, each of the 95,000 held its own cache of the driver's code and
-//! its SPIR-V in the host's memory for the whole run (11.7 GB resident in
-//! one run, the size of the blobs on disk), for the few thousand a
-//! session draws with.
+//! alive, each of the 95,000 held its own cache of the driver's code in
+//! the host's memory for the whole run (gigabytes, the size of the blobs
+//! on disk), for the few thousand a session draws with.
 //!
 //! A compute pipeline is kept from its making on, as the title holds its
 //! own: it creates each of its few thousand before its world. They are the
@@ -265,8 +262,8 @@ impl Pending {
         // blob (released below), so not at all when its blob is there
         // already (`super::blobs::unless_on_disk`): at a start after the
         // first, the listed ones were all read and created from their blobs
-        // and released again, 102,687 in 43 to 47 s of the menu's hold
-        // (two runs: 17 GB of blobs read). A draw asking for it
+        // and released again, a hundred thousand in the menu's hold
+        // (gigabytes of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
         // One kept resident is made even when its blob is there, a quad mask
         // variant too. Graphics pipelines that draws asked for in earlier
@@ -620,7 +617,7 @@ const WAIT_BUDGET: Duration = Duration::from_millis(500);
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
-/// Pipelines queued and not made yet (for the frame line).
+/// Pipelines queued and not made yet.
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
@@ -769,7 +766,7 @@ enum BudgetedWait {
 
 /// A quad mask variant that is not lasting is never waited for: a variant
 /// not made yet would be made on the thread that waits for it, the
-/// title's, a graphics compile of up to 2.7 s in one run at sea with the
+/// title's, a graphics compile of seconds with the
 /// whole frame held. Its draw has the base pipeline meanwhile
 /// (`draw::State::quad_pipeline`), covering the pixels the mask would leave
 /// out for the frames until the workers have made the variant. A lasting
@@ -797,12 +794,11 @@ fn budgeted_wait(lasting: bool, is_quad_variant: bool, budget: Option<Duration>)
 /// ([`feed_watchdog_at`]: this build of the title); otherwise the frame's
 /// budget ([`wait`]) and the waits past it ([`wait_lasting`]).
 ///
-/// Two cold runs dropped the first frames of work the title
-/// sets up once and then carries from frame to frame (hair strands, the
-/// sky's and the lights' caches), and stayed wrong minutes after every
-/// pipeline was made (hair broken, the scene darker); a warm run,
-/// same build, dropped almost nothing and was right. A warm run's late
-/// pipeline is rare (18 first drops in all of it) and costs one load or
+/// Cold runs dropped the first frames of work the title sets up once and
+/// then carries from frame to frame (hair strands, the sky's and the
+/// lights' caches), and stayed wrong minutes after every pipeline was made
+/// (hair broken, the scene darker); a warm run dropped almost nothing and
+/// was right. A warm run's late pipeline is rare and costs one load or
 /// compile (a tenth of a second mostly; graphics ones are made on the
 /// waiting thread), so it is waited for too.
 fn waits_for_all() -> bool {
@@ -982,8 +978,8 @@ fn end_episode() {
 }
 
 /// Says an episode under way every 30 s (its end is said by
-/// [`end_episode`]; in one run it never ended, and no single wait reached
-/// the minute that [`wait_for`] warns at): how long so far, the pipelines
+/// [`end_episode`]; one may never end, with no single wait reaching the
+/// minute that [`wait_for`] warns at): how long so far, the pipelines
 /// made meanwhile (by anyone: loaded or compiled), and who is making what.
 fn tell_episode() {
     const EVERY: Duration = Duration::from_secs(30);
@@ -1004,10 +1000,10 @@ fn tell_episode() {
 /// While the queue is not empty, and not only while a title thread waits
 /// in here: at its start the title maps its memory pool for some hundred
 /// frames' worth of time without ending a frame, in no call of ours, and
-/// that stretch grows with what the workers compile beside it (2.3 s with
-/// every pipeline loaded from its blob in one run; with the blobs refused
-/// and compiled anew, 88 s in another, and three more were ended by
-/// the watchdog 30 s into it with no wait of ours under way).
+/// that stretch grows with what the workers compile beside it (seconds
+/// with every pipeline loaded from its blob; with the blobs refused and
+/// compiled anew, past the watchdog's 30 s with no wait of ours under
+/// way).
 fn feeder() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -1074,14 +1070,12 @@ fn bump(p: &Arc<Pending>) {
 ///
 /// - A graphics pipeline no worker has taken yet is made by the title's
 ///   thread that waits for it, within the frame's wait ([`wait`]), not
-///   behind the queued ones. In one run the workers were
-///   at the compute programs a change had made new (1,757 queued), and the
-///   decoration bake's first draw (`PS_BakeDecorations`) waited
-///   its 500 ms for one of them to come free and was dropped: its pipeline
-///   was made 0.8 s after its first bind, the driver's part in 11 ms.
-///   Graphics pipelines took a driver at most 2.1 s in those runs
-///   (90% under 0.45 s); compute pipelines up to 14 s (90% under 2.6 s),
-///   and are left to the workers.
+///   behind the queued ones. With the workers at many new compute
+///   programs, the decoration bake's first draw (`PS_BakeDecorations`)
+///   waited its 500 ms for one of them to come free and was dropped,
+///   though the driver's part of its pipeline took milliseconds. Graphics
+///   pipelines take a driver a few seconds at most; compute pipelines far
+///   longer, and are left to the workers.
 /// - A draw or dispatch whose loss lasts ([`Pending::lasting`]) waits on
 ///   past the frame's wait ([`wait_lasting`]).
 ///
@@ -1099,9 +1093,8 @@ fn claim(p: &Pending) -> bool {
 }
 
 /// Makes `p` on this thread ([`claim`]ed): counted as a worker counts it,
-/// and the last one made says the queue ran out as a worker would (in one run
-/// title threads made the last ones of world entry, and the "all
-/// made" line after it never came).
+/// and the last one made says the queue ran out as a worker would (title
+/// threads can make the last ones of world entry).
 ///
 /// Its creation is counted towards the in-play split
 /// ([`super::blobs::in_play`]).
@@ -1506,8 +1499,7 @@ type FrameSpent = (Option<u64>, Duration);
 /// Counted only when a wait had ended, the budget was one per thread: each
 /// of the title's five recording threads began its first wait of a frame
 /// with nothing counted yet and waited the whole half second, 2.5 s of
-/// waiting in every frame in which pipelines were being made (several runs:
-/// "2504 ms waiting for pipelines" in each such frame).
+/// waiting in every frame in which pipelines were being made.
 ///
 /// The budget is the newest frame's: a thread still recording an older
 /// frame when a newer one has begun gets nothing. Reset for it, the count

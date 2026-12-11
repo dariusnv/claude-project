@@ -29,10 +29,9 @@
 //! of its accesses come after the recording. The rectangle expansion
 //! (`crate::draw`) reads its vertices at the submission: a streamed
 //! buffer's only where a pipeline got no rectangle stage and its vertex
-//! buffer is a piece (the pieces' line counts those reads). It reads a
-//! piece's system copy with a copy that fails instead of faulting
-//! (`crate::safecopy` `copy_known`): a page decommitted by then leaves the
-//! rectangles zeroed and not drawn (counted in the pieces' line), and one
+//! buffer is a piece. It reads a piece's system copy with a copy that
+//! fails instead of faulting (`crate::safecopy` `copy_known`): a page
+//! decommitted by then leaves the rectangles zeroed and not drawn, and one
 //! handed out again holds the next owner's bytes, as on the console. A
 //! read-back's rows (`crate::host` `read_backs`) are written to the
 //! address of the title's buffer object, which for a streamed buffer is
@@ -59,7 +58,7 @@
 //! estimate does not fit under `g_mem_stream_pool_budget` is refused and
 //! sets `g_mem_stream_starved`; a new small page is refused when the
 //! counter stands at the budget. The peak is kept. This module keeps its
-//! own count from what it holds, for the frame line beside the title's.
+//! own count from what it holds.
 //!
 //! **The GPU side.** Nothing of the arena is on the card: a buffer whose
 //! memory lies in it has a piece of the layer's buffers (`crate::pieces`),
@@ -1004,7 +1003,7 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
 }
 
 /// Something the allocator was asked that does not match what it holds:
-/// said loudly (the first [`SAID`] of them), counted for the report.
+/// said loudly (the first [`SAID`] of them) and counted.
 fn breach(what: std::fmt::Arguments) {
     const SAID: u64 = 64;
     let n = BREACHES.fetch_add(1, Relaxed);

@@ -41,8 +41,8 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
 
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
-    // whole run (two blocks of 114.7 MB each for the title, in
-    // physical memory: one run's memory map).
+    // whole run (two blocks the size of the title's image, in physical
+    // memory).
     drop(prepared);
     larp_hle::runtime::set_main_image(image.base());
     larp_hle::runtime::set_image_path(image.base(), exe);

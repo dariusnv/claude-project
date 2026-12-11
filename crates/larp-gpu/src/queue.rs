@@ -105,7 +105,7 @@ pub(crate) enum Releaser {
     Watcher = 4,
 }
 
-/// [`RELEASING`], taken for `by`, its wait counted.
+/// [`RELEASING`], taken.
 fn releasing() -> std::sync::MutexGuard<'static, ()> {
     let one = lock(&RELEASING);
     one
@@ -193,10 +193,7 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 // a graphics submission was held for a value a compute list writes, and
 // that compute list for a value an earlier list of the same graphics
 // submission writes. Nothing moved until the present forced it, and the
-// title reached its present only after waiting about 2.5 s, every frame
-// (four runs: 2.4-2.9 s from the last submission to the present call,
-// 13-32 ms before waits were honoured; the frame's main graphics
-// submissions, 88 lists, ran forced, the compute lists before them).
+// title reached its present only after waiting seconds, every frame.
 // Held list by list a wait still held its whole list: the title's lists
 // are chains of jobs, each behind a wait for a value another queue's list
 // writes in the middle of its own chain (one frame: a compute
@@ -485,7 +482,7 @@ fn release_held_at_present(late: bool) {
 /// its kind, what it stands at with the value there now, and what is
 /// behind that. A title thread that waits for a fence a queue holds a
 /// signal of, before the present that would run the queue on, waits for
-/// good (the title's synchronous texture read-back does, in three runs).
+/// good (the title's synchronous texture read-back does).
 /// Looks without waiting: a lock found held is said.
 pub(crate) fn held_report() -> Vec<String> {
     let Ok(waiting) = waiting_queues().try_lock() else {
