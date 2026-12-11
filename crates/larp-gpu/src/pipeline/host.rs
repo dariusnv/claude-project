@@ -162,15 +162,6 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
-    /// Whether a draw can set the quad sample mask with this pipeline (the
-    /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
-    /// depth format 20, triangles, one sample. Every quad mask variant seen
-    /// in a catalog was of such a pipeline, but most pipelines of that kind
-    /// never get one asked for.
-    pub(crate) fn takes_quad_mask(&self) -> bool {
-        self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
-    }
-
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///
@@ -674,7 +665,6 @@ impl HostPipeline {
             translation(s, quad)?;
         }
         let host = host()?;
-        let promote_aniso_16 = crate::sampler::aniso_16_active();
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -792,13 +782,8 @@ impl HostPipeline {
                     });
                 }
             }
-            let promoted: Vec<larp_shader::emit::StaticSampler> = t
-                .static_samplers
-                .iter()
-                .map(|s| crate::sampler::promote_static_sampler(s, promote_aniso_16))
-                .collect();
-            places.extend(super::samplers::places(&host.device, &promoted));
-            for (n, s) in promoted.iter().enumerate() {
+            places.extend(super::samplers::places(&host.device, &t.static_samplers));
+            for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
@@ -869,11 +854,9 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
-                    host.log_messages();
                     return None;
                 }
             };
-            crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -925,11 +908,9 @@ impl HostPipeline {
                 Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
-                    host.log_messages();
                     return None;
                 }
             };
-            crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -1040,7 +1021,6 @@ impl HostPipeline {
             super::blobs::passed_over,
             || {
                 tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
-                host.log_messages();
             },
         );
         let pso = match made {
@@ -1054,11 +1034,9 @@ impl HostPipeline {
             Fallback::PassedOver => return None,
             Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
-                host.log_messages();
                 return None;
             }
         };
-        crate::host::name(&pso, || format!("{shaders:?}"));
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -1548,57 +1526,5 @@ mod cache_tests {
         if two_devices {
             assert!(device2(&warp).is_none(), "another device asks afresh");
         }
-    }
-}
-
-#[cfg(test)]
-mod quad_mask_tests {
-    use super::*;
-
-    /// A state that takes the quad mask: depth test on, depth format 20
-    /// (`DXGI_FORMAT_D32_FLOAT_S8X24_UINT`), triangles, one sample.
-    fn eligible() -> GraphicsState {
-        let mut g = GraphicsState::default();
-        g.depth.DepthEnable = true.into();
-        g.depth_format = DXGI_FORMAT(20);
-        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(3);
-        g.samples.Count = 1;
-        g
-    }
-
-    #[test]
-    fn takes_quad_mask_accepts_depth_tested_single_sample_triangles() {
-        assert!(eligible().takes_quad_mask());
-    }
-
-    #[test]
-    fn takes_quad_mask_rejects_each_other_case() {
-        let mut g = eligible();
-        g.depth.DepthEnable = false.into();
-        assert!(!g.takes_quad_mask(), "depth test off");
-
-        let mut g = eligible();
-        g.depth_format = DXGI_FORMAT(40); // D32_FLOAT
-        assert!(!g.takes_quad_mask(), "other depth format");
-        g.depth_format = DXGI_FORMAT(0);
-        assert!(!g.takes_quad_mask(), "no depth format");
-
-        for topology in [0, 1, 2, 4] {
-            let mut g = eligible();
-            g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(topology);
-            assert!(!g.takes_quad_mask(), "topology type {topology}");
-        }
-
-        for count in [2, 4, 8] {
-            let mut g = eligible();
-            g.samples.Count = count;
-            assert!(!g.takes_quad_mask(), "{count} samples");
-        }
-    }
-
-    #[test]
-    fn the_default_state_does_not_take_the_quad_mask() {
-        // Topology undefined and no depth format: not prewarmed.
-        assert!(!GraphicsState::default().takes_quad_mask());
     }
 }

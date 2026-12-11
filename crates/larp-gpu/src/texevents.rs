@@ -366,9 +366,6 @@ const NEW: usize = 0;
 const LEVELS: usize = 1;
 const OTHER: usize = 2;
 const AGAIN: usize = 3;
-/// The kind of a host texture made for a mip handle (`crate::mips`), in
-/// [`Hosted`]'s counts (no event's kind is [`AGAIN`]).
-const MIP_HANDLE: usize = 3;
 
 /// A host texture of the registry.
 ///
@@ -394,8 +391,6 @@ pub(crate) struct Hosted {
     /// runs per `Hosted` and a successful pre-create can never be raced or
     /// discarded by a concurrent `get_or_init -> None`.
     make_lock: Mutex<()>,
-    /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
-    kind: usize,
     /// It has had a drain: it is in the shader-read state.
     ready: AtomicBool,
     /// The submission whose lists its first drain's copy went ahead of (0:
@@ -430,9 +425,6 @@ unsafe impl Send for Hosted {}
 // SAFETY: as above.
 unsafe impl Sync for Hosted {}
 
-/// Host textures of the registry alive, and their bytes; made and retired
-/// by event kind (and those of mip handles), since the start.
-static ALIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The same by what a texture takes of its heap: up to each of
 /// [`SIZES`], then more; the count and the bytes.
 static ALIVE_BY: [[AtomicU64; 2]; SIZES.len() + 1] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; SIZES.len() + 1];
@@ -444,13 +436,6 @@ const SIZES: [u64; 7] = [16 << 10, 32 << 10, 64 << 10, 128 << 10, 256 << 10, 1 <
 fn size_class(bytes: u64) -> usize {
     SIZES.iter().position(|&most| bytes <= most).unwrap_or(SIZES.len())
 }
-static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// Host textures of the registry made, by who needed them first
-/// ([`Maker`]), and those the host had no memory for; those made with
-/// another description than the one their footprints were worked out from
-/// (must be 0).
-static MADE_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// A thing made early, ahead of the one that needs it
 /// ([`Hosted::make_early`]): that one takes it ([`Early::close`]), waiting
@@ -657,23 +642,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
-/// Who needed a registry texture first and so made it.
-#[derive(Clone, Copy)]
-pub(crate) enum Maker {
-    /// The texture thread, before it reads the levels' bytes; or the
-    /// thread that makes mip handles' textures ahead of their drain
-    /// (`crate::mips`).
-    Thread = 0,
-    /// A drain: its upload, or the read the texture thread had not
-    /// reached.
-    Drain = 1,
-    /// A bind or a copy that makes a slot showing it.
-    Slot = 2,
-    /// Speculative off-submit pre-creation for a mip handle change before
-    /// the submit/drain path consumes it.
-    Precreate = 3,
-}
-
 /// Populates `cell` with `Some(v)` under `lock` if `make()` succeeds, without
 /// caching a transient `None` failure. Returns `true` only when this call
 /// installed the value.
@@ -712,7 +680,7 @@ fn get_or_init_serialized<'a, T>(
 impl Hosted {
     /// For the levels of `shape`: described, not made yet. `None`: the
     /// description is no texture's.
-    fn make(shape: &Shape, kind: usize) -> Option<Hosted> {
+    fn make(shape: &Shape) -> Option<Hosted> {
         crate::host::host()?;
         let desc = crate::resource::placed_host_desc(&shape.desc)?;
         Some(Hosted {
@@ -720,7 +688,6 @@ impl Hosted {
             title: shape.desc,
             made: OnceLock::new(),
             make_lock: Mutex::new(()),
-            kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
@@ -735,7 +702,7 @@ impl Hosted {
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
     /// not made yet. `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+        Hosted::make(shape).map(Arc::new)
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
@@ -743,7 +710,7 @@ impl Hosted {
     /// states together, which a view and a copy out of it both read with
     /// no move (`crate::mips::level_image`).
     pub(crate) fn for_loaded(shape: &Shape) -> Option<Arc<Hosted>> {
-        let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
+        let mut hosted = Hosted::make(shape)?;
         hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
         Some(Arc::new(hosted))
     }
@@ -770,16 +737,14 @@ impl Hosted {
     /// The texture, made now if none needed it before (`by`: who asks; one
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
-    pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+    pub(crate) fn texture(&self) -> Option<&ID3D12Resource> {
         get_or_init_serialized(&self.made, &self.make_lock, || {
             // One made early is taken; one being made early is waited
             // for. From here on none is made early.
             if let Some(made) = self.early.close() {
                 return Some(made);
             }
-            let made = self.make_texture(by);
-            if made.is_none() {
-            }
+            let made = self.make_texture();
             made
         })
         .as_ref()
@@ -821,13 +786,9 @@ impl Hosted {
             Some((texture, bytes))
         });
         if installed {
-            ALIVE[0].fetch_add(1, Relaxed);
-            ALIVE[1].fetch_add(installed_bytes, Relaxed);
             let sized = &ALIVE_BY[size_class(installed_bytes)];
             sized[0].fetch_add(1, Relaxed);
             sized[1].fetch_add(installed_bytes, Relaxed);
-            MADE[self.kind].fetch_add(1, Relaxed);
-            MADE_BY[Maker::Precreate as usize].fetch_add(1, Relaxed);
         }
         installed
     }
@@ -840,11 +801,11 @@ impl Hosted {
         if self.made.get().is_some() {
             return MadeEarly::Already;
         }
-        let make = || self.make_texture(Maker::Thread);
+        let make = || self.make_texture();
         let made = make_early_counted(&self.early, &self.early_state, &UNDRAINED, make, |(_, bytes)| *bytes);
         if made == MadeEarly::Made {
             // Into `made`, unless a drain has taken it there already.
-            let _ = self.texture(Maker::Thread);
+            let _ = self.texture();
         }
         made
     }
@@ -884,7 +845,7 @@ impl Hosted {
 
     /// Makes the texture (`by`: who asks), for [`Hosted::texture`] and
     /// [`Hosted::make_early`]. `None`: the host had no memory for it.
-    fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {
+    fn make_texture(&self) -> Option<(ID3D12Resource, u64)> {
         let host = crate::host::host()?;
         let texture = crate::resource::placed_host_texture(&self.title)?;
         // SAFETY: plain queries on a live resource and device.
@@ -905,13 +866,9 @@ impl Hosted {
                  footprints were worked out from (said once; counted)"
             );
         }
-        ALIVE[0].fetch_add(1, Relaxed);
-        ALIVE[1].fetch_add(bytes, Relaxed);
         let sized = &ALIVE_BY[size_class(bytes)];
         sized[0].fetch_add(1, Relaxed);
         sized[1].fetch_add(bytes, Relaxed);
-        MADE[self.kind].fetch_add(1, Relaxed);
-        MADE_BY[by as usize].fetch_add(1, Relaxed);
         Some((texture, bytes))
     }
 
@@ -973,12 +930,9 @@ impl Drop for Hosted {
         let early = self.early.close();
         // (One that left before any needed it was never made.)
         let Some((texture, bytes)) = self.made.take().flatten().or(early) else { return };
-        ALIVE[0].fetch_sub(1, Relaxed);
-        ALIVE[1].fetch_sub(bytes, Relaxed);
         let by = &ALIVE_BY[size_class(bytes)];
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
-        RETIRED[self.kind].fetch_add(1, Relaxed);
         // A running submission may still read it; offload D3D12 Release() to
         // `larp-reaper` so dropping large streamed textures does not stall the
         // submitting or title threads.
@@ -1194,7 +1148,7 @@ fn read_late(late: &Late, by_drain: bool) {
     // The host texture, if no slot needed it yet: here, on the texture
     // thread, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
-    if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
+    if late.hosted.texture().is_none() {
         if settle(Bytes::Read(None, 0)) {
             let gone = with_registry(|r| {
                 let its = r.entries.get(&late.address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &late.hosted));
@@ -1386,7 +1340,6 @@ fn make_upload(want: Want) -> Option<Made> {
         }
         Want::Arena => {
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
-            crate::host::name(&buffer, || "texture events' upload memory".into());
             Made::Arena(Arena { buffer, data, used: 0 })
         }
     })
@@ -1410,10 +1363,9 @@ impl Queue {
         let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
             match made {
                 Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
-                // `LARP_UPLOAD_AHEAD`: the one `crate::ahead`'s thread made meanwhile.
+                // The one `crate::ahead`'s thread made meanwhile.
                 _ => match take_next() {
                     Some(a) => {
-                        crate::ahead::count(crate::ahead::counter::ARENA_TAKEN);
                         self.arena.replace(a).map(Made::Arena)
                     }
                     None => return Err(Want::Arena),
@@ -1462,12 +1414,12 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             Err(want) => want,
         }
     };
-    // `LARP_UPLOAD_SINGLEFLIGHT`: one thread at a time makes an arena. The others block on
+    // One thread at a time makes an arena. The others block on
     // `CREATE`, and when they have it they cut again (the arena made is installed before the
     // thread that made it lets `CREATE` go): they make one only if there is still no room.
     let mut want = want;
     let mut create = None;
-    if crate::perf_flags::upload_singleflight() && matches!(want, Want::Arena) {
+    if matches!(want, Want::Arena) {
         let guard = match CREATE.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1492,20 +1444,14 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         drop(g);
         create = Some(guard);
     }
-    crate::ahead::count(match want {
-        Want::Arena => crate::ahead::counter::ARENA_INLINE,
-        Want::Own(_) => crate::ahead::counter::OWN_UPLOAD,
-    });
     let made = make_upload(want)?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
-        // Not wanted any more, but made. With `LARP_UPLOAD_SINGLEFLIGHT` or `LARP_UPLOAD_AHEAD` it goes
-        // in as the arena if the current one has no room (the next cut finds it); otherwise it is let
-        // go, as before these switches.
-        let keep = crate::perf_flags::upload_singleflight() || crate::perf_flags::upload_ahead();
+        // Not wanted any more, but made: it goes in as the arena if the current one has no room (the
+        // next cut finds it); otherwise it is let go.
         let spare = match made {
-            Made::Arena(a) if keep && q.arena.as_ref().is_none_or(|c| c.used + PLACEMENT > ARENA) => q.arena.replace(a).map(Made::Arena),
+            Made::Arena(a) if q.arena.as_ref().is_none_or(|c| c.used + PLACEMENT > ARENA) => q.arena.replace(a).map(Made::Arena),
             other => Some(other),
         };
         drop(g);
@@ -1538,20 +1484,17 @@ fn sync_queue_flags(q: &Queue) {
     OBJECTS_HAS_WORK.store(!q.objects.is_empty(), Release);
 }
 
-/// `LARP_UPLOAD_AHEAD`: the arena made ahead, for the cut that finds the current one full.
+/// The arena made ahead, for the cut that finds the current one full.
 static NEXT: Mutex<Option<Arena>> = Mutex::new(None);
 
 fn take_next() -> Option<Arena> {
     NEXT.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-/// `LARP_UPLOAD_AHEAD`: when the current arena is three quarters used, `crate::ahead`'s thread is
+/// When the current arena is three quarters used, `crate::ahead`'s thread is
 /// asked for the next ([`make_ahead`]), none if one is waiting already. Called under `QUEUE`:
 /// asking takes no lock.
 fn make_next() {
-    if !crate::perf_flags::upload_ahead() {
-        return;
-    }
     if ARENA_WAITING.load(Relaxed) {
         // One waits for an upload heap: the heap's job is asked instead, which finds room given
         // back meanwhile (and asks for the arena), or makes a heap.
@@ -1595,19 +1538,12 @@ pub(crate) fn make_ahead() -> crate::ahead::Step {
     let Some(host) = crate::host::host() else { return Step::Failed };
     match host.upload_buffer_existing(crate::hostmem::Pool::Upload, ARENA) {
         Existing::Placed((buffer, data)) => {
-            crate::host::name(&buffer, || "texture events' upload memory".into());
             let surplus = NEXT.lock().unwrap_or_else(|e| e.into_inner()).replace(Arena { buffer, data, used: 0 });
-            crate::ahead::count(if surplus.is_some() {
-                crate::ahead::counter::ARENA_SURPLUS
-            } else {
-                crate::ahead::counter::ARENA_AHEAD
-            });
             drop(surplus);
             Step::Done
         }
         Existing::NoRoom => {
             ARENA_WAITING.store(true, Relaxed);
-            crate::ahead::count(crate::ahead::counter::ARENA_WAITED);
             crate::ahead::want(crate::ahead::Job::UploadHeap);
             Step::Done
         }
@@ -1615,7 +1551,7 @@ pub(crate) fn make_ahead() -> crate::ahead::Step {
     }
 }
 
-/// `LARP_UPLOAD_SINGLEFLIGHT`: held by the thread that makes an upload arena until it is in the queue.
+/// Held by the thread that makes an upload arena until it is in the queue.
 static CREATE: Mutex<()> = Mutex::new(());
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
@@ -1728,7 +1664,7 @@ pub(crate) fn placed(view: &View) {
     let hosted = match refill {
         Some(h) => h,
         // (Described here; made by the first that needs it, [`Hosted`].)
-        None => match Hosted::make(&shape, kind) {
+        None => match Hosted::make(&shape) {
             Some(h) => Arc::new(h),
             None => {
                 with_registry(|r| r.unplace(address));
@@ -2177,7 +2113,6 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View) -> Hold {
         let early = if class == SHOWED_SAME { None } else { exposure(&new) };
         let keep = early.is_some()
             && should_keep_swap(
-                keep_shown(),
                 class,
                 showing.map(|(s, _)| (&s.key, &s.view)),
                 &new_key,
@@ -2284,42 +2219,12 @@ fn same_texture(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new: 
         && (big[6] >> shift).max(1) == small[6]
 }
 
-/// Whether a slot written with an uncopied registry texture (`SHOWED_OTHER` /
-/// `SHOWED_COPIED`) keeps showing its old texture while the copy finishes
-/// (`LARP_KEEP_SHOWN`, default 1): 0: never (only in-place/moved/null);
-/// 1: also keep `SHOWED_COPIED` when it is the same texture (`same_texture` or
-/// `same_but_place`) so copied descriptors never flash unfilled memory or show an
-/// unrelated texture; 2: also keep `SHOWED_OTHER` / `SHOWED_COPIED` of the same
-/// dimension, slice range, and compatible channel class.
-fn keep_shown() -> u8 {
-    static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        std::env::var("LARP_KEEP_SHOWN")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1)
-    })
-}
-
-fn compatible_view(old: &[u32; 10], new: &[u32; 16], same_format: bool) -> bool {
-    let dimension = new[1];
-    if old[1] != dimension || !matches!(dimension, 4 | 5 | 8 | 9 | 10) {
-        return false;
-    }
-    if matches!(dimension, 5 | 10) && (old[6], old[7]) != (new[6], new[7]) {
-        return false;
-    }
-    if same_format {
-        old[0] == new[0]
-    } else {
-        crate::descriptor::host::compatible_channel_class(old[0], new[0])
-    }
-}
-
 /// Whether `hold` keeps showing the slot's previous contents when `new`'s
-/// upload is not yet ordered before every reader.
+/// upload is not yet ordered before every reader: a slot written with an
+/// uncopied registry texture keeps its old one while the copy finishes only
+/// when it is the same texture (`same_texture` or `same_but_place`), so copied
+/// descriptors never flash unfilled memory or show an unrelated texture.
 fn should_keep_swap(
-    mode: u8,
     class: usize,
     old: Option<(&[u32; 14], &[u32; 10])>,
     new_key: &[u32; 14],
@@ -2327,21 +2232,11 @@ fn should_keep_swap(
 ) -> bool {
     match class {
         SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING => true,
-        SHOWED_COPIED if mode >= 1 => {
+        SHOWED_COPIED => {
             let Some((old_key, old_view)) = old else {
                 return false;
             };
-            same_texture(old_key, old_view, new_key, desc)
-                || same_but_place(old_key, old_view, new_key, desc)
-                || (mode >= 2 && compatible_view(old_view, desc, false))
-        }
-        SHOWED_OTHER if mode >= 2 => {
-            let Some((old_key, old_view)) = old else {
-                return false;
-            };
-            same_texture(old_key, old_view, new_key, desc)
-                || same_but_place(old_key, old_view, new_key, desc)
-                || compatible_view(old_view, desc, false)
+            same_texture(old_key, old_view, new_key, desc) || same_but_place(old_key, old_view, new_key, desc)
         }
         _ => false,
     }
@@ -3008,7 +2903,7 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
     }
     if host_side {
         if stated {
-            lock_written(resource, mode, wrote);
+            lock_written(resource);
         }
         return;
     }
@@ -3030,10 +2925,10 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
     feed(address, found, Fill::Unmap, &UNMAP_COUNTS, 0);
 }
 
-/// The last Unmap of texture `resource` after a lock whose mode may write
-/// (`mode`, the closing one's), of a texture whose contents are the host's
-/// by its flags (`flagged`: target or unordered access) or because a host
-/// copy or resolve wrote it (`wrote`). The lock is the title's statement
+/// The last Unmap of texture `resource` after a lock whose mode may write,
+/// of a texture whose contents are the host's by its flags (target or
+/// unordered access) or because a host copy or resolve wrote it. The lock
+/// is the title's statement
 /// that the texture's memory holds its contents now, whoever wrote it
 /// before: the memory goes up whole into the texture's own host copy, ahead
 /// of the next submission's lists (`Host::object_send` moves the copy from
@@ -3047,20 +2942,14 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
 /// What the layer cannot know: which bytes the lock wrote. Where a GPU
 /// writer (a draw, dispatch or host copy) wrote bytes the CPU did not write
 /// again, title memory does not hold them and the upload replaces them with
-/// what the memory held. Counted with diagnostics as a list that recorded
-/// the texture in a write state since its last such upload (a barrier into
-/// a write state with no writer behind it counts too), the first named.
-/// Depth and multisampled textures are left out
+/// what the memory held. Depth and multisampled textures are left out
 /// ([`crate::resource::lock_excluded`]).
-fn lock_written(resource: crate::object::This, mode: u8, wrote: bool) {
+fn lock_written(resource: crate::object::This) {
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return };
     if let Some(_) = crate::resource::lock_excluded(resource) {
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Relaxed) < 16 {
-        }
         return;
     }
-    let first = crate::resource::follow_locks(resource);
+    crate::resource::follow_locks(resource);
     let address = memory as u64;
     // Recorded before the host copy is looked for: one made from here on is
     // filled from this memory at its making (`object_made`).
@@ -3070,26 +2959,6 @@ fn lock_written(resource: crate::object::This, mode: u8, wrote: bool) {
         p.told = true;
     });
     let host = crate::resource::host_copy_made(resource);
-    let list_wrote = false;
-    if first {
-        static NAMED: AtomicU64 = AtomicU64::new(0);
-        if NAMED.fetch_add(1, Relaxed) < 64 {
-        }
-    }
-    if list_wrote {
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Relaxed) < 16 {
-            tracing::warn!(
-                resource = ?resource,
-                shape = %crate::resource::shape(resource),
-                host_wrote = wrote,
-                mode,
-                "texture events: a lock wrote a texture a list recorded in a write state since its last upload at a \
-                 lock (or since its host copy was made): what a GPU writer left where the lock did not write is \
-                 replaced by title memory's bytes"
-            );
-        }
-    }
     let Some(host) = host else {
         return;
     };
@@ -3272,10 +3141,6 @@ fn feed_made(
     if uploaded == 0 {
         stated(address, fill, from);
         return 0;
-    }
-    for (_resource, host) in fed {
-        if !host.feed() {
-        }
     }
     let frame = crate::frame::current();
     with_objects(|o| {
@@ -3641,7 +3506,6 @@ mod queue_flags_tests {
             desc: D3D12_RESOURCE_DESC::default(),
             title: [0; 14],
             made: OnceLock::new(),
-            kind: 0,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: std::sync::atomic::AtomicU32::new(0),

@@ -26,8 +26,9 @@
 //! kept never pass twice the most bytes of copies alive at once, the slack
 //! and the heap being filled; a committed buffer each kept the bytes alive.
 //!
-//! **`LARP_COPIES_PLACED`.** Buffer objects' copies (`Shadow::uploaded_copy`)
-//! are placed here too, and no heap is made on the thread that places a copy:
+//! **Copies placed ahead.** With `crate::ahead`'s thread, buffer objects'
+//! copies (`Shadow::uploaded_copy`) are placed here too, and no heap is made
+//! on the thread that places a copy:
 //! the next heap is made ahead by `crate::ahead`'s thread ([`make_ahead`]),
 //! asked for when the heap placed in is three quarters used, at the start,
 //! and by a copy that finds no room (it is committed, as before, and the heap
@@ -123,7 +124,7 @@ struct Now<H> {
 struct Slabs<H> {
     counts: &'static Counts,
     now: Option<Now<H>>,
-    /// `LARP_COPIES_PLACED`: the heap made ahead (`crate::ahead`), counted in
+    /// The heap made ahead (`crate::ahead`), counted in
     /// `kept` from its install by its book.
     next: Option<(H, Arc<Book>)>,
     /// The early ask (the heap placed in three quarters used) was made for
@@ -194,7 +195,7 @@ impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes of `kind`; no placement for a copy to commit on its own.
     ///
-    /// With `ahead` (`LARP_COPIES_PLACED` and its thread), no heap is made
+    /// With `ahead` (`crate::ahead`'s thread running), no heap is made
     /// here: a copy that does not fit the heap placed in goes to the heap
     /// made ahead, or, with none, is committed and asks for one (the heap
     /// placed in stays, for smaller copies). Without, a heap is made by
@@ -289,7 +290,7 @@ fn slabs() -> std::sync::MutexGuard<'static, Slabs<ID3D12Heap>> {
 /// `size` bytes of `kind`, and the place to keep with the copy; `None` for a
 /// copy to commit on its own.
 pub(crate) fn place(size: u64, kind: CopyKind) -> Option<(ID3D12Heap, u64, Placed)> {
-    let ahead = crate::perf_flags::copies_placed() && crate::ahead::running();
+    let ahead = crate::ahead::running();
     let p = slabs().place(size, kind, make_inline, ahead);
     // After the lock: asking takes no lock, and the heap let go may be
     // released here.
@@ -343,20 +344,7 @@ impl<H: Clone> Slabs<H> {
 }
 
 impl Reason {
-    fn counter(self) -> usize {
-        use crate::ahead::counter::*;
-        match self {
-            Reason::OwnedMiss => COPY_HEAP_OWNED_MISS,
-            Reason::UploadedMiss => COPY_HEAP_UPLOADED_MISS,
-            Reason::Prewarm => COPY_HEAP_PREWARM,
-            Reason::Early => COPY_HEAP_EARLY,
-        }
-    }
 }
-
-/// Set while the budget refuses heaps made ahead, so that a refusal is
-/// counted once (its retries apart).
-static REFUSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// `crate::ahead`'s job: the next heap for copies, made ahead and installed
 /// as `next`, if one is still wanted and may be made.
@@ -381,15 +369,9 @@ pub(crate) fn make_ahead() -> crate::ahead::Step {
         match crate::cardmem::reserve(HEAP) {
             Reserve::Granted(r) => Some(r),
             Reserve::NoFigures => {
-                crate::ahead::count(crate::ahead::counter::COPY_NO_FIGURES);
                 return Step::Done;
             }
             Reserve::Refused => {
-                crate::ahead::count(if REFUSING.swap(true, Relaxed) {
-                    crate::ahead::counter::COPY_REFUSED_RETRIES
-                } else {
-                    crate::ahead::counter::COPY_REFUSED
-                });
                 return wait;
             }
         }
@@ -412,21 +394,17 @@ pub(crate) fn make_ahead() -> crate::ahead::Step {
             if let Some(r) = reservation {
                 r.commit();
             }
-            REFUSING.store(false, Relaxed);
-            crate::ahead::count(reason.counter());
         }
         Some(heap) => {
             drop(reservation);
             drop(heap);
-            crate::ahead::count(crate::ahead::counter::COPY_HEAP_SURPLUS);
         }
     }
     Step::Done
 }
 
-/// [`make`] on the placing thread (without `LARP_COPIES_PLACED`), counted.
+/// [`make`] on the placing thread (without `crate::ahead`'s thread).
 fn make_inline() -> Option<ID3D12Heap> {
-    crate::ahead::count(crate::ahead::counter::COPY_HEAP_INLINE);
     make()
 }
 
@@ -453,7 +431,6 @@ fn make() -> Option<ID3D12Heap> {
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
     crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
-    crate::host::name(&heap, || "host copies of title memory".to_owned());
     Some(heap)
 }
 

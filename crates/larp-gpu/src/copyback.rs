@@ -42,7 +42,6 @@
 //! triangle collection's seed) goes up whole to the card.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -67,7 +66,7 @@ pub(crate) fn writes(state: u32) -> bool {
 
 /// A copy into a texture's readback buffer recorded behind a submission,
 /// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+pub(crate) struct Back(Arc<buffers::Kept>);
 
 /// Whether an `Arc` in `items[index]` is the first occurrence of that allocation.
 fn first_pointer<T>(items: &[T], index: usize, pointer: impl Fn(&T) -> usize) -> bool {
@@ -77,28 +76,7 @@ fn first_pointer<T>(items: &[T], index: usize, pointer: impl Fn(&T) -> usize) ->
 
 // ----- Counts -----
 
-/// Texture Maps seen ([`mapped`]): of a read lock of a texture the host
-/// writes or wrote; of a read lock of one the title fills that the host
-/// never wrote (left alone); of a lock that may write; whose out pointer is
-/// not a lock of `tex_lock`'s for this resource (mode not known, left
-/// alone).
-const MAP_READ: usize = 0;
-const MAP_READ_TITLE: usize = 1;
-const MAP_WRITE: usize = 2;
-const MAP_NO_LOCK: usize = 3;
-/// Read Maps of a texture the host writes or wrote: answered with its
-/// readback buffer; with title memory, as the buffer was refused, or as the
-/// lock's offset of the subresource is not 0 (a premise).
-const MAP_BUFFER: usize = 4;
-const MAP_REFUSED: usize = 5;
-const MAP_OFFSET: usize = 6;
-const N: usize = 10;
 
-static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
-
-fn add(i: usize, n: u64) {
-    EVER[i].fetch_add(n, Relaxed);
-}
 
 // ----- Read Maps -----
 
@@ -152,20 +130,16 @@ pub(crate) fn mapped(
     const READ: u8 = 1;
     match lock_mode(resource, out) {
         None => {
-            add(MAP_NO_LOCK, 1);
             return None;
         }
         Some(READ) => {}
         Some(_) => {
-            add(MAP_WRITE, 1);
             return None;
         }
     }
     if crate::resource::title_fills(resource) && !crate::resource::host_wrote(resource) {
-        add(MAP_READ_TITLE, 1);
         return None;
     }
-    add(MAP_READ, 1);
     // The read range's start (`D3D12_RANGE::Begin`): the offset the title
     // adds to the answer.
     let mut begin = [0u8; 8];
@@ -175,7 +149,6 @@ pub(crate) fn mapped(
         usize::from_le_bytes(begin)
     };
     if offset != 0 {
-        add(MAP_OFFSET, 1);
         once!(
             resource = resource as usize,
             offset,
@@ -186,11 +159,9 @@ pub(crate) fn mapped(
     }
     match buffers::texture_buffer(resource as usize, buffers::Case::ReadMap) {
         Ok(address) => {
-            add(MAP_BUFFER, 1);
             Some(address as *mut u8)
         }
         Err(why) => {
-            add(MAP_REFUSED, 1);
             once!(
                 resource = resource as usize,
                 why,
@@ -254,22 +225,21 @@ pub(crate) fn behind(
     });
     let Some(list) = list else {
         buffers::not_recorded(&kept);
-        readbacks::not_recorded(&buffer_copies);
         return None;
     };
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k)).collect());
     }
     Some(list)
 }
 
 /// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); nothing else is done with them.
+/// run (`buffers::ran`); nothing else is done with them.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
-        buffers::ran(&k, sent);
+    for Back(k) in backs {
+        buffers::ran(&k);
     }
 }
 

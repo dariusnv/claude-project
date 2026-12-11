@@ -36,31 +36,6 @@ mod perm;
 
 type Why = &'static str;
 
-/// Opt-in bit-exact `v_mul_legacy_f32` constant simplification (`LARP_LEGACY_MUL_FORMS=1`;
-/// off by default, included in shader cache key).
-pub(super) fn legacy_mul_forms_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_LEGACY_MUL_FORMS")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-    })
-}
-
-/// Skip the two-zero sign disambiguation on `fmax`/`fmin` when at least one
-/// operand is a non-zero constant (`LARP_MINMAX_NONZERO=0` to disable; on by default).
-pub(super) fn minmax_nonzero_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_MINMAX_NONZERO").is_none_or(|v| v != "0"))
-}
-
-/// Collapse `med3(x, lo, hi)` with two normal/infinite non-zero bounds into
-/// `min(max(x, lo), hi)` (`LARP_MED3_CLAMP=0` to disable; on by default).
-pub(super) fn med3_clamp_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_MED3_CLAMP").is_none_or(|v| v != "0"))
-}
-
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -663,11 +638,6 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
-    /// With `exchange` and `LARP_W32_BARRIER_OPT`: optional second exchange pair base slot
-    /// (2 dwords per console wave) for two-value [`Self::exchange_halves_two`], cutting
-    /// 4 barriers to 2 while staying within the 32 KiB (8,192 dword) LDS cap.
-    exchange_extra: Option<u32>,
-    pair_extra: Option<V>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -757,8 +727,6 @@ struct Lower<'a> {
     gone_own: Option<V>,
     /// Per IR block: every lane runs it ([`all_lane_blocks`]); with `left` only.
     every: &'a Option<Vec<bool>>,
-    /// A folded program ([`with_folded`]): per IR block whether every lane runs it.
-    every_lane: Option<Vec<bool>>,
     /// Each [`Atom::QuadLive`] as its kill's branch takes it ([`Self::quad_live`]), and
     /// those taken as true there.
     quad_live: HashMap<Value, V>,
@@ -2621,36 +2589,6 @@ pub fn host_uses_native_f16() -> bool {
 }
 
 thread_local! {
-    /// See [`with_folded`].
-    static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// See [`with_exact_lds`].
-    static EXACT_LDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Runs `f` lowering a console wave64 program folded into a wave32 one (`crate::fold`,
-/// ported from Darner): a mask that holds lanes outside EXEC where it is written, written in
-/// a block every lane runs, is read as the ballot of the lanes there (the console's number:
-/// the fold keeps the console wave's EXEC in a register pair, and one host wave is one
-/// console wave).
-pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
-    let was = FOLDED.replace(true);
-    let r = f();
-    FOLDED.set(was);
-    r
-}
-
-/// Lowers a folded program (`with_folded`) with LDS accesses ordered across lanes
-/// (`LARP_EXACT_LDS`): a group barrier before each LDS access in uniform blocks, and an
-/// LDS fence before divergent ones, preventing independent-thread-scheduling reordering
-/// on wave32 GPUs (e.g. NVIDIA Ada/Blackwell).
-pub(super) fn with_exact_lds<R>(f: impl FnOnce() -> R) -> R {
-    let was = EXACT_LDS.replace(true);
-    let r = f();
-    EXACT_LDS.set(was);
-    r
-}
-
-thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     /// See [`with_console_branches`].
@@ -3139,7 +3077,6 @@ impl<'a> Lower<'a> {
         let mut lds_left = LdsLeft::default();
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
-        let mut exchange_extra: Option<u32> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
@@ -3275,7 +3212,7 @@ impl<'a> Lower<'a> {
                                     Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
                                     None => (&all[..], None),
                                 };
-                                lds_left = lds_left_out(p, x.st, blocks, meet, super::w32_barrier_opt());
+                                lds_left = lds_left_out(p, x.st, blocks, meet, false);
                             }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
@@ -3315,32 +3252,8 @@ impl<'a> Lower<'a> {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
             }
-            // Optional second exchange pair (2 dwords per console wave) for two-value
-            // `exchange_halves_two` (cuts 4 barriers to 2), only when comfortably within the
-            // 32 KiB (8,192 dword) D3D12 compute shared-memory limit.
-            if super::w32_barrier_opt()
-                && !own_barriers
-                && exchange.as_ref().is_some_and(|e| !e.1)
-                && !LOCAL_WAVES.get()
-            {
-                let need_dwords = 2 * group.div_ceil(64);
-                if s.lds_dwords + need_dwords <= 8192 {
-                    exchange_extra = Some(s.lds_dwords);
-                    s.lds_dwords += need_dwords;
-                }
-            }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
-            }
-            if FOLDED.get()
-                && EXACT_LDS.get()
-                && s.lds_dwords > 0
-                && !split_lds
-                && let Some(all) = fixed.whole_blocks(x.st)
-            {
-                split_lds = true;
-                let n = all.len();
-                lds_meet = Some((all.to_vec(), vec![Meetings::default(); n]));
             }
         }
         let mut no_barrier = HashSet::new();
@@ -3472,8 +3385,6 @@ impl<'a> Lower<'a> {
             exchange,
             clane: None,
             pair: None,
-            exchange_extra,
-            pair_extra: None,
             halves,
             wave_base: None,
             flat: None,
@@ -3508,7 +3419,6 @@ impl<'a> Lower<'a> {
             rules: super::by_hash::current(),
             meets: Vec::new(),
             every: &fixed.every,
-            every_lane: if FOLDED.get() { all_lane_blocks(x.st) } else { None },
             quad_live: HashMap::new(),
             quad_live_on: HashSet::new(),
             quad_whole: None,
@@ -5233,8 +5143,7 @@ impl<'a> Lower<'a> {
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
         // host waves know every lane runs that block.
         let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b))
-            || self.every_lane.as_ref().is_some_and(|all| made.is_none_or(|b| all.get(b).copied().unwrap_or(false)));
+        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
         if !self.x.st.active.contains(&lo) && !whole {
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
@@ -5469,7 +5378,7 @@ impl<'a> Lower<'a> {
         let nonzero = |m: &crate::emit::bitcode::Module, v: V| {
             m.float_k(v).is_some_and(|k| k.to_bits() & 0x7FFF_FFFF != 0)
         };
-        if minmax_nonzero_enabled() && (nonzero(&self.s.m, a) || nonzero(&self.s.m, b)) {
+        if nonzero(&self.s.m, a) || nonzero(&self.s.m, b) {
             return r;
         }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
@@ -5786,8 +5695,7 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
-        if med3_clamp_enabled()
-            && let Some(r) = self.med3_clamp(a, b, third)
+        if let Some(r) = self.med3_clamp(a, b, third)
         {
             return r;
         }
@@ -5895,16 +5803,6 @@ impl<'a> Lower<'a> {
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
-        // `k * x + +0.0` for finite `|k| > 1.0` matches console `v_mul_legacy_f32` bit-for-bit
-        // (`0 * inf/NaN = +0`, no denormal-to-zero underflow because `|k| > 1.0`) without emitting
-        // two compares + select; opt-in via `LARP_LEGACY_MUL_FORMS=1`.
-        if legacy_mul_forms_enabled()
-            && let Some(k) = self.s.m.float_k(a).or_else(|| self.s.m.float_k(b))
-            && k.is_finite()
-            && k.abs() > 1.0
-        {
-            return self.s.m.bin(c, Bin::Add, m, zero);
-        }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
@@ -6145,63 +6043,14 @@ impl<'a> Lower<'a> {
         (lo, hi)
     }
 
-    /// Exchanges two wave-uniform values `(a, b)` between the two host waves of a console wave
-    /// in one 2-barrier round when [`Self::exchange_extra`] is allocated; falls back to two
-    /// [`Self::exchange_halves`] rounds otherwise.
+    /// Exchanges two wave-uniform values `(a, b)` between the two host waves of a console wave:
+    /// two [`Self::exchange_halves`] rounds.
     fn exchange_halves_two(&mut self, at: usize, a: V, b: V) -> ((V, V), (V, V)) {
-        let Some((slot, small, _)) = self.exchange.as_ref().map(|(s, sm, _)| (*s, *sm, ())) else {
+        if self.exchange.is_none() {
             let z = self.s.m.i32(0);
             return ((a, z), (b, z));
-        };
-        if small || self.local {
-            return (self.exchange_halves(at, a), self.exchange_halves(at, b));
         }
-        let Some(extra_slot) = self.exchange_extra else {
-            return (self.exchange_halves(at, a), self.exchange_halves(at, b));
-        };
-        let pair0 = self.exchange_pair(slot);
-        let pair1 = self.exchange_pair_extra(extra_slot);
-        let cl = self.console_lane();
-        let five = self.s.m.i32(5);
-        let half = self.s.m.bin(at, Bin::LShr, cl, five);
-        let idx0 = self.s.m.bin(at, Bin::Add, pair0, half);
-        let idx1 = self.s.m.bin(at, Bin::Add, pair1, half);
-        let lds = self.s.lds();
-        let p0 = self.s.m.element(at, lds, idx0);
-        self.s.m.store(at, p0, a);
-        let p1 = self.s.m.element(at, lds, idx1);
-        self.s.m.store(at, p1, b);
-        self.group_sync(at);
-        let one = self.s.m.i32(1);
-        let pair0_hi = self.s.m.bin(at, Bin::Add, pair0, one);
-        let pair1_hi = self.s.m.bin(at, Bin::Add, pair1, one);
-        let a0 = self.s.m.element(at, lds, pair0);
-        let a1 = self.s.m.element(at, lds, pair0_hi);
-        let b0 = self.s.m.element(at, lds, pair1);
-        let b1 = self.s.m.element(at, lds, pair1_hi);
-        let lo_a = self.s.m.load(at, a0);
-        let hi_a = self.s.m.load(at, a1);
-        let lo_b = self.s.m.load(at, b0);
-        let hi_b = self.s.m.load(at, b1);
-        self.group_sync(at);
-        ((lo_a, hi_a), (lo_b, hi_b))
-    }
-
-    /// The first of the two extra exchange dwords of this thread's console wave (made in entry).
-    fn exchange_pair_extra(&mut self, slot: u32) -> V {
-        if let Some(v) = self.pair_extra {
-            return v;
-        }
-        let e = self.s.entry;
-        let thread = self.console_thread();
-        let six = self.s.m.i32(6);
-        let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let one = self.s.m.i32(1);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, one);
-        let base = self.s.m.i32(slot);
-        let v = self.s.m.bin(e, Bin::Add, base, twice);
-        self.pair_extra = Some(v);
-        v
+        (self.exchange_halves(at, a), self.exchange_halves(at, b))
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
@@ -8093,13 +7942,7 @@ impl<'a> Lower<'a> {
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
-        let lds_fence = !lds_barrier
-            && FOLDED.get()
-            && EXACT_LDS.get()
-            && self.split_lds
-            && is_ds_mem
-            && self.lds_meet.as_ref().is_some_and(|(all, _)| !all[b]);
-        if live.is_none() || lds_barrier || lds_fence {
+        if live.is_none() || lds_barrier {
             self.close_span();
         }
         if lds_barrier {
@@ -8109,10 +7952,6 @@ impl<'a> Lower<'a> {
             let mode = self.s.m.i32(MEETING_MODE);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
-        } else if lds_fence {
-            // Divergent folded block: order LDS without stalling threads not in EXEC.
-            let (fence, void) = (self.s.m.i32(8), self.s.t.void);
-            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
         }
         if let Some(live) = live {
             let r = match &inst.fields {
@@ -11863,11 +11702,7 @@ impl<'a> Lower<'a> {
                     _ => true,
                 };
                 if alike
-                    && (self.alike.is_some()
-                        || (super::w32_barrier_opt()
-                            && guard.is_none()
-                            && self.all_lanes(self.cur_ir)
-                            && matches!(v.src.first(), Some(Operand::Vector { .. }))))
+                    && (self.alike.is_some())
                 {
                     // Every lane of the console wave holds the same there (`alike`):
                     // the first lane's value is this lane's own (no wave op or exchange needed).
@@ -11884,7 +11719,7 @@ impl<'a> Lower<'a> {
                         return int(self, mine);
                     }
                     let c = self.cur;
-                    if guard.is_none() && super::shader_opt() & super::bitcode::opt::FIRST != 0 {
+                    if guard.is_none() {
                         // Every lane is in EXEC: the console's first lane is
                         // lane 0, which the lower half of every console wave
                         // has. No half needs to ask the other whether it has
@@ -15580,7 +15415,7 @@ impl<'a> Lower<'a> {
         });
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
-            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(super::corner_index_mask()));
+            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(super::CORNER_INDEX_MASK));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
             if let Some(n) = written {
@@ -15769,10 +15604,6 @@ impl<'a> Lower<'a> {
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
         let _ = Exit::End;
-        if super::loop_report() {
-            // (a back edge with the loop report ends in a later block: `count_iteration`)
-            self.tail[b] = Some(self.cur);
-        }
         self.s.m.terminate(self.cur, term);
         Ok(())
     }
@@ -15813,16 +15644,6 @@ impl<'a> Lower<'a> {
         };
         let limit = self.s.m.i32(limit);
         let over = self.s.m.cmp(c, p, next, limit);
-        if super::loop_report() {
-            // The loop report: the lanes the limit stops here say which
-            // program and loop, in a block only they run. The back edge
-            // then leaves from the block after it (`self.cur`).
-            let stop = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, next, limit) };
-            let at = self.begin_guarded(Some(stop));
-            let offset = self.x.p.blocks[to].offset as u32;
-            self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
-            self.end_guarded(at, &[]);
-        }
         self.counters
             .get_mut(&to)
             .expect("header")

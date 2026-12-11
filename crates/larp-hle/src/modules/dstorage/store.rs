@@ -24,8 +24,7 @@
 //!
 //! Entries are written by one thread from a queue of at most 256 MiB of
 //! decoded bytes; a result that does not fit is not stored (counted). The
-//! store stops taking entries at `LARP_DSTORAGE_CACHE_GB` of data
-//! (256 by default), or sooner when storing more would leave its drive
+//! store stops taking entries at 256 GiB of data, or sooner when storing more would leave its drive
 //! with less than [KEEP_FREE] free ([Room]).
 
 use std::cell::RefCell;
@@ -82,11 +81,6 @@ static FULL: AtomicBool = AtomicBool::new(false);
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
 // Counts since the last report (the last two are the store's size).
-static HITS: AtomicU64 = AtomicU64::new(0);
-static MISSES: AtomicU64 = AtomicU64::new(0);
-static MEMORY: AtomicU64 = AtomicU64::new(0);
-static DROPPED: AtomicU64 = AtomicU64::new(0);
-static ENTRIES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct KeyHasher(u64);
@@ -158,12 +152,6 @@ struct Entry {
 
 static STORE: OnceLock<Store> = OnceLock::new();
 
-fn parse_cap_bytes(raw: Option<&str>) -> u64 {
-    raw.and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_CAP_GB)
-        .saturating_mul(1 << 30)
-}
-
 /// Disables further writes and drops any queued entries under `store.queue`'s
 /// lock so no racing producer can push an entry after the queue is cleared.
 fn stop_writing_with(store: &Store, writing: &AtomicBool) {
@@ -197,7 +185,7 @@ fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
-    let cap = parse_cap_bytes(std::env::var("LARP_DSTORAGE_CACHE_GB").ok().as_deref());
+    let cap = DEFAULT_CAP_GB << 30;
     let store = Store::new(&dir, cap);
     if STORE.set(store).is_err() {
         return;
@@ -386,7 +374,6 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     if data_len > data_end {
         data.set_len(data_end)?;
     }
-    ENTRIES.store(map.len() as u64, Relaxed);
     tracing::info!(
         dir = %dir.display(),
         entries = map.len(),
@@ -470,12 +457,7 @@ fn append_entry(
     }
     files.data_end += loc.record_len();
     files.index_end += INDEX_RECORD as u64;
-    let entries = {
-        let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
-        index.insert(entry.key, loc);
-        index.len()
-    };
-    ENTRIES.store(entries as u64, Relaxed);
+    store.index.write().unwrap_or_else(|e| e.into_inner()).insert(entry.key, loc);
     Ok(WriteOutcome::Stored)
 }
 
@@ -517,11 +499,8 @@ fn write(store: &Store, mut files: Files) {
             Ok(WriteOutcome::Duplicate) => {
             }
             Ok(WriteOutcome::OverCap) => {
-                if !FULL.swap(true, Relaxed) {
-                }
             }
             Ok(WriteOutcome::Oversized) => {
-                DROPPED.fetch_add(1, Relaxed);
             }
             Err(error) => {
                 tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
@@ -620,7 +599,6 @@ fn wanted_in<'a>(state: u8, request: &Request, file: Option<&'a FileId>) -> Opti
         _ => return None,
     }
     if request.options & MEMORY_SOURCE != 0 {
-        MEMORY.fetch_add(1, Relaxed);
         return None;
     }
     let Some(file) = file else {
@@ -726,12 +704,10 @@ impl Wanted<'_> {
 
     fn get_from(&self, store: &Store) -> Option<Stored> {
         let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied() else {
-            MISSES.fetch_add(1, Relaxed);
             return None;
         };
         match self.read(store, loc) {
             Ok(stored) => {
-                HITS.fetch_add(1, Relaxed);
                 Some(stored)
             }
             Err(Unread::NoReader) => {
@@ -794,7 +770,6 @@ impl Wanted<'_> {
         let n = bytes.len() as u64;
         if PENDING.fetch_add(n, Relaxed) + n > QUEUE_BYTES {
             PENDING.fetch_sub(n, Relaxed);
-            DROPPED.fetch_add(1, Relaxed);
             return None;
         }
         Some(Kept(bytes.to_vec()))
@@ -945,15 +920,6 @@ mod tests {
         assert!(wanted_in(READY, &zlib, None).is_none());
         assert!(wanted_in(FAILED, &zlib, Some(&file)).is_none());
         assert!(wanted_in(OFF, &zlib, Some(&file)).is_none());
-    }
-
-    #[test]
-    fn cap_parsing_saturates_without_overflow() {
-        assert_eq!(parse_cap_bytes(None), DEFAULT_CAP_GB << 30);
-        assert_eq!(parse_cap_bytes(Some("0")), 0);
-        assert_eq!(parse_cap_bytes(Some(" 64 ")), 64 << 30);
-        assert_eq!(parse_cap_bytes(Some("not-a-number")), DEFAULT_CAP_GB << 30);
-        assert_eq!(parse_cap_bytes(Some("18446744073709551615")), u64::MAX);
     }
 
     #[test]

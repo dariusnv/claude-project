@@ -116,10 +116,6 @@ fn act_on(s: &mut State, act: u32) {
         m.top = m.top.min(m.cursor).max((m.cursor + 1).saturating_sub(VISIBLE));
     } else if act & (LEFT | RIGHT) != 0 {
         let opt = &s.opts[o];
-        if let Some(var) = opt.def.env.filter(|_| opt.env.is_some()) {
-            s.menu.note = format!("Fixed by {var} in the environment");
-            return;
-        }
         // The default, then the option's choices, around.
         let n = opt.def.choices.len() + 1;
         let now = picked(&s.menu, o).unwrap_or(opt.wanted).map_or(0, |i| i + 1);
@@ -200,11 +196,10 @@ fn show(s: &State) {
         row(Band::Plain, vec![(0, "-".repeat(COLUMNS.into()), Tone::Dim)]),
     ];
     for (o, opt) in s.opts.iter().enumerate().skip(m.top).take(VISIBLE) {
-        let (value, tone) = match (&opt.env, picked(m, o)) {
-            (Some((text, _)), _) => (format!("{text} ({})", opt.def.env.unwrap_or_default()), Tone::Dim),
-            (None, Some(pick)) => (opt.text(pick), Tone::Changed),
-            (None, None) if opt.wanted.is_some() => (opt.text(opt.wanted), Tone::Value),
-            (None, None) => (opt.text(None), Tone::Dim),
+        let (value, tone) = match picked(m, o) {
+            Some(pick) => (opt.text(pick), Tone::Changed),
+            None if opt.wanted.is_some() => (opt.text(opt.wanted), Tone::Value),
+            None => (opt.text(None), Tone::Dim),
         };
         rows.push(row(
             if o == m.cursor { Band::Selected } else { Band::Plain },

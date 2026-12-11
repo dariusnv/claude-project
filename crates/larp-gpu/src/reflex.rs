@@ -267,7 +267,6 @@ fn number() -> u64 {
 /// The frame of the tick being run (only the update thread ticks), and the
 /// last one whose heaps flipped.
 static TICK: AtomicU64 = AtomicU64::new(0);
-static FLIPPED: AtomicU64 = AtomicU64::new(0);
 
 /// The frame the update thread has built and the render thread has not
 /// begun, 0 for none.
@@ -296,36 +295,11 @@ fn submitting() -> std::sync::MutexGuard<'static, Submitting> {
 
 static OF_A_TICK: AtomicU64 = AtomicU64::new(0);
 static OF_THEIR_OWN: AtomicU64 = AtomicU64::new(0);
-static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: &Api, frame: u64, kind: Kind) {
     let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
     // SAFETY: the host device and a structure of the version it names.
-    if unsafe { (api.marker)(api.device as *mut c_void, &mut marker) } != 0 {
-        REFUSED.fetch_add(1, Relaxed);
-    }
-}
-
-fn parse_sleep_enabled(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
-/// Whether [`tick_begin`] invokes the driver's pre-tick sleep (`LARP_REFLEX_SLEEP`,
-/// default `1`). Setting `LARP_REFLEX_SLEEP=0` keeps Reflex initialized and all
-/// Streamline PCL frame markers active (required by DLSS Frame Generation) while
-/// allowing one queued frame ahead so copy-queue work can overlap with graphics
-/// work instead of waiting behind the pre-tick sleep.
-fn sleep_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_sleep_enabled(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref());
-        if !on {
-            tracing::info!(
-                "Reflex: pre-tick CPU sleep disabled (LARP_REFLEX_SLEEP=0); Streamline Reflex & PCL markers remain active for frame generation"
-            );
-        }
-        on
-    })
+    unsafe { (api.marker)(api.device as *mut c_void, &mut marker) };
 }
 
 /// The title's update thread is about to run a game tick: the driver's
@@ -333,13 +307,8 @@ fn sleep_enabled() -> bool {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
-    if sleep_enabled() {
-        // SAFETY: the host device.
-        let refused = unsafe { (api.sleep)(api.device as *mut c_void) != 0 };
-        if refused {
-            REFUSED.fetch_add(1, Relaxed);
-        }
-    }
+    // SAFETY: the host device.
+    unsafe { (api.sleep)(api.device as *mut c_void) };
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
 }
@@ -351,15 +320,6 @@ pub fn tick_end() {
         && let Some(api) = api()
     {
         mark(api, frame, Kind::SimulationEnd);
-    }
-}
-
-/// The update thread flips the frame heaps: the tick it is in has a frame
-/// for the render thread. Outside a tick (the title's start and end) and at
-/// a tick's second flip, nothing.
-pub fn frame_built() {
-    let frame = TICK.load(Relaxed);
-    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
     }
 }
 
@@ -418,17 +378,4 @@ pub(crate) fn present_end(frame: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sleep_enabled;
-
-    #[test]
-    fn reflex_sleep_defaults_on_and_honors_disable_values() {
-        assert!(parse_sleep_enabled(None));
-        assert!(parse_sleep_enabled(Some("")));
-        assert!(parse_sleep_enabled(Some("1")));
-        assert!(parse_sleep_enabled(Some("true")));
-        assert!(!parse_sleep_enabled(Some("0")));
-        assert!(!parse_sleep_enabled(Some("off")));
-        assert!(!parse_sleep_enabled(Some("FALSE")));
-        assert!(!parse_sleep_enabled(Some(" no ")));
-    }
 }

@@ -29,11 +29,7 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
     let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
     let keep = larp_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
-    let keep_env = std::env::var_os("LARP_KEEP_GRAPHICS_PIPELINES");
-    larp_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(
-        keep_env.as_deref(),
-        keep.as_deref(),
-    ));
+    larp_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep.as_deref() == Some("on"));
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
     // Our replacement shaders, before the title starts.
@@ -94,9 +90,6 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
         inner: &resolver,
         dlls: &dlls,
     };
-    // The title's Bink exports go through the movie skipper when
-    // LARP_SKIP_BINK / LARP_SKIP_INTRO ask for it (bound as before otherwise).
-    let with_dlls = larp_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -189,100 +182,37 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
-    // Start only after setup succeeds, immediately before title code can run.
-    // The guard joins its worker before the mapped image is released.
-    let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
-    drop(_title_watchdog);
     println!("title exited with {code}");
     Ok(())
 }
 
-/// The folder compiled pipelines are kept in: `LARP_PIPELINE_CACHE_DIR`,
-/// else `pipeline_cache_dir` of the title's settings file (read here, before
-/// the title starts), else the cache's `pipelines`. A folder asked for that
-/// is inside the source tree or cannot be made is said once, and the
-/// cache's is used.
+/// The folder compiled pipelines are kept in: `pipeline_cache_dir` of the
+/// title's settings file (read here, before the title starts), else the
+/// cache's `pipelines`. A folder asked for that is inside the source tree or
+/// cannot be made is said once, and the cache's is used.
 fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
-    use larp_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
+    use larp_core::config::{cache_dir_at, pipelines_override};
     let setting = larp_hle::settings::layer_value(settings, "pipeline_cache_dir");
-    let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
-    if let Some((dir, from)) = pipelines_override(env.as_deref(), setting.as_deref()) {
-        let by = match from {
-            PipelinesFrom::Env => "LARP_PIPELINE_CACHE_DIR".to_owned(),
-            PipelinesFrom::Settings => format!("pipeline_cache_dir in {}", settings.display()),
-        };
+    if let Some(dir) = pipelines_override(setting.as_deref()) {
         match cache_dir_at(&dir) {
             Ok(dir) => {
-                let fixed = from == PipelinesFrom::Env && pipelines_override(None, setting.as_deref()).is_some();
-                println!(
-                    "pipelines      kept in {} (from {by}){}",
-                    dir.display(),
-                    if fixed { "; fixed by the environment: pipeline_cache_dir (LARP_PIPELINE_CACHE_DIR)" } else { "" }
-                );
+                println!("pipelines      kept in {} (from pipeline_cache_dir in {})", dir.display(), settings.display());
                 return Ok(dir);
             }
             Err(e) => tracing::warn!(
-                "pipeline cache: {} (from {by}) cannot be used ({e:#}); the cache's pipelines folder is used",
-                dir.display()
+                "pipeline cache: {} (from pipeline_cache_dir in {}) cannot be used ({e:#}); the cache's pipelines folder is used",
+                dir.display(),
+                settings.display()
             ),
         }
     }
     cfg.cache_subdir("pipelines")
-}
-
-/// Whether warmed graphics pipelines stay resident: `LARP_KEEP_GRAPHICS_PIPELINES`
-/// when set, else `keep_graphics_pipelines` in settings.ini. The variable is read
-/// trimmed, as `LARP_PRELOAD` is: cmd's `set LARP_KEEP_GRAPHICS_PIPELINES=1 && ...`
-/// leaves `1 `, which was read as off with no word. Any value but `0` or `1` is
-/// still off, and is now said.
-fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>) -> bool {
-    let Some(value) = env else {
-        return setting == Some("on");
-    };
-    match value.to_str().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => {
-            tracing::warn!(
-                value = ?value,
-                "LARP_KEEP_GRAPHICS_PIPELINES: not 0 or 1, graphics pipelines are not kept resident"
-            );
-            false
-        }
-    }
-}
-
-#[cfg(test)]
-mod pipeline_residency_tests {
-    use super::keep_graphics_pipelines;
-    use std::ffi::OsStr;
-
-    #[test]
-    fn residency_is_opt_in_and_environment_overrides_the_settings_file() {
-        assert!(!keep_graphics_pipelines(None, None));
-        assert!(!keep_graphics_pipelines(None, Some("default")));
-        assert!(!keep_graphics_pipelines(None, Some("off")));
-        assert!(keep_graphics_pipelines(None, Some("on")));
-        assert!(keep_graphics_pipelines(Some(OsStr::new("1")), Some("off")));
-        assert!(!keep_graphics_pipelines(Some(OsStr::new("0")), Some("on")));
-        assert!(!keep_graphics_pipelines(Some(OsStr::new("invalid")), Some("on")));
-    }
-
-    #[test]
-    fn the_environment_value_is_read_trimmed() {
-        // cmd's `set NAME=1 && larp ...` keeps the space before `&&`.
-        assert!(keep_graphics_pipelines(Some(OsStr::new("1 ")), None));
-        assert!(keep_graphics_pipelines(Some(OsStr::new(" 1\t")), Some("off")));
-        assert!(!keep_graphics_pipelines(Some(OsStr::new("0 ")), Some("on")));
-        assert!(!keep_graphics_pipelines(Some(OsStr::new("")), Some("on")));
-        assert!(!keep_graphics_pipelines(Some(OsStr::new("11")), None));
-    }
 }
 
 /// The title's calls into the console's ray-tracing structure builder
@@ -324,7 +254,7 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
     Ok(())
 }
 
-/// Unless `LARP_UPSCALER=off` (or `0`): the title's FidelityFX upscaler is answered
+/// The title's FidelityFX upscaler is answered
 /// by DLSS (`larp_gpu::dlss`): the four FidelityFX imports go to the layer
 /// and the title's upscaler pick is detoured to the FidelityFX path.
 /// Everything is checked first (the build's hooks, the imports, NGX on the
@@ -333,12 +263,6 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
     const DLL: &str = "amd_fidelityfx_loader_xbox";
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
-    if !dlss::wanted() {
-        if let Some(mode) = mode {
-            crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
-        }
-        return Ok(());
-    }
     let not_used = |why: &str| {
         println!("dlss           not used: {why}");
         dlss::not_used(why);
@@ -430,8 +354,6 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
-                // As at startup: Bink imports of DLLs loaded later too.
-                let resolver = larp_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",
@@ -563,95 +485,3 @@ mod loader_lock_tests {
     }
 }
 
-/// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
-/// the process when its heartbeat has not changed for 30 one-second ticks,
-/// by writing to address 0 (`+0x23cf683`, which reads as a crash); larp
-/// feeds the heartbeat while a draw waits for its pipeline, but a stall
-/// elsewhere (stream-in, a long driver call) still trips it. In
-/// VIctory-NVIDIA every run on an RTX 5060 Laptop that ended at
-/// `+0x23cf683` had stood 30 s with its frames stopped first. The flag is
-/// set again every half second, as the title may clear it while it starts.
-/// Off by default: with it a real hang stays a hang instead of ending.
-struct QuietTitleWatchdog {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Drop for QuietTitleWatchdog {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            // Wake the worker immediately; joining guarantees it can no longer
-            // touch the mapped image when run returns and drops it.
-            worker.thread().unpark();
-            let _ = worker.join();
-        }
-    }
-}
-
-fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWatchdog> {
-    if !std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0") {
-        return None;
-    }
-    let Some(flag) = larp_loader::watchdog_quit_flag(base, hash) else {
-        eprintln!(
-            "LARP_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone"
-        );
-        return None;
-    };
-    eprintln!("LARP_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let worker_stop = std::sync::Arc::clone(&stop);
-    let worker = std::thread::Builder::new()
-        .name("larp-watchdog-off".to_owned())
-        .spawn(move || {
-            // SAFETY: the guard joins this worker before the mapped image is
-            // dropped, so this writable byte remains valid for the worker's life.
-            let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
-            while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
-                byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
-                std::thread::park_timeout(std::time::Duration::from_millis(500));
-            }
-        });
-    match worker {
-        Ok(worker) => Some(QuietTitleWatchdog {
-            stop,
-            worker: Some(worker),
-        }),
-        Err(error) => {
-            eprintln!(
-                "LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}"
-            );
-            None
-        }
-    }
-}
-
-#[cfg(test)]
-mod quiet_title_watchdog_tests {
-    use super::QuietTitleWatchdog;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-
-    #[test]
-    fn dropping_the_guard_stops_and_joins_its_worker() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let finished = Arc::new(AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop);
-        let worker_finished = Arc::clone(&finished);
-        let worker = std::thread::spawn(move || {
-            while !worker_stop.load(Ordering::Acquire) {
-                std::thread::park();
-            }
-            worker_finished.store(true, Ordering::Release);
-        });
-
-        drop(QuietTitleWatchdog {
-            stop,
-            worker: Some(worker),
-        });
-        assert!(finished.load(Ordering::Acquire));
-    }
-}

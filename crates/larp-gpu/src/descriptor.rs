@@ -787,17 +787,8 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
 /// Kept for the run they took 16.7 GB after 70 minutes and the frame time
 /// doubled, which is the slowdown and the stuttering sound after long play.
 /// A descriptor names the view it was written with for a frame or a few, so
-/// the oldest of a million are long out of use. `LARP_OWNERLESS_VIEWS=<n>`
-/// keeps `n` (0: all, as before).
-fn ownerless_cap() -> usize {
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        std::env::var("LARP_OWNERLESS_VIEWS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1 << 20)
-    })
-}
+/// the oldest of a million are long out of use.
+const OWNERLESS_CAP: usize = 1 << 20;
 
 /// Whether the shapes have been full, and the entries without a resource at
 /// their cap, yet: each is told once.
@@ -835,7 +826,7 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
-        self.entry_kept(view, ownerless_cap())
+        self.entry_kept(view, OWNERLESS_CAP)
     }
 
     /// [`entry`](Self::entry), keeping at most `cap` entries of views

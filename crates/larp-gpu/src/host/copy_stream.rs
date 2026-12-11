@@ -48,12 +48,11 @@ impl Runs {
         &mut self,
         k: usize,
         info: impl Fn(usize) -> Info,
-        batch: bool,
         copy: impl FnMut(usize, u64),
     ) {
         match self {
-            Self::Direct(n) => send(0..*n, info, batch, copy),
-            Self::Indexed(r) => emit(&mut r[k], info, batch, copy),
+            Self::Direct(n) => send(0..*n, info, copy),
+            Self::Indexed(r) => emit(&mut r[k], info, copy),
         }
     }
 }
@@ -61,16 +60,15 @@ impl Runs {
 fn emit(
     run: &mut [usize],
     info: impl Fn(usize) -> Info,
-    batch: bool,
     copy: impl FnMut(usize, u64),
 ) {
-    if batch && run.len() > 2 {
+    if run.len() > 2 {
         run.sort_unstable_by_key(|&i| {
             let c = info(i);
             (c.0, c.1, c.2)
         });
     }
-    send(run.iter().copied(), info, batch, copy);
+    send(run.iter().copied(), info, copy);
 }
 
 // Fold adjacent source and destination spans only within the same barrier
@@ -78,15 +76,8 @@ fn emit(
 fn send(
     indices: impl Iterator<Item = usize>,
     info: impl Fn(usize) -> Info,
-    batch: bool,
     mut copy: impl FnMut(usize, u64),
 ) {
-    if !batch {
-        for i in indices {
-            copy(i, info(i).4)
-        }
-        return;
-    }
     let mut it = indices;
     let Some(mut first) = it.next() else { return };
     let mut current = info(first);
@@ -111,7 +102,7 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn sequence(v: &[Info], fast: bool, batch: bool) -> Vec<Vec<(usize, u64)>> {
+    fn sequence(v: &[Info], fast: bool) -> Vec<Vec<(usize, u64)>> {
         let fallback = || super::super::copy_runs_core(v.len(), |i| (v[i].0, v[i].2, v[i].4));
         let mut p = if fast {
             prepare(v.len(), |i| v[i], fallback)
@@ -121,7 +112,7 @@ mod tests {
         (0..p.len())
             .map(|k| {
                 let mut ops = vec![];
-                p.emit(k, |i| v[i], batch, |i, n| ops.push((i, n)));
+                p.emit(k, |i| v[i], |i, n| ops.push((i, n)));
                 ops
             })
             .collect()
@@ -136,8 +127,8 @@ mod tests {
             (2, 1, 0, 0, 4, 0),
         ];
         assert!(linear(v.len(), &|i| v[i]));
-        assert_eq!(sequence(&v, true, true), [vec![(0, 8), (2, 4), (3, 4)]]);
-        assert_eq!(sequence(&v, true, false), sequence(&v, false, false));
+        assert_eq!(sequence(&v, true), [vec![(0, 8), (2, 4), (3, 4)]]);
+        assert_eq!(sequence(&v, true), sequence(&v, false));
         for bad in [
             (1, 1, 3, 4, 4, 0),
             (1, 0, 4, 4, 4, 0),
@@ -168,9 +159,7 @@ mod tests {
                 let len = if trial % 4 == 3 { 1 + seed % 20 } else { 7 };
                 v.push((d, 2, pos, i * 32, len, i as usize % 2));
             }
-            for batch in [false, true] {
-                assert_eq!(sequence(&v, true, batch), sequence(&v, false, batch));
-            }
+            assert_eq!(sequence(&v, true), sequence(&v, false));
         }
     }
 
@@ -188,9 +177,7 @@ mod tests {
             ));
         }
         assert!(linear(v.len(), &|i| v[i]));
-        for batch in [false, true] {
-            assert_eq!(sequence(&v, true, batch), sequence(&v, false, batch));
-        }
+        assert_eq!(sequence(&v, true), sequence(&v, false));
         // A source change does not allow overlap in the same destination.
         v[32].2 = v[31].2;
         assert!(!linear(v.len(), &|i| v[i]));

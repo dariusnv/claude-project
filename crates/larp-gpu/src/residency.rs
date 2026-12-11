@@ -27,11 +27,7 @@
 //!
 //! Note: D3D12 requires `SetResidencyPriority` to be called on committed
 //! resources or on the owning `ID3D12Heap` (never on placed resources).
-//!
-//! Enabled by default; set `LARP_RESIDENCY_PRIORITY=0` (or `off`/`false`/`no`)
-//! to disable for A/B testing.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
@@ -85,29 +81,6 @@ static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Cleared once if the runtime reports `ID3D12Device1` / `SetResidencyPriority` unsupported.
 static SUPPORTED: AtomicBool = AtomicBool::new(true);
 
-fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_none_or(|v| {
-            v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-                && !v.eq_ignore_ascii_case("no")
-        })
-}
-
-/// Whether WDDM residency priority tagging is active (`LARP_RESIDENCY_PRIORITY`, default on).
-#[inline]
-pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = flag_on(std::env::var_os("LARP_RESIDENCY_PRIORITY").as_deref());
-        tracing::info!(on, "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)");
-        on
-    })
-}
-
 /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
 /// residency tier, or `None` to leave read-only/streamed textures at WDDM's
 /// default `NORMAL` priority.
@@ -134,7 +107,7 @@ pub(crate) const fn for_texture_flags(flags: u32) -> Option<Priority> {
 /// Must not be called on placed resources (call [`set_heap`] on their owning
 /// `ID3D12Heap` instead).
 pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, priority: Priority) {
-    if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
+    if !SUPPORTED.load(Ordering::Relaxed) {
         return;
     }
     if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
@@ -145,7 +118,7 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
 /// Sets the WDDM residency priority of an `ID3D12Heap` (covering all resources
 /// placed inside it).
 pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
-    if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
+    if !SUPPORTED.load(Ordering::Relaxed) {
         return;
     }
     if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
@@ -175,9 +148,6 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
         }
         Err(_) => {
             COUNTS[3].fetch_add(1, Ordering::Relaxed);
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Ordering::Relaxed) {
-            }
         }
     }
 }
@@ -194,8 +164,6 @@ pub(crate) fn counts() -> [u64; 4] {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsStr;
-
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
@@ -208,19 +176,7 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
-
-    #[test]
-    fn env_flag_defaults_on_and_respects_disable_values() {
-        assert!(flag_on(None));
-        assert!(flag_on(Some(OsStr::new(""))));
-        assert!(flag_on(Some(OsStr::new("1"))));
-        assert!(flag_on(Some(OsStr::new("on"))));
-        assert!(flag_on(Some(OsStr::new("true"))));
-        for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n", "\tfalse "] {
-            assert!(!flag_on(Some(OsStr::new(off))), "{off:?} should disable residency priorities");
-        }
-    }
+    use super::{Priority, counts, for_texture_flags, set_heap, set_resource};
 
     #[test]
     fn priority_ordering_stays_within_d3d12_guaranteed_range() {

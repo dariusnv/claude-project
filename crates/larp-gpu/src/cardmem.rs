@@ -148,10 +148,6 @@ fn refresh(l: &mut Look, host: &crate::host::Host) {
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.reset_charges();
     (l.frame, l.at) = (frame, Some(Instant::now()));
-    add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
-        add(LOOKS_OVER, 1);
-    }
 }
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
@@ -295,7 +291,6 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         if self.bytes > 0 {
             lock_look().cancel(self.bytes);
-            crate::ahead::count(crate::ahead::counter::COPY_CANCELLED);
         }
     }
 }
@@ -304,21 +299,14 @@ impl Drop for Reservation {
 /// title's resources share pages (`crate::poolheap`): on a card whose
 /// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
 /// so a card with room keeps a host copy of its own for each resource.
-/// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
-    static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        });
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
+    match BY_BUDGET.get() {
         Some(&share) => share,
         None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
-    })
+    }
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -327,30 +315,6 @@ pub(crate) fn share_pool() -> bool {
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
 
-// What was given up and what went past the target, since the last line.
-const LOOKS: usize = 0;
-const LOOKS_OVER: usize = 1;
-/// Kept textures dropped for the target, and their bytes.
-pub(crate) const KEPT_DROPPED: usize = 2;
-pub(crate) const KEPT_DROPPED_BYTES: usize = 3;
-/// Textures placed in a heap made past the target (no room in the heaps
-/// there were), and textures larger than a heap, given one of their own.
-pub(crate) const PAST_TARGET: usize = 4;
-pub(crate) const OWN_HEAP: usize = 5;
-/// Streamed textures placed; those of them placed on 4 KiB, and the bytes
-/// that took less than the default alignment would have
-/// (`crate::texheap`).
-pub(crate) const PLACED: usize = 6;
-pub(crate) const PLACED_SMALL: usize = 7;
-pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
-
-static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
-
-/// Counts `n` of `what` (one of the constants above).
-pub(crate) fn add(what: usize, n: u64) {
-    COUNT[what].fetch_add(n, Relaxed);
-}
 
 #[cfg(test)]
 mod tests {

@@ -9,8 +9,6 @@
 //! the host's answer the view has a texture of its own, copied into from
 //! the written one (`crate::texture::alias`).
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
 use windows::Win32::Graphics::Direct3D12::ID3D12Device10;
 
 /// The pairs (format written, format read through a placed view): the
@@ -63,43 +61,5 @@ pub(crate) fn casts_for(format: u32, flags: u32, samples: u32, title: &[u32]) ->
         }
     }
     casts
-}
-
-/// Counts: since the start unless said.
-#[derive(Clone, Copy)]
-pub(crate) enum N {
-    /// Host textures made castable.
-    Made,
-    /// Of them alive, their bytes, and those alive with a cast view made.
-    Alive,
-    AliveBytes,
-    AliveViewed,
-    /// Host textures that would have been castable, made as before: the
-    /// host has no answer; its creation failed.
-    NoCap,
-    Failed,
-    /// Slots of cast views made: views of the written texture.
-    Views,
-    /// Slots of views of a pair at a texture the host writes left to the
-    /// copy: shapes the rule does not take, the texture's host copy not
-    /// castable.
-    LeftShape,
-    LeftNotCastable,
-    /// Per frame: the copies `crate::texture::alias` recorded.
-    Copies,
-    /// Views refused as of another family (`crate::descriptor::host` `fits`).
-    OtherFamily,
-    /// The title's committed resources (device 0x3f8) with a castable list.
-    TitleLists,
-}
-const COUNTS: usize = 14;
-static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
-
-pub(crate) fn add(n: N, by: u64) {
-    COUNT[n as usize].fetch_add(by, Relaxed);
-}
-
-pub(crate) fn sub(n: N, by: u64) {
-    COUNT[n as usize].fetch_sub(by, Relaxed);
 }
 

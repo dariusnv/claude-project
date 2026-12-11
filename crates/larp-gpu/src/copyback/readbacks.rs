@@ -84,9 +84,6 @@ impl Readback {
             return Some(b.0.clone());
         }
         let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, self.len as u64)?;
-        crate::host::name(&buffer, || format!("readback object {:#x}+{:#x}, copied back", self.start, self.len));
-        add(BUFFERS, 1);
-        add(BUFFER_BYTES, self.len as u64);
         if buffers.len() < MOST {
             buffers.push((buffer.clone(), number));
         }
@@ -170,56 +167,14 @@ fn objects_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Rea
 
 // ----- Counts (since the start) -----
 
-const MADE: usize = 0; // + heap (0 write-combined, 1 coherent)
-const MADE_BYTES: usize = 2; // + heap
-const RELEASED: usize = 4;
-const OVER: usize = 5;
-const WRITER_SUBMISSIONS: usize = 6;
-const COPIES: usize = 7;
-const COPY_BYTES: usize = 8;
-const NO_BUFFER: usize = 9;
-const NO_LIST: usize = 10;
-const BUFFERS: usize = 11;
-const BUFFER_BYTES: usize = 12;
-const LANDED: usize = 13;
-const LANDED_BYTES: usize = 14;
-const LATENCY_FRAMES: usize = 15;
-const LATENCY_MOST: usize = 16;
-const GONE: usize = 17;
-const NOT_MAPPED: usize = 18;
-/// Read locks: every copy sent had landed; a newer copy in the air with
-/// the last landed sent up to 1, 2, 3 or more frames before; a copy in the
-/// air and none landed; no copy ever sent (the GPU never wrote it).
-const READ_CURRENT: usize = 19;
-const READ_IN_AIR: usize = 20; // + 0..3
-const READ_NOTHING: usize = 23;
-const READ_NEVER: usize = 24;
-const WRITE_LOCKS: usize = 25;
-/// At a lock's close: title memory as the layer left it; differing (a CPU
-/// write), sent up whole, and its bytes; of them with a copy in the air;
-/// of them before the copy was made (sent when it is); not judged (a
-/// landing under way, not readable).
-const CLOSES: usize = 26;
-const CLOSE_UNCHANGED: usize = 27;
-const CPU_WRITES: usize = 28;
-const CPU_WRITE_BYTES: usize = 29;
-const CPU_WRITES_IN_AIR: usize = 30;
-const CPU_WRITES_NO_COPY: usize = 31;
-const CLOSE_NOT_JUDGED: usize = 32;
-const N: usize = 41;
 
-static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
-
-fn add(i: usize, n: u64) {
-    EVER[i].fetch_add(n, Relaxed);
-}
 
 // ----- Naming -----
 
 /// The title's creation of `[start, start + len)`, a readback object, was
 /// taken as the GPU's (`crate::wcheap::registering`). Another one still
 /// standing over its bytes (its release not seen) is let go (counted).
-pub(crate) fn created(start: usize, len: usize, coherent: bool) {
+pub(crate) fn created(start: usize, len: usize) {
     let rb = Arc::new(Readback {
         start,
         len,
@@ -241,14 +196,11 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
     for s in over {
         if let Some(old) = map.remove(&s) {
             *old.lock_alive() = false;
-            add(OVER, 1);
         }
     }
     map.insert(start, rb);
     ANY.store(true, Ordering::Release);
     drop(map);
-    add(MADE + usize::from(coherent), 1);
-    add(MADE_BYTES + usize::from(coherent), len as u64);
 }
 
 /// The readback object that starts at `start`.
@@ -274,7 +226,6 @@ pub(crate) fn released(start: usize) -> bool {
     let mut map = objects_mut();
     let Some(rb) = map.remove(&start) else { return false };
     *rb.lock_alive() = false;
-    add(RELEASED, 1);
     true
 }
 
@@ -312,9 +263,6 @@ pub(super) struct Copy {
 }
 
 impl Copy {
-    fn bytes(&self) -> u64 {
-        self.ranges.iter().map(|&(from, to)| (to - from) as u64).sum()
-    }
 }
 
 /// A copy recorded behind a submission, landed once it has run.
@@ -354,16 +302,12 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             }
         });
     }
-    if !writes.is_empty() {
-        add(WRITER_SUBMISSIONS, 1);
-    }
     let mut out = Vec::with_capacity(writes.len());
     for (rb, shadow, ranges) in writes {
         if !*rb.lock_alive() {
             continue;
         }
         let Some(buffer) = rb.buffer(host, number) else {
-            add(NO_BUFFER, 1);
             continue;
         };
         out.push(Copy {
@@ -406,11 +350,6 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     }
 }
 
-/// The list holding `copies` could not be recorded.
-pub(super) fn not_recorded(copies: &[Copy]) {
-    add(NO_LIST, copies.len() as u64);
-}
-
 /// `copies` are recorded behind the submission `last` ends, sent in
 /// `frame`: they land with it ([`land`]).
 pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
@@ -419,14 +358,8 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
     }
     let mut backs = Vec::with_capacity(copies.len());
     for c in copies {
-        let compare = false;
-        if compare {
-        } else {
-            add(COPIES, 1);
-            add(COPY_BYTES, c.bytes());
-            c.rb.sent.fetch_add(1, Relaxed);
-            c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
-        }
+        c.rb.sent.fetch_add(1, Relaxed);
+        c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
         backs.push(Back { copy: c, frame });
     }
     last.defer_readback_backs(backs);
@@ -447,17 +380,12 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
 /// The copies of a submission that has run: each range written at the
 /// title's address as the layer's own write.
 pub(crate) fn land(backs: Vec<Back>) {
-    let frame = crate::frame::current();
     for back in backs {
         let c = &back.copy;
         let rb = &c.rb;
         rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-        let waited = frame.saturating_sub(back.frame);
-        add(LATENCY_FRAMES, waited);
-        EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
         let alive = rb.lock_alive();
         if !*alive {
-            add(GONE, 1);
             continue;
         }
         let mut data = std::ptr::null_mut();
@@ -465,7 +393,6 @@ pub(crate) fn land(backs: Vec<Back>) {
         // SAFETY: our read-back buffer, written by the submission that has
         // run; the range lies inside it.
         if unsafe { c.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
-            add(NOT_MAPPED, 1);
             once!("a readback object's read-back buffer could not be mapped: not written");
             continue;
         }
@@ -484,8 +411,6 @@ pub(crate) fn land(backs: Vec<Back>) {
         // the check compare title memory with.
         rb.finish_land(title_hash(rb));
         rb.landed_sent.store(back.frame + 1, Relaxed);
-        add(LANDED, 1);
-        add(LANDED_BYTES, c.bytes());
     }
 }
 
@@ -497,55 +422,20 @@ pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
 
 // ----- The title's locks -----
 
-/// `tex_lock` returned true on the readback object `rb`; `read`: mode 1
-/// (`gbuf_readback_try_lock` sets it). A read finds title memory as it is,
-/// the newest copy landed, and is counted by what that is; nothing waits.
-pub(crate) fn locked(rb: &Readback, read: bool) {
-    if !read {
-        add(WRITE_LOCKS, 1);
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-        });
-        return;
-    }
-    let in_air = rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).front().copied();
-    let landed = rb.landed_sent.load(Relaxed);
-    let frame = crate::frame::current();
-    match (landed, in_air) {
-        (0, None) => add(READ_NEVER, 1),
-        (0, Some(_)) => add(READ_NOTHING, 1),
-        (_, Some(_)) => {
-            let age = frame.saturating_sub(landed - 1).clamp(1, 3);
-            add(READ_IN_AIR + age as usize - 1, 1);
-        }
-        (_, None) => add(READ_CURRENT, 1),
-    }
-}
-
 /// `tex_unlock` is about to run on a lock of the readback object `rb`:
 /// title memory differing from what the layer last left there is a CPU
 /// write, which goes up whole to the card ahead of the next submission.
 pub(crate) fn closing(rb: &Readback) {
-    add(CLOSES, 1);
     match rb.compare_seqlocked(|| title_hash(rb)) {
         Compared::NotJudged => {
-            add(CLOSE_NOT_JUDGED, 1);
             return;
         }
         Compared::Equal(_, _) => {
-            add(CLOSE_UNCHANGED, 1);
             return;
         }
         Compared::Different { .. } => {}
     }
-    add(CPU_WRITES, 1);
-    add(CPU_WRITE_BYTES, rb.len as u64);
-    if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-        add(CPU_WRITES_IN_AIR, 1);
-    }
-    if !crate::shadow::readback_written(rb.start as u64) {
-        add(CPU_WRITES_NO_COPY, 1);
-    }
+    crate::shadow::readback_written(rb.start as u64);
 }
 
 // ----- The check -----

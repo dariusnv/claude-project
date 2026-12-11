@@ -499,7 +499,7 @@ struct State {
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
-    /// `LARP_ARENA_KEEP`: the pages given back but left committed, a bit
+    /// The pages given back but left committed ([`KEEP_PAGES`]), a bit
     /// each, and how many.
     kept_bits: Vec<u64>,
     kept: u32,
@@ -526,33 +526,9 @@ fn settle_resting(
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-/// `LARP_ARENA_KEEP=<MB>`: up to that many MB of the arena's pages given back
-/// stay committed, in place of a decommit (`VirtualFree`) at each block or
-/// small page given back and a fresh zero-filled commit at the next hand-out
-/// there. A hand-out still commits its pages, which only sets the kept ones
-/// read-write, so the title finds them as before but for their bytes: the
-/// last owner's, as on the console. Unset or `0` decommits as before.
-fn keep_mb(value: Option<&str>) -> u64 {
-    value
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(0)
-        .min(1 << 20)
-}
-
-fn keep_pages() -> u32 {
-    static PAGES: OnceLock<u32> = OnceLock::new();
-    *PAGES.get_or_init(|| {
-        let mb = keep_mb(std::env::var("LARP_ARENA_KEEP").ok().as_deref());
-        if mb > 0 {
-            tracing::info!(
-                mb,
-                "streamed memory: up to {mb} MB of the arena given back stays committed, without a decommit and a fresh \
-                 commit (LARP_ARENA_KEEP)"
-            );
-        }
-        ((mb << 20) / PAGE as u64) as u32
-    })
-}
+/// Pages of the arena given back that stay committed, without a decommit
+/// and a fresh commit: 256 MB.
+const KEEP_PAGES: u32 = ((256u64 << 20) / PAGE as u64) as u32;
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -615,11 +591,10 @@ impl State {
     }
 
     /// The `pages` committed pages from `page`, of a block or small page
-    /// going back to the free ones: left committed while `LARP_ARENA_KEEP`
+    /// going back to the free ones: left committed while [`KEEP_PAGES`]
     /// has room, else decommitted ([`State::decommit`]).
     fn let_go(&mut self, page: u32, pages: u32) {
-        let keep = keep_pages();
-        if keep > 0 && self.kept.saturating_add(pages) <= keep {
+        if self.kept.saturating_add(pages) <= KEEP_PAGES {
             for p in page..page.saturating_add(pages) {
                 let (w, b) = ((p / 64) as usize, p % 64);
                 if let Some(word) = self.kept_bits.get_mut(w)
@@ -686,10 +661,7 @@ impl State {
             return false;
         }
         add(COMMITS, 1);
-        // Pages kept committed (`keep_pages`) were counted already.
-        let kept_before = self.kept;
         self.unkeep(page, pages);
-        COMMITTED.fetch_add(len as u64 - u64::from(kept_before - self.kept) * PAGE as u64, Relaxed);
         true
     }
 
@@ -719,7 +691,6 @@ impl State {
             return;
         }
         add(DECOMMITS, 1);
-        COMMITTED.fetch_sub(len as u64, Relaxed);
     }
 
     /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`
@@ -1241,7 +1212,7 @@ const IN_FLIGHT_NS: usize = 26;
 /// (a refused map's estimate; a refused chunk's blocks or slots).
 const REFUSED_BUDGET_BYTES: usize = 27;
 const REFUSED_ROOM_BYTES: usize = 28;
-/// Pages given back but left committed (`LARP_ARENA_KEEP`), and kept pages
+/// Pages given back but left committed ([`KEEP_PAGES`]), and kept pages
 /// handed out again.
 const KEPT_GIVEN: usize = 29;
 const KEPT_TAKEN: usize = 30;
@@ -1249,8 +1220,6 @@ const COUNTS: usize = 31;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
-/// Bytes of the arena committed now.
-static COMMITTED: AtomicU64 = AtomicU64::new(0);
 
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
@@ -1446,17 +1415,6 @@ pub(crate) fn line() {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
-
-    #[test]
-    fn arena_keep_reads_a_megabyte_count() {
-        assert_eq!(keep_mb(None), 0);
-        assert_eq!(keep_mb(Some("")), 0);
-        assert_eq!(keep_mb(Some("256")), 256);
-        assert_eq!(keep_mb(Some(" 256 ")), 256);
-        assert_eq!(keep_mb(Some("-1")), 0);
-        assert_eq!(keep_mb(Some("abc")), 0);
-        assert_eq!(keep_mb(Some("99999999")), 1 << 20, "clamped to 1 TiB");
-    }
 
     #[test]
     fn small_category_budgets_keep_the_titles_and_large_ones_scale() {

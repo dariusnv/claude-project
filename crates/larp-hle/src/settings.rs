@@ -48,18 +48,12 @@ struct Opt {
     /// The title's own value as its blocks carry it where ours is not in
     /// them (read at its first apply for every option).
     title: Option<f64>,
-    /// The environment's value, when a variable fixes the option: its text
-    /// and the number.
-    env: Option<(String, f64)>,
 }
 
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
-        self.env
-            .as_ref()
-            .map(|e| e.1)
-            .or_else(|| self.running.map(|i| self.def.choices[i].value))
+        self.running.map(|i| self.def.choices[i].value)
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -179,60 +173,6 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .iter()
         .position(|c| (c.value - n).abs() < 1e-4)
         .map(Some)
-}
-
-/// The environment's value for `s`, if a variable fixes it.
-fn env(s: &Setting) -> Option<(String, f64)> {
-    let var = s.env?;
-    let text = std::env::var(var).ok()?;
-    let value = match s.target {
-        // One of the option's own values, by its text (as `settings.ini`
-        // takes it), or a part of the output's size.
-        Target::UpscalerScale => {
-            let t = text.trim();
-            s.choices
-                .iter()
-                .find(|c| c.text.eq_ignore_ascii_case(t))
-                .map(|c| c.value)
-                .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
-        }
-        Target::Field { .. } => text
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|r| (1..=1000).contains(r))
-            .map(f64::from),
-        // One of the option's own values, by its text, or its number; off
-        // (`off` or `0`) also leaves the title's upscaler unhooked
-        // (`larp_gpu::dlss::wanted`).
-        Target::Upscaler => match text.trim() {
-            "0" => Some(0.0),
-            "1" => Some(1.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
-        },
-        // One of the option's own values, by its text.
-        Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
-        Target::OutputSize { .. } => {
-            let key = output_size_alias(&text);
-            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(key)).map(|c| c.value)
-        }
-        // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
-        // option's own values.
-        Target::TextureDetail | Target::FirstPerson => match text.trim() {
-            "0" => Some(0.0),
-            "1" => Some(1.0),
-            "2" if s.target == Target::TextureDetail => Some(2.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
-        },
-    };
-    match value {
-        Some(v) => Some((text.trim().to_owned(), v)),
-        None => {
-            tracing::warn!("settings: {var}={text} is not a value this option takes, not used");
-            None
-        }
-    }
 }
 
 /// Gives the layer the value of one of its own options that takes effect
@@ -380,18 +320,13 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
 /// Returns the explicitly requested output resolution `(width, height)` from
-/// `LARP_RESOLUTION` or `settings.ini`, or `None` when left at default.
+/// `settings.ini`, or `None` when left at default.
 pub fn requested_resolution() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
     for o in &s.opts {
         if matches!(o.def.target, Target::OutputSize { .. }) {
-            let val = o
-                .env
-                .as_ref()
-                .map(|(_, v)| *v)
-                .or_else(|| o.running.map(|i| o.def.choices[i].value));
-            if let Some(v) = val {
+            if let Some(v) = o.written() {
                 return Some(size_of(v));
             }
         }
@@ -444,7 +379,6 @@ pub fn load(path: PathBuf) {
             running: None,
             queued: None,
             title: None,
-            env: env(def),
         })
         .collect();
     for line in file.strays() {
@@ -488,16 +422,8 @@ pub fn load(path: PathBuf) {
         .filter(|o| o.wanted.is_some())
         .map(|o| format!("{}={}", o.def.key, o.text(o.wanted)))
         .collect();
-    let fixed: Vec<String> = opts
-        .iter()
-        .filter_map(|o| {
-            o.env
-                .as_ref()
-                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
-        })
-        .collect();
     println!(
-        "settings       {}: {}{}",
+        "settings       {}: {}",
         path.display(),
         if set.is_empty() {
             "every option at default (the title's own values)".to_owned()
@@ -508,11 +434,6 @@ pub fn load(path: PathBuf) {
                 opts.len(),
                 set.join(", ")
             )
-        },
-        if fixed.is_empty() {
-            String::new()
-        } else {
-            format!("; fixed by the environment: {}", fixed.join(", "))
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
@@ -524,10 +445,9 @@ pub fn load(path: PathBuf) {
             let (width, height) = size_of(value);
             larp_gpu::set_present_size(width, height);
         }
-        let given = match (&o.env, o.running) {
-            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
-            (None, None) => "the title's own, its saved setting".to_owned(),
+        let given = match o.running {
+            Some(i) => format!("{} from {}", o.def.choices[i].text, path.display()),
+            None => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
     }
@@ -750,11 +670,6 @@ pub unsafe fn applying(block: *mut u8) {
                         o.number(was)
                     ));
                 }
-                if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != v {
-                    println!(
-                        "frame rate     the title's settings held a cap of {was} frames a second: made {v} (LARP_FRAME_RATE)"
-                    );
-                }
             }
         }
     }
@@ -871,10 +786,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
-    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
+    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Target, size_of};
 
     use super::{
-        Opt, Pick, State, applying, env, file, get, lod_hold, lod_say, menu,
+        Opt, Pick, State, applying, file, get, lod_hold, lod_say, menu,
         parse, put, state,
     };
 
@@ -954,7 +869,6 @@ mod tests {
                     running: pick,
                     queued: None,
                     title: None,
-                    env: None,
                 }],
                 menu: menu::Menu::default(),
                 manager: None,
@@ -978,40 +892,4 @@ mod tests {
         }
     }
 
-    /// `upscaler_mode` read from a variable of its own, so no other test
-    /// or the user's environment can race it.
-    fn scale_from_env(value: &str) -> Option<(String, f64)> {
-        const VAR: &str = "LARP_TEST_663_UPSCALER_SCALE";
-        let def = SETTINGS
-            .iter()
-            .find(|s| s.target == Target::UpscalerScale)
-            .unwrap();
-        let s = Setting {
-            env: Some(VAR),
-            ..*def
-        };
-        // SAFETY: only this test reads or writes this variable.
-        unsafe { std::env::set_var(VAR, value) };
-        let got = env(&s);
-        // SAFETY: as above.
-        unsafe { std::env::remove_var(VAR) };
-        got
-    }
-
-    #[test]
-    fn upscaler_scale_env_takes_the_choice_names() {
-        assert_eq!(
-            scale_from_env("quality"),
-            Some(("quality".to_owned(), 2.0 / 3.0))
-        );
-        assert_eq!(
-            scale_from_env(" Ultra Performance "),
-            Some(("Ultra Performance".to_owned(), 1.0 / 3.0))
-        );
-        assert_eq!(scale_from_env("NATIVE"), Some(("NATIVE".to_owned(), 1.0)));
-        // A number still works, in range only.
-        assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
-        assert_eq!(scale_from_env("0.2"), None);
-        assert_eq!(scale_from_env("junk"), None);
-    }
 }

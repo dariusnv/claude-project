@@ -177,14 +177,6 @@ pub fn run(
     let paths = crate::default_paths(paths)?;
     // As the layer does, with our replacements (`shader_replace`).
     shader_replace::open().map_err(anyhow::Error::msg)?;
-    // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
-    // at most 32 lanes (as the runtime does on such a card).
-    if let Some(n) = host_max_wave_from_env(std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref()) {
-        larp_shader::emit::set_host_max_wave(n);
-    }
-    if std::env::var("LARP_HOST_NATIVE_F16").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on" | "yes")) {
-        larp_shader::emit::set_host_uses_native_f16(true);
-    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -570,19 +562,6 @@ fn check(
     if t.list && shader.root_srvs.contains(&emit::SLOT_SHIFTS) {
         t.lines.push(format!("{}  adds raw view shifts (t253)", label()));
     }
-    // `LARP_EMIT_DUMP` with `--list`: every emitted shader as a file.
-    if t.list
-        && let Ok(dir) = std::env::var("LARP_EMIT_DUMP")
-    {
-        let name: String = label()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
-        let _ = std::fs::write(
-            format!("{dir}/{}.dxil", &name[name.len().saturating_sub(100)..]),
-            &shader.dxil,
-        );
-    }
     if let Some((h, stub_ps)) = &checks.host {
         let made = match shader.stage {
             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
@@ -616,24 +595,6 @@ fn check(
                 .find(|l| l.contains("error"))
                 .unwrap_or(text.lines().next().unwrap_or(""))
                 .to_owned();
-            if let Ok(dir) = std::env::var("LARP_EMIT_DUMP") {
-                let n = t
-                    .failed
-                    .get(&format!("validator: {first}"))
-                    .map_or(0, |f| f.0);
-                if n < 3 {
-                    let name = format!(
-                        "{dir}/{}_{n}",
-                        first
-                            .chars()
-                            .filter(char::is_ascii_alphanumeric)
-                            .take(40)
-                            .collect::<String>()
-                    );
-                    let _ = std::fs::write(format!("{name}.dxil"), &shader.dxil);
-                    let _ = std::fs::write(format!("{name}.txt"), format!("{}\n{text}", label()));
-                }
-            }
             t.fail(format!("validator: {first}"), label);
         }
     }
@@ -817,27 +778,4 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Parses the `LARP_HOST_MAX_WAVE` override. Trim shell-added whitespace,
-/// as other LARP switches do.
-fn host_max_wave_from_env(value: Option<&str>) -> Option<u32> {
-    value.and_then(|value| value.trim().parse().ok())
-}
 
-#[cfg(test)]
-mod host_max_wave_tests {
-    use super::host_max_wave_from_env;
-
-    #[test]
-    fn host_max_wave_accepts_shell_whitespace() {
-        assert_eq!(host_max_wave_from_env(Some("32 ")), Some(32));
-        assert_eq!(host_max_wave_from_env(Some(" 64\n")), Some(64));
-        assert_eq!(host_max_wave_from_env(Some("\t32\r\n")), Some(32));
-    }
-
-    #[test]
-    fn host_max_wave_ignores_missing_or_invalid_values() {
-        for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
-            assert_eq!(host_max_wave_from_env(value), None, "{value:?}");
-        }
-    }
-}

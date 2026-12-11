@@ -145,9 +145,6 @@ pub struct Setting {
     pub target: Target,
     pub choices: &'static [Choice],
     pub when: When,
-    /// An environment variable that sets the same thing and wins over
-    /// the file.
-    pub env: Option<&'static str>,
 }
 
 const fn c(text: &'static str, value: f64) -> Choice {
@@ -172,7 +169,7 @@ const fn untested(
     choices: &'static [Choice],
     when: When,
 ) -> Setting {
-    Setting { key, page: Page::Untested, label, about, target: field(at, kind), choices, when, env: None }
+    Setting { key, page: Page::Untested, label, about, target: field(at, kind), choices, when }
 }
 
 /// Keys of options renamed so that the file's key spells the menu's label
@@ -234,7 +231,6 @@ pub const SETTINGS: &[Setting] = &[
             c("1280x720", size(1280, 720)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
-        env: Some("LARP_RESOLUTION"),
     },
     Setting {
         key: "frame_rate",
@@ -247,7 +243,6 @@ pub const SETTINGS: &[Setting] = &[
         target: field(0x660, Kind::U32),
         choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
         when: When::Now,
-        env: Some("LARP_FRAME_RATE"),
     },
     Setting {
         key: "upscaler",
@@ -257,7 +252,6 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0)],
         when: When::Reset,
-        env: Some("LARP_UPSCALER"),
     },
     Setting {
         key: "upscaler_mode",
@@ -274,7 +268,6 @@ pub const SETTINGS: &[Setting] = &[
             c("ultra performance", 1.0 / 3.0),
         ],
         when: When::Reset,
-        env: Some("LARP_UPSCALER_SCALE"),
     },
     Setting {
         key: "reflex",
@@ -284,7 +277,6 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::Reflex,
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
-        env: Some("LARP_REFLEX"),
     },
     Setting {
         key: "texture_detail",
@@ -294,7 +286,6 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::TextureDetail,
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
-        env: Some("LARP_TEXTURE_DETAIL"),
     },
     Setting {
         key: "first_person",
@@ -304,7 +295,6 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::FirstPerson,
         choices: SWITCH,
         when: When::Now,
-        env: Some("LARP_FIRST_PERSON"),
     },
     Setting {
         key: "scaling_mode",
@@ -327,7 +317,6 @@ pub const SETTINGS: &[Setting] = &[
             c("29/30", 10.0),
         ],
         when: When::Reset,
-        env: None,
     },
     Setting {
         key: "taa",
@@ -338,7 +327,6 @@ pub const SETTINGS: &[Setting] = &[
         target: field(0x4CC, Kind::I32),
         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],
         when: When::Reset,
-        env: None,
     },
     Setting {
         key: "motion_blur",
@@ -349,7 +337,6 @@ pub const SETTINGS: &[Setting] = &[
         target: field(0x56C, Kind::Bool),
         choices: SWITCH,
         when: When::Reset,
-        env: None,
     },
     Setting {
         key: "motion_blur_limit",
@@ -361,7 +348,6 @@ pub const SETTINGS: &[Setting] = &[
         target: field(0x570, Kind::F32),
         choices: &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0)],
         when: When::Now,
-        env: None,
     },
     Setting {
         key: "motion_blur_scale",
@@ -371,7 +357,6 @@ pub const SETTINGS: &[Setting] = &[
         target: field(0x574, Kind::F32),
         choices: &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0)],
         when: When::Now,
-        env: None,
     },
     Setting {
         key: "gamma",
@@ -390,7 +375,6 @@ pub const SETTINGS: &[Setting] = &[
             c("29", 29.0), c("30", 30.0),
         ],
         when: When::Now,
-        env: None,
     },
     Setting {
         key: "sync_interval",
@@ -401,7 +385,6 @@ pub const SETTINGS: &[Setting] = &[
         target: field(0x664, Kind::U32),
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
         when: When::Reset,
-        env: None,
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),

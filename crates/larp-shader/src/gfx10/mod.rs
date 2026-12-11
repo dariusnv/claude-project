@@ -54,10 +54,6 @@ pub struct Instruction {
     pub opcode: u16,
     /// Every dword of the instruction, including literals and extra dwords.
     pub words: Vec<u32>,
-    /// Added to the VGPR numbers [`Instruction::fields`] gives: (destinations,
-    /// sources). A rewritten program (`crate::fold`) names the twins of its
-    /// VGPRs through a base; machine words keep the console's numbers.
-    pub vgpr_base: (u16, u16),
 }
 
 impl Instruction {
@@ -295,7 +291,6 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         encoding,
         opcode: opcode as u16,
         words: (0..len).map(word).collect::<Result<_, _>>()?,
-        vgpr_base: (0, 0),
     })
 }
 
@@ -332,38 +327,6 @@ const MIMG_LUT: [Option<&'static str>; 240] = lut(opcodes::MIMG);
 const FLAT_LUT: [Option<&'static str>; 104] = lut(opcodes::FLAT);
 const GLOBAL_LUT: [Option<&'static str>; 104] = lut(opcodes::GLOBAL);
 const SCRATCH_LUT: [Option<&'static str>; 40] = lut(opcodes::SCRATCH);
-
-/// The opcode `name` has in `encoding` (VOP3: also the VOPC, VOP2 and VOP1
-/// opcodes at their bases), the inverse of [`Instruction::name`].
-pub(crate) fn opcode(encoding: Encoding, name: &str) -> Option<u16> {
-    use opcodes as t;
-    let find = |table: &[(u16, &str)]| table.iter().find(|e| e.1 == name).map(|e| e.0);
-    match encoding {
-        Encoding::Sop2 => find(t::SOP2),
-        Encoding::Sopk => find(t::SOPK),
-        Encoding::Sop1 => find(t::SOP1),
-        Encoding::Sopc => find(t::SOPC),
-        Encoding::Sopp => find(t::SOPP),
-        Encoding::Smem => find(t::SMEM),
-        Encoding::Vop2 => find(t::VOP2),
-        Encoding::Vop1 => find(t::VOP1),
-        Encoding::Vopc => find(t::VOPC),
-        Encoding::Vop3 => find(t::VOP3)
-            .or_else(|| find(t::VOPC))
-            .or_else(|| find(t::VOP2).map(|o| o + 0x100))
-            .or_else(|| find(t::VOP1).map(|o| o + 0x180)),
-        Encoding::Vop3p => find(t::VOP3P),
-        Encoding::Vintrp => find(t::VINTRP),
-        Encoding::Ds => find(t::DS),
-        Encoding::Mubuf => find(t::MUBUF),
-        Encoding::Mtbuf => find(t::MTBUF),
-        Encoding::Mimg => find(t::MIMG),
-        Encoding::Exp => None,
-        Encoding::Flat => find(t::FLAT),
-        Encoding::Global => find(t::GLOBAL),
-        Encoding::Scratch => find(t::SCRATCH),
-    }
-}
 
 #[inline]
 fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {

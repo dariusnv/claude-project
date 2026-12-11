@@ -24,7 +24,7 @@
 //! Windows interface; the rest is compiled for Windows only.
 
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache, M128A};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
@@ -53,8 +53,6 @@ const CLWB_LEN: std::ops::RangeInclusive<u64> = 4..=15;
 /// The bytes left in the faulting instruction's page from which the caller
 /// tells a `clwb` (it reads no further than the page).
 const CALLER_READS: u64 = 15;
-/// The emulated count from which every power of two is reported.
-const REPORT_FROM: u64 = 1 << 16;
 
 /// The arithmetic flags in RFLAGS.
 const CF: u32 = 1 << 0;
@@ -119,21 +117,6 @@ enum Field {
 }
 
 impl Op {
-    /// The name in the log, and the bit that says it was logged once.
-    fn kind(self) -> (&'static str, u32) {
-        match self {
-            Op::Clzero { .. } => ("clzero", 1 << 0),
-            Op::ZeroLoop { .. } => ("clzero loop", 1 << 1),
-            Op::Rdpru => ("rdpru", 1 << 2),
-            Op::Rdpid { .. } => ("rdpid", 1 << 3),
-            Op::Monitorx => ("monitorx", 1 << 4),
-            Op::Mwaitx => ("mwaitx", 1 << 5),
-            Op::Clwb { .. } => ("clwb", 1 << 6),
-            Op::Extrq { .. } => ("extrq", 1 << 7),
-            Op::Insertq { .. } => ("insertq", 1 << 8),
-            Op::Replaced => ("replaced clwb", 1 << 9),
-        }
-    }
 }
 
 /// What the bytes at an address are.
@@ -464,10 +447,6 @@ thread_local! {
     static ANSWERS: std::cell::Cell<Answers> = const { std::cell::Cell::new(Answers::EMPTY) };
 }
 
-/// Exceptions handled (diagnostics).
-static EMULATED: AtomicU64 = AtomicU64::new(0);
-/// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
-static LOGGED: AtomicU32 = AtomicU32::new(0);
 /// A thread is replacing a `clwb` (see [`jump_over`]).
 static REPLACING: AtomicBool = AtomicBool::new(false);
 
@@ -497,12 +476,6 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {
         return 0;
-    }
-    let (_, bit) = op.kind();
-    if LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
-    }
-    let count = EMULATED.fetch_add(1, Relaxed) + 1;
-    if count >= REPORT_FROM && count.is_power_of_two() {
     }
     -1
 }

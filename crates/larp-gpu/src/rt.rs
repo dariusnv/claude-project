@@ -108,19 +108,7 @@ use windows::core::{Interface, PCSTR, s};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
-/// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
-/// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
-/// says the pool's most used.
-fn pool_bytes() -> u64 {
-    let mb = std::env::var("LARP_RT_POSITIONS_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&mb| (1..4096).contains(&mb))
-        .unwrap_or(POOL_MB);
-    mb << 20
-}
-
-/// [`pool_bytes`] by default. Not measured: the triangles alive (a copy is 36 bytes a
+/// The pool's size. Not measured: the triangles alive (a copy is 36 bytes a
 /// triangle). Host structures were 144.1 MB in one run and 229.4 MB in another.
 const POOL_MB: u64 = 512;
 
@@ -220,7 +208,6 @@ fn made() -> Option<&'static Ready> {
 fn make_ready() -> Option<Ready> {
     let host = host()?;
     let tier = crate::host::raytracing_tier(&host.device).unwrap_or(0);
-    TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = %crate::host::tier_text(tier), "host ray tracing: the device's ray-tracing tier");
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
@@ -229,18 +216,17 @@ fn make_ready() -> Option<Ready> {
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;
-    let size = pool_bytes();
+    let size = POOL_MB << 20;
     let Some(copies) = make_copies(&host.device, size) else {
         tracing::warn!(
             mb = size >> 20,
-            "host ray tracing: the positions' pool or passes could not be made (its size: LARP_RT_POSITIONS_MB)"
+            "host ray tracing: the positions' pool or passes could not be made"
         );
         return None;
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
     let dwords = COUNTS_DWORDS;
     let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
-    crate::host::name(&counts, || "host ray tracing counts".into());
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
@@ -273,15 +259,12 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
     let pool = match &sparse {
         Some(s) => {
-            crate::host::note_buffer(WHAT, s.resource(), size);
             s.resource().clone()
         }
         None => {
-            crate::sparse::whole(Class::Positions);
             buffer(size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, WHAT)?
         }
     };
-    crate::host::name(&pool, || "host ray tracing: the positions' pool".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     *ranges() = Some(Pool::new(size, sparse));
@@ -461,8 +444,6 @@ fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
         }
         Some(Arc::new(r))
     });
-    if r.is_none() {
-    }
     r
 }
 
@@ -503,7 +484,6 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     )?;
     let scratch =
         buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
-    crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
     // SAFETY: an open list of ours and live buffers.
@@ -539,7 +519,6 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
         state,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     ) {
-        crate::host::note_buffer(what, &made, size);
         return Some(made);
     }
     crate::made::at(what, size);
@@ -564,7 +543,6 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     match r {
         Ok(()) => made.inspect(|b| {
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
-            crate::host::note_buffer(what, b, size);
         }),
         Err(e) => {
             C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
@@ -576,7 +554,6 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
 
 // ---- counts ----
 
-static TIER: AtomicU64 = AtomicU64::new(0);
 
 const C_BUILDS: usize = 0;
 const C_UPDATES: usize = 1;
@@ -969,8 +946,6 @@ unsafe impl Send for Live {}
 // SAFETY: as above.
 unsafe impl Sync for Live {}
 
-/// [`Live`]s made, for the report.
-static TABLES: AtomicU64 = AtomicU64::new(0);
 
 /// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
 static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
@@ -1019,7 +994,6 @@ fn live() -> Arc<Live> {
         ranges: Arc::new(ranges),
         holds: Arc::new(Holds { buffers, leases, spans }),
     });
-    TABLES.fetch_add(1, Ordering::Relaxed);
     *kept = Some((at, live.clone()));
     live
 }
@@ -1247,7 +1221,6 @@ impl Lease {
             None => {
                 let whole = if len > SLAB_OWN { len } else { SLAB };
                 let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
-                crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
                 // SAFETY: a live buffer.
                 let gpu = unsafe { resource.GetGPUVirtualAddress() };
                 let mut free = Runs::new(whole);
@@ -1361,12 +1334,10 @@ fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID
         let sparse = if reserved { Sparse::new(size, BLOCK_CHUNK, STATE, Class::Structures) } else { None };
         let made = match sparse {
             Some(s) => {
-                crate::host::note_buffer(what, s.resource(), size);
                 (s.resource().clone(), Some(s))
             }
             None => {
                 if reserved {
-                    crate::sparse::whole(Class::Structures);
                 }
                 (buffer(size, STATE, what)?, None)
             }
@@ -1415,7 +1386,6 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
         }
         return at;
     };
-    crate::host::name(&resource, || format!("host ray tracing: structure memory, {size} bytes"));
     // SAFETY: a live buffer.
     let (gpu, width) = unsafe { (resource.GetGPUVirtualAddress(), resource.GetDesc().Width) };
     blocks().by_gpu.insert(gpu, Block { resource, sparse, len: size, width, arena: false });
@@ -1608,15 +1578,6 @@ fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
     HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Counts: remakes retired (at a build's submission), remakes run (when it finished), slots made
-/// while the host side was not ready, dispatches of programs that read heap structures, those
-/// dispatched while no slot showed a structure.
-const H_RETIRED: usize = 0;
-const H_RUN: usize = 1;
-const H_UNREADY: usize = 2;
-const H_DISPATCHES: usize = 3;
-const H_NONE_SHOWN: usize = 4;
-static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Makes the host slot at `at` for the title slot `handle`, which holds a structure view of the
 /// top level at `title`: a structure view of the newest top level built there, else of our empty
@@ -1634,7 +1595,6 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
         })
     });
     let Some(shown) = shown else {
-        H[H_UNREADY].fetch_add(1, Ordering::Relaxed);
         s.by_handle.insert(handle, (title, None));
         return None;
     };
@@ -1693,7 +1653,6 @@ fn shown_built(
     }
     let shown = Shown { resource: resource.clone(), gpu, span: span.clone(), holds: holds.clone() };
     l.defer_host(move || {
-        H[H_RETIRED].fetch_add(1, Ordering::Relaxed);
         crate::host::retire(Remake { dest, shown: Some(shown.clone()) });
     });
 }
@@ -1707,7 +1666,6 @@ struct Remake {
 impl Drop for Remake {
     fn drop(&mut self) {
         let Some(shown) = self.shown.take() else { return };
-        H[H_RUN].fetch_add(1, Ordering::Relaxed);
         let handles: Vec<u64> = {
             let mut s = heap_slots();
             let s = s.get_or_insert_with(Slots::default);
@@ -1751,7 +1709,6 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         count(hash, P_DROPPED);
         return false;
     }
-    H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // A slot the title wrote with another view since is let go of here.
     let entries: Vec<(u64, u64)> = heap_slots()
         .as_ref()
@@ -1804,7 +1761,6 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         }
     }
     if shown == 0 {
-        H[H_NONE_SHOWN].fetch_add(1, Ordering::Relaxed);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -3190,7 +3146,6 @@ fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
         C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
         None
     })?;
-    crate::host::name(&resource, || "host ray tracing: compacted sizes".into());
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, qwords as usize * 8) };
     Some(Arc::new(PostBuild { resource, data }))
@@ -3321,8 +3276,7 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
     let made = allocate(u64::from(most.max(job.count)) * 4, 0, true);
     match &made {
         Some(r) => {
-            if arrays().insert(job.dest, r.clone()).is_some() {
-            }
+            arrays().insert(job.dest, r.clone());
         }
         None => {
             map().as_mut().and_then(|m| gone(m, job.dest));

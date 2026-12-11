@@ -129,12 +129,6 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
                     return false;
                 };
-                crate::host::name(&buffer, || {
-                    format!(
-                        "alias copy {}x{} f{} to f{}",
-                        of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                    )
-                });
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
@@ -178,7 +172,6 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
-    crate::formatviews::add(crate::formatviews::N::Copies, 1);
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
@@ -205,46 +198,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
 /// not in title memory, which stays as it was (a flag on the resource,
 /// `crate::resource::host_wrote`).
 pub(crate) fn host_written(resource: This) {
-    let new = crate::resource::note_host_written(resource);
-    // Diagnostics: where its title memory is, for placed views
-    // the title reads that memory through ([`placed_in_host_written`]).
-    if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
-        // SAFETY: 56 bytes in the description's layout.
-        let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
-        let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
-        if !at.is_null() && bytes > 0 {
-            HOST_WRITTEN_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
-        }
-    }
-}
-
-/// The title memory of textures the host copied into, by address: bytes
-/// and description words 4, 6, 7 and 8 (width, height, layers and levels,
-/// format).
-static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
-    Mutex::new(std::collections::BTreeMap::new());
-
-/// A texture the title placed at `address` (description words `desc`) was
-/// made: says so (the first 200) if it lies in the memory of a texture the host
-/// copied into ([`host_written`]). Its own host copy is not where the copy
-/// wrote: the copied texels are on the card in the other texture, and only
-/// [`alias`] brings them to this view.
-pub(crate) fn placed_in_host_written(address: u64) {
-    let hit = {
-        let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
-        map.range(..=address)
-            .next_back()
-            .filter(|(at, d)| address < **at + d.0)
-            .map(|(at, d)| (*at, *d))
-    };
-    if let Some((_, (_, _, _, _, _, _))) = hit {
-        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
-        }
-    }
+    crate::resource::note_host_written(resource);
 }
 
 /// Whether the host GPU wrote `resource` by a copy or resolve
@@ -256,10 +210,6 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
-    // Its memory may be given to other textures now (one run: most of the
-    // lines of `placed_in_host_written` were views in memory a released
-    // texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);

@@ -272,11 +272,9 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     if event.is_null() {
         return fence.wait_null_event_with(value, || {
             // With submissions sent to the card and not waited for
-            // (`crate::host::late`) the signal may be behind them: settle
+            // (`crate::host::Host::execute_late`) the signal may be behind them: settle
             // them without holding `fence.waiters` before blocking.
-            if crate::host::late() {
-                crate::host::settle_for_fence();
-            }
+            crate::host::settle_for_fence();
         });
     }
     // Lock-free fast path when no rewind is in progress and `fence.value` has

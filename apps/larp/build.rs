@@ -133,11 +133,6 @@ fn compile(
 /// `191ecaed66eea3b1`, so the default four workers stay near 1 GB. (#249 is the
 /// driver's compiler at runtime, not dxc.)
 fn parallel_jobs() -> usize {
-    if let Ok(val) = std::env::var("LARP_DXC_JOBS")
-        && let Ok(n) = val.trim().parse::<usize>()
-    {
-        return n.clamp(1, 16);
-    }
     std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
 }
 
@@ -149,7 +144,6 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
-    println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
     let mut files = source_files(&sources).unwrap_or_else(|e| {
         panic!(
             "{e}; include `shaders/replace` (also in sparse checkouts); refusing incomplete build"

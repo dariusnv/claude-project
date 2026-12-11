@@ -84,25 +84,7 @@ pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
 pub(crate) fn for_kind(kind: u32) -> usize {
-    if kind == 2 && !one() { COMPUTE } else { GRAPHICS }
-}
-
-/// `LARP_ONE_QUEUE=1`: the title's compute queues' submissions run on
-/// the graphics host queue too, in the order they are submitted, to tell
-/// whether a fault needs the two queues.
-fn parse_one_queue(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value.trim() == "1")
-}
-
-fn one() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_one_queue(std::env::var("LARP_ONE_QUEUE").ok().as_deref());
-        if on {
-            tracing::info!("host queues: one (LARP_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue");
-        }
-        on
-    })
+    if kind == 2 { COMPUTE } else { GRAPHICS }
 }
 
 /// The other host queue.
@@ -136,14 +118,4 @@ pub(crate) const WHY_SETUP: usize = 4;
 
 #[cfg(test)]
 mod tests {
-    use super::parse_one_queue;
-
-    #[test]
-    fn one_queue_flag_trims_environment_whitespace() {
-        assert!(parse_one_queue(Some("1")));
-        assert!(parse_one_queue(Some(" 1 \r\n")));
-        assert!(!parse_one_queue(None));
-        assert!(!parse_one_queue(Some("0 ")));
-        assert!(!parse_one_queue(Some("true")));
-    }
 }

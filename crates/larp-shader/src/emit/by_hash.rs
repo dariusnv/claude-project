@@ -179,11 +179,6 @@ pub(super) fn enter_hash(hash: u64) -> EnteredHash {
     EnteredHash(HASH.replace(hash))
 }
 
-/// The hash of the program being emitted on this thread; 0 outside [`enter_hash`].
-pub(super) fn current_hash() -> u64 {
-    HASH.get()
-}
-
 /// What is done differently for a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rule {
@@ -458,7 +453,6 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     };
     let h = hash(&c);
     let mut f = Feed(blake3::Hasher::new());
-    let mut any = false;
     // [`CODE`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`), on this host
     let program = super::translated_program(&c).ok();
@@ -471,7 +465,6 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.usize(*to);
         f.list(words, |f, &w| f.u32(w));
         f.bool(*every_host);
-        any = true;
     }
     // [`TABLE`], by the code's key
     let r = rules(&c);
@@ -485,7 +478,6 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             f.usize(*from);
             f.list(regs, |f, &r| f.reg(r));
         });
-        any = true;
     }
     // [`WHOLE`]
     if let Some(rule) = rule_of(h) {
@@ -497,7 +489,6 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             Rule::WaveWideMade => 3,
             Rule::LocalWaves => 4,
         });
-        any = true;
     }
     // the lowering lists
     let l = lowering_of(h);
@@ -523,31 +514,18 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             f.u64(u64::from(user_data));
             f.u32(dword);
         }
-        any = true;
     }
     if idle_lds_reads_of(h) {
         f.u64(5);
-        any = true;
     }
     if stripped_gone_of(h) {
         f.u64(6);
-        any = true;
     }
     // (tag 7)
-    any |= super::sites::feed(h, &mut f);
-    if super::lower::legacy_mul_forms_enabled() {
-        f.u64(99);
-        any = true;
-    }
-    if super::lower::minmax_nonzero_enabled() {
-        f.u64(100);
-        any = true;
-    }
-    if super::lower::med3_clamp_enabled() {
-        f.u64(101);
-        any = true;
-    }
-    if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+    super::sites::feed(h, &mut f);
+    f.u64(100);
+    f.u64(101);
+    *f.0.finalize().as_bytes()
 }
 
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its

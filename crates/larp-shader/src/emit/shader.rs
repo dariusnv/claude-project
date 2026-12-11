@@ -142,17 +142,6 @@ pub fn loop_report_slot() -> u32 {
     heap_view_slot() + 1
 }
 
-/// What the loop at console offset `offset` of program `hash` stores when a
-/// lane of it is stopped by the iteration limit: the entry it stores to,
-/// and the entry's dwords (the hash's halves, the offset, and the three
-/// exclusive-ored with a mark, by which [`loop_report_read`] tells an entry
-/// two programs wrote at once from a whole one).
-pub fn loop_report_entry(hash: u64, offset: u32) -> (u32, [u32; 4]) {
-    let (hi, lo) = ((hash >> 32) as u32, hash as u32);
-    let entry = (lo ^ offset.wrapping_mul(0x9e37_79b1)) & (LOOP_REPORT_ENTRIES - 1);
-    (entry, [hi, lo, offset, hi ^ lo ^ offset ^ LOOP_REPORT_MARK])
-}
-
 const LOOP_REPORT_MARK: u32 = 0x4c4f_4f50;
 
 /// The program and loop offset of a loop report entry, if it is whole
@@ -763,26 +752,6 @@ impl Shader {
         self.annotate(block, h, props0, props.1)
     }
 
-    /// Stores, in `block`, the loop report's entry of the loop at console
-    /// offset `offset` of program `hash` ([`loop_report_entry`]) through the
-    /// view at [`loop_report_slot`]. Every lane that gets here stores the
-    /// same dwords.
-    pub fn report_loop(&mut self, block: usize, hash: u64, offset: u32) {
-        let (entry, d) = loop_report_entry(hash, offset);
-        let slot = self.m.i32(loop_report_slot());
-        let (s, n) = (self.m.bool(false), self.m.bool(false));
-        let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
-        // (a raw buffer, writable)
-        let h = self.annotate(block, h, 11 | 0x1000, 0);
-        self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
-        let at = self.m.i32(entry * 16);
-        let undef = self.m.undef(self.t.i32);
-        let [d0, d1, d2, d3] = d.map(|x| self.m.i32(x));
-        let (all, align) = (self.m.i8(15), self.m.i32(4));
-        let void = self.t.void;
-        self.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, d0, d1, d2, d3, all, align]);
-    }
-
     /// Kills the pixel in `block` when its bit of `mask` (a [`USER_QUAD_MASK`]
     /// dword) is clear: bit `(x & 1) | (y & 1) << 1` of its window position,
     /// read from input element `position` (`SV_Position`, the pixel's
@@ -816,11 +785,8 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            if super::host_uses_wave32() && super::w32_barrier_opt() {
-                passes |= super::bitcode::opt::BARRIERS;
-            }
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [
@@ -1353,52 +1319,6 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
-    }
-
-    #[test]
-    fn w32_barrier_opt_finish_is_noop_on_wave64_host() {
-        struct Reset(Option<bool>, Option<bool>);
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                super::super::TEST_W32_BARRIER_OPT.set(self.0);
-                super::super::lower::TEST_HOST_WAVE32.set(self.1);
-            }
-        }
-        let _guard = Reset(
-            super::super::TEST_W32_BARRIER_OPT.get(),
-            super::super::lower::TEST_HOST_WAVE32.get(),
-        );
-
-        let build = |wave32: bool, opt_on: bool| {
-            super::super::lower::TEST_HOST_WAVE32.set(Some(wave32));
-            super::super::TEST_W32_BARRIER_OPT.set(Some(opt_on));
-            let mut s = Shader::new(false);
-            s.threads = Some([64, 1, 1]);
-            let b = s.entry;
-            let mode9 = s.m.i32(9);
-            let voidt = s.t.void;
-            // Consecutive TGSM barriers before ret: BARRIERS eliminates them on Wave32,
-            // while Wave64 must leave the emitted DXIL bit-identical to opt_on=false.
-            s.op(b, "barrier", Attr::NoUnwind, voidt, 80, &[mode9]);
-            s.op(b, "barrier", Attr::NoUnwind, voidt, 80, &[mode9]);
-            s.m.terminate(b, Term::Ret);
-            s.finish()
-        };
-
-        let w64_off = build(false, false);
-        let w64_on = build(false, true);
-        let w32_off = build(true, false);
-        let w32_on = build(true, true);
-
-        assert_eq!(
-            w64_on, w64_off,
-            "LARP_W32_BARRIER_OPT=1 must be a bit-exact no-op on Wave64 hosts"
-        );
-        assert_eq!(w32_off, w64_off);
-        assert!(
-            w32_on.len() < w32_off.len(),
-            "LARP_W32_BARRIER_OPT=1 should still run BARRIERS on Wave32 hosts"
-        );
     }
 
     #[test]

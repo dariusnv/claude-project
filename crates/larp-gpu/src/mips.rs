@@ -110,7 +110,7 @@
 //! host texture of a description and first level is one shape,
 //! `crate::texevents::handle_shape`; the kind and `shifted` change only
 //! where the read's bytes lie, which the detiling undoes). That is a
-//! premise, checked by `LARP_KEPT_CHECK` ([`kept_check`]).
+//! premise.
 //!
 //! The store ([`Store`], under the handles' lock) indexes every complete
 //! such texture on the card by its name, with its users: the handles that
@@ -223,8 +223,7 @@
 //! system would not take back; of the kept textures: a mip texture with no
 //! name; a name found with another description than the change's (the name
 //! does not name one texture); a read made for a change answered from the
-//! store; levels detiled again that differ from what filled the found
-//! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
+//! store; no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -339,11 +338,6 @@ struct Name {
     first: u32,
 }
 
-/// With [`kept_check`]: a hash of the detiled bytes of each (level, slice)
-/// piece of a texture, with the kind and `shifted` of the handle whose read
-/// brought it.
-type Hashes = BTreeMap<(u32, u32), (u64, Kind, bool)>;
-
 /// A change of a handle's level set ([`hand_out`], [`set_levels`]).
 struct Change {
     /// Its number in the handle's changes.
@@ -365,12 +359,8 @@ struct Change {
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
-    /// one of its users and reads nothing (but with [`kept_check`]); with
-    /// the texture's hashes.
+    /// one of its users and reads nothing.
     found: bool,
-    found_hashes: Option<Arc<Hashes>>,
-    /// With [`kept_check`]: the hashes of the pieces its reads brought.
-    hashes: Hashes,
 }
 
 /// A handle's record.
@@ -385,10 +375,9 @@ struct Record {
     shown: Option<(u32, Arc<Shape>, Arc<Hosted>)>,
     /// The name under which the store has the texture shown, if it is the
     /// store's (the handle is one of its users); whether it holds every
-    /// piece of its levels; with [`kept_check`], its pieces' hashes.
+    /// piece of its levels.
     shown_name: Option<Name>,
     shown_whole: bool,
-    shown_hashes: Option<Arc<Hashes>>,
     /// The first level of the last change opened.
     target: u32,
     /// Changes not complete, oldest first.
@@ -423,9 +412,6 @@ struct Buffer {
     landed: BTreeMap<usize, usize>,
     covered: usize,
     failed: bool,
-    /// With [`kept_check`], a read of a change answered from the store:
-    /// what its bytes are compared with.
-    check: Option<Box<Check>>,
 }
 
 /// A transient buffer's bytes, freed with the last reference to them: the
@@ -475,20 +461,6 @@ pub struct Hold {
     memory: Arc<Memory>,
     from: usize,
     len: usize,
-}
-
-/// A read made only for [`kept_check`]: the found texture and what filled
-/// it, and what the read brings had the change not been found.
-struct Check {
-    name: Name,
-    key: [u32; 14],
-    kind: Kind,
-    shifted: bool,
-    first: u32,
-    new: (u32, u32),
-    shape: Arc<Shape>,
-    hosted: Arc<Hosted>,
-    expected: Option<Arc<Hashes>>,
 }
 
 /// An index of handles: its next handle's generation and its record.
@@ -585,9 +557,9 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo),
         _ => None,
     };
-    let (hosted, found, found_hashes) = match found {
-        Some((hosted, hashes)) => (Some(hosted), true, hashes),
-        None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
+    let (hosted, found) = match found {
+        Some(hosted) => (Some(hosted), true),
+        None => (shape.as_deref().and_then(Hosted::for_handle), false),
     };
     if shape.is_none() {
         premise(PLACE, || {
@@ -612,8 +584,6 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         done: BTreeSet::new(),
         name,
         found,
-        found_hashes,
-        hashes: Hashes::new(),
     });
 }
 
@@ -636,7 +606,6 @@ pub fn hand_out(range: &Range) -> u64 {
         shown: None,
         shown_name: None,
         shown_whole: false,
-        shown_hashes: None,
         target: range.first,
         changes: VecDeque::new(),
         next_change: 0,
@@ -709,9 +678,8 @@ pub fn set_levels(handle: u64, first: u32) {
 }
 
 /// Whether the front end makes the storage reads of the handle's open
-/// change: not for one whose texture was found in the store (but with
-/// [`kept_check`], which reads it to compare). A handle not known reads, as
-/// before ([`read_into`] counts it).
+/// change: not for one whose texture was found in the store. A handle not
+/// known reads, as before ([`read_into`] counts it).
 pub fn wants_reads(handle: u64) -> bool {
     with_mips(|m| match mip_record(m, handle) {
         Ok(r) => !r.changes.back().is_some_and(|c| !c.issued && c.found),
@@ -733,7 +701,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     // and zeroing megabytes under `MIPS` held up the other threads.
     let memory = Memory::zeroed(len as usize);
     with_mips(move |m| {
-        let mut check = None;
         let change = match mip_record(m, handle) {
             Err(kind) => {
                 premise(kind, || format!("read_into({handle:#x}, {offset:#x}, {len:#x})"));
@@ -746,30 +713,12 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                         format!("a read {offset:#x}+{len:#x} of handle {handle:#x} runs past its range of {size:#x} bytes")
                     });
                 }
-                let (key, kind, shifted) = (r.key, r.range.kind, r.range.shifted);
                 match r.changes.back_mut().filter(|c| !c.issued) {
-                    // A change answered from the store: read only for the
-                    // check, which the change does not wait for.
+                    // A change answered from the store reads nothing.
                     Some(c) if c.found => {
-                        if let (true, Some(name), Some(shape), Some(hosted)) =
-                            (false, c.name, c.shape.clone(), c.hosted.clone())
-                        {
-                            check = Some(Box::new(Check {
-                                name,
-                                key,
-                                kind,
-                                shifted,
-                                first: c.first,
-                                new: c.new,
-                                shape,
-                                hosted,
-                                expected: c.found_hashes.clone(),
-                            }));
-                        } else {
-                            premise(KEPT_READ, || {
-                                format!("read_into({handle:#x}, {offset:#x}, {len:#x}) of a change answered from the store")
-                            });
-                        }
+                        premise(KEPT_READ, || {
+                            format!("read_into({handle:#x}, {offset:#x}, {len:#x}) of a change answered from the store")
+                        });
                         None
                     }
                     Some(c) => {
@@ -786,7 +735,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
         let at = memory.at;
         m.buffers.insert(
             at as usize,
-            Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
+            Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false },
         );
         BUFFERS.fetch_add(1, Relaxed);
         at
@@ -1003,10 +952,14 @@ pub fn landed(into: Destination, ok: bool) {
         return;
     }
     // The buffer, once all its bytes have landed, with what its change
-    // needs for the detiling (or, a read for the check, the found texture).
-    enum Work {
-        Change { id: u64, shape: Arc<Shape>, hosted: Arc<Hosted>, new: (u32, u32), cpu: bool, image: Image, origin: (Kind, bool) },
-        Check(Box<Check>, Image),
+    // needs for the detiling.
+    struct Work {
+        id: u64,
+        shape: Arc<Shape>,
+        hosted: Arc<Hosted>,
+        new: (u32, u32),
+        cpu: bool,
+        image: Image,
     }
     type Image = Option<(Option<larp_formats::texture::Layout>, u32)>;
     let complete = with_mips(|m| {
@@ -1046,29 +999,19 @@ pub fn landed(into: Destination, ok: bool) {
         if b.covered < size {
             return None;
         }
-        let mut b = m.buffers.remove(&start)?;
+        let b = m.buffers.remove(&start)?;
         BUFFERS.fetch_sub(1, Relaxed);
         let handle = b.handle;
         if b.failed {
             premise(UNLANDED, || format!("a read into handle {handle:#x}'s buffer failed: its levels are not uploaded"));
         }
-        // A read for the check alone: compared whether the handle lives or
-        // not, with no change to wait for it.
-        if let Some(check) = b.check.take() {
-            if b.failed {
-                return None;
-            }
-            let image = (check.shifted && check.first > 0).then(|| (shifted_layout(&check.key, check.first), check.first));
-            return Some((b, Work::Check(check, image)));
-        }
         let Ok(r) = record_in(&mut m.slots, handle) else { return None };
         let id = b.change?;
         let cpu = r.range.cpu_read;
-        let origin = (r.range.kind, r.range.shifted);
         let c = r.changes.iter_mut().find(|c| c.id == id)?;
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
             let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
-            return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin }));
+            return Some((b, Work { id, shape, hosted, new: c.new, cpu, image }));
         }
         // (Nothing to detile: the change goes on without it.)
         c.open -= 1;
@@ -1092,31 +1035,19 @@ pub fn landed(into: Destination, ok: bool) {
     };
     // SAFETY: every byte of it has landed.
     let bytes = unsafe { b.memory.bytes() };
-    let (id, d, shape, new, origin) = match work {
-        Work::Check(check, image) => {
-            let image = shifted_image(image);
-            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), true);
-            // (Its upload is not queued: the found texture stays as it is.)
-            compare(&check, handle, &d.hashes);
-            return;
-        }
-        Work::Change { id, shape, hosted, new, cpu, image, origin } => {
-            // Speculatively pre-create the host texture here on the IO
-            // completion thread (outside `MIPS` and `Host::submit`) so
-            // `Host::mips_send` never stalls the submit thread on D3D12MA /
-            // CreateHeap for streamed mip upgrades. Transient failures are
-            // not cached (`try_precreate`).
-            if hosted.made().is_none() {
-                hosted.try_precreate();
-            }
-            let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), false);
-            if d.upload.is_some() {
-                made_ahead(&hosted);
-            }
-            (id, d, shape, new, origin)
-        }
-    };
+    let Work { id, shape, hosted, new, cpu, image } = work;
+    // Speculatively pre-create the host texture here on the IO completion
+    // thread (outside `MIPS` and `Host::submit`) so `Host::mips_send` never
+    // stalls the submit thread on D3D12MA / CreateHeap for streamed mip
+    // upgrades. Transient failures are not cached (`try_precreate`).
+    if hosted.made().is_none() {
+        hosted.try_precreate();
+    }
+    let image = shifted_image(image);
+    let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref());
+    if d.upload.is_some() {
+        made_ahead(&hosted);
+    }
     if d.misplaced {
         let (offset, size) = (b.offset, b.memory.len);
         premise(PLACE, || {
@@ -1153,7 +1084,6 @@ pub fn landed(into: Destination, ok: bool) {
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
         c.done.extend(d.done);
-        c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
         advance(&mut m.store, handle, r);
     });
@@ -1298,25 +1228,6 @@ struct Detiled {
     misplaced: bool,
     /// Level 0's slices as plain images, for [`cpu_image`].
     cpu: Vec<(u32, Vec<u8>)>,
-    /// Asked for ([`kept_check`]): a hash of each piece detiled, (level,
-    /// slice).
-    hashes: Vec<((u32, u32), u64)>,
-}
-
-/// A hash of a piece detiled into upload memory at `data` (its footprint's
-/// offset from there): the bytes of its rows, not the rows' padding.
-///
-/// # Safety
-/// `data` holds the footprint.
-unsafe fn piece_hash(data: *const u8, f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, rows: u32, row_bytes: u64) -> u64 {
-    let mut h = blake3::Hasher::new();
-    let (rows, pitch) = (rows as usize, f.Footprint.RowPitch as usize);
-    for row in 0..f.Footprint.Depth as usize * rows {
-        // SAFETY: the caller's.
-        h.update(unsafe { std::slice::from_raw_parts(data.add(f.Offset as usize + row * pitch), row_bytes as usize) });
-    }
-    let bytes = h.finalize();
-    u64::from_le_bytes(bytes.as_bytes()[..8].try_into().expect("eight bytes"))
 }
 
 /// The console layout of the description `key` shifted to start at level
@@ -1414,9 +1325,7 @@ fn relocated(
 ///
 /// `image`: the layout the range's bytes are in and the title level its
 /// level 0 is, where that is not the texture's own ([`Range::shifted`]).
-/// The bytes detiled are counted in `count`. With `hashes`, each piece
-/// detiled is hashed ([`Detiled::hashes`]).
-#[allow(clippy::too_many_arguments)]
+/// The bytes detiled are counted in `count`.
 fn detile(
     shape: &Shape,
     hosted: &Arc<Hosted>,
@@ -1425,7 +1334,6 @@ fn detile(
     bytes: &[u8],
     cpu: bool,
     image: Option<&(larp_formats::texture::Layout, u32)>,
-    hashes: bool,
 ) -> Detiled {
     let mut d = Detiled {
         upload: None,
@@ -1433,7 +1341,6 @@ fn detile(
         done: Vec::new(),
         misplaced: false,
         cpu: Vec::new(),
-        hashes: Vec::new(),
     };
     let (layout, shift) = match image {
         Some((layout, shift)) => (layout, *shift),
@@ -1475,14 +1382,14 @@ fn detile(
             d.misplaced = true;
             continue;
         };
-        let Some((mut f, rows, row_bytes, n)) = footprint(hosted.desc(), sub) else {
+        let Some((mut f, rows, _, n)) = footprint(hosted.desc(), sub) else {
             d.misplaced = true;
             continue;
         };
         total = total.next_multiple_of(PLACEMENT);
         f.Offset = total;
         total += n;
-        parts.push((level, slice, sub, f, rows, row_bytes));
+        parts.push((level, slice, sub, f, rows));
     }
     if parts.is_empty() {
         return d;
@@ -1504,22 +1411,17 @@ fn detile(
             relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
             (&relocated_layout, 0)
         };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
+        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32)> =
             parts.iter().filter(|p| p.1 == slice).collect();
         let detile_parts: Vec<crate::texture::Part> = these
             .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
+            .map(|&&(mip, _, _, footprint, rows)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
         if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             continue;
         }
-        for &&(level, slice, sub, f, rows, row_bytes) in &these {
+        for &&(level, slice, sub, f, _) in &these {
             d.done.push((level, slice));
-            if hashes {
-                // SAFETY: the upload memory holds the footprint, written by
-                // the detiling just now.
-                d.hashes.push(((level, slice), unsafe { piece_hash(data, &f, rows, row_bytes) }));
-            }
             let mut f = f;
             f.Offset += at;
             copies.push((sub, f));
@@ -1592,7 +1494,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             store.release(old_name, old);
         }
         r.shown = Some((c.first, shape, hosted));
-        (r.shown_name, r.shown_whole, r.shown_hashes) = (Some(name), true, c.found_hashes);
+        (r.shown_name, r.shown_whole) = (Some(name), true);
         return;
     }
     let layout = shape.layout();
@@ -1614,9 +1516,8 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     if c.new.0 == c.new.1 && r.shown.as_ref().is_some_and(|(first, ..)| *first == c.first) {
         return;
     }
-    // Whether it will hold every piece of its levels, and their hashes.
+    // Whether it will hold every piece of its levels.
     let mut whole = missing == 0;
-    let mut hashes = c.hashes;
     let mut ops = Vec::new();
     let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
     if !kept.is_empty() {
@@ -1628,12 +1529,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 for &level in &kept {
                     for slice in 0..slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
-                            (Some(from), Some(to)) => {
-                                subresources.push((from, to));
-                                if let Some(&h) = r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice))) {
-                                    hashes.insert((level, slice), h);
-                                }
-                            }
+                            (Some(from), Some(to)) => subresources.push((from, to)),
                             _ => lacking += 1,
                         }
                     }
@@ -1655,16 +1551,15 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         }
     }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
-    let hashes = false.then(|| Arc::new(hashes));
     let indexed = match c.name {
-        Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
+        Some(name) if whole => store.enter(name, r.key, &hosted).then_some(name),
         _ => None,
     };
     if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
         store.release(old_name, old);
     }
     r.shown = Some((c.first, shape, hosted));
-    (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, whole, hashes);
+    (r.shown_name, r.shown_whole) = (indexed, whole);
 }
 
 /// `hosted` (of `shape`, from title level `first`) is `handle`'s texture
@@ -1750,8 +1645,6 @@ struct Stored<T = Arc<Hosted>> {
     users: u32,
     since: u64,
     bytes: u64,
-    /// With [`kept_check`]: its pieces' hashes.
-    hashes: Option<Arc<Hashes>>,
 }
 
 /// `first` mip levels present in [`Store`] indexed by `(path, index)` for
@@ -1860,9 +1753,9 @@ impl<T: StoreTexture> Store<T> {
         }
     }
     /// The texture of `name` for a change of a handle of description `key`
-    /// (texinfo `texinfo`, for the premise), now one of its users, with its
-    /// hashes; none: not on the card (counted).
-    fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(T, Option<Arc<Hashes>>)> {
+    /// (texinfo `texinfo`, for the premise), now one of its users; none:
+    /// not on the card (counted).
+    fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<T> {
         let Some(s) = self.by_name.get_mut(&name) else {
             return None;
         };
@@ -1881,7 +1774,7 @@ impl<T: StoreTexture> Store<T> {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         }
         s.users += 1;
-        Some((s.hosted.clone(), s.hashes.clone()))
+        Some(s.hosted.clone())
     }
 
     /// `hosted`, a complete texture of `name` that a handle shows from now
@@ -1889,11 +1782,11 @@ impl<T: StoreTexture> Store<T> {
     /// handle its user, unless a texture of the name has users already (it
     /// was read again while another was on its way: shown, not indexed). A
     /// kept one of the name is dropped for it.
-    fn enter(&mut self, name: Name, key: [u32; 14], hosted: &T, hashes: Option<Arc<Hashes>>) -> bool {
-        self.enter_at(name, key, hosted, hashes, crate::frame::current())
+    fn enter(&mut self, name: Name, key: [u32; 14], hosted: &T) -> bool {
+        self.enter_at(name, key, hosted, crate::frame::current())
     }
 
-    fn enter_at(&mut self, name: Name, key: [u32; 14], hosted: &T, hashes: Option<Arc<Hashes>>, frame: u64) -> bool {
+    fn enter_at(&mut self, name: Name, key: [u32; 14], hosted: &T, frame: u64) -> bool {
         if let Some(s) = self.by_name.get(&name) {
             if s.users > 0 {
                 return false;
@@ -1901,7 +1794,7 @@ impl<T: StoreTexture> Store<T> {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         }
-        self.insert_entry(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.insert_entry(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0 });
         self.drop_coarser_kept(name, frame);
         true
     }
@@ -1977,14 +1870,14 @@ impl<T: StoreTexture> Store<T> {
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let Some(f) = figures() else {
             premise(KEPT_NO_BUDGET, || {
-                "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
+                "the system reports no budget for the card's memory: nothing is kept"
                     .into()
             });
-            self.limit = kept_limit(None, kept_cap());
+            self.limit = 0;
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(Some(f.target()), kept_cap());
+        self.limit = kept_limit(f.target());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -2014,38 +1907,14 @@ impl<T: StoreTexture> Store<T> {
         let s = self.remove_entry(name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
 }
 
-/// An explicit launch limit takes precedence over the target-based ceiling,
-/// with a budget for the card's memory (`target`) or without one (then
-/// nothing is kept unless the limit asks for it).
-fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
-    match (cap, target) {
-        (Some(cap), _) => cap,
-        (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
-        (None, None) => 0,
-    }
-}
-
-/// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
-fn kept_cap() -> Option<u64> {
-    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        let cap = parse_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
-        if let Some(bytes) = cap {
-            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
-        }
-        cap
-    })
-}
-
-fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
-    let mb: u64 = value?.trim().parse().ok()?;
-    Some(mb.min(1 << 20) << 20)
+/// The ceiling of kept mip levels for a budget of the card's memory
+/// (`target`).
+fn kept_limit(target: u64) -> u64 {
+    (target / 24).clamp(128 << 20, 512 << 20)
 }
 
 #[cfg(test)]
@@ -2146,35 +2015,13 @@ mod ahead_tests {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::kept_limit;
 
     #[test]
-    fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(Some(0), None), 128 << 20);
-        assert_eq!(kept_limit(Some(7680 << 20), None), 320 << 20);
-        assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
-        assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
-        assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
-    }
-
-    #[test]
-    fn with_no_card_budget_only_an_explicit_limit_keeps_anything() {
-        assert_eq!(kept_limit(None, None), 0);
-        // LARP_KEPT_MIPS_MB still takes precedence (#2470 item 7).
-        assert_eq!(kept_limit(None, Some(256 << 20)), 256 << 20);
-        assert_eq!(kept_limit(None, Some(0)), 0);
-    }
-
-    #[test]
-    fn the_cap_is_megabytes_and_unset_or_unreadable_is_no_cap() {
-        assert_eq!(parse_kept_cap(None), None);
-        assert_eq!(parse_kept_cap(Some("")), None);
-        assert_eq!(parse_kept_cap(Some("lots")), None);
-        assert_eq!(parse_kept_cap(Some("-1")), None);
-        assert_eq!(parse_kept_cap(Some(" 512 ")), Some(512 << 20));
-        assert_eq!(parse_kept_cap(Some("0")), Some(0));
-        // Never overflows.
-        assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    fn the_mip_ceiling_scales_with_the_target() {
+        assert_eq!(kept_limit(0), 128 << 20);
+        assert_eq!(kept_limit(7680 << 20), 320 << 20);
+        assert_eq!(kept_limit(u64::MAX), 512 << 20);
     }
 
     #[test]
@@ -2259,8 +2106,8 @@ mod store_tests {
         let t_coarse_live = FakeTexture::made(512 << 10);
         let t_fine = FakeTexture::made(4 << 20);
 
-        assert!(store.enter_at(coarse_kept, key, &t_coarse_kept, None, 1));
-        assert!(store.enter_at(coarse_live, key, &t_coarse_live, None, 1));
+        assert!(store.enter_at(coarse_kept, key, &t_coarse_kept, 1));
+        assert!(store.enter_at(coarse_live, key, &t_coarse_live, 1));
 
         store.release_with(coarse_kept, &t_coarse_kept, 2, plenty, plenty_heaps);
         assert_eq!(store.kept.len(), 1);
@@ -2268,7 +2115,7 @@ mod store_tests {
         assert!(store.going.is_empty());
         assert_eq!(store.by_content.coarser_first_levels(fine), vec![4, 6]);
 
-        assert!(store.enter_at(fine, key, &t_fine, None, 3));
+        assert!(store.enter_at(fine, key, &t_fine, 3));
 
         assert!(store.kept.is_empty(), "kept coarser mip should be evicted");
         assert_eq!(store.kept_bytes, 0);
@@ -2293,8 +2140,8 @@ mod store_tests {
         let t_fine = FakeTexture::made(8 << 20);
         let t_coarse = FakeTexture::made(2 << 20);
 
-        assert!(store.enter_at(fine, key, &t_fine, None, 1));
-        assert!(store.enter_at(coarse, key, &t_coarse, None, 1));
+        assert!(store.enter_at(fine, key, &t_fine, 1));
+        assert!(store.enter_at(coarse, key, &t_coarse, 1));
 
         store.release_with(coarse, &t_coarse, 2, plenty, plenty_heaps);
 
@@ -2319,8 +2166,8 @@ mod store_tests {
         let t_newer = FakeTexture::made(5 << 20);
         let t_later_coarse = FakeTexture::made(1 << 20);
 
-        assert!(store.enter_at(oldest, key, &t_oldest, None, 1));
-        assert!(store.enter_at(newer, key, &t_newer, None, 1));
+        assert!(store.enter_at(oldest, key, &t_oldest, 1));
+        assert!(store.enter_at(newer, key, &t_newer, 1));
 
         store.release_with(oldest, &t_oldest, 2, plenty, plenty_heaps);
         store.release_with(newer, &t_newer, 3, plenty, plenty_heaps);
@@ -2338,7 +2185,7 @@ mod store_tests {
 
         // Once the finer entry was evicted by drop_oldest, a coarser entry for the same
         // (path, index) is no longer blocked by stale ContentIndex state.
-        assert!(store.enter_at(later_coarse, key, &t_later_coarse, None, 5));
+        assert!(store.enter_at(later_coarse, key, &t_later_coarse, 5));
         store.release_with(later_coarse, &t_later_coarse, 6, plenty, plenty_heaps);
         assert_eq!(store.kept.len(), 2);
         assert_eq!(store.kept_bytes, 6 << 20);
@@ -2357,32 +2204,6 @@ pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
 }
 
-/// How many differences [`compare`] says, each with its piece.
-const DIFFERENCES_SAID: u64 = 8;
-static DIFFERENCES: AtomicU64 = AtomicU64::new(0);
-
-/// The pieces a read for the check detiled (`hashes`) against what filled
-/// the found texture: counted compared and different, the first few said.
-fn compare(check: &Check, handle: u64, hashes: &[((u32, u32), u64)]) {
-    for &((level, slice), hash) in hashes {
-        let Some(&(expected, kind, shifted)) = check.expected.as_ref().and_then(|e| e.get(&(level, slice))) else {
-            continue;
-        };
-        if expected == hash {
-            continue;
-        }
-        let what = || {
-            format!(
-                "{:?}: level {level} slice {slice} read by handle {handle:#x} ({:?}, shifted {}) differs from what filled \
-                 the found texture there (read by a handle {kind:?}, shifted {shifted})",
-                check.name, check.kind, check.shifted
-            )
-        };
-        if DIFFERENCES.fetch_add(1, Relaxed) < DIFFERENCES_SAID {
-        }
-        premise(KEPT_DIFFERENT, what);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Loaded handles.
@@ -2543,7 +2364,6 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         shown: None,
         shown_name: None,
         shown_whole: false,
-        shown_hashes: None,
         target: 0,
         changes: VecDeque::new(),
         next_change: 0,
@@ -2584,7 +2404,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 // The placing thread's own detile: the shape's whole level
                 // set, from the bytes where the layout puts them.
                 let mips = shape.layout().desc.mips;
-                let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, false);
+                let d = detile(shape, hosted, (0, mips), 0, bytes, false, None);
                 if d.upload.is_some() {
                     made_ahead(hosted);
                 }
@@ -2828,7 +2648,7 @@ fn run_detile(job: &Job) {
     if !live {
         return;
     }
-    let d = detile(&job.shape, &job.hosted, (0, job.mips), 0, &job.bytes, false, None, false);
+    let d = detile(&job.shape, &job.hosted, (0, job.mips), 0, &job.bytes, false, None);
     if d.upload.is_some() {
         made_ahead(&job.hosted);
     }
@@ -3063,8 +2883,7 @@ mod loaded_detile_tests {
             shown: None,
             shown_name: None,
             shown_whole: false,
-            shown_hashes: None,
-            target: 0,
+                target: 0,
             changes: std::collections::VecDeque::new(),
             next_change: 0,
             cpu_slices: std::collections::BTreeMap::new(),
@@ -3303,7 +3122,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
     };
     // Made outside the handles' lock (the object names the handle already,
     // so it lives meanwhile).
-    match hosted.texture(crate::texevents::Maker::Slot) {
+    match hosted.texture() {
         Some(texture) => {
             // The reference acquired above pins the record. Invalidate before
             // publishing the object, even if it starts in a read-only layout.
@@ -3385,20 +3204,10 @@ pub(crate) fn placed_arena_textures(chunks: &[(usize, usize)]) {
 }
 
 /// A texture of the title's in a resource's chunk ([`arena_texture`]).
-/// Beside the premise's count, each kind and description is said the first
-/// time it is seen, so a run names what the title makes there (the first
-/// [`ARENA_SAID`] of them).
 fn in_chunk(address: u64, view: bool, desc: &[u32; 14]) {
     let kind = if view { "view" } else { "object" };
     premise(ARENA, || format!("a texture {kind} at {address:#x}, in a resource's chunk, of description {desc:x?}"));
-    let mut seen = ARENA_SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.len() < ARENA_SAID && seen.insert((view, *desc)) {
-    }
 }
-
-/// How many distinct textures in a resource's chunk [`in_chunk`] says.
-const ARENA_SAID: usize = 64;
-static ARENA_SEEN: Mutex<BTreeSet<(bool, [u32; 14])>> = Mutex::new(BTreeSet::new());
 
 /// The arena textures a thread notes at most until its next place ends:
 /// the oldest go first (a thread that never places, a view writer, holds
@@ -3746,9 +3555,8 @@ const NOT_GIVEN: usize = 13;
 const KEPT_UNNAMED: usize = 14;
 const KEPT_OTHER_DESC: usize = 15;
 const KEPT_READ: usize = 16;
-const KEPT_DIFFERENT: usize = 17;
-const KEPT_NO_BUDGET: usize = 18;
-const PREMISES: usize = 19;
+const KEPT_NO_BUDGET: usize = 17;
+const PREMISES: usize = 18;
 const PREMISE_NAMES: [&str; PREMISES] = [
     "a handle not known",
     "a handle used after its release",
@@ -3767,7 +3575,6 @@ const PREMISE_NAMES: [&str; PREMISES] = [
     "a mip texture with no name (no file record for its texinfo, or the texinfo before its file's table): never kept",
     "a name found in the store with another description than the change's (the name does not name one texture)",
     "a read made for a change answered from the store",
-    "a piece of a found texture detiled again differs from what filled it (LARP_KEPT_CHECK; expected 0)",
     "no budget reported for the card's memory (nothing is kept)",
 ];
 /// Since the start, in every build.

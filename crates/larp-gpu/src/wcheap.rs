@@ -27,10 +27,6 @@
 //! ranges in the heap's reservation (`crate::regions::in_wc_heap`) are
 //! touched; ranges that never had an event are as before.
 //!
-//! Diagnostics builds count the events and classify the heap's refreshes
-//! in the frame lines ([`report`]); `LARP_WCHEAP_FINAL_CHECK=1` checks
-//! that a final range's bytes do not change (`crate::finals`).
-//!
 //! **Buffers the GPU writes** (with the hooks above). A buffer
 //! `gbuf_create_resource` allocates in the heap with the unordered-access
 //! bind (0x80) or a copy-destination bind (0x104, 0x108), that is not a
@@ -225,7 +221,7 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
             c.readback = true;
             c.decided = Some(Err(crate::bufobj::Out::ReadbackObject));
             CREATING.with(|cell| cell.set(Some(c)));
-            crate::copyback::readbacks::created(start, len, coherent);
+            crate::copyback::readbacks::created(start, len);
             return Registered::Taken(true);
         }
     }
@@ -256,7 +252,7 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     } else if c.allocates && len > 0 && c.mem_flags & 0x1F80 != 0x980 {
         let decided = crate::bufobj::decide(class_bind(&c), c.mem_flags, start, len);
         c.decided = Some(decided);
-        decided.ok().map(|heap| crate::bufobj::Object::new(start, len, heap, true, false))
+        decided.ok().map(|heap| crate::bufobj::Object::new(start, len, heap, false))
     } else {
         None
     };
@@ -296,7 +292,7 @@ fn object_created(resource: &Resource) -> bool {
             CREATING.with(|cell| cell.set(Some(c)));
             decided.ok().map(|heap| {
                 let object =
-                    crate::bufobj::Object::new(resource.memory, resource.len, heap, false, false);
+                    crate::bufobj::Object::new(resource.memory, resource.len, heap, false);
                 crate::shadow::register_object(object.clone());
                 object
             })
@@ -320,9 +316,6 @@ pub fn create_ended(ok: bool) {
     // release takes its entry out.
     OBJECT.with(|o| o.borrow_mut().take());
     let Some(c) = CREATING.with(Cell::take) else { return };
-    if ok && let Some(Err(why)) = c.decided {
-        crate::bufobj::left_out(why);
-    }
     if let Some((start, _, true)) = c.registered
         && !ok
     {
@@ -370,17 +363,11 @@ pub fn created_borrowed(resource: Resource) {
             }
         })
     };
-    let object = decided.ok().map(|heap| crate::bufobj::Object::new(start, len, heap, false, true));
-    let decided = match &object {
-        Some(object) if crate::bufobj::created_borrowed(object) => {
-            crate::shadow::register_object(object.clone());
-            decided
-        }
-        Some(_) => Err(Out::Over),
-        None => decided,
-    };
-    if let Err(why) = decided {
-        crate::bufobj::borrowed_out(why);
+    let object = decided.ok().map(|heap| crate::bufobj::Object::new(start, len, heap, true));
+    if let Some(object) = &object
+        && crate::bufobj::created_borrowed(object)
+    {
+        crate::shadow::register_object(object.clone());
     }
 }
 
@@ -483,10 +470,9 @@ pub fn locked(lock: Lock) {
     if lock.ptr == 0 || lock.size == 0 {
         return;
     }
-    // A readback object: a read lock finds the newest copy landed, counted
-    // by what that is (`crate::copyback::readbacks`).
-    if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
-        crate::copyback::readbacks::locked(&rb, lock.mode == 1);
+    // A readback object: a lock finds the newest copy landed
+    // (`crate::copyback::readbacks`), nothing to end.
+    if lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)).is_some() {
         return;
     }
     // A buffer object of `crate::bufobj`: a read lock takes it out of the

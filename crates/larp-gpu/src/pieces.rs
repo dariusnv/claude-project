@@ -111,7 +111,7 @@
 //! title's premises the design rests on.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -174,16 +174,6 @@ pub fn holds(at: u64) -> bool {
     at.wrapping_sub(base) < size
 }
 
-/// The classes of buffer objects a piece is counted by: the vtables of a
-/// buffer placed in a streamed resource (`gbuf_place_from_resource`) and of
-/// a vertex buffer (`gbuf_vertex_buffer_create`; in the arena, a vertex
-/// copy's). Set by the front end before the title runs.
-static CLASSES: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
-
-pub fn classes(placed: usize, vertex: usize) {
-    CLASSES[0].store(placed, Relaxed);
-    CLASSES[1].store(vertex, Relaxed);
-}
 
 struct Piece {
     /// Which making this is (a copy queued for an older one is dropped).
@@ -552,7 +542,6 @@ impl State {
                 crate::sparse::Class::Geometry,
             );
             if sparse.is_none() {
-                crate::sparse::whole(crate::sparse::Class::Geometry);
             }
             sparse
         } else {
@@ -560,7 +549,6 @@ impl State {
         };
         let resource = match &sparse {
             Some(s) => {
-                crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
                 Some(s.resource().clone())
             }
             None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
@@ -570,9 +558,6 @@ impl State {
             return None;
         };
         let start = slot_address(slot);
-        crate::host::name(&resource, || {
-            format!("pieces {start:#x}+{size:#x}, {}", if large { "large" } else { "a piece's own" })
-        });
         let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
         {
             let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
@@ -726,7 +711,6 @@ fn make_upload(want: Want) -> Option<Made> {
         }
         Want::Upload => {
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
-            crate::host::name(&buffer, || "the pieces' upload memory".into());
             Made::Upload(Upload { buffer, data, used: 0 })
         }
     })

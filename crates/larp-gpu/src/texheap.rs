@@ -65,7 +65,6 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
-    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut [u64; 3], bytes: *mut [u64; 3]);
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -92,7 +91,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    let residency_priority = i32::from(crate::residency::enabled());
+                    let residency_priority = i32::from(true);
                     larp_d3d12ma_create(
                         host.device.as_raw(),
                         adapter.as_raw(),
@@ -165,19 +164,10 @@ pub(crate) fn texture(
     }
     match how & 3 {
         1 => {
-            crate::cardmem::add(crate::cardmem::PAST_TARGET, 1);
-            crate::ahead::count(crate::ahead::counter::TEX_PAST_TARGET);
         }
         2 => {
-            crate::cardmem::add(crate::cardmem::OWN_HEAP, 1);
-            crate::ahead::count(crate::ahead::counter::TEX_OWN_HEAP);
         }
         _ => {}
-    }
-    crate::cardmem::add(crate::cardmem::PLACED, 1);
-    if how & 4 != 0 {
-        crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
-        crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
@@ -221,14 +211,6 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
 /// never made for this). A pass over each pool's heaps under its lock: for
 /// a sample off the threads that place textures (`crate::ahead`), not for a
 /// frame.
-pub(crate) fn pool_blocks() -> Option<[[u64; 2]; 3]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
-    let (mut count, mut bytes) = ([0u64; 3], [0u64; 3]);
-    // SAFETY: the allocator is live for the run; the out arrays are ours,
-    // three each, as the shim writes.
-    unsafe { larp_d3d12ma_blocks(allocator.0, &mut count, &mut bytes) };
-    Some(std::array::from_fn(|i| [count[i], bytes[i]]))
-}
 
 #[cfg(test)]
 mod search_tests {

@@ -6,7 +6,7 @@
     // local-light shadows per group, two console waves). Its stripped form (deep
     // `without_skips`, the two host waves exchanging) translates but stands on an RTX 5070 Ti
     // (driver 621.24) as 16 x 16-pixel blocks in every local-light shadow (issue #391: the
-    // "staircase" tiles); leaving the program out of the run (LARP_LEAVE_OUT) removes them,
+    // "staircase" tiles); leaving the program out of the run removes them,
     // and the plain, PPPC and CBPPPC variants left out change nothing in the same scene.
     // As the console runs it, with each thread carrying two console lanes, the wave-wide
     // values (the first lane's tile word at 0x70-0xfc, `s_bcnt1` of VCC at 0x2adc and 0x4cf8

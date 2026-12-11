@@ -718,23 +718,13 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// The recording threads to run, if more than the build's: `most`, on a
+/// host of more than six threads.
 fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        if std::thread::available_parallelism().is_ok_and(|n| n.get() <= 6) {
-            return None;
-        }
-        return (most > BUILT).then_some(most);
-    };
-    match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
-        _ => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
-            None
-        }
+    if std::thread::available_parallelism().is_ok_and(|n| n.get() <= 6) {
+        return None;
     }
+    (most > BUILT).then_some(most)
 }
 
 /// Gives the title in the image at `base` the recording threads

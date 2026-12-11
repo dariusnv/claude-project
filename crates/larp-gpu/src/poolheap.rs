@@ -58,8 +58,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
@@ -119,24 +117,6 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-// Since the start.
-const LAID_OUT: usize = 0;
-const PLACED_TEXTURES: usize = 1;
-const PLACED_BUFFERS: usize = 2;
-/// A host copy asked for at a pool address that the layout does not have
-/// (made after it), and one whose description is not the one laid out.
-const LATE: usize = 3;
-const UNLIKE: usize = 4;
-/// The pages could not be asked without waiting; a heap was refused; a
-/// placement was refused (the caller then makes the copy on its own).
-const BUSY: usize = 5;
-const NO_HEAP: usize = 6;
-const REFUSED: usize = 7;
-const COUNTS: usize = 8;
-static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
-/// Of the layout made last: members, the bytes of a host copy each, the
-/// heaps' bytes.
-static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// The title made `object`, of host description `desc`, at `[address,
 /// end)` (a buffer's: its bytes on 64 KiB): a member, if the address is in
@@ -163,9 +143,6 @@ pub(crate) fn gone(object: usize, address: usize) {
 /// memory of its own.
 pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
     let found = place(address, desc);
-    if found.is_some() {
-        COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
-    }
     found
 }
 
@@ -173,15 +150,7 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3
 /// bytes (on 64 KiB).
 pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
     let found = place(address, &buffer_desc(size));
-    if found.is_some() {
-        COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
-    }
     found
-}
-
-/// A placement the host refused: the caller made the copy on its own.
-pub(crate) fn refused() {
-    COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
 /// The private data under which a placed resource holds its heap ([`hold`]).
@@ -257,11 +226,9 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         match lay_out(&s.members, range, placement) {
             Ok(layout) => s.layouts.push(layout),
             Err(Why::Busy) => {
-                COUNT[BUSY].fetch_add(1, Relaxed);
                 return None;
             }
             Err(Why::NoHeap) => {
-                COUNT[NO_HEAP].fetch_add(1, Relaxed);
                 s.refused.push((range.0, range.1, placement));
                 return None;
             }
@@ -269,11 +236,9 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
     }
     let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
     let Some(place) = layout.places.get(&address) else {
-        COUNT[LATE].fetch_add(1, Relaxed);
         return None;
     };
     if !same(&place.desc, desc) {
-        COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
     Some((layout.heaps[place.heap].clone(), place.offset))
@@ -406,7 +371,6 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
-    let mut held = 0u64;
     for (n, there) in placed.iter().enumerate() {
         let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
         let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
@@ -429,15 +393,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         crate::residency::set_heap(&host.device, &heap, heap_residency_priority(one_heap, n));
-        crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
-        held += desc.SizeInBytes;
         heaps.push(heap);
     }
-    let own: u64 = ones.iter().map(|o| o.size).sum();
-    COUNT[LAID_OUT].fetch_add(1, Relaxed);
-    LAST[0].store(ones.len() as u64, Relaxed);
-    LAST[1].store(own, Relaxed);
-    LAST[2].store(held, Relaxed);
     let places = ones
         .iter()
         .enumerate()

@@ -10,8 +10,6 @@ use crate::policy::ensure_outside_repo;
 
 #[derive(Debug, Default, Clone)]
 pub struct Config {
-    /// The user's dump of the title (`LARP_GAME_DIR`).
-    pub game_dir: Option<PathBuf>,
     /// Root for all derived data (`LARP_CACHE_DIR`). Always outside the
     /// repository.
     pub cache_dir: PathBuf,
@@ -27,7 +25,7 @@ impl Config {
         let env_path = |k: &str| std::env::var_os(k).and_then(|v| env_path_value(&v));
         let cache_dir = env_path("LARP_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("LARP_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
-        Ok(Config { game_dir: env_path("LARP_GAME_DIR"), cache_dir, data_dir })
+        Ok(Config { cache_dir, data_dir })
     }
 
     /// Returns `<cache>/<sub>`, creating it, after checking that it is outside the source tree.
@@ -48,30 +46,14 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// What asked for a pipelines folder other than `<cache>/pipelines`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PipelinesFrom {
-    /// `LARP_PIPELINE_CACHE_DIR`.
-    Env,
-    /// `pipeline_cache_dir` in the title's settings file.
-    Settings,
-}
-
-/// The pipelines folder asked for and what asked: the environment's
-/// (`LARP_PIPELINE_CACHE_DIR`) before the settings file's
-/// (`pipeline_cache_dir`). An empty value, or `default` in the file, asks
-/// for none: `<cache>/pipelines` is then the folder.
-pub fn pipelines_override(env: Option<&OsStr>, setting: Option<&str>) -> Option<(PathBuf, PipelinesFrom)> {
-    // Surrounding spaces and quotes go, as cmd keeps them (`set X="D:\a b"`);
-    // a value that is no Unicode is taken as it is.
-    let env = env.map(|v| v.to_str().map_or(v, |s| OsStr::new(unquoted(s))));
-    if let Some(dir) = env.filter(|v| !v.is_empty()) {
-        return Some((PathBuf::from(dir), PipelinesFrom::Env));
-    }
+/// The pipelines folder the settings file asks for (`pipeline_cache_dir`).
+/// An empty value or `default` asks for none: `<cache>/pipelines` is then
+/// the folder.
+pub fn pipelines_override(setting: Option<&str>) -> Option<PathBuf> {
     let dir = setting
         .map(unquoted)
         .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))?;
-    Some((PathBuf::from(dir), PipelinesFrom::Settings))
+    Some(PathBuf::from(dir))
 }
 
 fn unquoted(value: &str) -> &str {
@@ -110,80 +92,32 @@ fn default_dir(name: &str) -> Result<PathBuf> {
 mod tests {
     use super::*;
 
-    fn env(v: &str) -> Option<&OsStr> {
-        Some(OsStr::new(v))
-    }
-
     #[test]
     fn neither_asks_for_no_pipelines_folder() {
-        assert_eq!(pipelines_override(None, None), None);
-    }
-
-    #[test]
-    fn the_environment_names_the_pipelines_folder() {
-        assert_eq!(
-            pipelines_override(env(r"D:\pso"), None),
-            Some((PathBuf::from(r"D:\pso"), PipelinesFrom::Env))
-        );
+        assert_eq!(pipelines_override(None), None);
     }
 
     #[test]
     fn the_settings_file_names_the_pipelines_folder() {
         assert_eq!(
-            pipelines_override(None, Some(r"E:\larp\pipelines")),
-            Some((PathBuf::from(r"E:\larp\pipelines"), PipelinesFrom::Settings))
-        );
-    }
-
-    #[test]
-    fn the_environment_wins_over_the_settings_file() {
-        assert_eq!(
-            pipelines_override(env(r"D:\pso"), Some(r"E:\larp\pipelines")),
-            Some((PathBuf::from(r"D:\pso"), PipelinesFrom::Env))
-        );
-    }
-
-    #[test]
-    fn an_empty_environment_value_is_as_unset() {
-        assert_eq!(pipelines_override(env(""), None), None);
-        assert_eq!(
-            pipelines_override(env(""), Some(r"E:\larp\pipelines")),
-            Some((PathBuf::from(r"E:\larp\pipelines"), PipelinesFrom::Settings))
+            pipelines_override(Some(r"E:\larp\pipelines")),
+            Some(PathBuf::from(r"E:\larp\pipelines"))
         );
     }
 
     #[test]
     fn default_or_nothing_in_the_settings_file_is_as_unset() {
         for nothing in ["", "   ", "default", "Default", " default ", "\"\""] {
-            assert_eq!(pipelines_override(None, Some(nothing)), None, "{nothing:?}");
+            assert_eq!(pipelines_override(Some(nothing)), None, "{nothing:?}");
         }
-        assert_eq!(
-            pipelines_override(env(r"D:\pso"), Some("default")),
-            Some((PathBuf::from(r"D:\pso"), PipelinesFrom::Env))
-        );
     }
 
     #[test]
     fn the_settings_file_value_is_trimmed_and_unquoted() {
         assert_eq!(
-            pipelines_override(None, Some("  \"E:\\my cache\\pipelines\" ")),
-            Some((PathBuf::from(r"E:\my cache\pipelines"), PipelinesFrom::Settings))
+            pipelines_override(Some("  \"E:\\my cache\\pipelines\" ")),
+            Some(PathBuf::from(r"E:\my cache\pipelines"))
         );
-    }
-
-    /// cmd keeps the quotes of `set LARP_PIPELINE_CACHE_DIR="D:\my pso"` and
-    /// the space before `&&`; the variable is read as the file's value is.
-    #[test]
-    fn the_environment_value_is_trimmed_and_unquoted() {
-        for value in ["\"D:\\my pso\"", "D:\\my pso ", " \"D:\\my pso\" "] {
-            assert_eq!(
-                pipelines_override(env(value), None),
-                Some((PathBuf::from(r"D:\my pso"), PipelinesFrom::Env)),
-                "{value:?}"
-            );
-        }
-        // Quotes alone are as unset.
-        assert_eq!(pipelines_override(env("\"\""), None), None);
     }
 
     /// A plain, unquoted value passes through byte-identical.
@@ -193,7 +127,7 @@ mod tests {
     }
 
     /// cmd keeps the quotes of `set LARP_CACHE_DIR="D:\my pso"`; the value is
-    /// read as `pipelines_override` reads it, and quotes alone are as unset.
+    /// read as the settings file's folder is, and quotes alone are as unset.
     #[test]
     fn an_environment_path_value_is_trimmed_and_unquoted() {
         assert_eq!(

@@ -1,37 +1,10 @@
 //! A title bar that follows the Windows dark/light system theme.
 //!
-//! `LARP_DARK_TITLE`: unset or `auto` follows the system theme, `1` is always
-//! dark, `0` leaves the window alone. Ported from Darner (`theme.rs`, GPL-3.0-or-later).
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Auto,
-    Dark,
-    Off,
-}
-
-impl Mode {
-    fn parse(text: Option<&str>) -> Mode {
-        match text.map(str::trim) {
-            Some("1") => Mode::Dark,
-            Some("0") => Mode::Off,
-            _ => Mode::Auto,
-        }
-    }
-}
-
-fn wants_dark(mode: Mode, apps_use_light_theme: Option<u32>) -> Option<bool> {
-    match mode {
-        Mode::Off => None,
-        Mode::Dark => Some(true),
-        Mode::Auto => Some(apps_use_light_theme == Some(0)),
-    }
-}
+//! Ported from Darner (`theme.rs`, GPL-3.0-or-later).
 
 pub(crate) use imp::{apply, apply_for_setting};
 
 mod imp {
-    use super::*;
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -56,12 +29,7 @@ mod imp {
     }
 
     pub(crate) fn apply(hwnd: HWND) {
-        let setting = std::env::var("LARP_DARK_TITLE")
-            .or_else(|_| std::env::var("DARNER_DARK_TITLE"))
-            .ok();
-        let Some(dark) = wants_dark(Mode::parse(setting.as_deref()), apps_use_light_theme()) else {
-            return;
-        };
+        let dark = apps_use_light_theme() == Some(0);
         let value = i32::from(dark);
         let ok = unsafe {
             let set = |attribute: u32| {

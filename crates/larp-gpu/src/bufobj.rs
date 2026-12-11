@@ -89,8 +89,6 @@ pub(crate) enum Out {
     ReadbackObject = 5,
 }
 
-const OUTS: usize = 6;
-
 /// Why an object left the class.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -107,8 +105,6 @@ pub(crate) enum Leave {
     LayerWrite = 4,
 }
 
-const LEAVES: usize = 4;
-
 /// A buffer object of the class (or one that left it).
 pub(crate) struct Object {
     pub(crate) start: usize,
@@ -120,8 +116,6 @@ pub(crate) struct Object {
     open: AtomicU32,
     /// Lock openings, closes and uploads so far (the check's generation).
     events: AtomicU64,
-    /// Registered by the API's creation inside the title's call.
-    by_api: bool,
     /// Its memory is the caller's (the creation's memory field), not
     /// allocated by the creation: its release is seen at `gbuf_release`,
     /// which names it, not at `gbuf_release_parts`.
@@ -139,7 +133,6 @@ impl Object {
         start: usize,
         len: usize,
         heap: Heap,
-        by_api: bool,
         borrowed: bool,
     ) -> Arc<Object> {
         Arc::new(Object {
@@ -149,7 +142,6 @@ impl Object {
             left: AtomicU8::new(0),
             open: AtomicU32::new(0),
             events: AtomicU64::new(0),
-            by_api,
             borrowed,
             used: AtomicBool::new(false),
         })
@@ -173,7 +165,6 @@ impl Object {
         if self.left.compare_exchange(0, why as u8, Relaxed, Relaxed).is_err() {
             return;
         }
-        add(LEFT + why as usize - 1, 1);
         crate::descriptor::stage::changed(self.start as u64, (self.start + self.len) as u64);
     }
 
@@ -647,14 +638,15 @@ pub(crate) fn any() -> bool {
 
 /// Another title buffer is registered over `[start, start + len)`, which
 /// an object of the class's entry covers: two entries answer for its bytes
-/// (counted, must be 0; said once).
+/// (must not happen; said once).
 pub(crate) fn registered_over(start: usize, len: usize) {
-    if EVER[OVERLAID].fetch_add(1, Relaxed) == 0 {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
         tracing::warn!(
             start = format_args!("{start:#x}"),
             len,
             "buffer objects: another buffer was registered over an object of the class, whose copy is not its own \
-             (said once; counted)"
+             (said once)"
         );
     }
 }
@@ -683,11 +675,6 @@ pub(crate) fn decide(bind: u16, mem_flags: u16, start: usize, len: usize) -> Res
     }
 }
 
-/// A candidate of the class was left out for `why` (counted).
-pub(crate) fn left_out(why: Out) {
-    add(OUT + why as usize, 1);
-}
-
 /// The title's creation of `object` returned true: it is in the registry
 /// from now on, in place of any other object over its bytes (one whose
 /// release was not seen: counted, must be 0), which are returned for the
@@ -695,10 +682,6 @@ pub(crate) fn left_out(why: Out) {
 pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
     let stale = OBJECTS.insert_replacing(object);
     ANY.store(true, Release);
-    add(CREATED + object.heap as usize, 1);
-    add(CREATED_BYTES + object.heap as usize, object.len as u64);
-    add(if object.by_api { BY_API } else { AT_RETURN }, 1);
-    add(STALE, stale.len() as u64);
     stale
 }
 
@@ -707,9 +690,6 @@ pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
 /// out (counted with [`created`]'s) and returned.
 pub(crate) fn allocated_over(start: usize, len: usize) -> Vec<Arc<Object>> {
     let stale = OBJECTS.allocated_over(start, len);
-    if !stale.is_empty() {
-        add(STALE, stale.len() as u64);
-    }
     stale
 }
 
@@ -729,15 +709,7 @@ pub(crate) fn created_borrowed(object: &Arc<Object>) -> bool {
         return false;
     }
     ANY.store(true, Release);
-    add(BORROWED_IN + object.heap as usize, 1);
-    add(BORROWED_IN_BYTES + object.heap as usize, object.len as u64);
     true
-}
-
-/// A creation on borrowed memory in the two heaps was left out for `why`
-/// (counted).
-pub(crate) fn borrowed_out(why: Out) {
-    add(BORROWED_OUT + why as usize, 1);
 }
 
 /// The release of the object at `start` (`gbuf_release_parts`, memory the
@@ -745,7 +717,6 @@ pub(crate) fn borrowed_out(why: Out) {
 /// memory there stays (its own release is [`released_borrowed`]).
 pub(crate) fn released(start: usize) -> Option<Arc<Object>> {
     let gone = OBJECTS.remove_key(start, false)?;
-    add(RELEASED, 1);
     Some(gone)
 }
 
@@ -754,7 +725,6 @@ pub(crate) fn released(start: usize) -> Option<Arc<Object>> {
 /// (returned).
 pub(crate) fn released_borrowed(start: usize) -> Option<Arc<Object>> {
     let gone = OBJECTS.remove_key(start, true)?;
-    add(BORROWED_RELEASED, 1);
     Some(gone)
 }
 
@@ -810,7 +780,6 @@ pub(crate) fn lock_opened(object: &Object) {
     object.open.fetch_add(1, Relaxed);
     OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
     object.events.fetch_add(1, Relaxed);
-    add(LOCKS, 1);
 }
 
 /// Write locks opened on objects so far. Read before an object's
@@ -829,9 +798,6 @@ pub(crate) fn opened() -> u64 {
 pub(crate) fn lock_closing(object: &Object) -> bool {
     let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
     object.events.fetch_add(1, Relaxed);
-    if !seen {
-        add(CLOSES_UNSEEN, 1);
-    }
     seen
 }
 
@@ -849,36 +815,8 @@ pub(crate) fn closed(how: Closed) {
     match how {
         Closed::Sent => {}
         Closed::BeforeUse => {
-            add(CLOSES_BEFORE_USE, 1);
         }
     }
-}
-
-/// Why an object's bytes went up.
-#[derive(Clone, Copy)]
-pub(crate) enum Sent {
-    /// Its first use.
-    First,
-    /// A write lock closed.
-    Close,
-}
-
-/// `object`'s bytes, `bytes` (read from title memory now), go up to its
-/// copy for `why` (counted; the check takes their hash).
-pub(crate) fn sent(why: Sent, bytes: &[u8]) {
-    let (n, b) = match why {
-        Sent::First => (FIRST_USES, FIRST_BYTES),
-        Sent::Close => (CLOSES, CLOSE_BYTES),
-    };
-    add(n, 1);
-    add(b, bytes.len() as u64);
-}
-
-/// A list of a program that stores by address declared every copy in the
-/// by-address directory written, and one is an object's (`crate::memory`):
-/// not acted on, counted.
-pub(crate) fn directory_declared() {
-    add(DIRECTORY, 1);
 }
 
 /// An upload of `object` at a submission is an event of its bytes (the
@@ -887,83 +825,10 @@ pub(crate) fn lock_event(object: &Object) {
     object.events.fetch_add(1, Relaxed);
 }
 
-/// An object's bytes went up at the submission of a list that used it
-/// under an open write lock (counted).
-pub(crate) fn sent_at_submission(bytes: u64) {
-    add(AT_SUBMIT, 1);
-    add(AT_SUBMIT_BYTES, bytes);
-}
-
-/// An upload of an object's bytes found no upload memory (counted).
-pub(crate) fn no_upload() {
-    add(NO_UPLOAD, 1);
-}
-
-/// An upload arena was made (`crate::shadow`'s upload memory), or an
-/// upload over an arena's piece got a buffer of its own (counted).
-pub(crate) fn upload_memory(arena: bool, bytes: u64) {
-    if arena {
-        add(ARENAS, 1);
-        add(ARENA_BYTES, bytes);
-    } else {
-        add(OWN_UPLOADS, 1);
-        add(OWN_UPLOAD_BYTES, bytes);
-    }
-}
-
 // ----- Counts -----
 
-const CREATED: usize = 0;
-const CREATED_BYTES: usize = CREATED + 2;
-const BY_API: usize = CREATED_BYTES + 2;
-const AT_RETURN: usize = BY_API + 1;
-const OUT: usize = AT_RETURN + 1;
-const RELEASED: usize = OUT + OUTS;
-const STALE: usize = RELEASED + 1;
-const FIRST_USES: usize = STALE + 1;
-const FIRST_BYTES: usize = FIRST_USES + 1;
-const CLOSES: usize = FIRST_BYTES + 1;
-const CLOSE_BYTES: usize = CLOSES + 1;
-const CLOSES_BEFORE_USE: usize = CLOSE_BYTES + 1;
-const CLOSES_UNSEEN: usize = CLOSES_BEFORE_USE + 1;
-const LOCKS: usize = CLOSES_UNSEEN + 1;
-const LEFT: usize = LOCKS + 1;
-const USES_OPEN: usize = LEFT + LEAVES;
-const SUBMITTED_OPEN: usize = USES_OPEN + 1;
-/// By [`Miss`] ([`MISSES`]).
-const MISS: usize = SUBMITTED_OPEN + 1;
-const NO_UPLOAD: usize = MISS + MISSES;
-const ARENAS: usize = NO_UPLOAD + 1;
-const ARENA_BYTES: usize = ARENAS + 1;
-const OWN_UPLOADS: usize = ARENA_BYTES + 1;
-const OWN_UPLOAD_BYTES: usize = OWN_UPLOADS + 1;
-const CHECKS: usize = OWN_UPLOAD_BYTES + 1;
-const CHECK_BYTES: usize = CHECKS + 1;
-const CHANGED: usize = CHECK_BYTES + 1;
-const UNREADABLE: usize = CHANGED + 1;
-const OVERLAID: usize = UNREADABLE + 1;
-const DIRECTORY: usize = OVERLAID + 1;
-const AT_SUBMIT: usize = DIRECTORY + 1;
-const AT_SUBMIT_BYTES: usize = AT_SUBMIT + 1;
-/// Creations on borrowed memory in the two heaps: in the class by heap
-/// (count, bytes), left out by [`Out`], objects of them released.
-const BORROWED_IN: usize = AT_SUBMIT_BYTES + 1;
-const BORROWED_IN_BYTES: usize = BORROWED_IN + 2;
-const BORROWED_OUT: usize = BORROWED_IN_BYTES + 2;
-const BORROWED_RELEASED: usize = BORROWED_OUT + OUTS;
-const N: usize = BORROWED_RELEASED + 1;
-
-/// Since the start.
-static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
-
-#[inline]
-fn add(what: usize, n: u64) {
-    EVER[what].fetch_add(n, Relaxed);
-}
 
 // ----- The miss count -----
-
-const MISSES: usize = 2;
 
 // ----- The open-lock count -----
 
@@ -976,7 +841,7 @@ mod tests {
     use super::*;
 
     fn make_obj(start: usize, len: usize, heap: Heap, borrowed: bool) -> Arc<Object> {
-        Object::new(start, len, heap, false, borrowed)
+        Object::new(start, len, heap, borrowed)
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use larp_game::hooks::{Function, HeapEvents, ViewItems};
-use larp_hle::heapfeed::{self, Event};
+use larp_hle::heapfeed::{self};
 
 /// The build's table and the image's base, set before the first detour is
 /// placed.
@@ -65,34 +65,6 @@ unsafe fn global<T: Copy>(address: usize) -> T {
     unsafe { (address as *const T).read_volatile() }
 }
 
-/// What the detours saw that the reading of the title's code says does not
-/// happen, since the start, by the indices below: a walk of a page chain longer than the
-/// pool has pages (stopped there); a page or a kept cursor outside the
-/// transient pool or its page (not marked); a page's mark below its
-/// cursor, so of an earlier lifetime of the page (ignored); the bytes by
-/// which a context's cursor at the nested enqueue of a kick and of an end
-/// of phase stood below its cursor at the outer entry less the trim; the
-/// transient bytes allocated inside an async kick. And how often a
-/// material's bind ended while a setter of material instances ran on
-/// another thread, and of those how often the setter was of the bound
-/// material, so that the bind waited for it ([`setters_done`]).
-static SEEN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-const WALK_STOPPED: usize = 0;
-const OUTSIDE: usize = 1;
-const STALE_MARK: usize = 2;
-const KICK_BELOW_TRIM: usize = 3;
-const END_PHASE_BELOW_TRIM: usize = 4;
-const ASYNC_KICK_ALLOCATED: usize = 5;
-const BIND_WHILE_SETTING: usize = 6;
-const BIND_WAITED: usize = 7;
-
-fn seen(what: usize, n: u64) {
-    SEEN[what].fetch_add(n, Ordering::Relaxed);
-}
-
-/// The flips between two lines of [`SEEN`].
-const FLIPS_PER_LINE: u64 = 300;
-static FLIPS: AtomicU64 = AtomicU64::new(0);
 
 /// A walk's bound where the title gives none (the entries of a batch, and
 /// the pages before the pool is known): a guard against a wrong offset on a
@@ -182,7 +154,7 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
     }
     if let Some((t, image)) = TABLE.get() {
         if len > 0 {
-            heapfeed::written(address, len, Event::WriteBack);
+            heapfeed::written(address, len);
         }
         let f = &t.frame_heaps;
         for (i, &heap) in f.written_back.iter().enumerate() {
@@ -203,8 +175,6 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
 extern "system" fn flipping() -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn() -> u64 = unsafe { original(FLIP) };
-    // The tick's frame is built: its number goes to the render thread.
-    larp_hle::reflex::frame_built();
     if !heapfeed::on() {
         return original();
     }
@@ -213,9 +183,6 @@ extern "system" fn flipping() -> u64 {
         // update thread with the render thread idle, so each heap's base and
         // cursors are those of the ending frame.
         unsafe { flip_ranges(t, *image) };
-        let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
-        if flips % FLIPS_PER_LINE == 0 {
-        }
     }
     original()
 }
@@ -248,7 +215,7 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
         let start = MARKS.job_end(i, base).unwrap_or(base);
         let end = base + (state as u32) as usize;
         if base != 0 && end > start {
-            heapfeed::written(start, end - start, Event::Flip);
+            heapfeed::written(start, end - start);
         }
     }
     let mut cards = Vec::with_capacity(f.cards.len() * f.buffer_slots);
@@ -334,14 +301,12 @@ unsafe fn walk_pages(
         while entry != 0 {
             entries += 1;
             if entries > WALK_GUARD {
-                seen(WALK_STOPPED, 1);
                 return;
             }
             let mut record: usize = load(entry + head_at);
             while record != 0 {
                 pages += 1;
                 if pages > most {
-                    seen(WALK_STOPPED, 1);
                     return;
                 }
                 each(pool, load(record + tp.page_memory_at), page);
@@ -412,7 +377,7 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
         });
         walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
             if memory != 0 && memory != held.kept && !freed.contains(&memory) {
-                heapfeed::written(memory, page, Event::TransientRetired);
+                heapfeed::written(memory, page);
             }
         });
     }
@@ -423,21 +388,19 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
         && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
         && mark.load(Ordering::Acquire) == cursor
     {
-        heapfeed::written(memory, cursor - memory, Event::TransientRetired);
+        heapfeed::written(memory, cursor - memory);
     }
 }
 
 /// One released page at `memory`, `page` bytes.
 fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
     if memory == 0 {
-        seen(OUTSIDE, 1);
         return;
     }
     let end = memory + page;
     let mark = match pool.and_then(|p| p.mark(memory)) {
         Some(mark) => mark.swap(0, Ordering::AcqRel),
         None => {
-            seen(OUTSIDE, 1);
             0
         }
     };
@@ -445,12 +408,11 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
         0 => end,
         m if (memory..=end).contains(&m) => m,
         _ => {
-            seen(STALE_MARK, 1);
             end
         }
     };
     if top > memory {
-        heapfeed::written(memory, top - memory, Event::TransientRelease);
+        heapfeed::written(memory, top - memory);
     }
 }
 
@@ -502,7 +464,6 @@ unsafe fn kept(t: &HeapEvents, image: usize, cmdbuf: usize) -> Option<PageState>
     let pool = MARKS.pool(t, image)?;
     let end = state.memory + pool.page;
     if state.memory == 0 || !(state.memory..=end).contains(&state.cursor) {
-        seen(OUTSIDE, 1);
         return None;
     }
     // A page outside the pool has no mark: its kicks and its release each
@@ -510,7 +471,6 @@ unsafe fn kept(t: &HeapEvents, image: usize, cmdbuf: usize) -> Option<PageState>
     let previous = match pool.mark(state.memory) {
         Some(mark) => mark.swap(state.cursor, Ordering::AcqRel),
         None => {
-            seen(OUTSIDE, 1);
             0
         }
     };
@@ -518,24 +478,20 @@ unsafe fn kept(t: &HeapEvents, image: usize, cmdbuf: usize) -> Option<PageState>
         0 => end,
         m if (state.cursor..=end).contains(&m) => m,
         _ => {
-            seen(STALE_MARK, 1);
             end
         }
     };
     if top > state.cursor {
-        heapfeed::written(state.cursor, top - state.cursor, Event::TransientKick);
+        heapfeed::written(state.cursor, top - state.cursor);
     }
     Some(state)
 }
 
 /// A keep-enqueue of the graphics queue running on this thread: its
-/// context's page state, that state at the outer function's entry, and the
-/// count of [`SEEN`] for the cursor's fall beyond the trim.
+/// context's command buffer.
 #[derive(Clone, Copy)]
 struct Keeping {
     cmdbuf: usize,
-    entry: PageState,
-    below_trim: usize,
 }
 
 thread_local! {
@@ -560,12 +516,8 @@ impl Drop for KeepNote {
 }
 
 /// The note for a keep-enqueue of `cmdbuf` at the outer function's entry.
-///
-/// # Safety
-/// As [`page_state`].
-unsafe fn keep_note(t: &HeapEvents, cmdbuf: usize, below_trim: usize) -> KeepNote {
-    // SAFETY: by the contract.
-    KeepNote::new(Keeping { cmdbuf, entry: unsafe { page_state(t, cmdbuf) }, below_trim })
+fn keep_note(cmdbuf: usize) -> KeepNote {
+    KeepNote::new(Keeping { cmdbuf })
 }
 
 /// At the nested enqueue of a keep-enqueue on this thread (after the list
@@ -587,12 +539,6 @@ unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Hel
     };
     let before = last.insert(keeping.cmdbuf, (now.memory, now.cursor));
     drop(last);
-    if now.record == keeping.entry.record {
-        let expected = trimmed(t, keeping.entry);
-        if now.cursor < expected {
-            seen(keeping.below_trim, (expected - now.cursor) as u64);
-        }
-    }
     Held { kept: now.memory, left: before.filter(|b| b.0 != now.memory) }
 }
 
@@ -663,9 +609,7 @@ extern "system" fn kicking(cmdbuf: usize, token: usize, ctx: usize) -> u64 {
     if !heapfeed::on() {
         return original(cmdbuf, token, ctx);
     }
-    // SAFETY: the context's page state the title passed, alive for this
-    // call.
-    let _note = TABLE.get().map(|(t, _)| unsafe { keep_note(t, cmdbuf, KICK_BELOW_TRIM) });
+    let _note = TABLE.get().map(|_| keep_note(cmdbuf));
     original(cmdbuf, token, ctx)
 }
 
@@ -683,7 +627,7 @@ extern "system" fn phase_submitting(ctx: usize) -> u64 {
         // flag byte and its page state.
         unsafe {
             (load::<u8>(ctx + tp.submit_flag_at) == tp.submit_flag)
-                .then(|| keep_note(t, ctx + tp.context_cmdbuf_at, END_PHASE_BELOW_TRIM))
+                .then(|| keep_note(ctx + tp.context_cmdbuf_at))
         }
     });
     original(ctx)
@@ -712,11 +656,10 @@ extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: usize) -> u6
         let now = unsafe { page_state(t, cmdbuf) };
         let expected = trimmed(t, entry);
         if now.record == entry.record && now.cursor < expected {
-            heapfeed::written(now.cursor, entry.cursor - now.cursor, Event::TransientKick);
+            heapfeed::written(now.cursor, entry.cursor - now.cursor);
             if let Some(mark) = MARKS.pool(t, *image).and_then(|p| p.mark(entry.memory)) {
                 mark.store(now.cursor, Ordering::Release);
             }
-            seen(ASYNC_KICK_ALLOCATED, (expected - now.cursor) as u64);
         }
     }
     result
@@ -788,7 +731,7 @@ unsafe fn block_written(t: &HeapEvents, of: &Instances, k: usize) {
         let size = usize::from(load::<u16>(sizes + size_of::<u16>() * k));
         let ptr: usize = load(handle(t, of, k));
         if ptr != 0 && size != 0 {
-            heapfeed::written(ptr, size, Event::Material);
+            heapfeed::written(ptr, size);
         }
     }
 }
@@ -805,7 +748,7 @@ unsafe fn table_written(t: &HeapEvents, of: &Instances) {
     // table's is H[n].
     let ptr: usize = unsafe { load(handle(t, of, of.blocks)) };
     if ptr != 0 {
-        heapfeed::written(ptr, t.materials.table_slot * of.slots, Event::Material);
+        heapfeed::written(ptr, t.materials.table_slot * of.slots);
     }
 }
 
@@ -882,12 +825,10 @@ impl Drop for Setting {
 /// At the end of a bind of `material`, with a setter in flight somewhere:
 /// waits until no setter of `material` is (its announcement is queued).
 fn setters_done(material: usize) {
-    seen(BIND_WHILE_SETTING, 1);
     let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
     if !materials.contains(&material) {
         return;
     }
-    seen(BIND_WAITED, 1);
     while materials.contains(&material) {
         materials = SETTERS.done.wait(materials).unwrap_or_else(PoisonError::into_inner);
     }
@@ -1108,7 +1049,7 @@ extern "system" fn record_rebuilt(set: usize) -> u64 {
                 let stride = load::<u32>(pool + r.stride_at) as usize;
                 let index = (result & r.index_mask) as usize;
                 if records != 0 {
-                    heapfeed::written(records + index * stride, r.record, Event::RecordPool);
+                    heapfeed::written(records + index * stride, r.record);
                 }
             }
         }
@@ -1133,7 +1074,7 @@ extern "system" fn drawpacket_built(item: usize, model: usize, a: u64, b: u64, e
         // call, so it is alive at the return.
         let record: usize = unsafe { load(item + t.draw_record_at) };
         if record != 0 {
-            heapfeed::written(record, t.draw_record, Event::WriteBack);
+            heapfeed::written(record, t.draw_record);
         }
     }
     result
@@ -1388,12 +1329,9 @@ extern "system" fn view_finished(vis: usize) -> u64 {
             for lod in 0..v.lods {
                 let lod_list: usize = load(item + v.lod_lists_at + size_of::<u64>() * lod);
                 if lod_list != 0 && bytes != 0 {
-                    heapfeed::written(lod_list, bytes, Event::InstanceLists);
+                    heapfeed::written(lod_list, bytes);
                 }
             }
-        }
-        if count > WALK_GUARD {
-            seen(WALK_STOPPED, 1);
         }
     }
     result

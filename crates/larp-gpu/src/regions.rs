@@ -1154,11 +1154,6 @@ pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usiz
     }
 }
 
-/// Reads of title memory inside taken buffers by the layer
-/// (`crate::host::copy_mapped`, `read_into`): bytes the GPU no longer keeps
-/// there, read all the same by a reader with no path to the card. Since the
-/// start: reads, bytes; and per frame (taken by the frame lines).
-pub(crate) static STALE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// [`STALE`] by where in the layer the read was made.
 static STALE_AT: std::sync::Mutex<Vec<(&'static std::panic::Location<'static>, u64, u64)>> =
@@ -1173,10 +1168,6 @@ static STALE_AT: std::sync::Mutex<Vec<(&'static std::panic::Location<'static>, u
 /// upscaler's level change in three runs.)
 #[cold]
 pub(crate) fn stale_read(at: usize, len: usize, from: &'static std::panic::Location<'static>) {
-    STALE[0].fetch_add(1, Relaxed);
-    STALE[1].fetch_add(len as u64, Relaxed);
-    STALE[2].fetch_add(1, Relaxed);
-    STALE[3].fetch_add(len as u64, Relaxed);
     let nth = {
         let mut by = STALE_AT.lock().unwrap_or_else(|e| e.into_inner());
         match by.iter_mut().find(|e| std::ptr::eq(e.0, from)) {

@@ -9,7 +9,6 @@ const PSO: &str = "0123456789abcdef0123456789abcdef";
 const A: WindowsIdentity = WindowsIdentity {
     adapter: [0xA1; 32],
     driver: 10,
-    pix: false,
 };
 const BLOB_A: &[u8] = b"driver blob made by A";
 const BLOB_B: &[u8] = b"driver blob made by B";
@@ -130,12 +129,8 @@ impl Driver {
     }
 }
 
-/// The in-process retention cap tests give their stores: the default's,
-/// whatever `LARP_PIPELINE_BLOBS_MEMORY_MB` says in the environment.
-const CAP: u64 = RETAINED_MB_DEFAULT << 20;
-
 fn disk(root: &Path, identity: WindowsIdentity) -> Store {
-    Store::new(root, Scope::NativeWindows(Some(identity)), CAP)
+    Store::new(root, Scope::NativeWindows(Some(identity)), RETAINED_CAP)
 }
 
 fn entry(store: &Store) -> PathBuf {
@@ -246,11 +241,6 @@ fn driver_change_preserves_both_blob_sets() {
 }
 
 #[test]
-fn pix_change_preserves_both_blob_sets() {
-    a_b_a(WindowsIdentity { pix: true, ..A });
-}
-
-#[test]
 fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory() {
     let scratch = Scratch::new();
     let driver = Driver::default();
@@ -262,7 +252,7 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
         write(&scratch.0.join(folder), PSO, blob, false);
     }
 
-    let memory = Store::new(&scratch.0, Scope::NativeWindows(None), CAP);
+    let memory = Store::new(&scratch.0, Scope::NativeWindows(None), RETAINED_CAP);
     assert!(memory.entries.is_none());
     assert!(!driver.request(&memory, BLOB_A, true));
     driver.assert_calls(&[Call::Compiled]);
@@ -271,7 +261,7 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     drop(memory);
 
-    let next_process = Store::new(&scratch.0, Scope::NativeWindows(None), CAP);
+    let next_process = Store::new(&scratch.0, Scope::NativeWindows(None), RETAINED_CAP);
     assert!(!next_process.on_disk(PSO));
     assert_eq!(
         fs::read_dir(&scratch.0).unwrap().count(),
@@ -280,12 +270,10 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
     assert!(!driver.request(&next_process, BLOB_B, false));
     driver.assert_calls(&[Call::Compiled]);
 
-    for pix in [false, true] {
-        let store = disk(&scratch.0, WindowsIdentity { pix, ..A });
-        assert!(!driver.request(&store, BLOB_A, true));
-        driver.assert_calls(&[Call::Compiled]);
-        await_persistence(&store, BLOB_A);
-    }
+    let store = disk(&scratch.0, A);
+    assert!(!driver.request(&store, BLOB_A, true));
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence(&store, BLOB_A);
     for (folder, blob) in legacy_blobs {
         assert_eq!(
             fs::read(path_of(&scratch.0.join(folder), PSO)).unwrap(),
@@ -352,7 +340,7 @@ fn wine_preserves_existing_blob_paths_and_reads() {
     ] {
         let legacy = scratch.0.join(folder);
         write(&legacy, PSO, BLOB_A, false);
-        let store = Store::new(&scratch.0, Scope::Wine { pix, vkd3d }, CAP);
+        let store = Store::new(&scratch.0, Scope::Wine { pix, vkd3d }, RETAINED_CAP);
         assert_eq!(store.entries.as_deref(), Some(legacy.as_path()));
         assert!(driver.request(&store, BLOB_A, true));
         driver.assert_calls(&[]);
@@ -476,25 +464,6 @@ fn a_process_store_keeps_to_the_cap_it_is_given() {
     assert!(driver.request(&room, BLOB_A, true), "retained: passed over");
     assert!(!driver.request(&room, BLOB_A, false));
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
-}
-
-#[test]
-fn retained_cap_reads_megabytes_with_a_default() {
-    assert_eq!(retained_cap(None), RETAINED_MB_DEFAULT << 20);
-    assert_eq!(retained_cap(Some("not a number")), RETAINED_MB_DEFAULT << 20);
-    assert_eq!(retained_cap(Some(" 16 ")), 16 << 20);
-    assert_eq!(retained_cap(Some("0")), 0);
-    assert_eq!(retained_cap(Some(&u64::MAX.to_string())), u64::MAX);
-}
-
-#[test]
-fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
-    assert!(blobs_switch(None));
-    assert!(blobs_switch(Some("1")));
-    assert!(blobs_switch(Some("")));
-    assert!(!blobs_switch(Some("0")));
-    assert!(!blobs_switch(Some(" 0 ")));
-    assert!(!blobs_switch(Some("OFF")));
 }
 
 /// The only user of [`in_play`] among the tests, so no other test writes

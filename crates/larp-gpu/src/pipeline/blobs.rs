@@ -78,12 +78,11 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 pub(crate) struct WindowsIdentity {
     pub(crate) adapter: [u8; 32],
     pub(crate) driver: u64,
-    pub(crate) pix: bool,
 }
 
 static WINDOWS_IDENTITY: OnceLock<Option<WindowsIdentity>> = OnceLock::new();
 
-/// Called once the native device and its capture mode have been selected.
+/// Called once the native device has been selected.
 pub(crate) fn set_windows_identity(identity: Option<WindowsIdentity>) {
     let _ = WINDOWS_IDENTITY.set(identity);
 }
@@ -355,24 +354,10 @@ struct Retained {
     bytes: u64,
 }
 
-/// What [`retain`] holds at most when `LARP_PIPELINE_BLOBS_MEMORY_MB` is not set.
-const RETAINED_MB_DEFAULT: u64 = 1024;
-
-/// What the blobs retained in process may take, in bytes
-/// (`LARP_PIPELINE_BLOBS_MEMORY_MB`, [`RETAINED_MB_DEFAULT`] if unset or
-/// not a number; 0 retains none). Unbounded, a run of 94,000 pipelines
-/// kept 4.9 GB of blobs it would mostly never read again.
-fn retained_cap(value: Option<&str>) -> u64 {
-    value
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(RETAINED_MB_DEFAULT)
-        .saturating_mul(1 << 20)
-}
-
-fn retained_cap_now() -> u64 {
-    static CAP: OnceLock<u64> = OnceLock::new();
-    *CAP.get_or_init(|| retained_cap(std::env::var("LARP_PIPELINE_BLOBS_MEMORY_MB").ok().as_deref()))
-}
+/// What the blobs [`retain`] holds in process may take, in bytes. Unbounded,
+/// a run of 94,000 pipelines kept 4.9 GB of blobs it would mostly never
+/// read again.
+const RETAINED_CAP: u64 = 1024 << 20;
 
 /// Retains `blob` under `name` in `map` for this process, the oldest
 /// evicted first to keep at most `cap` bytes of blobs; one already under
@@ -405,8 +390,7 @@ impl Store {
         let entries = match scope {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
-                let mode = if identity.pix { "pix" } else { "plain" };
-                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)))
+                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-plain", identity.driver)))
             }
             Scope::NativeWindows(None) => None,
             Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
@@ -433,49 +417,18 @@ impl Store {
 fn store() -> Option<&'static Store> {
     static STORE: OnceLock<Store> = OnceLock::new();
     let dir = DIR.get()?;
-    if !blobs_on() {
-        return None;
-    }
     let native = if crate::host::on_wine() { None } else { Some(WINDOWS_IDENTITY.get()?) };
     Some(STORE.get_or_init(|| {
         let scope = match native {
             Some(identity) => Scope::NativeWindows(*identity),
-            None => {
-                let pix = crate::pix::capturing();
-                let vkd3d = if pix { None } else { vkd3d_host() };
-                Scope::Wine { pix, vkd3d }
-            }
+            None => Scope::Wine { pix: false, vkd3d: vkd3d_host() },
         };
-        let store = Store::new(dir, scope, retained_cap_now());
-        if let Some(_) = &store.entries {
-        } else {
+        let store = Store::new(dir, scope, RETAINED_CAP);
+        if store.entries.is_none() {
             tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
         }
         store
     }))
-}
-
-/// Whether compiled pipelines are kept on disk and loaded from there
-/// (`LARP_PIPELINE_BLOBS=0` turns that off). Off, every pipeline is made
-/// without a blob and none is kept, while the lists of the title's
-/// creations are still read and written. Under Wine with Mesa RADV on
-/// RDNA2, pipelines made from their blobs drew corrupted geometry and hung
-/// the GPU where the same pipelines made anew did not (#732).
-fn blobs_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = blobs_switch(std::env::var("LARP_PIPELINE_BLOBS").ok().as_deref());
-        if !on {
-            tracing::info!("pipeline blobs: off (LARP_PIPELINE_BLOBS=0), every pipeline is made anew");
-        }
-        on
-    })
-}
-
-/// `LARP_PIPELINE_BLOBS`: `0` or `off` turns the blobs off; unset or any
-/// other value keeps them.
-fn blobs_switch(value: Option<&str>) -> bool {
-    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -1056,11 +1009,6 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
     }
-}
-
-/// The entries given to the writer and not written yet.
-pub(crate) fn queued_writes() -> u64 {
-    COUNTS.queue.load(Relaxed)
 }
 
 /// The most entries given to the writer and not written yet at once, since

@@ -14,7 +14,7 @@ use super::{
     S_OK, This, Written, close, create_allocator, defer_write, new_list,
 };
 use crate::host::wait_test_support::{QueueGate, adapter_name, queue_state};
-use crate::host::{Host, host, late};
+use crate::host::{Host, host};
 use crate::queue::{Releaser, release_held};
 use crate::queues::{COMPUTE, GRAPHICS, for_kind};
 
@@ -233,7 +233,6 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
 fn wait32_mask_on_guest_queues() {
     let host = host().expect("a D3D12 device with enhanced barriers");
     println!("D3D12 adapter: {}", adapter_name(host));
-    assert!(late(), "test requires deferred submissions");
     assert_eq!(
         for_kind(COMPUTE_KIND),
         COMPUTE,

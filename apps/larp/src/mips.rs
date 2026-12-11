@@ -64,7 +64,7 @@
 //! `k` levels starts at entry `E - k`. Branch labels are the title's addresses.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use larp_game::hooks::Function;
@@ -1451,9 +1451,6 @@ extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
     placed_view(t, tex, &resource, &words, slot)
 }
 
-/// Calls of the reader that found no plain image of its texture yet.
-static NO_IMAGE: AtomicU64 = AtomicU64::new(0);
-
 /// The calling thread's static TLS block exists: as the title tests it
 /// (byte +8 of the block) before it uses a readback item, and makes it.
 fn tls_ready(t: &At) {
@@ -1508,8 +1505,6 @@ extern "system" fn readback_once() -> u64 {
             warn(Warn::Reader, || format!("the CPU reader's texture's handle {handle:#x} was not handed out for it"));
         }
         let Some(image) = layer::cpu_image(handle) else {
-            if NO_IMAGE.fetch_add(1, Ordering::Relaxed) == 0 {
-            }
             return 0;
         };
         // 0x1401238D4

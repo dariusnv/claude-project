@@ -23,40 +23,12 @@
 //! no lock held, since every submission takes the lock, and the range it
 //! was made for is worked out again under the lock before it is cut
 //! (`Feed`).
-//!
-//! Diagnostics builds, `LARP_HEAP_CHECK=1`: the feed keeps a model in
-//! the PC's memory of every byte it queued, the first fill's included, and
-//! at each flip ([`flipped`]) compares title memory with it over the heap's
-//! range but the transient pool ([`transient_pool`]), whose pages of
-//! contexts still recording differ rightly. A difference is a CPU write no
-//! announcement carried; one in the card's own ranges is a CPU write where
-//! the design has the CPU write nothing. And at each list's submission
-//! ([`Reads`]) it compares title memory with the model over the ranges of
-//! the heap the list's binds read, the transient pool's included: a
-//! difference there is bytes a list is sent to read that had not gone up
-//! as they are, announced after the list or written after their
-//! announcement.
-//!
-//! Such a difference is one of three things, which the submission alone
-//! cannot tell apart: bytes the title wrote for the list's frame and
-//! announced only after the submission (the card is stale for the list);
-//! bytes inside a wide view that no shader of the list reads; bytes the
-//! title already wrote for a later frame, or a list submitted late (a part
-//! a queue held behind a wait). So each differing range is said with the
-//! list's host queue, whether it is a released part, how many frame-heap
-//! flips lie between the recording of its binds and its submission, the
-//! program whose bind asked and the runs of differing bytes in it (where in
-//! a view they lie); and it is followed ([`Follow`]) to the announcements
-//! that cover its runs afterwards: which announcement, before the list's
-//! flight landed or by which flip, and whether it carried the bytes the
-//! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
@@ -83,9 +55,6 @@ pub enum Event {
     /// A write of the layer's own into title memory ([`layer_wrote`]).
     Layer,
 }
-
-/// How many [`Event`]s there are.
-const EVENTS: usize = 9;
 
 /// Whether the title-side hooks are all in ([`hooked`]).
 static HOOKED: AtomicBool = AtomicBool::new(false);
@@ -214,7 +183,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
     dirty: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+    staging: Staging::new(),
     cards_own: Vec::new(),
 });
 
@@ -223,12 +192,11 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let released = match FEED.try_lock() {
+    // The arenas let go are released after the lock is.
+    let _released = match FEED.try_lock() {
         Ok(mut feed) => feed.staging.trim(finished, now),
         Err(_) => return,
     };
-    if !released.is_empty() {
-    }
 }
 
 /// The heap's title range `[start, end)` once its card buffer is made (0, 0
@@ -238,31 +206,7 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
-/// Since the last frame line: per [`Event`], copies queued and their bytes;
-/// then ranges refused (in the card's own memory) and their bytes; ranges
-/// dropped before the card buffer was made and their bytes; reads of title
-/// memory that faulted and went through the kernel; microseconds the
-/// feed's lock was held by announcements.
-static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
-const REFUSED: usize = 2 * EVENTS;
-const DROPPED: usize = 2 * EVENTS + 2;
-const FAULTED: usize = 2 * EVENTS + 4;
-const HELD_US: usize = 2 * EVENTS + 5;
 
-fn count(at: usize, n: u64) {
-    COUNTS[at].fetch_add(n, Ordering::Relaxed);
-}
-
-/// Upload buffers made for the feed since the start: arenas, buffers of
-/// their own; and their bytes.
-static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-
-/// [`Staging`]'s note of an upload buffer made.
-fn uploads_made(arena: bool, bytes: u64) {
-    let i = usize::from(!arena);
-    MADE[i].fetch_add(1, Ordering::Relaxed);
-    MADE[2 + i].fetch_add(bytes, Ordering::Relaxed);
-}
 
 /// Copies `len` bytes of title memory at `src` into `dst` (upload memory
 /// of ours). The source lies in the heap's range, which the runtime's views
@@ -273,7 +217,6 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     if crate::safecopy::copy_known(src as *const u8, dst, len) {
         return;
     }
-    count(FAULTED, 1);
     // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
     // by this thread under the feed's lock.
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
@@ -840,7 +783,7 @@ fn coalesce_dirty(
     out
 }
 
-pub fn written(address: usize, len: usize, event: Event) {
+pub fn written(address: usize, len: usize) {
     if len == 0 || !on() {
         return;
     }
@@ -857,37 +800,20 @@ pub fn written(address: usize, len: usize, event: Event) {
     // (`take_for_send`), collapsing ~3,855 CopyBufferRegion calls/frame into
     // ~112 contiguous transfers.
     let mut feed = feed();
-    let held = std::time::Instant::now();
-    let has_model = false;
-    if !has_model {
-        let Some(heap) = &feed.heap else {
-            drop(feed);
-            count(DROPPED, 1);
-            count(DROPPED + 1, len as u64);
-            return;
-        };
-        let (from, to) = (address.max(heap.start), end.min(heap.end));
-        if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
-            let mut kept = 0usize;
-            for (a, b) in pieces {
-                feed.dirty.push((a, b));
-                kept += b - a;
-                count(2 * event as usize, 1);
-                count(2 * event as usize + 1, (b - a) as u64);
-            }
-            if kept > 0 {
-                QUEUED.store(true, Ordering::Release);
-            }
-            let passed = to - from;
-            if kept < passed {
-                count(REFUSED, 1);
-                count(REFUSED + 1, (passed - kept) as u64);
-            }
-        }
-        drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+    let Some(heap) = &feed.heap else {
         return;
+    };
+    let (from, to) = (address.max(heap.start), end.min(heap.end));
+    if from < to {
+        let pieces = outside(from, to, &feed.cards_own);
+        let mut kept = 0usize;
+        for (a, b) in pieces {
+            feed.dirty.push((a, b));
+            kept += b - a;
+        }
+        if kept > 0 {
+            QUEUED.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -900,7 +826,7 @@ pub fn written(address: usize, len: usize, event: Event) {
 pub(crate) fn layer_wrote(at: usize, len: usize) {
     let (start, end) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if end != 0 && at < end && at.saturating_add(len) > start {
-        written(at, len, Event::Layer);
+        written(at, len);
     }
 }
 
@@ -1059,37 +985,6 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         return None;
     }
     Some((queued, buffer))
-}
-
-/// Ahead of host submission `number`'s lists: every copy queued so far goes
-/// to the copy queue (`Host::copy_send`), in the order queued, the staging
-/// pieces taken by `number`. The submission's queue goes behind them where
-/// its lists are sent (`Host::behind_copies`).
-pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let Some((queued, buffer)) = take_for_send(number) else {
-        return;
-    };
-    // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
-    // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
-    let copies: Vec<CopyRef<'_>> = queued
-        .iter()
-        .map(|q| CopyRef {
-            class: CopyClass::Heap,
-            to: &buffer,
-            from: &q.buffer,
-            offset: q.offset,
-            at: q.at,
-            len: q.len,
-        })
-        .collect();
-    host.copy_send_refs(number, &copies);
-    // A buffer of its own is kept until this submission has finished (its
-    // queue ran behind the copy); an arena's piece by its arena.
-    for q in queued {
-        if q.arena.is_none() {
-            crate::host::retire(q.buffer);
-        }
-    }
 }
 
 #[cfg(test)]

@@ -365,9 +365,6 @@ extern "system" fn free_copy_dest(item: u64) -> u64 {
     0
 }
 
-/// Whether an item of a card-written texture was said.
-static ITEM_SAID: AtomicBool = AtomicBool::new(false);
-
 /// For `hooks.rs` `readback_dest`: whether the item's texture (its
 /// resource object) is one the card writes, which gets a block.
 pub(crate) fn card_written(resource: usize) -> bool {
@@ -420,8 +417,6 @@ pub(crate) unsafe fn item_block(item: usize, resource: usize, layout: usize) -> 
         put::<u64>(item + 0x50, block);
         put::<u64>(item + 0x18, block);
         put::<u32>(item + 0x24, layout_size as u32);
-        if !ITEM_SAID.swap(true, Ordering::Relaxed) {
-        }
         layout_size
     }
 }

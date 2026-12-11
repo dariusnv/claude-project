@@ -1,5 +1,4 @@
-//! NVIDIA DLSS in place of the title's FidelityFX upscaler (on by default;
-//! `LARP_UPSCALER=off` leaves the title as it is).
+//! NVIDIA DLSS in place of the title's FidelityFX upscaler.
 //!
 //! The title calls FidelityFX through four imports of
 //! `amd_fidelityfx_loader_xbox.dll`; `apps/larp` puts [`create_context`],
@@ -47,39 +46,6 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
 
 use crate::object::This;
-
-/// The title's upscaler is answered by DLSS where the host has it (checked
-/// when the title loads; without it, the title keeps its own).
-/// `LARP_UPSCALER=off` (or `0`, its number) leaves the title's own, unhooked.
-pub fn wanted() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| wanted_for(std::env::var("LARP_UPSCALER").ok().as_deref()))
-}
-
-/// [`wanted`] for the variable's value: every value but `off` or `0`, the
-/// settings' off by its text or its number (`larp_hle::settings`).
-fn wanted_for(value: Option<&str>) -> bool {
-    value.is_none_or(|v| {
-        let v = v.trim();
-        !(v.eq_ignore_ascii_case("off") || v == "0")
-    })
-}
-
-#[cfg(test)]
-mod wanted_tests {
-    use super::wanted_for;
-
-    #[test]
-    fn upscaler_off_by_text_or_number_is_unhooked() {
-        assert!(wanted_for(None));
-        for off in ["off", " OFF ", "0", " 0 "] {
-            assert!(!wanted_for(Some(off)), "{off:?}");
-        }
-        for on in ["dlss", "1", ""] {
-            assert!(wanted_for(Some(on)), "{on:?}");
-        }
-    }
-}
 
 /// The upscalers: the title's own (TAA2), DLSS.
 pub const OWN: u32 = 0;
@@ -229,7 +195,7 @@ pub fn resetting() {
 /// DLSS answers in place of the title's own upscaler (for the detour of its
 /// pick): the layer answers the title's FidelityFX path.
 pub fn answers() -> bool {
-    wanted() && NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
+    NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
 }
 
 /// The render size on the path DLSS answers for an output of `width` x
@@ -642,7 +608,6 @@ pub(crate) struct Ngx {
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
     preset: u32,
-    negate_jitter: bool,
 }
 
 // SAFETY: function pointers into the core, and plain values.
@@ -760,22 +725,6 @@ fn a_variable_that_is_unset_empty_or_blank_names_no_folder() {
     assert_eq!(folder_of(named.clone()), named);
 }
 
-/// NGX's own log lines (`LARP_DLSS_LOG=1`).
-unsafe extern "C" fn ngx_log(message: *const u8, _level: u32, _feature: i32) {
-    if message.is_null() {
-        return;
-    }
-    // SAFETY: NGX passes a terminated string, valid for the call.
-    let text = unsafe { std::ffi::CStr::from_ptr(message.cast()) };
-    // This callback is registered only when LARP_DLSS_LOG=1. Keep it at INFO
-    // so an opt-in NGX capture is available in ordinary release builds too;
-    // the release logging cap intentionally filters DEBUG events.
-    tracing::info!(
-        "NGX: the library says: {}",
-        text.to_string_lossy().trim_end()
-    );
-}
-
 /// Which layout the core's parameter maps have: an integer and a float set
 /// and read back on a map of its own. None if neither layout reads them.
 fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
@@ -797,36 +746,6 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
         }
     }
     None
-}
-
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
-/// Read once, at NGX's start: a value it does not know is said once.
-fn preset() -> u32 {
-    let value = std::env::var("LARP_DLSS_PRESET").ok();
-    parse_preset(value.as_deref()).unwrap_or_else(|v| {
-        tracing::warn!(
-            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
-        );
-        PRESET_M
-    })
-}
-
-/// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
-/// and a number is taken as it is if NGX has it (0, its default, to 15).
-/// Unset or blank is M; anything else is the trimmed value, refused.
-fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
-    let v = value.unwrap_or("").trim();
-    if v.is_empty() {
-        return Ok(PRESET_M);
-    }
-    match v.parse::<u32>() {
-        Ok(n @ 0..=15) => Ok(n),
-        Ok(_) => Err(v),
-        Err(_) => match v.to_ascii_uppercase().as_bytes() {
-            [c @ b'A'..=b'O'] => Ok(u32::from(c - b'A') + 1),
-            _ => Err(v),
-        },
-    }
 }
 
 fn preset_name(preset: u32) -> String {
@@ -876,13 +795,12 @@ pub fn prepare() -> Result<String, String> {
     let paths: &'static [*const u16] = Box::leak(
         model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
     );
-    let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
         paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },
         path_count: paths.len() as u32,
         internal: std::ptr::null_mut(),
-        log: log.then_some(ngx_log as LogCallback),
-        log_level: u32::from(log),
+        log: None,
+        log_level: 0,
         other_sinks_off: false,
     }));
     // NGX writes its own files (logs) under this folder.
@@ -935,8 +853,7 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
-    let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
+    let preset = PRESET_M;
     let _ = NGX.set(Ngx {
         allocate,
         destroy,
@@ -945,29 +862,13 @@ pub fn prepare() -> Result<String, String> {
         release,
         layout,
         preset,
-        negate_jitter,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {}, parameter maps with {}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
         layout.name,
-        if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
     ))
-}
-
-/// `LARP_DLSS_JITTER=negate`, as [`larp_core::switch::word`] reads it.
-fn parse_negate_jitter(value: Option<&str>) -> bool {
-    let value = value.map(std::ffi::OsStr::new);
-    larp_core::switch::word_in("LARP_DLSS_JITTER", value, &["negate"]).is_some()
-}
-
-/// The title's mode pick went through the detour: `picked` is what the
-/// title's function gave, `answered` what the title is told.
-pub fn mode_picked(picked: u32, answered: u32) {
-    static SAID: AtomicBool = AtomicBool::new(false);
-    if picked != answered && !SAID.swap(true, Relaxed) {
-    }
 }
 
 /// A DLSS feature and the parameter map it is evaluated with. Released
@@ -1024,7 +925,6 @@ impl Drop for Feature {
             }
             (ngx.destroy)(self.params as *mut Params);
         }
-        RELEASED.fetch_add(1, Relaxed);
     }
 }
 
@@ -1042,14 +942,6 @@ struct Context {
     refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
 }
 
-/// Since the start: features made and released, the detour's answers that
-/// were not the title's.
-static CREATED: AtomicU64 = AtomicU64::new(0);
-static RELEASED: AtomicU64 = AtomicU64::new(0);
-static FAILED: AtomicU64 = AtomicU64::new(0);
-static SKIPPED: AtomicU64 = AtomicU64::new(0);
-/// The last dispatch's render and output size.
-static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 
@@ -1186,7 +1078,6 @@ fn once_unknown(call: &str, kind: u64) {
 }
 
 fn once_failed(what: &str, result: u32) {
-    FAILED.fetch_add(1, Relaxed);
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Relaxed) {
         tracing::error!(
@@ -1283,7 +1174,6 @@ fn make_feature(
         once_failed("creating the feature", result);
         return None;
     }
-    CREATED.fetch_add(1, Relaxed);
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
@@ -1350,10 +1240,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
-    let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    if NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
-        jitter = [-jitter[0], -jitter[1]];
-    }
+    let jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
@@ -1367,18 +1254,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
         }
     }
-    for (i, v) in render.iter().chain(&upscale).enumerate() {
-        SIZES[i].store(*v, Relaxed);
-    }
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
         let j = j.get_or_insert([f32::MAX, f32::MIN, f32::MAX, f32::MIN]);
         *j = [j[0].min(jitter[0]), j[1].max(jitter[0]), j[2].min(jitter[1]), j[3].max(jitter[1])];
-    }
-    {
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-        }
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
@@ -1388,7 +1267,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
-            SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
                 tracing::warn!(
@@ -1403,8 +1281,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         let exposure = input(list, exposure);
-        if exposure.is_none() {
-        }
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
         // The feature for these sizes, made on this list if it is not yet.
@@ -1495,7 +1371,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
     });
     if !ran {
-        SKIPPED.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(
@@ -1518,26 +1393,10 @@ mod tests {
         assert_eq!(scaled_render_size(1920, 1080, 0.667), (1280, 720));
     }
 
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::History;
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
-
-    #[test]
-    fn negate_jitter_flag_trims_environment_whitespace() {
-        assert!(parse_negate_jitter(Some("negate")));
-        assert!(parse_negate_jitter(Some(" negate \r\n")));
-        assert!(!parse_negate_jitter(None));
-        assert!(!parse_negate_jitter(Some("")));
-        assert!(!parse_negate_jitter(Some("on")));
-        assert!(!parse_negate_jitter(Some("negated")));
-    }
-
-    #[test]
-    fn negate_jitter_word_ignores_case() {
-        assert!(parse_negate_jitter(Some("NEGATE")));
-        assert!(parse_negate_jitter(Some(" Negate\r")));
-    }
 
     #[test]
     fn a_missed_dispatch_resets_history_once() {
@@ -1577,25 +1436,5 @@ mod tests {
         assert!(!history.skipped(4));
     }
 
-    #[test]
-    fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
-        // Unset or blank: M, nothing to say.
-        for value in [None, Some(""), Some("  "), Some("\t")] {
-            assert_eq!(parse_preset(value), Ok(13), "{value:?}");
-        }
-        assert_eq!(parse_preset(Some("L")), Ok(12));
-        assert_eq!(parse_preset(Some(" k ")), Ok(11));
-        assert_eq!(parse_preset(Some("13")), Ok(13));
-        assert_eq!(parse_preset(Some("0")), Ok(0));
-        assert_eq!(parse_preset(Some("15")), Ok(15));
-        // Refused, with the trimmed value for the warning: the caller asks M.
-        assert_eq!(parse_preset(Some("Z")), Err("Z"));
-        assert_eq!(parse_preset(Some(" z ")), Err("z"));
-        assert_eq!(parse_preset(Some("KL")), Err("KL"));
-        assert_eq!(parse_preset(Some("16")), Err("16"));
-        assert_eq!(parse_preset(Some("99")), Err("99"));
-        assert_eq!(parse_preset(Some("-1")), Err("-1"));
-        assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
-    }
 }
 

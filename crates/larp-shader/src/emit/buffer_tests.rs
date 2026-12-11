@@ -1370,62 +1370,6 @@ mod gpu {
         shader
     }
 
-    /// A device as [`device`] makes it, with the debug layer and GPU-based validation on when
-    /// `LARP_TEST_GBV` is set: then an error if either cannot be turned on or the device has no
-    /// info queue (no debug layer on it), rather than a device without them.
-    fn checked_device(warp: bool) -> Result<Host, String> {
-        let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
-        if gbv {
-            // SAFETY: a plain D3D12 call with a valid out pointer, before any device is made.
-            unsafe {
-                let mut debug: Option<ID3D12Debug1> = None;
-                D3D12GetDebugInterface(&mut debug)
-                    .map_err(|e| format!("LARP_TEST_GBV: no debug interface: {}", e.message()))?;
-                let d = debug.ok_or("LARP_TEST_GBV: no ID3D12Debug1 for GPU-based validation")?;
-                d.EnableDebugLayer();
-                d.SetEnableGPUBasedValidation(true);
-            }
-        }
-        let host = device(warp)?;
-        if gbv {
-            host.device
-                .cast::<ID3D12InfoQueue>()
-                .map_err(|e| format!("LARP_TEST_GBV: the device has no info queue: {}", e.message()))?;
-        }
-        Ok(host)
-    }
-
-    /// Forgets the debug layer's stored messages on `host`'s device.
-    fn clear_debug_messages(host: &Host) {
-        if let Ok(queue) = host.device.cast::<ID3D12InfoQueue>() {
-            // SAFETY: a plain call on a live info queue.
-            unsafe { queue.ClearStoredMessages() };
-        }
-    }
-
-    /// The debug layer's stored messages on `host`'s device (none without it), each with its
-    /// severity (`D3D12_MESSAGE_SEVERITY`: 0 corruption, 1 error, 2 warning, 3 info, 4 message).
-    /// An error if the device has no info queue (no debug layer).
-    fn debug_messages(host: &Host) -> Result<Vec<(i32, String)>, String> {
-        let queue = host.device.cast::<ID3D12InfoQueue>().map_err(|e| format!("no info queue: {}", e.message()))?;
-        let mut out = Vec::new();
-        // SAFETY: the message is read into a buffer of the length the queue reports.
-        unsafe {
-            for i in 0..queue.GetNumStoredMessages() {
-                let mut len = 0usize;
-                let _ = queue.GetMessage(i, None, &mut len);
-                let mut buffer = vec![0u64; len.div_ceil(8)];
-                let m = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
-                if queue.GetMessage(i, Some(m), &mut len).is_ok() {
-                    let m = &*m;
-                    let b = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1));
-                    out.push((m.Severity.0, String::from_utf8_lossy(b).into_owned()));
-                }
-            }
-        }
-        Ok(out)
-    }
-
     /// Runs `shader` (from [`build_two_view_cs`]) as one group of 32 threads on `host`, the
     /// table's first view the raw buffer view of bytes 0..256 of a buffer (heap slot 0), the
     /// second that of bytes 256..512 (slot 1); the table's list (t252) names them. The buffer's
@@ -1554,13 +1498,10 @@ mod gpu {
     /// skip (`s_and_saveexec` of `v_cmp_gt_u32 8, v0`, `s_cbranch_execz`), and after the join
     /// every lane stores 1 at byte `4 * (lane + 1)` through `s[8:11]`. On the console the
     /// region's scalar load runs once for the wave, so every lane stores through the second
-    /// view. Per backend (hardware, WARP): the view each lane stored through. With
-    /// `LARP_TEST_GBV` (the debug layer and GPU-based validation) the hardware backend must run
-    /// and the debug layer must report no corruption, error or warning; WARP may refuse the
-    /// console's wave size.
+    /// view. Per backend (hardware, WARP): the view each lane stored through; WARP may refuse
+    /// the console's wave size.
     #[test]
     fn lanes_that_skipped_a_region_store_through_the_descriptor_it_loaded() {
-        let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
         const VCC_LO: u32 = 106;
         const EXEC_LO: u32 = 126;
         let body = [
@@ -1591,7 +1532,7 @@ mod gpu {
         let mut skipped = Vec::new();
         for (backend, warp) in [("hardware", false), ("WARP", true)] {
             let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-            let host = match checked_device(warp) {
+            let host = match device(warp) {
                 Ok(host) => host,
                 Err(e) => {
                     eprintln!("{backend}: no device: {e}");
@@ -1599,9 +1540,6 @@ mod gpu {
                     continue;
                 }
             };
-            // (what the debug layer said of making the device, such as CheckFeatureSupport being
-            // superseded under the Agility SDK, is not this program's)
-            clear_debug_messages(&host);
             // (WARP's waves are not of 32 lanes: a pipeline that keeps the console's wave of 32
             // is refused there)
             if let Err(e) = host.compute_pipeline(&shader) {
@@ -1610,17 +1548,6 @@ mod gpu {
                 continue;
             }
             let got = run_two_views(&host, &shader);
-            let messages = match debug_messages(&host) {
-                Ok(messages) => messages,
-                Err(e) if gbv => panic!("{backend}: LARP_TEST_GBV: {e}"),
-                Err(_) => Vec::new(),
-            };
-            for (severity, m) in messages {
-                eprintln!("{backend} debug layer ({severity}): {m}");
-                if gbv && severity <= 2 {
-                    wrong.push(format!("{backend}: debug layer message of severity {severity}: {m}"));
-                }
-            }
             ran.push(backend);
             let words = match got {
                 Ok(words) => words,
@@ -1639,9 +1566,6 @@ mod gpu {
             if by != "B".repeat(32) {
                 wrong.push(format!("{backend}: a lane that skipped the region stored through another view: {by}"));
             }
-        }
-        if gbv {
-            assert!(ran.contains(&"hardware"), "LARP_TEST_GBV: the hardware backend did not run ({})", skipped.join("; "));
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }

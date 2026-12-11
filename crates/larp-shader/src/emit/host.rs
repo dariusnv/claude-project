@@ -67,41 +67,23 @@ fn err(e: windows::core::Error) -> String {
 }
 
 impl Host {
-    /// The default adapter, or WARP with `LARP_WARP=1`.
+    /// The default adapter.
     pub fn new() -> Result<Self, String> {
-        let warp = std::env::var("LARP_WARP").is_ok_and(|v| v == "1");
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
-            // `LARP_D3D12_DEBUG`: the debug layer, whose messages a
-            // refused pipeline's error then carries.
-            if std::env::var_os("LARP_D3D12_DEBUG").is_some() {
-                let mut debug: Option<ID3D12Debug> = None;
-                if D3D12GetDebugInterface(&mut debug).is_ok()
-                    && let Some(debug) = debug
-                {
-                    debug.EnableDebugLayer();
-                }
-            }
             let mut device: Option<ID3D12Device> = None;
-            if warp {
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+            // A machine without a graphics card gives the software
+            // adapter as its default device: that is no hardware
+            // device, and is refused as where there is none.
+            if let Some(made) = &device {
                 let factory: IDXGIFactory4 =
                     CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-                let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
-                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-            } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                // A machine without a graphics card gives the software
-                // adapter as its default device: that is no hardware
-                // device, and is refused as where there is none.
-                if let Some(made) = &device {
-                    let factory: IDXGIFactory4 =
-                        CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-                    if let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
-                        && let Ok(desc) = adapter.GetDesc1()
-                        && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
-                    {
-                        return Err("the default device is the software adapter".to_owned());
-                    }
+                if let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
+                    && let Ok(desc) = adapter.GetDesc1()
+                    && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
+                {
+                    return Err("the default device is the software adapter".to_owned());
                 }
             }
             let device = device.ok_or("no device")?;
@@ -263,34 +245,7 @@ impl Host {
             ..Default::default()
         };
         // SAFETY: the description points at live data.
-        unsafe { self.device.CreateComputePipelineState(&desc) }.map_err(|e| self.explained(e))
-    }
-
-    /// The error with the debug layer's messages since the last call, if
-    /// the layer is on (`LARP_D3D12_DEBUG`).
-    fn explained(&self, e: windows::core::Error) -> String {
-        let mut text = err(e);
-        let Ok(queue) = self.device.cast::<ID3D12InfoQueue>() else {
-            return text;
-        };
-        // SAFETY: each message is read into a buffer of the size the queue
-        // asks for, aligned for the message header.
-        unsafe {
-            for i in 0..queue.GetNumStoredMessages() {
-                let mut len = 0usize;
-                let _ = queue.GetMessage(i, None, &mut len);
-                let mut buffer = vec![0u64; len.div_ceil(8)];
-                let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
-                if queue.GetMessage(i, Some(message), &mut len).is_ok() {
-                    let m = &*message;
-                    let bytes = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1));
-                    text.push_str(" | ");
-                    text.push_str(&String::from_utf8_lossy(bytes));
-                }
-            }
-            queue.ClearStoredMessages();
-        }
-        text
+        unsafe { self.device.CreateComputePipelineState(&desc) }.map_err(err)
     }
 
     /// A graphics pipeline from a vertex and a pixel shader, with float or

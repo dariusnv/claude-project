@@ -24,10 +24,8 @@
 //! Pieces of [`PIECE`] bytes with a pause between keep page faults of other
 //! threads from waiting on the working set's lock for long.
 //!
-//! `LARP_DRIVER_CACHE_TRIM`: seconds between looks; `1` for
-//! [`DEFAULT_EVERY`]; unset or 0 for none. Ported from bandaid
-//! (`crates/larp-gpu/src/drivercache.rs`, from larp-dilih 1.1, its own work,
-//! GPL-3.0-or-later). Off by default in code; the play launchers set `1`.
+//! Ported from bandaid (`crates/larp-gpu/src/drivercache.rs`, from
+//! larp-dilih 1.1, its own work, GPL-3.0-or-later).
 //!
 //! Why here: a tester's Series X log carried
 //! `pipelines: Windows commit headroom below 4 GiB; trimming cold graphics
@@ -37,19 +35,11 @@
 //! memory the system can use.
 use std::time::Duration;
 
-const DEFAULT_EVERY: u64 = 60;
+/// Seconds between looks.
+const EVERY: u64 = 60;
 /// Looks for views not yet taken out, then the thread ends.
 const LOOKS: u32 = 5;
 const PIECE: usize = 64 << 20;
-
-/// Seconds between looks, 0 for none.
-fn every() -> u64 {
-    match std::env::var("LARP_DRIVER_CACHE_TRIM").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
-        Some(1) => DEFAULT_EVERY,
-        Some(n) => n,
-        None => 0,
-    }
-}
 
 /// Whether a mapped file is the driver's shader cache, by its path as the
 /// system gives it (`\Device\HarddiskVolume3\Users\...\NVIDIA\DXCache\x.nvph`).
@@ -61,14 +51,10 @@ fn is_driver_cache(path: &str) -> bool {
 pub(crate) fn second() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let every = every();
-        if every == 0 {
-            return;
-        }
-        tracing::info!("driver shader cache: its views taken out of the working set, looks {every} s apart (LARP_DRIVER_CACHE_TRIM)");
+        tracing::info!("driver shader cache: its views taken out of the working set, looks {EVERY} s apart");
         let _ = std::thread::Builder::new()
             .name("larp driver cache trim".into())
-            .spawn(move || run(every));
+            .spawn(move || run(EVERY));
     });
 }
 

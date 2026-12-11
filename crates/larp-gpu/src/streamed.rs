@@ -44,9 +44,6 @@
 //! address that reaches the card with no piece; host copies are keyed by
 //! the address bound.
 //!
-//! Diagnostics builds count it in the frame lines ([`report`]);
-//! `LARP_STREAMED_FINAL_CHECK=1` checks the title's statement
-//! (`crate::finals`).
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 

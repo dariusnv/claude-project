@@ -64,12 +64,6 @@ use crate::ir::{Block, EXEC, Exit, Inst, Program, Reg, Value};
 use crate::structure::{Atom, Bool, Bools, Structured};
 use crate::ShaderError;
 
-/// Whether the sites with a candidate body count their lanes, candidates, commits and hits
-/// and keep samples of the hits ([`SLOT_RT_COUNTS`]; diagnostics builds).
-pub fn counted() -> bool {
-    false
-}
-
 /// D3D12 ray flags.
 const FORCE_OPAQUE: u32 = 0x1;
 const FORCE_NON_OPAQUE: u32 = 0x2;
@@ -395,15 +389,14 @@ fn first_ordinal(hash: u64) -> u32 {
 /// Of [`crate::emit::rules_for`]: the sites of the program with this hash as [`plan`] finds
 /// them, every field, and in diagnostics builds the ordinal of its first site, which places
 /// its counters and samples in the translation ([`SLOT_RT_COUNTS`]) and follows from the
-/// entries before it (a release build reads an ordinal only to find the site again). Whether the
-/// program is listed.
-pub(super) fn feed(hash: u64, f: &mut super::by_hash::Feed) -> bool {
+/// entries before it (a release build reads an ordinal only to find the site again). Nothing
+/// for a program not listed.
+pub(super) fn feed(hash: u64, f: &mut super::by_hash::Feed) {
     let Some(Entry { hash: _, sites }) = TABLE.iter().find(|e| e.hash == hash) else {
-        return false;
+        return;
     };
     f.u64(7);
     f.list(sites, feed_site);
-    true
 }
 
 fn feed_site(f: &mut super::by_hash::Feed, s: &Site) {
@@ -565,7 +558,6 @@ impl Synthetic {
             encoding: Encoding::Vop1,
             opcode: 0,
             words: vec![VNOP, MARK, kind, self.site, u32::from(self.spare), u32::from(self.fields)],
-            vgpr_base: (0, 0),
         }
     }
 
@@ -685,11 +677,7 @@ impl Plan {
 
     /// How the sites are substituted, for the log line.
     fn mode(&self) -> &'static str {
-        if counted() && self.sites.iter().any(|s| s.site.body.is_some()) {
-            "in place of the walks (with candidate bodies; counted)"
-        } else {
-            "in place of the walks"
-        }
+        "in place of the walks"
     }
 }
 
@@ -2887,7 +2875,6 @@ fn replace_load(blocks: &mut [Block], offset: usize, from: Source, wave64: bool,
                     encoding: Encoding::Vop1,
                     opcode: 1,
                     words: vec![0x7E00_0000 | u32::from(dst) << 17 | 1 << 9 | src],
-                    vgpr_base: (0, 0),
                 },
                 // s_mov_b32 s<dst>, constant
                 (Some(Reg::S(dst)), Source::Const(_)) if dst < 106 => Instruction {
@@ -2895,7 +2882,6 @@ fn replace_load(blocks: &mut [Block], offset: usize, from: Source, wave64: bool,
                     encoding: Encoding::Sop1,
                     opcode: 3,
                     words: vec![0xBE80_0000 | u32::from(dst) << 16 | 3 << 8 | src],
-                    vgpr_base: (0, 0),
                 },
                 _ => return Err("listed load destination"),
             };
@@ -2909,7 +2895,7 @@ fn replace_load(blocks: &mut [Block], offset: usize, from: Source, wave64: bool,
 
 /// An instruction we encode, checked to decode as `name`.
 fn encoded(words: Vec<u32>, encoding: Encoding, opcode: u16, name: &str, offset: usize, wave64: bool, vgprs: u16) -> Result<Inst, &'static str> {
-    let machine = Instruction { offset, encoding, opcode, words, vgpr_base: (0, 0) };
+    let machine = Instruction { offset, encoding, opcode, words };
     let inst = crate::ir::inst_of(machine, wave64, vgprs).map_err(|_| "an instruction the substitution encodes")?.ok_or("an instruction the substitution encodes")?;
     if inst.name() != name {
         return Err("an instruction the substitution encodes decodes otherwise");

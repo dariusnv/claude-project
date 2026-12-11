@@ -509,7 +509,6 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         return Err(format!("the load at title+{:#x} is not the code the table names (pieces)", l.rva));
     }
     let _ = AT.set(At { p, base });
-    larp_hle::pieces::classes(base + p.globals.placed_vtable, base + p.globals.vertex_vtable);
     for l in p.loads {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, the bytes compared above, the same length; no title code

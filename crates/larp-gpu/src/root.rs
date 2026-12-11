@@ -74,8 +74,6 @@ fn host_export(cache: &OnceLock<Option<usize>>, name: &CStr) -> Option<usize> {
 }
 
 fn without_console_flags(desc: Desc) -> Desc {
-    if desc.flags & CONSOLE_FLAGS != 0 {
-    }
     Desc {
         flags: desc.flags & !CONSOLE_FLAGS,
         ..desc

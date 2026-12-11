@@ -293,8 +293,6 @@ pub(crate) fn target_format(format: u32) -> u32 {
             let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0
                 | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
             let refused = asked.is_err() || support.Support1.0 & both != both;
-            if refused {
-            }
             refused
         })
     });
@@ -446,10 +444,6 @@ fn twin_texture(
     };
     crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
     crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
-    crate::host::name(&texture, || {
-        format!("depth twin {}x{} f{}", d.width, d.height, d.format)
-    });
-    crate::host::note_texture("depth twin", &texture);
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
@@ -506,9 +500,6 @@ fn twin_texture(
         texture.map(|texture| {
             crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
             crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
-            crate::host::name(&texture, || {
-                format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
-            });
             std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS))
         })
     } else {
@@ -1072,8 +1063,6 @@ impl Memory {
         // The big ones are named in the log: the memory line counts our own
         // allocations by size, and these are the title's memory given out
         // of ours (a heap it made through the device, a descriptor heap).
-        if info.size >= 32 << 20 {
-        }
         Ok(Memory {
             ptr,
             layout,
@@ -1204,16 +1193,10 @@ pub(crate) struct HostTexture {
     /// Whether its contents come from title memory ([`fills`]), for the
     /// memory line ([`census`]).
     filled: bool,
-    /// Its contents went up at one of the title's events (`crate::texevents`,
-    /// the video write-back) since it was made.
-    fed: std::sync::atomic::AtomicBool,
     /// The formats outside its family it was made castable to
     /// (`crate::formatviews`): views in them are made of it
     /// (`crate::descriptor::host` `fits`). Empty for most.
     casts: Box<[u32]>,
-    /// A view in one of [`HostTexture::casts`] was made of it
-    /// ([`cast_at`]): counted while it lives.
-    cast_viewed: std::sync::atomic::AtomicBool,
     /// For a texture of the layer's own, which no barrier of the title's
     /// is passed to: the legacy state it is in whenever no command of a
     /// list is using it otherwise. A list that needs another state for a
@@ -1583,9 +1566,10 @@ pub(crate) fn title_fills(this: This) -> bool {
 
 /// The title wrote texture `this`, one the host writes or wrote, by a lock:
 /// its lock writes are its content events from now on ([`Hosted::locked`]).
-/// Whether this is the first.
-pub(crate) fn follow_locks(this: This) -> bool {
-    !this.is_null() && !resource(this).host.locked.swap(true, std::sync::atomic::Ordering::Relaxed)
+pub(crate) fn follow_locks(this: This) {
+    if !this.is_null() {
+        resource(this).host.locked.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Why a lock's write of texture `this` cannot go into its host copy, if
@@ -1603,22 +1587,6 @@ pub(crate) fn lock_excluded(this: This) -> Option<&'static str> {
     } else {
         None
     }
-}
-
-/// Texture `this`'s description as a line names it: dimension, width x
-/// height x depth or layers, levels, format, flags, samples.
-pub(crate) fn shape(this: This) -> String {
-    let d = &resource(this).desc;
-    let dimension = match d.dimension {
-        2 => "1D",
-        3 => "2D",
-        TEXTURE_3D => "3D",
-        _ => "?",
-    };
-    format!(
-        "{dimension} {}x{}x{} levels {} format {} flags {:#x} samples {}",
-        d.width, d.height, d.depth_or_array_size, d.mip_levels, d.format, d.flags, d.sample_count
-    )
 }
 
 /// Whether `this` is a texture whose host copy is not made yet (and may
@@ -1666,31 +1634,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             r.host.refused.store(true, Relaxed);
             return None;
         };
-        // Over the name `host_texture` gave it: the title's object, and the
-        // name the title gave that, for a report of a fault on the card.
-        crate::host::name(&texture, || {
-            format!(
-                "title texture {this:p} {}x{} f{} flags {:#x}{}",
-                r.desc.width,
-                r.desc.height,
-                r.desc.format,
-                r.desc.flags,
-                crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
-            )
-        });
         let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
         // name.
-        if r.desc.flags & 6 == 6 {
-        }
         let mut host = HostTexture::new(texture, layout);
         host.filled = fills(&r.desc);
         if !casts.is_empty() {
-            use crate::formatviews::{N, add};
-            add(N::Made, 1);
-            add(N::Alive, 1);
-            add(N::AliveBytes, host.bytes);
             host.casts = casts;
         }
         let host = std::sync::Arc::new(host);
@@ -1747,9 +1697,7 @@ impl HostTexture {
             bytes,
             flags: desc.Flags.0 as u32,
             filled: false,
-            fed: std::sync::atomic::AtomicBool::new(false),
             casts: Box::default(),
-            cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
         }
     }
@@ -1815,37 +1763,14 @@ impl HostTexture {
         &self.casts
     }
 
-    /// A view in one of its castable formats was made of it: counted once.
-    pub(crate) fn note_cast_view(&self) {
-        if !self.cast_viewed.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            crate::formatviews::add(crate::formatviews::N::AliveViewed, 1);
-        }
-    }
-
     /// The host texture's resource flags ([`HostTexture::flags`]).
     pub(crate) fn flags(&self) -> u32 {
         self.flags
     }
-
-    /// Its contents go up at the title's events from now on; whether they
-    /// did before.
-    pub(crate) fn feed(&self) -> bool {
-        self.fed.swap(true, std::sync::atomic::Ordering::Relaxed)
-    }
-
 }
 
 impl Drop for HostTexture {
     fn drop(&mut self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        if !self.casts.is_empty() {
-            use crate::formatviews::{N, sub};
-            sub(N::Alive, 1);
-            sub(N::AliveBytes, self.bytes);
-            if self.cast_viewed.load(Relaxed) {
-                sub(N::AliveViewed, 1);
-            }
-        }
     }
 }
 
@@ -2015,10 +1940,7 @@ fn host_texture(
     let host = crate::host::host()?;
     let d = host_desc(desc);
     const TARGET: u32 = 1;
-    const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
-    if desc.flags & DEPTH != 0 && desc.flags & UNORDERED != 0 {
-    }
     // The clear value names the format too: format, then color or depth
     // and stencil (5 words).
     let clear_value = (!clear.is_null()).then(|| {
@@ -2036,33 +1958,17 @@ fn host_texture(
     };
     // For `crate::host::note_texture`: a title's texture object, or one made
     // for a texture the title placed in memory itself.
-    let what = if title.is_some() { "texture" } else { "placed texture" };
-    let name = |t: &ID3D12Resource, castable: bool| {
-        crate::host::name(t, || {
-            format!(
-                "texture {}x{} f{} flags {:#x}{}",
-                d.width,
-                d.height,
-                d.format,
-                d.flags,
-                if castable { " castable" } else { "" }
-            )
-        });
-    };
     // A texture the title placed ([`placed_host_texture`]): a piece of a
     // heap that stays (`crate::texheap`), not a committed texture of its
     // own, which the title's streaming would make by the thousand a second.
     let Some(title) = title else {
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
         let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
-        name(&texture, false);
-        crate::host::note_texture(what, &texture);
         return Some((texture, Box::default()));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
     if !casts.is_empty() && crate::formatviews::casting().is_none() {
-        crate::formatviews::add(crate::formatviews::N::NoCap, 1);
         casts.clear();
     }
     // SAFETY: the description has the host layout (checked size, same
@@ -2107,7 +2013,6 @@ fn host_texture(
                     return Ok(Some(t));
                 }
                 (made, _) => {
-                    crate::poolheap::refused();
                     static SAID: std::sync::Once = std::sync::Once::new();
                     SAID.call_once(|| {
                         tracing::warn!(
@@ -2140,7 +2045,6 @@ fn host_texture(
     };
     let mut made = make(&casts);
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
-        crate::formatviews::add(crate::formatviews::N::Failed, 1);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -2163,8 +2067,6 @@ fn host_texture(
                     crate::residency::set_resource(&host.device, &t, priority);
                 }
             }
-            name(&t, !casts.is_empty());
-            crate::host::note_texture(what, &t);
             Some((t, casts.into_boxed_slice()))
         }
         made => {
@@ -2452,12 +2354,6 @@ pub(crate) extern "system" fn create_committed3(
         // SAFETY: the title passes `castable_count` formats.
         unsafe { std::slice::from_raw_parts(castable, castable_count as usize) }
     };
-    if !casts.is_empty() {
-        crate::formatviews::add(crate::formatviews::N::TitleLists, 1);
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-        });
-    }
     let desc_ptr = desc.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
     committed(heap, heap_flags, desc_ptr, layout, clear, casts, iid, out)
 }
@@ -2829,84 +2725,11 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
     }
 }
 
-fn parse_texture_at_cache(raw: Option<&str>) -> bool {
-    raw.map(str::trim).is_some_and(|v| {
-        v.eq_ignore_ascii_case("1")
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
-            || v.eq_ignore_ascii_case("yes")
-    })
-}
-
-/// Opt-in per-thread cache for [`texture_at`] (`LARP_TEXTURE_AT_CACHE`, default
-/// off / `0`; `1`/`on`/`true`/`yes` enables).
-fn texture_at_cache_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_texture_at_cache(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref());
-        if on {
-            tracing::info!("resource: LARP_TEXTURE_AT_CACHE=1, per-thread texture_at cache enabled");
-        }
-        on
-    })
-}
-
-/// Maximum entries kept per thread in [`TextureAtCache`] before clearing.
-const TEXTURE_AT_TLS_MAX: usize = 16_384;
-
-/// Bounded per-thread cache mapping canonicalized `(address, placed_desc_key)`
-/// to `PLACED_TEXTURES` entries (`PLACED_TEXTURES` is append-only for the life
-/// of the process).
-struct TextureAtCache {
-    entries: crate::host::FastMap<(u64, [u32; 14]), usize>,
-    max: usize,
-}
-
-impl TextureAtCache {
-    fn new(max: usize) -> Self {
-        Self { entries: crate::host::FastMap::default(), max }
-    }
-
-    fn get_or_insert_with(
-        &mut self,
-        address: u64,
-        key: [u32; 14],
-        lookup: impl FnOnce(u64, &[u32; 14]) -> Option<usize>,
-    ) -> Option<usize> {
-        if let Some(&r) = self.entries.get(&(address, key)) {
-            return Some(r);
-        }
-        let r = lookup(address, &key)?;
-        if self.entries.len() >= self.max {
-            self.entries.clear();
-        }
-        self.entries.insert((address, key), r);
-        Some(r)
-    }
-}
-
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
-///
-/// With `LARP_TEXTURE_AT_CACHE=1` (opt-in, default off), each recording thread
-/// caches canonicalized `(address, placed_desc_key(desc)) -> This` entries
-/// locally to avoid locking `PLACED_TEXTURES` and walking its 15-word
-/// `BTreeMap` on repeated draws. `PLACED_TEXTURES` is append-only for the
-/// lifetime of the process, so cached non-null pointers remain valid for the run.
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let key = placed_desc_key(desc);
-    if !texture_at_cache_on() {
-        return texture_at_table(address, &key);
-    }
-    thread_local! {
-        static SEEN: std::cell::RefCell<TextureAtCache> =
-            std::cell::RefCell::new(TextureAtCache::new(TEXTURE_AT_TLS_MAX));
-    }
-    SEEN.with(|s| {
-        s.borrow_mut()
-            .get_or_insert_with(address, key, |a, k| texture_at_table(a, k).map(|p| p as usize))
-            .map(|r| r as This)
-    })
+    texture_at_table(address, &key)
 }
 
 fn same_uav_texture(written: &ResourceDesc, view_res: &ResourceDesc) -> bool {
@@ -2989,7 +2812,6 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
-    crate::texture::placed_in_host_written(address);
     resource(out)
         .host
         .placed
@@ -3220,97 +3042,6 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 #[cfg(test)]
 mod texture_at_cache_tests {
     use super::*;
-
-    #[test]
-    fn texture_at_cache_defaults_off_and_honors_enable_values() {
-        assert!(!parse_texture_at_cache(None));
-        assert!(!parse_texture_at_cache(Some("")));
-        assert!(!parse_texture_at_cache(Some("0")));
-        assert!(!parse_texture_at_cache(Some("off")));
-        assert!(!parse_texture_at_cache(Some("FALSE")));
-        assert!(!parse_texture_at_cache(Some(" no ")));
-        assert!(!parse_texture_at_cache(Some("invalid")));
-
-        assert!(parse_texture_at_cache(Some("1")));
-        assert!(parse_texture_at_cache(Some("on")));
-        assert!(parse_texture_at_cache(Some("TRUE")));
-        assert!(parse_texture_at_cache(Some(" yes ")));
-    }
-
-    #[test]
-    fn texture_at_tls_cache_hits_canonical_key_skips_none_and_bounds_size() {
-        let mut cache = TextureAtCache::new(2);
-        let mut raw_a = [0u32; 14];
-        raw_a[0] = 3;
-        raw_a[1] = 0xDEAD_BEEF; // filler word stripped by placed_desc_key
-        raw_a[13] = 0xCAFE_BABE; // filler word stripped by placed_desc_key
-        let mut raw_a_other_filler = raw_a;
-        raw_a_other_filler[1] = 0x1111_2222;
-        raw_a_other_filler[13] = 0x3333_4444;
-        let key_a = placed_desc_key(&raw_a);
-        assert_eq!(key_a, placed_desc_key(&raw_a_other_filler));
-
-        let mut key_b = key_a;
-        key_b[2] = 1024;
-        let mut key_c = key_a;
-        key_c[2] = 2048;
-
-        let mut misses = 0u32;
-        assert_eq!(
-            cache.get_or_insert_with(0x1000, key_a, |_, _| {
-                misses += 1;
-                Some(0xA001)
-            }),
-            Some(0xA001)
-        );
-        assert_eq!(misses, 1);
-
-        // Same canonical key hits without calling lookup.
-        assert_eq!(
-            cache.get_or_insert_with(0x1000, placed_desc_key(&raw_a_other_filler), |_, _| {
-                misses += 1;
-                Some(0xBAD0)
-            }),
-            Some(0xA001)
-        );
-        assert_eq!(misses, 1);
-
-        // None is never cached.
-        assert_eq!(
-            cache.get_or_insert_with(0x2000, key_a, |_, _| {
-                misses += 1;
-                None
-            }),
-            None
-        );
-        assert_eq!(
-            cache.get_or_insert_with(0x2000, key_a, |_, _| {
-                misses += 1;
-                None
-            }),
-            None
-        );
-        assert_eq!(misses, 3);
-
-        // Second distinct entry fills up to max=2; third triggers bounded clear.
-        assert_eq!(
-            cache.get_or_insert_with(0x1000, key_b, |_, _| {
-                misses += 1;
-                Some(0xB002)
-            }),
-            Some(0xB002)
-        );
-        assert_eq!(cache.entries.len(), 2);
-        assert_eq!(
-            cache.get_or_insert_with(0x1000, key_c, |_, _| {
-                misses += 1;
-                Some(0xC003)
-            }),
-            Some(0xC003)
-        );
-        assert_eq!(cache.entries.len(), 1);
-        assert_eq!(misses, 5);
-    }
 
     #[test]
     fn texture_shape_and_subresource_total_include_planes_and_check_overflow() {

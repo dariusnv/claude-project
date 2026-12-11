@@ -21,7 +21,7 @@
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -62,7 +62,6 @@ struct State {
 
 impl Drop for Pooled {
     fn drop(&mut self) {
-        COUNTS[ALIVE].fetch_sub(1, Relaxed);
     }
 }
 
@@ -133,7 +132,6 @@ fn free(pooled: Arc<Pooled>) {
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
-    COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
     let excess = {
         let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
@@ -257,7 +255,6 @@ fn open_with<T>(
             Ok(p)
         })?;
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
-    COUNTS[LISTS].fetch_add(1, Relaxed);
     let made = with(&lease.pooled.allocator)?;
     Ok((lease, made))
 }
@@ -272,7 +269,6 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     state.leases += 1;
     if state.frame != frame {
         state.frame = frame;
-        COUNTS[USED].fetch_add(1, Relaxed);
     }
     true
 }
@@ -290,7 +286,6 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
-            COUNTS[ALIVE].fetch_add(1, Relaxed);
             Arc::new(Pooled { allocator, kind, state: Mutex::default() })
         }
     };
@@ -322,20 +317,4 @@ pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> windows::core::
     unsafe { device.cast::<ID3D12Device4>()?.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE) }
 }
 
-const USED: usize = 0;
-const RESET: usize = 1;
-const LISTS: usize = 2;
-const SKIPPED: usize = 3;
-const ALIVE: usize = 4;
-/// Since the last report: allocators a list was opened on in a frame
-/// (counted once a frame each), allocator resets, lists opened on them,
-/// host lists a submission did not send as they held nothing
-/// ([`skipped`]); and allocators alive.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-
-/// A submission did not send a host list: it was given back with nothing
-/// recorded since (a title list submitted again with no reset).
-pub(crate) fn skipped() {
-    COUNTS[SKIPPED].fetch_add(1, Relaxed);
-}
 

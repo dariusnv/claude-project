@@ -180,43 +180,18 @@ fn run_writes(
     lists.last().unwrap().land_readbacks_for_test();
 }
 
-const COUNTERS: [usize; 6] = [COPY_BYTES, LANDED_BYTES, BUFFERS, COPIES, LANDED, GONE];
-
-fn counts() -> [u64; 6] {
-    COUNTERS.map(|i| EVER[i].load(Relaxed))
-}
-
 fn check(
     case: &str,
     ptr: *const u8,
     want: &[u8],
-    before: [u64; 6],
-    expected_delta: [u64; 6],
     errors: &mut Vec<String>,
 ) {
     // SAFETY: ptr is the original guest pointer, whose allocation still
     // holds SIZE bytes, and delivery has finished on this thread.
     let got = unsafe { std::slice::from_raw_parts(ptr, SIZE) };
     let mismatch = got.iter().zip(want).position(|(got, want)| got != want);
-    let after = counts();
-    let actual_delta: [u64; 6] = std::array::from_fn(|i| after[i] - before[i]);
-    eprintln!(
-        "{case}: COPY_BYTES={}, LANDED_BYTES={}, BUFFERS={}, COPIES={}, LANDED={}, GONE={}, first differing byte={:?}",
-        actual_delta[0],
-        actual_delta[1],
-        actual_delta[2],
-        actual_delta[3],
-        actual_delta[4],
-        actual_delta[5],
-        mismatch.map(|i| (i, got[i], want[i])),
-    );
-    if mismatch.is_some() || actual_delta != expected_delta {
-        errors.push(format!(
-            "{case}: first differing byte {:?}; counters {:?}, expected {:?}",
-            mismatch.map(|i| (i, got[i], want[i])),
-            actual_delta,
-            expected_delta
-        ));
+    if let Some(i) = mismatch {
+        errors.push(format!("{case}: first differing byte {:?}", (i, got[i], want[i])));
     }
 }
 
@@ -244,27 +219,24 @@ fn readback_write_ranges_on_hardware() {
     joined_expected[..16].fill(0x42);
     joined_expected[..4].copy_from_slice(&HEADWORD);
 
-    for (i, (name, writes, wanted, cpu_range, bytes)) in [
+    for (i, (name, writes, wanted, cpu_range)) in [
         (
             "disjoint writes in one list",
             same_list,
             &gap_expected,
             4..TAIL,
-            8,
         ),
         (
             "disjoint writes across two lists",
             two_lists,
             &gap_expected,
             4..TAIL,
-            8,
         ),
         (
             "overlapping and adjacent writes",
             joined,
             &joined_expected,
             16..SIZE,
-            16,
         ),
     ]
     .into_iter()
@@ -274,7 +246,6 @@ fn readback_write_ranges_on_hardware() {
         let shadow = guest.create();
         let rb = shadow.readback().unwrap();
         let seq = rb.seq.load(Relaxed);
-        let before = counts();
         let number = 2 * i as u64 + 1;
         run_writes(host, &queue, &shadow, writes, number, || {
             assert_eq!(rb.in_air.lock().unwrap().len(), 1);
@@ -284,8 +255,6 @@ fn readback_write_ranges_on_hardware() {
             name,
             ptr,
             wanted,
-            before,
-            [bytes, bytes, 1, 1, 1, 0],
             &mut errors,
         );
         assert!(rb.in_air.lock().unwrap().is_empty());
@@ -304,7 +273,6 @@ fn readback_write_ranges_on_hardware() {
     guest.fill(0..SIZE, 0);
     let old = guest.create();
     let old_rb = old.readback().unwrap();
-    let before = counts();
     let seq = old_rb.seq.load(Relaxed);
     let mut new = None;
     run_writes(host, &queue, &old, same_list, 7, || {
@@ -327,8 +295,6 @@ fn readback_write_ranges_on_hardware() {
         "delayed delivery after reuse of the same guest address",
         ptr,
         &[0xa5; SIZE],
-        before,
-        [8, 0, 1, 1, 0, 1],
         &mut errors,
     );
     assert!(errors.is_empty(), "{}", errors.join("\n"));

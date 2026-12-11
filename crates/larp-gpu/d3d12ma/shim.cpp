@@ -198,18 +198,6 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     *taken = own.Stats.AllocationBytes;
 }
 
-// The pools' heaps: their count and bytes, per pool (a pass over them under each pool's lock, for a
-// line said now and then, off the threads that place textures). What `larp_d3d12ma_bytes` counts
-// beyond these bytes is in heaps of one texture.
-extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64 count[3], UINT64 bytes[3]) {
-    for (int i = 0; i < 3; ++i) {
-        D3D12MA::Statistics s = {};
-        heaps->pools[i]->GetStatistics(&s);
-        count[i] = s.BlockCount;
-        bytes[i] = s.BlockBytes;
-    }
-}
-
 // For the tests of `larp_gpu::texheap`, with no device: a virtual block (the allocator's same
 // metadata as a heap's) cut into `pieces` pieces of `piece` bytes of which every other one is given
 // back. Half of it is free, and no free range is larger than one piece: a heap as a long session

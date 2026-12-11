@@ -50,7 +50,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -158,10 +158,6 @@ fn try_take_locked<H: Clone>(pool: &mut Pool<H>, len: u64) -> Option<(H, usize, 
     Some((h.heap.clone(), i, at))
 }
 
-/// Buffers placed, buffers given back, pieces lost (a buffer that took no
-/// private data), heaps released.
-static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-
 fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -199,7 +195,6 @@ fn create(device: &ID3D12Device, kind: Kind, latch: bool) -> Option<ID3D12Heap> 
         &heap,
         if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
-    crate::host::name(&heap, || "a heap of placed buffers".into());
     Some(heap)
 }
 
@@ -258,9 +253,6 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64, may_make: bool) -> Option<(
         }
     }
     let heap = create(device, kind, true)?;
-    if kind == Kind::Upload {
-        crate::ahead::count(crate::ahead::counter::UPLOAD_HEAP_INLINE);
-    }
     let mut free = BTreeMap::new();
     if HEAP > len {
         free.insert(len, HEAP - len);
@@ -298,12 +290,12 @@ fn has_room(pool: &Pool) -> bool {
     pool.heaps.iter().flatten().any(|h| h.free.values().any(|&n| n >= MOST))
 }
 
-/// `LARP_UPLOAD_AHEAD`: where no heap of upload memory has a piece of `MOST` bytes free, the
+/// Where no heap of upload memory has a piece of `MOST` bytes free, the
 /// thread of memory made ahead is asked for one ([`make_upload_ahead`]), so that the next buffer
 /// finds it (`take` would make it, 16 to 74 ms, in the title's or a storage thread). The caller
 /// holds `POOLS`; asking takes no lock.
 fn reserve_ahead(kind: Kind, pool: &Pool) {
-    if kind != Kind::Upload || !crate::perf_flags::upload_ahead() || pool.refused || has_room(pool) {
+    if kind != Kind::Upload || pool.refused || has_room(pool) {
         return;
     }
     if pool.heaps.iter().flatten().count() < AHEAD_MOST {
@@ -375,8 +367,7 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
     match surplus {
         // After the lock: `create` counted it, so its release is counted as any other.
         Some((heap, room)) => {
-            release(heap, Kind::Upload as usize);
-            crate::ahead::count(crate::ahead::counter::UPLOAD_RELEASED_AHEAD);
+            release(heap);
             if room {
                 crate::texevents::upload_room();
             } else {
@@ -384,7 +375,6 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
             }
         }
         None => {
-            crate::ahead::count(crate::ahead::counter::UPLOAD_HEAP_AHEAD);
             crate::texevents::upload_room();
         }
     }
@@ -392,12 +382,8 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
 }
 
 /// A heap of ours let go (out of `POOLS`, every piece free): dropped here, then counted.
-fn release(heap: ID3D12Heap, kind: usize) {
+fn release(heap: ID3D12Heap) {
     drop(heap);
-    COUNT[3].fetch_add(1, Ordering::Relaxed);
-    if kind == Kind::Upload as usize {
-        crate::ahead::count(crate::ahead::counter::UPLOAD_RELEASED);
-    }
 }
 
 /// Upload heaps handed to the thread of memory made ahead for their release, and those it is
@@ -424,7 +410,7 @@ fn has_slot(h: &Handed) -> bool {
 /// An emptied upload heap, out of `POOLS` (the caller let the lock go): to the thread of memory
 /// made ahead if it runs and has a slot, released here otherwise (as before).
 fn hand_or_release(heap: ID3D12Heap) {
-    let left = if crate::perf_flags::upload_ahead() && crate::ahead::running() {
+    let left = if crate::ahead::running() {
         let mut h = handed();
         if has_slot(&h) {
             h.queue.push(heap);
@@ -439,7 +425,7 @@ fn hand_or_release(heap: ID3D12Heap) {
         None => {
             crate::ahead::want(crate::ahead::Job::Release);
         }
-        Some(heap) => release(heap, Kind::Upload as usize),
+        Some(heap) => release(heap),
     }
 }
 
@@ -461,8 +447,7 @@ pub(crate) fn release_one() -> crate::ahead::Step {
         heap
     };
     let _slot = Slot;
-    release(heap, Kind::Upload as usize);
-    crate::ahead::count(crate::ahead::counter::UPLOAD_RELEASED_AHEAD);
+    release(heap);
     if handed().queue.is_empty() { crate::ahead::Step::Done } else { crate::ahead::Step::More }
 }
 
@@ -477,7 +462,6 @@ pub(crate) fn trim_one() -> bool {
         if empty.len() > 1 { pool.heaps[empty[0]].take() } else { None }
     };
     let Some(h) = taken else { return false };
-    crate::ahead::count(crate::ahead::counter::UPLOAD_TRIMMED);
     hand_or_release(h.heap);
     true
 }
@@ -485,7 +469,6 @@ pub(crate) fn trim_one() -> bool {
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
 fn give(kind: usize, heap: usize, at: u64, len: u64) {
     put_back(kind, heap, at, len);
-    COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
 /// Indices of extra empty system-memory heaps whose idle hold has expired,
@@ -611,7 +594,6 @@ pub(crate) fn trim_idle() {
         if kind == Kind::Upload as usize {
             hand_or_release(h.heap);
         } else {
-            COUNT[3].fetch_add(1, Ordering::Relaxed);
             drop(h);
         }
     }
@@ -631,11 +613,10 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     // driver): an upload heap by the thread of memory made ahead where it runs.
     for h in released {
         if is_card {
-            release(h.heap, kind);
+            release(h.heap);
         } else if kind == Kind::Upload as usize {
             hand_or_release(h.heap);
         } else {
-            COUNT[3].fetch_add(1, Ordering::Relaxed);
             drop(h.heap);
         }
     }
@@ -807,11 +788,9 @@ fn place(
         // out of the heap instead, so that nothing else is placed in it
         // while this buffer lives.
         std::mem::forget(unknown);
-        COUNT[2].fetch_add(1, Ordering::Relaxed);
     }
     // Counted while taken; a lost piece stays counted, as it stays taken.
     crate::hostmem::piece(pool, kind.place(), len);
-    COUNT[0].fetch_add(1, Ordering::Relaxed);
     Existing::Placed(buffer)
 }
 

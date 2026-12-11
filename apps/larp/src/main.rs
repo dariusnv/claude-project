@@ -57,8 +57,8 @@ enum Command {
     /// translator and report what it cannot handle yet.
     Translate {
         paths: Vec<PathBuf>,
-        /// Check emitted DXIL with dxil.dll's validator (`LARP_DXIL`,
-        /// else the newest Windows SDK's).
+        /// Check emitted DXIL with dxil.dll's validator (the newest
+        /// Windows SDK's).
         #[arg(long)]
         validate: bool,
         /// Also create a host D3D12 pipeline for each emitted shader.
@@ -119,11 +119,6 @@ fn main() -> Result<()> {
             list,
             jobs,
         } => {
-            // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
-            // there, with the end of the title's slots that follows from it.
-            if let Some(n) = view_limit_from_env(std::env::var("LARP_VIEW_LIMIT").ok().as_deref()) {
-                larp_hle::translate_as_host(n);
-            }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
         Command::Run {
@@ -185,15 +180,11 @@ mod tests {
     }
 }
 
-/// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).
+/// The paths given on the command line, each checked to be there.
 pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     use anyhow::Context;
 
-    let paths = if paths.is_empty() {
-        vec![larp_core::Config::load()?.game_dir.context("no paths given and LARP_GAME_DIR is not set")?]
-    } else {
-        paths
-    };
+    anyhow::ensure!(!paths.is_empty(), "no paths given");
     for root in &paths {
         std::fs::metadata(root).with_context(|| format!("opening scan root {}", root.display()))?;
     }
@@ -210,26 +201,4 @@ fn scans_report_a_missing_root_even_when_another_exists() {
     assert!(err.to_string().contains(&*missing.to_string_lossy()));
 }
 
-/// Parses the diagnostic null-slot override. Trim shell-added whitespace, as other LARP switches do.
-fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
-    value.and_then(|value| value.trim().parse().ok())
-}
 
-#[cfg(test)]
-mod view_limit_tests {
-    use super::view_limit_from_env;
-
-    #[test]
-    fn view_limit_accepts_shell_whitespace() {
-        assert_eq!(view_limit_from_env(Some(" 1024 ")), Some(1024));
-        assert_eq!(view_limit_from_env(Some("1024 ")), Some(1024));
-        assert_eq!(view_limit_from_env(Some("\t1024\n")), Some(1024));
-    }
-
-    #[test]
-    fn view_limit_ignores_missing_or_invalid_values() {
-        for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
-            assert_eq!(view_limit_from_env(value), None, "{value:?}");
-        }
-    }
-}

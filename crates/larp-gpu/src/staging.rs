@@ -82,10 +82,6 @@ pub(crate) struct Staging {
     arenas: Vec<Option<Arena>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
-    /// The name its arenas are given on the host.
-    name: &'static str,
-    /// Told of every upload buffer made: whether an arena, and its bytes.
-    made: fn(bool, u64),
 }
 
 // SAFETY: the arenas' mappings are written only by the holder of the
@@ -94,10 +90,9 @@ pub(crate) struct Staging {
 unsafe impl Send for Staging {}
 
 impl Staging {
-    /// No arenas yet. `name`: what its arenas are called on the host;
-    /// `made`: told of each upload buffer made (whether an arena, bytes).
-    pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+    /// No arenas yet.
+    pub(crate) const fn new() -> Staging {
+        Staging { arenas: Vec::new(), current: None }
     }
 
     /// The bytes a cut for `len` bytes holds: pieces lie on 16-byte bounds
@@ -118,8 +113,7 @@ impl Staging {
     /// memory not yet made, what is wanted, which the caller makes with its
     /// lock let go and cuts from with [`Staging::cut_with`].
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
-        let (name, made) = (self.name, self.made);
-        let want = |own| Want { len, own, name, made };
+        let want = |own| Want { len, own };
         if len > ARENA_PIECE_MOST {
             return Err(want(true));
         }
@@ -232,8 +226,6 @@ impl Staging {
 pub(crate) struct Want {
     len: u64,
     own: bool,
-    name: &'static str,
-    made: fn(bool, u64),
 }
 
 impl Want {
@@ -243,11 +235,6 @@ impl Want {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
-        if !self.own {
-            let name = self.name;
-            crate::host::name(&buffer, || name.into());
-        }
-        (self.made)(!self.own, bytes);
         Some(Made { buffer, data, own: self.own, len: bytes })
     }
 }
@@ -281,8 +268,8 @@ mod tests {
     #[test]
     #[ignore = "requires D3D12 upload buffers"]
     fn trimming_a_spare_preserves_the_indices_of_queued_uploads() {
-        let mut staging = Staging::new("test upload", |_, _| {});
-        let make = || Want { len: ARENA_PIECE_MOST, own: false, name: "test upload", made: |_, _| {} }.make().unwrap();
+        let mut staging = Staging::new();
+        let make = || Want { len: ARENA_PIECE_MOST, own: false }.make().unwrap();
         let first = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         for _ in 1..ARENA / ARENA_PIECE_MOST {
             let piece = staging.cut(ARENA_PIECE_MOST).ok().unwrap();

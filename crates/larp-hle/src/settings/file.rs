@@ -190,11 +190,7 @@ pub(super) fn default_text() -> String {
         for s in SETTINGS.iter().filter(|s| s.page == page) {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
-            let mut tail = format!("Values: {}. {}", values(s), when(s.when));
-            if let Some(var) = s.env {
-                tail.push_str(&format!(" {var} wins over it."));
-            }
-            out.push_str(&format!("; {tail}\n"));
+            out.push_str(&format!("; Values: {}. {}\n", values(s), when(s.when)));
             out.push_str(&format!("{} = default\n", s.key));
         }
     }
@@ -206,12 +202,12 @@ pub(super) fn default_text() -> String {
          ; Pipeline cache folder. Where compiled pipelines (the driver's blobs) and the lists of the title's\n\
          ; pipelines are kept, in place of the `pipelines` folder of the cache. A path with `;` or `#` in it\n\
          ; cannot be written here (the variable takes any).\n\
-         ; Values: default, a folder's path. Takes effect at the next start. LARP_PIPELINE_CACHE_DIR wins over it.\n\
+         ; Values: default, a folder's path. Takes effect at the next start.\n\
          pipeline_cache_dir = default\n\
          \n\
          ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
          ; or more of installed system RAM and sufficient commit headroom.\n\
-         ; Values: default (off), off, on. Takes effect at the next start. LARP_KEEP_GRAPHICS_PIPELINES wins.\n\
+         ; Values: default (off), off, on. Takes effect at the next start.\n\
          keep_graphics_pipelines = default\n",
     );
     out

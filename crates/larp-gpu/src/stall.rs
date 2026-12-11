@@ -187,41 +187,12 @@ pub(crate) fn took(which: usize) {
     }
 }
 
-/// The seconds without a new frame after which the stall is said
-/// (`LARP_STALL_S`, 20 by default; 0: never).
-fn after_s() -> u64 {
-    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *S.get_or_init(|| parse_stall_s(std::env::var("LARP_STALL_S").ok().as_deref()))
-}
-
-/// `LARP_STALL_S`'s value in seconds, 20 when unset or not a number.
-/// Trimmed like the other env numbers: `set LARP_STALL_S=0 && ...` in
-/// cmd keeps the space, and a padded `0` must still turn the watcher off.
-fn parse_stall_s(value: Option<&str>) -> u64 {
-    value.and_then(|v| v.trim().parse().ok()).unwrap_or(20)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_stall_s;
-
-    #[test]
-    fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
-        assert_eq!(parse_stall_s(None), 20);
-        assert_eq!(parse_stall_s(Some("30")), 30);
-        assert_eq!(parse_stall_s(Some(" 30 ")), 30);
-        assert_eq!(parse_stall_s(Some("0 ")), 0); // padded 0 still disables: start() checks == 0
-        assert_eq!(parse_stall_s(Some("soon")), 20);
-        assert_eq!(parse_stall_s(Some("-1")), 20);
-    }
-}
+/// The seconds without a new frame after which the stall is said.
+const AFTER_S: u64 = 20;
 
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if after_s() == 0 {
-        return;
-    }
     ONCE.call_once(|| {
         COARSE.store(now_ms(), Relaxed);
         let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(|| {
@@ -240,12 +211,12 @@ pub(crate) fn start() {
                     continue;
                 }
                 let s = since.elapsed().as_secs();
-                if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
+                if (said == 0 && s >= AFTER_S) || (said == 1 && s >= 3 * AFTER_S) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
                     // Every thread's stack at the first report, not only at
                     // the second: a stall that ends before three times
-                    // `LARP_STALL_S` (a tester's 20.7 s gap on a 20 s
+                    // [`AFTER_S`] (a tester's 20.7 s gap on a 20 s
                     // threshold, whose submitting thread sat between
                     // submissions while a DirectStorage thread held the
                     // guards' lock) is the one whose waiter needs naming,
@@ -271,10 +242,8 @@ pub(crate) fn stacks_with(dump: fn()) {
 
 /// Every thread's stack, once per run: where each thread waits during a
 /// stall (at a lock of ours, the title's, or in the system). At the second
-/// report of a stall, three times `LARP_STALL_S` without a frame: a
-/// title that has stopped for good says nothing else, and no debugger
-/// attaches from outside under Proton. `LARP_STACKS` (diagnostics
-/// builds) prints them at set times instead.
+/// report of a stall, three times [`AFTER_S`] without a frame: a
+/// title that has stopped for good says nothing else.
 fn stacks(why: &str) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some(dump) = STACKS.get() else { return };

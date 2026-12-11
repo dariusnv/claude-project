@@ -66,7 +66,7 @@
 //! [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -90,9 +90,6 @@ pub(crate) enum Class {
     /// The buffers of streamed geometry's pieces.
     Geometry = 2,
 }
-
-/// How many [`Class`]es there are.
-const CLASSES: usize = 3;
 
 impl Class {
     /// The pool of the memory account its chunks' memory is counted in.
@@ -152,7 +149,6 @@ struct Chunk {
 struct Entry {
     resource: ID3D12Resource,
     chunk: u64,
-    width: u64,
     class: Class,
     chunks: BTreeMap<u32, Chunk>,
     dead: bool,
@@ -185,15 +181,6 @@ static PENDING: AtomicBool = AtomicBool::new(false);
 /// The device's tiled resources tier, asked once (-1: not yet).
 static TIER: AtomicI32 = AtomicI32::new(-1);
 
-/// Per [`Class`]: reserved buffers alive, their bytes, bytes of chunks with memory, chunks
-/// mapped; buffers made whole in place of reserved ones and spans refused for want of heap
-/// memory, since the start; chunks mapped and unmapped since the last report.
-static BUFFERS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
-static RESERVED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
-static HELD: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
-static MAPPED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
-static WHOLE: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
-static REFUSED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 
 /// The device's tiled resources tier (0 where it is not known).
 fn tier(device: &ID3D12Device) -> i32 {
@@ -206,41 +193,7 @@ fn tier(device: &ID3D12Device) -> i32 {
     let asked = unsafe {
         device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32)
     };
-    let mut tier = if asked.is_ok() { options.TiledResourcesTier.0 } else { 0 };
-    // `LARP_RT_WHOLE`: the buffers are made whole whatever the device has, for a frame
-    // capture: a replay builds the structures again in buffers it maps itself, and one of a
-    // capture with reserved buffers stopped the card in a structure build (NVIDIA Nsight
-    // Graphics 2026.4 under Proton; whether the mappings are why is not shown).
-    // `LARP_WINE_NO_SPARSE` (on by default under Wine; `=0` turns it off): no reserved
-    // buffers. A session on an RTX 5070 Ti (driver 620.73, Proton + vkd3d) ended with the
-    // whole PC down, the kernel saying `intermapRegisterDmaMapping: Failed to insert new
-    // mapping node` and `gpu_vaspace.c:1846/4155` asserts: the GPU virtual address space
-    // map/unmap paths that vkd3d's sparse binding (UpdateTileMappings -> vkQueueBindSparse)
-    // drives at every chunk map/unmap. Whole buffers take no such path.
-    let no_sparse = match std::env::var("LARP_WINE_NO_SPARSE") {
-        Ok(v) => v != "0",
-        Err(_) => crate::host::on_wine(),
-    };
-    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && no_sparse {
-        tracing::warn!(
-            tier,
-            "LARP_WINE_NO_SPARSE: no reserved buffers (NVIDIA GPU VA mapping crash under Wine); ray tracing's \
-             structure memory, positions' pool and streamed geometry's buffers are made whole (LARP_WINE_NO_SPARSE=0 to undo)"
-        );
-        tier = 0;
-        TIER.store(tier, Ordering::Relaxed);
-        return tier;
-    }
-    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && larp_core::switch::on("LARP_RT_WHOLE") {
-        tracing::info!(
-            tier,
-            "LARP_RT_WHOLE: ray tracing's structure memory and positions' pool are made whole although the host \
-             device has tiled resources"
-        );
-        tier = 0;
-        TIER.store(tier, Ordering::Relaxed);
-        return tier;
-    }
+    let tier = if asked.is_ok() { options.TiledResourcesTier.0 } else { 0 };
     TIER.store(tier, Ordering::Relaxed);
     if tier < D3D12_TILED_RESOURCES_TIER_1.0 {
         tracing::warn!(
@@ -256,11 +209,6 @@ fn tier(device: &ID3D12Device) -> i32 {
         );
     }
     tier
-}
-
-/// A buffer of `class` was made whole where a reserved one was asked for (counted).
-pub(crate) fn whole(class: Class) {
-    WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
 }
 
 /// Round a non-empty byte width up to whole chunks without overflowing.
@@ -330,12 +278,10 @@ impl Sparse {
             r.next += 1;
             r.buffers.insert(
                 id,
-                Entry { resource: resource.clone(), chunk, width, class, chunks: BTreeMap::new(), dead: false },
+                Entry { resource: resource.clone(), chunk, class, chunks: BTreeMap::new(), dead: false },
             );
             id
         };
-        BUFFERS[class as usize].fetch_add(1, Ordering::Relaxed);
-        RESERVED[class as usize].fetch_add(width, Ordering::Relaxed);
         Some(Arc::new(Sparse { id, resource, width, chunk, class }))
     }
 
@@ -364,13 +310,11 @@ impl Sparse {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));
-                    HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
                 }
                 None => {
                     if c > first {
                         release(&mut r, self.id, first, c - 1);
                     }
-                    REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
                     static SAID: std::sync::Once = std::sync::Once::new();
                     SAID.call_once(|| {
                         tracing::warn!(
@@ -398,13 +342,8 @@ impl Drop for Sparse {
         let ended = {
             let mut r = registry();
             let Some(entry) = r.buffers.get_mut(&self.id) else { return };
-            let before = entry.chunks.len() as u64;
             entry.chunks.retain(|_, k| k.mapped);
-            let freed = before - entry.chunks.len() as u64;
-            HELD[self.class as usize].fetch_sub(freed * self.chunk, Ordering::Relaxed);
             if entry.chunks.is_empty() {
-                RESERVED[self.class as usize].fetch_sub(self.width, Ordering::Relaxed);
-                BUFFERS[self.class as usize].fetch_sub(1, Ordering::Relaxed);
                 r.buffers.remove(&self.id).map(|e| e.resource)
             } else {
                 entry.dead = true;
@@ -453,7 +392,6 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         } else {
             entry.chunks.remove(&c);
             to_map.remove(&(id, c));
-            HELD[entry.class as usize].fetch_sub(entry.chunk, Ordering::Relaxed);
         }
     }
 }
@@ -499,7 +437,6 @@ pub(crate) fn send(host: &crate::host::Host) {
                 tiles,
                 heap: Some((k.tiles.heap().clone(), (k.tiles.at() / TILE) as u32)),
             });
-            MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
             if at + IDLE_US > now {
@@ -514,21 +451,14 @@ pub(crate) fn send(host: &crate::host::Host) {
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
-            let class = e.class as usize;
-            MAPPED[class].fetch_sub(1, Ordering::Relaxed);
-            HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
-            let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
+            let tiles = (e.chunk / TILE) as u32;
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
                 back.push(k.tiles);
-                MAPPED[class].fetch_sub(1, Ordering::Relaxed);
-                HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
             }
-            RESERVED[class].fetch_sub(e.width, Ordering::Relaxed);
-            BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
             ended.push(e.resource);
         }
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);

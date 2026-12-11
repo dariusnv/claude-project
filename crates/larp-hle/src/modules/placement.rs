@@ -9,8 +9,7 @@
 //! better ones, and a host has kinds: cores with a larger shared cache, or
 //! cores of a faster class.
 //!
-//! `LARP_CORES` says what is done:
-//! - `fast`, the default: the threads that run the title are bound to the
+//! The threads that run the title are bound to the
 //!   host's better cores ([`better`]), with the layer's threads that do a
 //!   frame's work beside them, and the title's masks are not passed on: the
 //!   host's scheduler spreads those threads over those cores. Every other
@@ -50,18 +49,6 @@
 //!   are bound to those other processors ([`apart_of`]). A thread of the
 //!   title's is one that records from the first list it resets
 //!   (`larp_gpu::on_recording_thread`).
-//! - `together`: `fast` without that: all of the title's threads on the
-//!   better cores, as `fast` was before.
-//! - `title`: the process is not bound, and a mask of console processors is
-//!   translated: each console processor is one host core, taken in the
-//!   host's order, and the thread may run on every hardware thread of the
-//!   cores its mask names. (The call as it was put the five recording
-//!   threads on two cores and a half on Windows, which numbers a core's two
-//!   hardware threads next to each other: the other hardware thread of a
-//!   recording thread's core busy for 76 to 84% of its running time, kernel
-//!   traces.) A host that cannot give each console processor
-//!   a core of its own gets no placement.
-//! - `free`: nothing is bound and no mask is passed on.
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
@@ -70,7 +57,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
@@ -95,37 +82,6 @@ enum NoCores {
     /// Its processors are in more than one group: a thread's mask names
     /// processors of one group only.
     Groups,
-    /// It has this many cores of its fastest kind, fewer than the console
-    /// has processors.
-    Few(usize),
-}
-
-/// The host's cores of its fastest kind in the host's order, as the mask of
-/// each core's processors: the first [`CONSOLE_PROCESSORS`] of them, one
-/// for each console processor.
-fn cores() -> &'static Result<[u64; CONSOLE_PROCESSORS], NoCores> {
-    static CORES: OnceLock<Result<[u64; CONSOLE_PROCESSORS], NoCores>> = OnceLock::new();
-    CORES.get_or_init(|| {
-        let cores = host_cores();
-        match &cores {
-            Ok(cores) => tracing::info!(
-                "thread placement: a console processor is a host core; console processors 0 to {} are the host's \
-                 processors {}",
-                CONSOLE_PROCESSORS - 1,
-                cores.iter().map(|&core| listed(core)).collect::<Vec<_>>().join(", ")
-            ),
-            Err(why) => tracing::info!(
-                "thread placement: the host has no core for each of the console's {CONSOLE_PROCESSORS} processors \
-                 ({}); the title's placement of its threads is not passed on",
-                match why {
-                    NoCores::NotTold => "it would not describe its cores".to_owned(),
-                    NoCores::Groups => "its processors are in more than one group".to_owned(),
-                    NoCores::Few(cores) => format!("it has {cores} cores of its fastest kind"),
-                }
-            ),
-        }
-        cores
-    })
 }
 
 /// `RelationProcessorCore`.
@@ -242,40 +198,8 @@ fn better() -> Option<(u64, u64)> {
     Some((if under & fast != 0 { under & fast } else { fast }, fast))
 }
 
-/// What `LARP_CORES` asks for (the module's text).
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Mode {
-    Fast,
-    Together,
-    Title,
-    Free,
-}
-
-/// The mode, read when first asked ([`start`]).
-fn mode() -> Mode {
-    static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let mode = parse_mode(std::env::var_os("LARP_CORES").as_deref());
-        if mode == Mode::Free {
-            tracing::info!("thread placement: LARP_CORES=free; nothing is bound");
-        }
-        mode
-    })
-}
-
-/// `LARP_CORES` (`fast`, `together`, `title` or `free`), as
-/// [`larp_core::switch::word`] reads it: anything else is [`Mode::Fast`].
-fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
-    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "together", "title", "free"]) {
-        Some("together") => Mode::Together,
-        Some("title") => Mode::Title,
-        Some("free") => Mode::Free,
-        _ => Mode::Fast,
-    }
-}
-
-/// Reads the mode and, in [`Mode::Fast`] and [`Mode::Together`], which
-/// processors threads are bound to, and has the layer's frame threads bound
+/// Works out which processors threads are bound to, and has the layer's
+/// frame threads bound
 /// as they start (and the title's recording threads as each resets its first
 /// list, where its other threads are kept apart). Called once, before any
 /// title code runs.
@@ -289,17 +213,15 @@ pub fn start() {
 }
 
 /// The processors the layer's frame threads and the title's recording
-/// threads are bound to (the module's text): in [`Mode::Fast`] and
-/// [`Mode::Together`] the host's better cores within the process's
-/// processors, where they are fewer than those; otherwise none, and nothing
-/// is bound.
+/// threads are bound to (the module's text): the host's better cores within
+/// the process's processors, where they are fewer than those; otherwise
+/// none, and nothing is bound.
 fn bound_to() -> Option<usize> {
     places().map(|places| places.0)
 }
 
 /// The processors the title's threads that record no lists are bound to,
-/// where they are kept apart from the better cores ([`apart_of`]; in
-/// [`Mode::Fast`] only).
+/// where they are kept apart from the better cores ([`apart_of`]).
 fn apart() -> Option<usize> {
     places()?.1
 }
@@ -307,11 +229,7 @@ fn apart() -> Option<usize> {
 /// [`bound_to`]'s and [`apart`]'s masks, worked out when first asked.
 fn places() -> Option<(usize, Option<usize>)> {
     static PLACES: OnceLock<Option<(usize, Option<usize>)>> = OnceLock::new();
-    *PLACES.get_or_init(|| match mode() {
-        Mode::Fast => chosen(true),
-        Mode::Together => chosen(false),
-        Mode::Title | Mode::Free => None,
-    })
+    *PLACES.get_or_init(chosen)
 }
 
 /// On homogeneous 5..=6-core hosts (e.g. 6C/6T without SMT), reserves the
@@ -327,7 +245,7 @@ fn homogeneous_reserved_mask(allowed: u64) -> Option<u64> {
     }
 }
 
-fn chosen(split: bool) -> Option<(usize, Option<usize>)> {
+fn chosen() -> Option<(usize, Option<usize>)> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
@@ -356,7 +274,7 @@ fn chosen(split: bool) -> Option<(usize, Option<usize>)> {
         );
         return None;
     }
-    let apart = if split { apart_of(wanted, fast & allowed as u64) } else { None };
+    let apart = apart_of(wanted, fast & allowed as u64);
     match apart {
         None => tracing::info!(
             bound = listed(wanted),
@@ -370,8 +288,8 @@ fn chosen(split: bool) -> Option<(usize, Option<usize>)> {
             others = listed(others),
             free = listed(allowed as u64),
             "thread placement: the title's threads that record lists and the layer's frame threads are bound to the \
-             host's better cores, the title's other threads to its other cores of the same class \
-             (LARP_CORES=together: all on the better cores); every other thread runs on all of the process's processors"
+             host's better cores, the title's other threads to its other cores of the same class; every other thread \
+             runs on all of the process's processors"
         ),
     }
     Some((wanted as usize, apart.map(|others| others as usize)))
@@ -479,9 +397,9 @@ pub extern "system" fn CreateThread(
     thread
 }
 
-/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
-/// module's text; the answer is the mask the thread is taken to have, the
-/// better cores); in the other modes the host's call as it is.
+/// A title image's mask for a thread: not passed on where threads are bound
+/// (the module's text; the answer is the mask the thread is taken to have,
+/// the better cores); otherwise the host's call as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
     match bound_to() {
@@ -493,19 +411,6 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
         }
         None => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
     }
-}
-
-fn host_cores() -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
-    // (efficiency class, the core's processors)
-    let found = classed_cores()?;
-    // On a host with two kinds of core, the faster kind (the higher class).
-    let fastest = found.iter().map(|core| core.0).max().ok_or(NoCores::NotTold)?;
-    let mut masks: Vec<u64> = found.iter().filter(|core| core.0 == fastest && core.1 != 0).map(|core| core.1).collect();
-    masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
-    if masks.len() < CONSOLE_PROCESSORS {
-        return Err(NoCores::Few(masks.len()));
-    }
-    Ok(std::array::from_fn(|k| masks[k]))
 }
 
 /// The processors of `mask` as text: "8-12", "0-7, 13".
@@ -526,49 +431,7 @@ fn listed(mask: u64) -> String {
     out.join(", ")
 }
 
-/// What the layer does with a mask the title places a thread with, in
-/// [`Mode::Title`].
-enum Placed {
-    /// A mask of console processors: these host processors.
-    Host(u64),
-    /// A mask of console processors on a host with no core for each: the
-    /// thread is not placed.
-    Dropped,
-    /// Not console processors (no processor, or one past the console's:
-    /// the title's mask of "all", which it makes from the host's own
-    /// count): to the host as it is.
-    AsItIs,
-}
-
-fn placed(mask: u64) -> Placed {
-    if mask == 0 || mask >> CONSOLE_PROCESSORS != 0 {
-        return Placed::AsItIs;
-    }
-    match cores() {
-        Ok(cores) => Placed::Host(
-            (0..CONSOLE_PROCESSORS).filter(|k| mask >> k & 1 == 1).fold(0, |host, k| host | cores[k]),
-        ),
-        Err(_) => Placed::Dropped,
-    }
-}
-
-/// Says each mask of console processors the title places threads with once,
-/// with what became of it.
-fn said(mask: u64, host: Option<u64>) {
-    static SAID: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if said.contains(&mask) {
-        return;
-    }
-    said.push(mask);
-    match host {
-        Some(_) => (),
-        None => (),
-    }
-}
-
-/// The title's placement of a thread: not passed on, or translated from the
-/// console's processors to the host's, by the mode (the module's text).
+/// The title's placement of a thread: not passed on (the module's text).
 pub extern "system" fn SetThreadGroupAffinity(
     thread: *mut c_void,
     affinity: *const GroupAffinity,
@@ -578,29 +441,12 @@ pub extern "system" fn SetThreadGroupAffinity(
     if affinity.is_null() {
         return set(thread, affinity, previous);
     }
-    // SAFETY: the title passes a `GROUP_AFFINITY`.
-    let asked = unsafe { affinity.read_unaligned() };
-    let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
-    match placed {
-        Placed::AsItIs => set(thread, affinity, previous),
-        Placed::Host(mask) => {
-            // (The group as the title has it: it reads the thread's own
-            // first, and the cores are all of group 0.)
-            let host = GroupAffinity { mask: mask as usize, ..asked };
-            let done = set(thread, &host, previous);
-            said(asked.mask as u64, Some(mask));
-            done
-        }
-        Placed::Dropped => {
-            said(asked.mask as u64, None);
-            if previous.is_null() {
-                return 1;
-            }
-            // What the thread has, as the call would have told it.
-            let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
-            get(thread, previous)
-        }
+    if previous.is_null() {
+        return 1;
     }
+    // What the thread has, as the call would have told it.
+    let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+    get(thread, previous)
 }
 
 pub(crate) fn module() -> HleModule {
@@ -618,28 +464,7 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, apart_of, largest_cache_mask, parse_mode};
-    use std::ffi::OsStr;
-
-    #[test]
-    fn cores_mode_reads_each_word_whatever_its_case() {
-        let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
-        assert_eq!(parse_mode(None), Mode::Fast, "unset");
-        assert_eq!(mode("fast"), Mode::Fast);
-        assert_eq!(mode("together"), Mode::Together);
-        assert_eq!(mode("title"), Mode::Title);
-        assert_eq!(mode("free"), Mode::Free);
-        assert_eq!(mode("FREE"), Mode::Free);
-        assert_eq!(mode(" Title\r"), Mode::Title);
-    }
-
-    #[test]
-    fn cores_mode_reads_empty_and_other_values_as_fast() {
-        let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
-        for value in ["", " ", "fre", "freely", "1"] {
-            assert_eq!(mode(value), Mode::Fast, "{value:?}");
-        }
-    }
+    use super::{CONSOLE_PROCESSORS, apart_of, largest_cache_mask};
 
     #[test]
     fn two_dies_of_one_class_keep_the_better_one_for_recording() {

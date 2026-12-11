@@ -27,25 +27,21 @@ pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
 /// has that load wait for its first use, so this, first thing in `main`,
 /// sets the version Windows reads:
 ///
-/// - `LARP_AGILITY=0`: Windows' own runtime (System32's `D3D12Core.dll`,
-///   by the version it exports), so a device removal that goes with the
-///   Agility SDK's runtime can be told from one that does not. Buffer views
-///   are then made by element (that runtime has no `ID3D12Device15`).
-/// - no `D3D12\D3D12Core.dll` beside the program: Windows' own, in place
-///   of a loader that makes no device.
+/// - no `D3D12\D3D12Core.dll` beside the program: Windows' own (System32's
+///   `D3D12Core.dll`, by the version it exports), in place of a loader that
+///   makes no device. Buffer views are then made by element (that runtime
+///   has no `ID3D12Device15`).
 /// - a `D3D12Core.dll` there of another version than 620: that version
 ///   (asking for 620 of a 1.618 or 1.614 file makes Windows refuse
 ///   Direct3D 12 altogether, 0x887E0003).
 pub fn choose() {
-    let off = std::env::var("LARP_AGILITY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
     let core = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")));
     let bytes = core.as_ref().and_then(|c| std::fs::read(c).ok());
-    let (version, why) = match (off, bytes.as_deref().map(agility_version)) {
-        (true, _) => (os_runtime(), "LARP_AGILITY=0"),
-        (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside larp.exe"),
-        (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
-        (false, Some(Some(620))) => return,
-        (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll"),
+    let (version, why) = match bytes.as_deref().map(agility_version) {
+        None => (os_runtime(), "no D3D12\\D3D12Core.dll beside larp.exe"),
+        Some(None) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
+        Some(Some(620)) => return,
+        Some(Some(v)) => (v, "the version of D3D12\\D3D12Core.dll"),
     };
     D3D12SDKVersion.store(version, Ordering::Relaxed);
     eprintln!("D3D12 runtime: asking Windows for SDK version {version} ({why})");

@@ -131,48 +131,6 @@ struct HeapRun {
 const IDLE_FRAMES: u64 = 8;
 
 
-/// Whether a numbered copy is let go: only this table holds it (`holders`,
-/// the strong count of its `Arc`, is 1) and nothing named it for
-/// [`IDLE_FRAMES`] frames. Every table that hands a copy out holds it (a
-/// title buffer's entry, the windows', the pieces', the fed heap), and so
-/// does every list that reads or writes it until its reset: held by none,
-/// its title buffer was released or replaced, no ask finds it again and
-/// nothing brings it up to date. Its pages are emptied as for any number
-/// given back, so a shader that still reaches one notes a fault and the
-/// page gets the copy that answers for the memory now.
-fn orphaned(holders: usize, used: u64, now: u64) -> bool {
-    holders == 1 && used + IDLE_FRAMES <= now
-}
-
-/// Whether [`Memory::orphans`] runs: `LARP_MEMORY_ORPHANS=1`, off unless
-/// set. A shader that reaches such a copy's pages after it is let go reads
-/// zeros for a frame where it read the copy's last contents, which no run
-/// in the world has been checked for yet (#468).
-fn orphans_let_go() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_MEMORY_ORPHANS").is_some_and(|v| v == "1"))
-}
-
-/// What [`Memory::orphans`] gave, let go when dropped: declared before the
-/// table's guard, so with its lock let go, and once no submission running
-/// now may still read them (`crate::host::retire`).
-struct LetGo(Vec<Arc<Shadow>>);
-
-impl Drop for LetGo {
-    fn drop(&mut self) {
-        for shadow in self.0.drain(..) {
-            crate::host::retire(shadow);
-        }
-    }
-}
-
-/// Per frame, what the lists of shaders that read title memory by address
-/// asked of the refreshes ([`ready`]): lists that looked over the numbered
-/// copies, then copies and bytes brought up to date, and left out as idle.
-static WHOLE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
-const W_LISTS: usize = 0;
-const W_REFRESHED: usize = 1;
-const W_IDLE: usize = 3;
 
 // SAFETY: the mappings are of buffers the struct owns; all access is under
 // the mutex.
@@ -200,9 +158,8 @@ fn directory_offset(offset: u64) -> Option<u32> {
 impl Memory {
     fn new() -> Option<Memory> {
         let host = host()?;
-        let make = |dwords: u64, what: &str| {
+        let make = |dwords: u64| {
             let (buffer, data) = host.shared_buffer(crate::hostmem::Pool::Bind, dwords * 4)?;
-            crate::host::name(&buffer, || format!("title memory by address: {what}"));
             // SAFETY: a fresh mapping of at least that many bytes.
             unsafe { std::ptr::write_bytes(data, 0, (dwords * 4) as usize) };
             // SAFETY: a live buffer.
@@ -216,7 +173,6 @@ impl Memory {
         // PC's memory each was a trip over the bus.
         let directory = match host.card_mapped_buffer(crate::hostmem::Pool::Bind, dwords * 4) {
             Some((buffer, data)) => {
-                crate::host::name(&buffer, || "title memory by address: directory, in the card's memory".into());
                 // SAFETY: a fresh mapping of that many bytes.
                 unsafe { std::ptr::write_bytes(data, 0, (dwords * 4) as usize) };
                 // SAFETY: a live buffer.
@@ -224,7 +180,7 @@ impl Memory {
                 (buffer, data.cast::<u32>(), gpu)
             }
             None => {
-                make(dwords, "directory")?
+                make(dwords)?
             }
         };
         // The faults: in the PC's memory. Shaders store to them only for a
@@ -232,7 +188,7 @@ impl Memory {
         // KiB; from the card's write-combined memory that is a read over the
         // bus).
         let fault_dwords = u64::from(MEMORY_FAULTS);
-        let faults = make(fault_dwords, "faults")?;
+        let faults = make(fault_dwords)?;
         Some(Memory {
             directory,
             copy_numbers: vec![0; MEMORY_PAGES as usize],
@@ -461,32 +417,6 @@ impl Memory {
         Some(c)
     }
 
-    /// Takes the numbers from the copies only this table still holds
-    /// ([`orphaned`]) and gives the copies to the caller, who lets them go
-    /// with the table's lock let go. A number was given back only for
-    /// another copy once all [`COPIES`] were out: until then the copy of a
-    /// buffer the title released long ago stayed here, with its host
-    /// buffers, and no other holder was left to free it.
-    fn orphans(&mut self) -> Vec<Arc<Shadow>> {
-        let now = self.now;
-        let numbers: Vec<usize> = self
-            .copies
-            .iter()
-            .enumerate()
-            .filter_map(|(n, c)| c.as_ref().map(|c| (n, c)))
-            .filter(|(_, c)| orphaned(Arc::strong_count(&c.shadow), c.used.get(), now))
-            .map(|(n, _)| n)
-            .collect();
-        let gone: Vec<Arc<Shadow>> = numbers.into_iter().filter_map(|n| self.take_back(n)).map(|c| c.shadow).collect();
-        if !gone.is_empty() {
-            // No number was handed out, but the view heaps' slots of these
-            // show the null view from their next look on (`ready`): a slot
-            // keeps the buffer it views.
-            self.handed += 1;
-        }
-        gone
-    }
-
     /// The pages shaders found empty since the last frame: each gets its
     /// copy now.
     fn take_faults(&mut self) {
@@ -559,8 +489,6 @@ pub(crate) fn ready(
     constants: &[u32],
     writes: bool,
 ) -> Option<Ready> {
-    // Declared before the table's guard: dropped after it.
-    let mut let_go = LetGo(Vec::new());
     let mut guard = memory();
     if guard.is_none() {
         *guard = Memory::new();
@@ -572,9 +500,6 @@ pub(crate) fn ready(
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
-        if orphans_let_go() {
-            let_go.0.extend(m.orphans());
-        }
     }
     for &address in addresses {
         m.name(address);
@@ -653,33 +578,20 @@ pub(crate) fn ready(
         if !wanted || !list.first_use(key(epoch, m.handed)) {
             continue;
         }
-        let count = |w: usize, bytes: u64| {
-            WHOLE[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            WHOLE[w + 1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-        };
-        if each == 2 {
-            WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
         for c in m.copies.iter().flatten() {
             if !list.first_use(key(each, c.id)) {
                 continue;
             }
             let (start, len) = c.span();
             if c.used.get() + IDLE_FRAMES <= now {
-                if each == 2 {
-                    count(W_IDLE, len);
-                }
                 continue;
             }
             if each == 2 {
-                count(W_REFRESHED, len);
                 c.shadow.refresh(list, start, len);
             } else if c.shadow.uploaded() {
                 // A buffer object the title made for the CPU to write and the
                 // GPU to read: that a program storing by address could reach
-                // its copy through the directory is not a write of it
-                // (counted).
-                crate::bufobj::directory_declared();
+                // its copy through the directory is not a write of it.
             } else {
                 c.shadow.gpu_writes(list, start, len);
             }
@@ -702,33 +614,5 @@ mod tests {
         assert_eq!(directory_offset(u64::from(u32::MAX)), Some(u32::MAX));
         assert_eq!(directory_offset(1 << 32), None);
         assert_eq!(directory_offset(u64::MAX), None);
-    }
-
-    /// A numbered copy another holder still has (the table that hands it
-    /// out, a list that reads it) keeps its number however long ago it was
-    /// named: its pages stay as shaders reach them.
-    #[test]
-    fn a_numbered_copy_another_holder_has_keeps_its_number() {
-        for holders in [2, 3, 64] {
-            assert!(!orphaned(holders, 0, 0), "{holders} holders, named this frame");
-            assert!(!orphaned(holders, 0, IDLE_FRAMES), "{holders} holders, idle");
-            assert!(!orphaned(holders, 0, u64::from(u32::MAX)), "{holders} holders, idle for a run");
-        }
-    }
-
-    /// One only the table holds goes once nothing named it for
-    /// [`IDLE_FRAMES`] frames, and not a frame earlier: the lists recorded
-    /// while it was named have run by then.
-    #[test]
-    fn a_numbered_copy_only_the_table_holds_goes_once_idle() {
-        let used = 100;
-        for now in used..used + IDLE_FRAMES {
-            assert!(!orphaned(1, used, now), "named in frame {used}, asked in frame {now}");
-        }
-        assert!(orphaned(1, used, used + IDLE_FRAMES));
-        assert!(orphaned(1, used, used + 10 * IDLE_FRAMES));
-        // Named in a frame after the one asked about (another thread moved
-        // the frame on): not idle.
-        assert!(!orphaned(1, used, used - 1));
     }
 }

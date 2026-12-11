@@ -128,9 +128,9 @@ pub(crate) fn start_once() {
 fn start() {
     // Each switch says itself here, outside any lock.
     let _ = (
-        crate::perf_flags::upload_singleflight(),
-        crate::perf_flags::upload_ahead(),
-        crate::perf_flags::copies_placed(),
+        true,
+        true,
+        true,
     );
     sample_ram();
     let _ = now_ms();
@@ -143,9 +143,7 @@ fn start() {
     });
     want(Job::Stats);
     // The first heap for copies, before the first burst of them.
-    if crate::perf_flags::copies_placed() {
-        want(Job::CopiesHeap);
-    }
+    want(Job::CopiesHeap);
 }
 
 /// What runs next.
@@ -296,65 +294,8 @@ fn sample_ram() -> bool {
 
 /// Counted where it happens, read by [`line`]; cumulative from the start.
 pub(crate) mod counter {
-    /// Upload arenas made ahead and put in `NEXT`, taken from there by a cut,
-    /// dropped as surplus; an arena job that found no room and asked for a heap.
-    pub(crate) const ARENA_AHEAD: usize = 0;
-    pub(crate) const ARENA_TAKEN: usize = 1;
-    pub(crate) const ARENA_SURPLUS: usize = 2;
-    pub(crate) const ARENA_WAITED: usize = 3;
-    /// Upload arenas made by a storage thread itself, and upload buffers of
-    /// their own (over 8 MiB).
-    pub(crate) const ARENA_INLINE: usize = 4;
-    pub(crate) const OWN_UPLOAD: usize = 5;
-    /// Heaps of upload memory made ahead and installed, made by a take that
-    /// found no room, kept empty, released (by the worker), trimmed for RAM.
-    pub(crate) const UPLOAD_HEAP_AHEAD: usize = 6;
-    pub(crate) const UPLOAD_HEAP_INLINE: usize = 7;
-    pub(crate) const UPLOAD_RELEASED: usize = 9;
-    pub(crate) const UPLOAD_RELEASED_AHEAD: usize = 10;
-    pub(crate) const UPLOAD_TRIMMED: usize = 11;
-    /// Copies of buffer objects placed with other copies, committed, and of
-    /// the committed: those that could have been placed under the switch
-    /// (no room ahead, no thread, a placement refused), and those larger
-    /// than a placed copy.
-    pub(crate) const BO_PLACED: usize = 12;
-    pub(crate) const BO_COMMITTED: usize = 13;
-    pub(crate) const BO_FALLBACK: usize = 14;
-    pub(crate) const BO_LARGE: usize = 15;
-    /// Copies of memory the GPU owns placed with other copies, committed.
-    pub(crate) const OWNED_PLACED: usize = 16;
-    pub(crate) const OWNED_COMMITTED: usize = 17;
-    /// Heaps for copies made ahead, by why: at the start, early (the one
-    /// placed in three quarters used), after a buffer object's copy missed,
-    /// after an owned copy missed; made inline (by a caller); refused by the
-    /// card's budget (times, and retries); not made for want of figures;
-    /// reservations given back; made but not wanted any more.
-    pub(crate) const COPY_HEAP_PREWARM: usize = 18;
-    pub(crate) const COPY_HEAP_EARLY: usize = 19;
-    pub(crate) const COPY_HEAP_UPLOADED_MISS: usize = 20;
-    pub(crate) const COPY_HEAP_OWNED_MISS: usize = 21;
-    pub(crate) const COPY_HEAP_INLINE: usize = 22;
-    pub(crate) const COPY_REFUSED: usize = 23;
-    pub(crate) const COPY_REFUSED_RETRIES: usize = 24;
-    pub(crate) const COPY_NO_FIGURES: usize = 25;
-    pub(crate) const COPY_CANCELLED: usize = 26;
-    pub(crate) const COPY_HEAP_SURPLUS: usize = 27;
-    /// Copies of title buffers in the card's memory (`shadow::card_for`),
-    /// committed.
-    pub(crate) const CARD_COPY: usize = 28;
-    /// Streamed textures placed in a heap made past the card's target, and
-    /// textures given a heap of their own (`crate::texheap`).
-    pub(crate) const TEX_PAST_TARGET: usize = 29;
-    pub(crate) const TEX_OWN_HEAP: usize = 30;
-    pub(crate) const COUNT: usize = 31;
 }
 
-static COUNTS: [AtomicU64; counter::COUNT] = [const { AtomicU64::new(0) }; counter::COUNT];
-
-/// Counts one of [`counter`].
-pub(crate) fn count(what: usize) {
-    COUNTS[what].fetch_add(1, Relaxed);
-}
 
 
 /// `Job::Stats`: the figures whose reading takes locks (D3D12 Memory
@@ -366,13 +307,7 @@ fn sample() -> Step {
         want(Job::UploadHeap);
     }
     // Below the floor: kept empty upload heaps go, one a pass.
-    let trimmed = crate::perf_flags::upload_ahead() && !ram_ok() && crate::heaps::trim_one();
-    if let Some(pools) = crate::texheap::pool_blocks() {
-        for (_, [_, _]) in pools.iter().enumerate() {
-        }
-    }
-    if let Some(_) = crate::cardmem::figures() {
-    }
+    let trimmed = !ram_ok() && crate::heaps::trim_one();
     if trimmed { Step::More } else { Step::Done }
 }
 

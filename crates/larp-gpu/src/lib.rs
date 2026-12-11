@@ -19,7 +19,6 @@ mod allocators;
 mod texheap;
 mod barriers;
 mod byteviews;
-mod pix;
 mod made;
 mod ahead;
 mod heaps;
@@ -40,8 +39,6 @@ pub mod slotfree;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
 pub mod bvh;
 pub mod dlss;
-/// The programs of the title's depth of field, listed; nothing acts on them yet.
-pub mod capture;
 pub mod console;
 pub mod copyback;
 pub mod descriptor;

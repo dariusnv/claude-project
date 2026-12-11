@@ -187,18 +187,8 @@ pub enum Dpp {
 }
 
 impl Instruction {
-    /// Decodes the operand fields. `wave64` sizes lane masks. VGPRs are moved by
-    /// [`Instruction::vgpr_base`].
+    /// Decodes the operand fields. `wave64` sizes lane masks.
     pub fn fields(&self, wave64: bool) -> Fields {
-        let mut f = self.fields_raw(wave64);
-        let (d, s) = self.vgpr_base;
-        if (d, s) != (0, 0) {
-            f.move_vgprs(d, s);
-        }
-        f
-    }
-
-    fn fields_raw(&self, wave64: bool) -> Fields {
         let name = self.name().unwrap_or("");
         let w = |i: usize| self.words.get(i).copied().unwrap_or(0);
         let (w0, w1) = (w(0), w(1));
@@ -823,46 +813,5 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
     } else {
         whole + 2 * derivs + packed
-    }
-}
-
-impl Fields {
-    /// Adds `dst` to destination VGPRs and `src` to the others. VGPRs stay
-    /// below 256 here: a folded program fits its twins there (`crate::fold`),
-    /// so a sum past that is a bug of the rewrite.
-    fn move_vgprs(&mut self, dst: u16, src: u16) {
-        let mv = |op: &mut Operand, by: u16| {
-            if let Operand::Vector { reg, .. } = op {
-                *reg = u8::try_from(u16::from(*reg) + by).expect("a VGPR base past 255");
-            }
-        };
-        match self {
-            Fields::Valu(v) => {
-                v.dst.iter_mut().for_each(|o| mv(o, dst));
-                v.src.iter_mut().for_each(|o| mv(o, src));
-            }
-            Fields::Vintrp { dst: d, src: s, .. } => {
-                mv(d, dst);
-                mv(s, src);
-            }
-            Fields::Ds { dst: d, addr, data, .. } => {
-                d.iter_mut().for_each(|o| mv(o, dst));
-                addr.iter_mut().chain(data.iter_mut()).for_each(|o| mv(o, src));
-            }
-            Fields::Buffer { data, addr, .. } => {
-                data.iter_mut().for_each(|o| mv(o, dst));
-                mv(addr, src);
-            }
-            Fields::Image { data, addr, .. } => {
-                mv(data, dst);
-                addr.iter_mut().for_each(|o| mv(o, src));
-            }
-            Fields::Flat { dst: d, addr, data, .. } => {
-                d.iter_mut().for_each(|o| mv(o, dst));
-                addr.iter_mut().chain(data.iter_mut()).for_each(|o| mv(o, src));
-            }
-            Fields::Exp { src: s, .. } => s.iter_mut().flatten().for_each(|o| mv(o, src)),
-            Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. } => {}
-        }
     }
 }

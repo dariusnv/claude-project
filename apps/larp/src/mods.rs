@@ -1,7 +1,7 @@
 //! Native mod DLL/ASI loader for `larp`.
 //!
 //! Loads every `.dll` / `.asi` in `<larp-root>\mods`, `<exe-dir>\mods` and
-//! `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). Set `LARP_NO_MODS=1` to disable.
+//! `%LOCALAPPDATA%\larp\mods` (deduplicated by filename).
 //! The `.asi` files beside `ViceHook.dll` are left to ViceHook, which loads them itself,
 //! once it has loaded; if it fails to load, larp loads them as without it.
 
@@ -111,9 +111,6 @@ fn load_folders(
 /// Loads `.dll` and `.asi` mods from `<larp-root>\mods`, `<exe-dir>\mods`, and
 /// `%LOCALAPPDATA%\larp\mods` ([`load_folders`]).
 pub fn load_mods() {
-    if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
-        return;
-    }
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {

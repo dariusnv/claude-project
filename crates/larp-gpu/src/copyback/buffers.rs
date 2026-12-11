@@ -66,7 +66,6 @@
 //! reads, which names it.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -164,8 +163,6 @@ impl Block {
         }
         // Count only resources that were successfully mapped for readback.
         crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &heap, &buffer);
-        add(MADE, 1);
-        add(MADE_BYTES, size);
         Some(Block { buffer, data: data as usize, size })
     }
 }
@@ -175,14 +172,11 @@ impl Block {
 /// memory from then on: a buffer of its own, its mapping goes with it (see
 /// the module's comment).
 fn release(block: Block) {
-    add(RELEASED, 1);
-    add(RELEASED_BYTES, block.size);
     crate::host::retire(block.buffer);
 }
 
 /// A texture's buffer.
 pub(crate) struct Kept {
-    case: Case,
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
@@ -198,8 +192,6 @@ struct ItemBlock {
     resource: usize,
     subresource: u32,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    /// The footprint's rows (of blocks, for a block format).
-    rows: u32,
 }
 
 #[derive(Default)]
@@ -225,41 +217,7 @@ fn kept_mut() -> std::sync::RwLockWriteGuard<'static, Kepts> {
 
 // ----- Counts -----
 
-const ASKED: usize = 0; // + Case
-const AGAIN: usize = ASKED + CASES;
-const MADE_BY: usize = AGAIN + 1; // + Case
-const MADE_BYTES_BY: usize = MADE_BY + CASES; // + Case
-const MADE: usize = MADE_BYTES_BY + CASES;
-const MADE_BYTES: usize = MADE + 1;
-const RELEASED: usize = MADE + 2;
-const RELEASED_BYTES: usize = MADE + 3;
-const REFUSED: usize = MADE + 4;
-/// Premises, by case: the console's layout of a texture is plain with
-/// level 0's rows at the buffer's pitch (the readers find texels at the
-/// console's); the host texture is one subresource (only the first is
-/// copied). And an item's row pitch below what the host's copy needs (the
-/// block's rows are then at the host's pitch).
-const PITCH_DIFFERS: usize = MADE + 5; // + Case
-const MORE_PARTS: usize = PITCH_DIFFERS + CASES; // + Case
-const ITEM_PITCH: usize = MORE_PARTS + CASES;
-const COPIES_BY: usize = ITEM_PITCH + 1; // + Case
-const COPY_BYTES_BY: usize = COPIES_BY + CASES; // + Case
-const FIRST_COPIES: usize = COPY_BYTES_BY + CASES;
-const RAN: usize = FIRST_COPIES + 1;
-const LATENCY_FRAMES: usize = FIRST_COPIES + 2;
-const LATENCY_MOST: usize = FIRST_COPIES + 3;
-const NOT_RECORDED: usize = FIRST_COPIES + 4;
-const ITEMS: usize = FIRST_COPIES + 5;
-const ITEM_COPIES: usize = FIRST_COPIES + 6;
-const ITEM_NOT_COPIED: usize = FIRST_COPIES + 7;
-const ITEMS_FREED: usize = FIRST_COPIES + 8;
-const N: usize = FIRST_COPIES + 9;
 
-static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
-
-fn add(i: usize, n: u64) {
-    EVER[i].fetch_add(n, Relaxed);
-}
 
 // ----- A texture's buffer -----
 
@@ -269,15 +227,10 @@ fn add(i: usize, n: u64) {
 /// `Err` says why there is none: the texture is no resource of ours,
 /// depth or multisampled, at a handle, or has no host copy or buffer.
 pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str> {
-    add(ASKED + case as usize, 1);
     if let Some(k) = kept().by_resource.get(&resource) {
-        add(AGAIN, 1);
         return Ok(k.data);
     }
     let made = make_kept(resource, case);
-    if made.is_err() {
-        add(REFUSED, 1);
-    }
     made
 }
 
@@ -304,7 +257,6 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     let parts = u32::from(d.MipLevels).max(1)
         * if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
     if parts > 1 {
-        add(MORE_PARTS + case as usize, 1);
         once_by!(
             case,
             ?case,
@@ -345,7 +297,6 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         Some((plane.layout.desc.swizzle.0 == 0, u64::from(mip.pitch) * u64::from(plane.layout.desc.element_bytes)))
     });
     if console != Some((true, u64::from(footprint.Footprint.RowPitch))) {
-        add(PITCH_DIFFERS + case as usize, 1);
         once_by!(
             case,
             ?case,
@@ -358,7 +309,6 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     }
     let block = Block::make(total).ok_or("no read-back buffer")?;
     let k = Arc::new(Kept {
-        case,
         buffer: block.buffer,
         data: block.data,
         size: block.size,
@@ -380,8 +330,6 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
             kepts.first.push((k.clone(), copy));
         }
     }
-    add(MADE_BY + case as usize, 1);
-    add(MADE_BYTES_BY + case as usize, total);
     Ok(data)
 }
 
@@ -425,7 +373,6 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
     if any_first {
         let mut first = std::mem::take(&mut kept_mut().first);
         first.retain(|(f, _)| !work.iter().any(|(w, _)| Arc::ptr_eq(w, f)));
-        add(FIRST_COPIES, first.len() as u64);
         work.extend(first);
     }
     work
@@ -458,8 +405,6 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
 /// The copies of `work` were recorded behind a submission sent in `frame`.
 pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
     for (k, _) in work {
-        add(COPIES_BY + k.case as usize, 1);
-        add(COPY_BYTES_BY + k.case as usize, k.size);
         k.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
     }
 }
@@ -467,7 +412,6 @@ pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
 /// The copies of `work` were not recorded (no list behind): each is owed
 /// behind the next submission, while its texture lives.
 pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
-    add(NOT_RECORDED, work.len() as u64);
     let mut kepts = kept_mut();
     for (k, copy) in work {
         if kepts.by_resource.values().any(|live| Arc::ptr_eq(live, k)) && !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, k)) {
@@ -476,14 +420,10 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
     }
 }
 
-/// A copy sent in `frame` has run (its submission's lists have): counted,
-/// nothing else to do.
-pub(super) fn ran(k: &Kept, frame: u64) {
+/// A copy sent in `frame` has run (its submission's lists have): nothing
+/// else to do.
+pub(super) fn ran(k: &Kept) {
     k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-    let waited = crate::frame::current().saturating_sub(frame);
-    add(RAN, 1);
-    add(LATENCY_FRAMES, waited);
-    EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
 }
 
 // ----- An item's block -----
@@ -537,16 +477,12 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     if pitch >= footprint.Footprint.RowPitch && pitch.is_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) {
         footprint.Footprint.RowPitch = pitch;
     } else {
-        add(ITEM_PITCH, 1);
         once!(pitch, host = footprint.Footprint.RowPitch, "a readback item's row pitch is not one the host's copy can write: its block's rows are at the host's");
     }
     let bytes = u64::from(footprint.Footprint.RowPitch) * u64::from(rows) * u64::from(footprint.Footprint.Depth.max(1));
     let block = Block::make(bytes.max(u64::from(size))).ok_or("no read-back buffer")?;
     let data = block.data;
-    add(MADE_BY + Case::Item as usize, 1);
-    add(MADE_BYTES_BY + Case::Item as usize, block.size);
-    add(ITEMS, 1);
-    kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, rows });
+    kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, });
     Ok(data)
 }
 
@@ -556,16 +492,11 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
 /// False if `block` is no block of ours.
 pub fn item_copy(list: usize, block: usize) -> bool {
     let found =
-        kept().items.get(&block).map(|b| (b.block.buffer.clone(), b.resource, b.subresource, b.footprint, b.rows));
-    let Some((buffer, resource, subresource, footprint, rows)) = found else {
+        kept().items.get(&block).map(|b| (b.block.buffer.clone(), b.resource, b.subresource, b.footprint));
+    let Some((buffer, resource, subresource, footprint)) = found else {
         return false;
     };
-    if crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint) {
-        add(ITEM_COPIES, 1);
-        add(COPIES_BY + Case::Item as usize, 1);
-        add(COPY_BYTES_BY + Case::Item as usize, u64::from(footprint.Footprint.RowPitch) * u64::from(rows));
-    } else {
-        add(ITEM_NOT_COPIED, 1);
+    if !crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint) {
         once!(resource, "a readback item's copy into its block was not recorded");
     }
     true
@@ -577,7 +508,6 @@ pub fn item_free(block: usize) -> bool {
     let Some(b) = kept_mut().items.remove(&block) else {
         return false;
     };
-    add(ITEMS_FREED, 1);
     release(b.block);
     true
 }

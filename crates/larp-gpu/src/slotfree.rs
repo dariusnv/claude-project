@@ -150,7 +150,6 @@ const EARLY: usize = 2;
 const WAITED_FRAMES: usize = 3;
 const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
-static MOST: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
 /// The slots in [`QUEUE`], by their record's address, so host descriptor
 /// mirroring keeps showing a freed slot's view (including buffer views) until
@@ -239,7 +238,6 @@ pub fn defer(slot: u64) {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let frame = frame_now();
         q.push(slot, frame);
-        MOST.fetch_max(q.entries.len() as u64, Relaxed);
         let out = if push != 0 {
             let (started, finished) = submissions();
             q.take_ready(frame, started, finished)
@@ -320,17 +318,6 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         push(slot);
     }
 }
-
-/// Diagnostics: the host slot of the title slot at `handle` was made null;
-/// `buffer`: it held a buffer view. Counted if the slot waits here; of
-/// texture and other views, counted by `what` it showed (the texture's
-/// description) for the periodic line, and the first [`SAID`] since the
-/// start or the title's last frame reset ([`frame_reset`]) said with `how`
-/// (who made it null). What it showed, if it was so counted.
-pub(crate) fn nulled() -> Option<String> {
-    None
-}
-
 
 #[cfg(test)]
 mod tests {
