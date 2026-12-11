@@ -118,15 +118,4 @@ impl<'a> DxilProgram<'a> {
         })
     }
 
-    /// True for a program laid out exactly like PC DXIL.
-    pub fn is_standard_layout(&self) -> bool {
-        self.prefix.is_empty() && self.trailer.is_empty()
-    }
-
-    pub fn xbox_extras(&self) -> XboxExtras {
-        XboxExtras {
-            xdat: self.prefix.starts_with(b"XDAT"),
-            xbop: self.trailer.windows(4).any(|w| w == b"xbop"),
-        }
-    }
 }

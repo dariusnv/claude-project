@@ -104,19 +104,6 @@ pub struct CodeViewInfo {
 }
 
 impl CodeViewInfo {
-    /// The key symbol servers use: GUID (Windows byte order) + age.
-    pub fn symbol_key(&self) -> String {
-        let g = &self.guid;
-        let d1 = u32::from_le_bytes([g[0], g[1], g[2], g[3]]);
-        let d2 = u16::from_le_bytes([g[4], g[5]]);
-        let d3 = u16::from_le_bytes([g[6], g[7]]);
-        let mut s = format!("{d1:08X}{d2:04X}{d3:04X}");
-        for b in &g[8..] {
-            s.push_str(&format!("{b:02X}"));
-        }
-        s.push_str(&format!("{:X}", self.age));
-        s
-    }
 }
 
 /// Upper bound on TLS callbacks we are willing to walk (defends against garbage).
@@ -225,17 +212,6 @@ impl ImageInfo {
 
     pub fn import_count(&self) -> usize {
         self.imports.iter().map(|m| m.entries.len()).sum()
-    }
-
-    pub fn subsystem_name(&self) -> &'static str {
-        use layout::subsystem::*;
-        match self.subsystem {
-            WINDOWS_GUI => "windows-gui",
-            WINDOWS_CUI => "windows-cui",
-            XBOX => "xbox",
-            XBOX_CODE_CATALOG => "xbox-code-catalog",
-            _ => "other",
-        }
     }
 }
 

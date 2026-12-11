@@ -99,7 +99,6 @@ pub use host::{
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;
-pub use tdr::{REMOVAL_MARK as TDR_REMOVAL_MARK, ROOMY_DELAY as TDR_ROOMY_DELAY};
 pub use titleviews::title_memory_view;
 pub use watch::{
     ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,

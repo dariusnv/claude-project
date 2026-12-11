@@ -2,18 +2,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::{Console, Unimplemented};
+use crate::Console;
 
-pub fn run(
-    exe: &Path,
-    unimplemented: Unimplemented,
-    strict: bool,
-    execute: bool,
-    console: Option<Console>,
-    stream_budget: Option<u64>,
-    card_budget: Option<u64>,
-    title_args: &[String],
-) -> Result<()> {
+pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[String]) -> Result<()> {
     use std::sync::Arc;
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
@@ -70,11 +61,7 @@ pub fn run(
         image.base(),
         image.info().image_base
     );
-    let resolver = HleResolver::new(if strict {
-        HostPolicy::none()
-    } else {
-        HostPolicy::default()
-    });
+    let resolver = HleResolver::new(HostPolicy::default());
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(
@@ -95,17 +82,14 @@ pub fn run(
         Console::SeriesS => larp_hle::console::Console::SeriesS,
     });
     println!("console        {}", larp_hle::console::current().name());
-    larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
+    larp_hle::cardmem::ask(None);
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
         larp_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
     }
 
-    let policy = match unimplemented {
-        Unimplemented::Trap => UnimplementedPolicy::Trap,
-        Unimplemented::Zero => UnimplementedPolicy::ReturnZero,
-    };
+    let policy = UnimplementedPolicy::Trap;
     let with_dlls = WithTitleDlls {
         inner: &resolver,
         dlls: &dlls,
@@ -175,7 +159,7 @@ pub fn run(
     crate::hooks::range_allocator(&hash, image.base());
     crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+    crate::hooks::stream_pager(&hash, image.base(), None).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());

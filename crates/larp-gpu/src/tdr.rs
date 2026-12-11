@@ -88,17 +88,11 @@ fn shown(value: Option<u32>) -> String {
     value.map_or_else(|| "default".to_owned(), |v| v.to_string())
 }
 
-/// The file beside `larp.exe` that says the last run ended in a device
-/// removal while `TdrDelay` was below [`ROOMY_DELAY`]; `larp run` reads it at
-/// the next start to offer `larp tdr --delay 10` (`apps/larp` `tdr_cmd.rs`).
-pub const REMOVAL_MARK: &str = "tdr-offer.mark";
-
-/// The `TdrDelay`, seconds, from which no offer is made.
-pub const ROOMY_DELAY: u32 = 10;
+/// The `TdrDelay`, seconds, from which a device removal says nothing of it.
+const ROOMY_DELAY: u32 = 10;
 
 /// Called once when the host device is found removed: with a short
-/// `TdrDelay` (Windows' default is 2 s), says how to give slow frames room
-/// and leaves [`REMOVAL_MARK`] for the next start. Never fails the run.
+/// `TdrDelay` (Windows' default is 2 s), says how to give slow frames room.
 pub(crate) fn note_removal() {
     let tdr = Tdr::read();
     if tdr.delay.unwrap_or(2) >= ROOMY_DELAY {
@@ -107,15 +101,9 @@ pub(crate) fn note_removal() {
     tracing::error!(
         delay = %shown(tdr.delay),
         "device removal with a short GPU timeout (TdrDelay): a frame slower than that is \
-         reset by Windows; `larp tdr --delay {ROOMY_DELAY}` as Administrator raises it \
-         (takes effect after a restart)"
+         reset by Windows; TdrDelay {ROOMY_DELAY} or more under HKLM\\{KEY} gives slow frames \
+         room (as Administrator, after a restart)"
     );
-    let dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
-    if let Some(dir) = dir {
-        let _ = std::fs::write(dir.join(REMOVAL_MARK), b"device removal, short TdrDelay\n");
-    }
 }
 
 /// Logs the values, and warns when a GPU hang would freeze the PC or stop

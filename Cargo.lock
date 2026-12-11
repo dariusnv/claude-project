@@ -208,7 +208,6 @@ dependencies = [
  "larp-gpu",
  "larp-hle",
  "larp-loader",
- "larp-pe",
  "larp-shader",
  "memchr",
  "mimalloc",

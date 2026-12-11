@@ -49,20 +49,11 @@ pub mod file_flags {
 
 /// `IMAGE_OPTIONAL_HEADER64::DllCharacteristics` flags.
 pub mod dll_flags {
-    pub const HIGH_ENTROPY_VA: u16 = 0x0020;
-    pub const DYNAMIC_BASE: u16 = 0x0040;
     pub const FORCE_INTEGRITY: u16 = 0x0080;
-    pub const NX_COMPAT: u16 = 0x0100;
-    pub const APPCONTAINER: u16 = 0x1000;
-    pub const GUARD_CF: u16 = 0x4000;
 }
 
 /// `IMAGE_OPTIONAL_HEADER64::Subsystem` values.
 pub mod subsystem {
-    pub const WINDOWS_GUI: u16 = 2;
-    pub const WINDOWS_CUI: u16 = 3;
-    pub const XBOX: u16 = 14;
-    pub const XBOX_CODE_CATALOG: u16 = 17;
 }
 
 /// Offset of the optional header from the start of the file.

@@ -4,11 +4,9 @@
 //! the user's cache directory (outside the repository).
 
 mod agility;
-mod census;
 mod copyback;
 mod heap_events;
 mod hooks;
-mod inspect;
 mod mips;
 mod mods;
 mod nvprofile;
@@ -16,9 +14,7 @@ mod pieces;
 mod run;
 mod shader;
 mod subrender;
-mod tdr_cmd;
 mod translate;
-mod ziplogs;
 
 use std::path::PathBuf;
 
@@ -57,46 +53,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Summarise one PE image: headers, sections, imports, TLS, build id.
-    Inspect {
-        file: PathBuf,
-        /// List every imported function.
-        #[arg(long)]
-        imports: bool,
-        /// List every exported function.
-        #[arg(long)]
-        exports: bool,
-    },
-    /// Aggregate the imports of every PE image under the given paths and
-    /// show which ones our runtime covers. Defaults to the game directory
-    /// (`LARP_GAME_DIR`).
-    Census {
-        paths: Vec<PathBuf>,
-        /// Do not count host pass-through as covered.
-        #[arg(long)]
-        strict: bool,
-        /// List every missing `dll!function`, most used first.
-        #[arg(long)]
-        missing: bool,
-    },
-    /// List the `dll!export` pairs an import library describes.
-    LibExports {
-        lib: PathBuf,
-        /// List every export, not just per-DLL counts.
-        #[arg(long)]
-        list: bool,
-    },
-    /// Find shader containers in files or directories (also inside engine
-    /// archives, if uncompressed) and report their layout.
-    ShaderInfo {
-        paths: Vec<PathBuf>,
-        /// Print one line per container found.
-        #[arg(long)]
-        verbose: bool,
-        /// Also list the decoded native instructions (implies --verbose).
-        #[arg(long)]
-        disasm: bool,
-    },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
     Translate {
@@ -118,12 +74,6 @@ enum Command {
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
-        /// What unimplemented imports do when called.
-        #[arg(long, value_enum, default_value_t = Unimplemented::Trap)]
-        unimplemented: Unimplemented,
-        /// Disable host pass-through (everything must be implemented by us).
-        #[arg(long)]
-        strict: bool,
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
@@ -131,37 +81,10 @@ enum Command {
         /// it, the one chosen in the settings menu, else Series X.
         #[arg(long, value_enum)]
         console: Option<Console>,
-        /// The title's budget for streamed memory (texture levels and
-        /// geometry) in MB, in place of the one it sets for the console it
-        /// sees: for a card with less memory than that console. Lower
-        /// only; the title drops levels to fit.
-        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
-        stream_budget: Option<u64>,
-        /// The budget of the card's memory the layer goes by, in MB, in
-        /// place of the system's where it is lower: for a card other
-        /// programs share, or to run as a smaller card.
-        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
-        card_budget: Option<u64>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
         title_args: Vec<String>,
-    },
-    /// Show the paths the environment gives (`LARP_GAME_DIR`,
-    /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
-    Config,
-    /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
-    ZipLogs,
-/// Show or set Windows' GPU timeout (`TdrDelay`, `TdrDdiDelay`) so slow
-    /// frames are not reset as a hung GPU. Setting needs Administrator and a
-    /// restart of Windows.
-    Tdr {
-        /// Seconds the GPU may take before Windows resets it (2 to 60).
-        #[arg(long, value_name = "SECONDS")]
-        delay: Option<u32>,
-        /// Delete both values, back to Windows' defaults.
-        #[arg(long, conflicts_with = "delay")]
-        reset: bool,
     },
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
@@ -178,31 +101,10 @@ enum Command {
     },
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum Unimplemented {
-    Trap,
-    Zero,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Console {
     SeriesX,
     SeriesS,
-}
-
-const MAX_BUDGET_MB: u64 = 1_048_576;
-
-fn parse_budget_mb(value: &str) -> Result<u64, String> {
-    let mb = value
-        .parse::<u64>()
-        .map_err(|_| format!("budget must be a positive integer in MB (1..={MAX_BUDGET_MB})"))?;
-    if (1..=MAX_BUDGET_MB).contains(&mb) {
-        Ok(mb)
-    } else {
-        Err(format!(
-            "budget must be a positive integer in MB (1..={MAX_BUDGET_MB})"
-        ))
-    }
 }
 
 fn main() -> Result<()> {
@@ -210,22 +112,6 @@ fn main() -> Result<()> {
     larp_core::logging::init();
     let cli = Cli::parse();
     match cli.command {
-        Command::Inspect {
-            file,
-            imports,
-            exports,
-        } => inspect::run(&file, imports, exports),
-        Command::Census {
-            paths,
-            strict,
-            missing,
-        } => census::run(paths, strict, missing),
-        Command::LibExports { lib, list } => inspect::lib_exports(&lib, list),
-        Command::ShaderInfo {
-            paths,
-            verbose,
-            disasm,
-        } => shader::run(paths, verbose || disasm, disasm),
         Command::Translate {
             paths,
             validate,
@@ -242,34 +128,15 @@ fn main() -> Result<()> {
         }
         Command::Run {
             exe,
-            unimplemented,
-            strict,
             execute,
             console,
-            stream_budget,
-            card_budget,
             title_args,
         } => {
-            // After a run that ended in a device removal with a short GPU
-            // timeout: offer to raise it (`tdr_cmd.rs`).
             if execute {
-                tdr_cmd::offer(std::env::current_exe().ok().as_deref());
                 mods::load_mods();
             }
-            run::run(
-                &exe,
-                unimplemented,
-                strict,
-                execute,
-                console,
-                stream_budget,
-                card_budget,
-                &title_args,
-            )
+            run::run(&exe, execute, console, &title_args)
         }
-        Command::Config => show_config(),
-        Command::ZipLogs => ziplogs::run(),
-        Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
         Command::NvProfile { mb, remove, exes } => {
             let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
             if remove {
@@ -285,37 +152,8 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_game_dir, parse_budget_mb, Cli};
+    use super::Cli;
     use clap::Parser;
-
-    #[test]
-    fn budget_parser_accepts_positive_values_without_shift_overflow() {
-        assert_eq!(parse_budget_mb("1").unwrap(), 1);
-        assert_eq!(parse_budget_mb("1048576").unwrap(), 1_048_576);
-        assert!(parse_budget_mb("0").is_err());
-        assert!(parse_budget_mb("1048577").is_err());
-        assert!(parse_budget_mb("18446744073709551615").is_err());
-    }
-
-    #[test]
-    fn run_budgets_reject_zero_and_values_above_one_tib() {
-        for option in ["--stream-budget", "--card-budget"] {
-            for value in ["0", "1048577"] {
-                let parsed = Cli::try_parse_from(["larp", "run", "game.exe", option, value]);
-                assert!(parsed.is_err(), "{option} {value} should be rejected");
-            }
-        }
-        assert!(Cli::try_parse_from([
-            "larp",
-            "run",
-            "game.exe",
-            "--stream-budget",
-            "1048576",
-            "--card-budget",
-            "1"
-        ])
-        .is_ok());
-    }
 
     #[test]
     fn nv_profile_remove_rejects_install_and_executable_arguments() {
@@ -334,93 +172,17 @@ mod tests {
     }
 
     #[test]
-    fn config_distinguishes_a_game_file_from_its_directory() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());
-        assert!(describe_game_dir(Some(&dir.join("Cargo.toml"))).contains("expected a directory"));
+    fn translate_requires_a_positive_worker_count() {
+        let zero = Cli::try_parse_from(["larp", "translate", "--jobs", "0"]);
+        assert_eq!(zero.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(Cli::try_parse_from(["larp", "translate", "--jobs", "1"]).is_ok());
+        assert!(Cli::try_parse_from(["larp", "translate"]).is_ok());
     }
-}
 
-fn describe_game_dir(path: Option<&std::path::Path>) -> String {
-    match path {
-        Some(p) if p.is_dir() => p.display().to_string(),
-        Some(p) if p.is_file() => format!("{}  (expected a directory, got a file)", p.display()),
-        Some(p) => format!("{}  (does not exist)", p.display()),
-        None => "(not set)".to_owned(),
+    #[test]
+    fn the_launchers_run_command_parses() {
+        assert!(Cli::try_parse_from(["larp", "run", "game.exe", "--console", "series-x", "--execute"]).is_ok());
     }
-}
-
-fn show_config() -> Result<()> {
-    let cfg = larp_core::Config::load()?;
-    let game = describe_game_dir(cfg.game_dir.as_deref());
-    println!("game_dir    : {game}");
-    println!("cache_dir   : {}", cfg.cache_dir.display());
-    println!("data_dir    : {}", cfg.data_dir.display());
-    // The pipeline folder as `larp run` picks it (`run::pipelines_dir`),
-    // shown without making it. Its settings file is the title's, named by
-    // the game folder's manifest.
-    let settings = cfg.game_dir.as_deref().and_then(|game| {
-        let manifest = std::fs::read_to_string(game.join("MicrosoftGame.config")).ok()?;
-        let title = larp_hle::runtime::Title::from_manifest(&manifest);
-        Some(cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini"))
-    });
-    let setting = settings.as_deref().and_then(|s| larp_hle::settings::layer_value(s, "pipeline_cache_dir"));
-    let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
-    let (pipelines, from) = pipelines_shown(&cfg.cache_dir, env.as_deref(), setting.as_deref(), settings.as_deref());
-    println!("pipelines   : {}  ({from})", pipelines.display());
-    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir, &pipelines]) {
-        if let Err(e) = larp_core::ensure_outside_repo(p) {
-            println!("POLICY VIOLATION: {e}");
-        }
-    }
-    Ok(())
-}
-
-/// The pipeline folder `larp run` uses and what chose it
-/// (`larp_core::config::pipelines_override`: the environment's, then the
-/// title's settings file `settings`, else the cache's `pipelines`). A
-/// folder `larp run` cannot make or finds inside the source tree is said
-/// there, and the cache's is used.
-fn pipelines_shown(
-    cache_dir: &std::path::Path,
-    env: Option<&std::ffi::OsStr>,
-    setting: Option<&str>,
-    settings: Option<&std::path::Path>,
-) -> (std::path::PathBuf, String) {
-    use larp_core::config::{PipelinesFrom, pipelines_override};
-    match pipelines_override(env, setting) {
-        Some((dir, PipelinesFrom::Env)) => (dir, "from LARP_PIPELINE_CACHE_DIR".to_owned()),
-        Some((dir, PipelinesFrom::Settings)) => (
-            dir,
-            format!("from pipeline_cache_dir in {}", settings.map_or("settings.ini".into(), |s| s.display().to_string())),
-        ),
-        None => (cache_dir.join("pipelines"), "the cache's pipelines folder, the default".to_owned()),
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn config_shows_the_pipeline_folder_run_uses() {
-    use std::ffi::OsStr;
-    use std::path::Path;
-    let cache = Path::new(r"D:\cache");
-    let ini = Path::new(r"D:\data\7952987A\settings.ini");
-    let (dir, from) = pipelines_shown(cache, Some(OsStr::new(r"E:\pc")), Some(r"F:\pc"), Some(ini));
-    assert_eq!((dir.as_path(), from.as_str()), (Path::new(r"E:\pc"), "from LARP_PIPELINE_CACHE_DIR"));
-    let (dir, from) = pipelines_shown(cache, Some(OsStr::new("")), Some(r"F:\pc"), Some(ini));
-    assert_eq!(dir, Path::new(r"F:\pc"));
-    assert_eq!(from, r"from pipeline_cache_dir in D:\data\7952987A\settings.ini");
-    let (dir, from) = pipelines_shown(cache, None, None, Some(ini));
-    assert_eq!((dir, from.as_str()), (cache.join("pipelines"), "the cache's pipelines folder, the default"));
-}
-
-#[cfg(test)]
-#[test]
-fn translate_requires_a_positive_worker_count() {
-    let zero = Cli::try_parse_from(["larp", "translate", "--jobs", "0"]);
-    assert_eq!(zero.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
-    assert!(Cli::try_parse_from(["larp", "translate", "--jobs", "1"]).is_ok());
-    assert!(Cli::try_parse_from(["larp", "translate"]).is_ok());
 }
 
 /// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).
