@@ -447,18 +447,4 @@ impl LoadedImage {
     }
 }
 
-/// Why an address in an image could not be used for a hook.
-#[derive(Debug, thiserror::Error)]
-pub enum SlotError {
-    #[error("{rva:#x} is outside the image")]
-    OutsideImage { rva: u32 },
-    #[error("the pointer slot at {rva:#x} is not 8-byte aligned")]
-    Misaligned { rva: u32 },
-    #[error("the pointer slot at {rva:#x} is not in a data section")]
-    NotData { rva: u32 },
-    #[error("{rva:#x} is not in a code section")]
-    NotCode { rva: u32 },
-    #[error("the page of the slot at {rva:#x} could not be made writable: {error}")]
-    Unwritable { rva: u32, error: std::io::Error },
-}
 

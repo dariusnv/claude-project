@@ -81,7 +81,7 @@ pub(crate) fn replace_code(code: &mut [u8]) {
 
 /// The FNV-1a (64-bit) of a program's code as stored: with the code's length, the key of a
 /// [`Code`] rule.
-pub fn code_key(bytes: &[u8]) -> u64 {
+fn code_key(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })

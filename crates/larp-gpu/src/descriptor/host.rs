@@ -2654,11 +2654,8 @@ fn placed_texture_with(view: &View) -> Option<View> {
     let words: Option<[u32; 10]> = desc[..10].try_into().ok();
     // The view's format, or the description's if it names none.
     let format = if desc[0] != 0 { desc[0] } else { resource[8] };
-    match crate::resource::cast_at(address, resource, format) {
-        Some(Ok((written, _))) => {
-            return Some(View::Shader(written as usize, words));
-        }
-        _ => {}
+    if let Some(written) = crate::resource::cast_at(address, resource, format) {
+        return Some(View::Shader(written as usize, words));
     }
     let texture = crate::resource::texture_at(address, resource)?;
     Some(View::Shader(texture as usize, words))

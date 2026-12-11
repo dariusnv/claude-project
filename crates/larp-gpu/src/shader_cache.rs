@@ -118,7 +118,6 @@ fn translation(
             id,
             build(),
             larp_shader::emit::host_uses_wave32(),
-            false,
             &larp_shader::emit::rules_for(container),
             container,
             translate,
@@ -127,8 +126,8 @@ fn translation(
     }
 }
 
-/// The cache entry's converter: the build, host wave mode, diagnostics mark,
-/// rules and container in ([`KEYED`] bytes before the container), the encoded
+/// The cache entry's converter: the build, host wave mode, rules and
+/// container in ([`KEYED`] bytes before the container), the encoded
 /// translation out. `ran` tells a miss from a hit.
 struct Translate<F> {
     /// The converter's name: the translation or its quad mask variant.
@@ -152,27 +151,22 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
 }
 
-/// The key's bytes before the container: the build, the host wave mode, the
-/// diagnostics mark and the rules.
-const KEYED: usize = 32 + 1 + 1 + 32;
+/// The key's bytes before the container: the build, the host wave mode and
+/// the rules.
+const KEYED: usize = 32 + 1 + 32;
 
-/// `diagnostics`: whether this build's translation of the container is one a
-/// build without the diagnostics feature does not make
-/// (`larp_shader::emit::differs_by_diagnostics`). Only those entries are
-/// kept apart: every other translation is the same in both builds, which
-/// share them. `rules`: the digest of the rules by hash that apply to the
+/// `rules`: the digest of the rules by hash that apply to the
 /// container's program (`larp_shader::emit::rules_for`).
 fn cached(
     cache: &Cache,
     id: &'static str,
     build: &[u8; 32],
     wave32: bool,
-    diagnostics: bool,
     rules: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
+    let input = [&build[..], &[u8::from(wave32)], &rules[..], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
         id,
@@ -183,14 +177,11 @@ fn cached(
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
-        let read = {
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
-        };
-        if let Some(shader) = read {
-            let (counter, _) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
+        if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
+            let counter = if converter.ran.load(Ordering::Relaxed) {
+                &MISSES
             } else {
-                (&HITS, "from the cache")
+                &HITS
             };
             counter.fetch_add(1, Ordering::Relaxed);
             return Ok(shader);
@@ -415,7 +406,6 @@ fn page_boundary_shader_cache_replays_dispatch() {
             "shader.dxil",
             build,
             emit::host_uses_wave32(),
-            false,
             &emit::rules_for(container),
             container,
             translate,

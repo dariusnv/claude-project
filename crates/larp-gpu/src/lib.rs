@@ -36,7 +36,6 @@ pub mod mips;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
-/// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
 pub mod bvh;
 pub mod dlss;
 pub mod console;
@@ -89,10 +88,7 @@ mod watch;
 pub mod wcheap;
 pub mod wcdemand;
 
-pub use host::{
-    hide_cursor, on_every_report,
-    on_failure, on_report, window_message,
-};
+pub use host::{hide_cursor, on_failure, window_message};
 pub use output_mode::{set_output_sizes, set_present_size};
 pub use titleviews::title_memory_view;
 pub use watch::{

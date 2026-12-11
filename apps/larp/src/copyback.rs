@@ -32,9 +32,6 @@
 //!
 //! A buffer the layer cannot make is said and stops the process: there is
 //! no memory of the title's behind these addresses to fall back on.
-//! In diagnostics builds the water's samplers and the query step judge the
-//! buffers they read (`larp_gpu::copyback` `check`); in a release build
-//! no reader is detoured.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -421,16 +418,12 @@ pub(crate) unsafe fn item_block(item: usize, resource: usize, layout: usize) -> 
     }
 }
 
-// ----- The check's read points (diagnostics) -----
-
-
 /// Replaces the functions above in the image at `base`. All or none: every
 /// entry and the call site are compared before the first is written. The
 /// textures the card writes and the CPU reads by address are served only
 /// through their readback buffers, so a build with no table, or an image
 /// whose entries are not the code the table names, is an error that stops
-/// the run. In diagnostics builds the check's read points are detoured. Call before the title runs, after
-/// [`crate::mips::install`].
+/// the run. Call before the title runs, after [`crate::mips::install`].
 pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.copy_back) else {
         return Err("no table of the copies back's functions for this build (copies back): the textures the card \

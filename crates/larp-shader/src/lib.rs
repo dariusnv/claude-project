@@ -19,7 +19,7 @@ pub mod spill;
 pub mod structure;
 
 pub use dxbc::{Container, FourCC, Part};
-pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
+pub use dxil::{DxilProgram, ShaderKind};
 pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };

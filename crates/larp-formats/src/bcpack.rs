@@ -3,7 +3,7 @@
 //! format's constant tables are `bcpack-tables.bin` beside this file. BC2 needs
 //! tables of its own, which larp does not ship (no title data uses it).
 
-pub use fast_bcpack::{Error, TABLES_SIZE};
+pub use fast_bcpack::Error;
 
 const TABLE_FILE: &[u8] = include_bytes!("bcpack-tables.bin");
 

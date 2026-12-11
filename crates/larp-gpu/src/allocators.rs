@@ -60,11 +60,6 @@ struct State {
     frame: u64,
 }
 
-impl Drop for Pooled {
-    fn drop(&mut self) {
-    }
-}
-
 /// What a list holds of the allocator it was opened on, until its recording
 /// is done with: dropped, it gives the allocator back.
 pub(crate) struct Lease {

@@ -1495,31 +1495,15 @@ fn same_shape(written: &ResourceDesc, read: &ResourceDesc) -> bool {
         && element(written.format).is_some_and(|e| e.1 == 1 && Some(e) == element(read.format))
 }
 
-/// Why a shader view placed in the memory of a texture the host writes, in
-/// a format the pair table casts that texture's format to
-/// (`crate::formatviews`), is left to the copy ([`cast_at`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Left {
-    /// A shape [`alias_of`] would not take either.
-    Shape,
-    /// The texture's host copy is not castable to the format (made before
-    /// the rule, without the host's answer, or refused).
-    NotCastable,
-}
-
 /// For a shader view placed at `address` with the resource description
 /// `desc` (words), in `format` (the view's): the title texture the host
 /// writes there, if the pair table casts its format to `format`
-/// (`crate::formatviews`). `Ok`: that texture and its host copy (made now
-/// if it is not: whether it is castable is known only once it is made),
-/// castable to `format`, of the shape [`alias_of`] takes: the view is a
-/// view of it. `Err`: why the view is left to the copy. `None`: no such
-/// pair at that address.
-pub(crate) fn cast_at(
-    address: u64,
-    desc: &[u32; 14],
-    format: u32,
-) -> Option<Result<(This, std::sync::Arc<HostTexture>), Left>> {
+/// (`crate::formatviews`), of the shape [`alias_of`] takes, and its host
+/// copy (made now if it is not: whether it is castable is known only once it
+/// is made) castable to `format`: the view is a view of it. `None`: no such
+/// pair at that address, or the view is left to the copy (another shape, or
+/// a host copy made before the rule, without the host's answer, or refused).
+pub(crate) fn cast_at(address: u64, desc: &[u32; 14], format: u32) -> Option<This> {
     // SAFETY: 56 bytes in the description's layout.
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let written = {
@@ -1531,17 +1515,15 @@ pub(crate) fn cast_at(
             return None;
         }
         if !fills(&read) || !one_texture(&read) || !same_shape(w, &read) {
-            return Some(Err(Left::Shape));
+            return None;
         }
         written
     };
     // shortcut: as for `alias_of`'s answer, the texture is used after the
     // table's lock is let go: the title releases a texture only after the
     // lists that name it ran, and rewrites the views placed at it.
-    match hosted(written, true) {
-        Some((copy, _)) if copy.casts().contains(&format) => Some(Ok((written, copy))),
-        _ => Some(Err(Left::NotCastable)),
-    }
+    let (copy, _) = hosted(written, true)?;
+    copy.casts().contains(&format).then_some(written)
 }
 
 /// Whether `this` is a texture [`texture_at`] made for views placed in
@@ -1766,11 +1748,6 @@ impl HostTexture {
     /// The host texture's resource flags ([`HostTexture::flags`]).
     pub(crate) fn flags(&self) -> u32 {
         self.flags
-    }
-}
-
-impl Drop for HostTexture {
-    fn drop(&mut self) {
     }
 }
 

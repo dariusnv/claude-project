@@ -73,15 +73,6 @@ pub struct DxilProgram<'a> {
     pub trailer: &'a [u8],
 }
 
-/// Xbox additions recognised around the bitcode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct XboxExtras {
-    /// The prefix starts with an `XDAT` table.
-    pub xdat: bool,
-    /// The trailer contains an `xbop` blob (compiler options).
-    pub xbop: bool,
-}
-
 impl<'a> DxilProgram<'a> {
     pub fn parse(part: &'a [u8]) -> Result<Self, ShaderError> {
         let version = u32_at(part, 0)?;

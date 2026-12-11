@@ -58,13 +58,6 @@
 //! title memory to the copy ahead of the next submission
 //! (`crate::shadow::owned_sends`). Its release ([`released`]) gives the
 //! range back and lets the copy go.
-//!
-//! The registry of the heap's buffers (bind, initial data, write locks,
-//! ring membership, creation chain: [`registry`]) is kept in diagnostics
-//! builds (`crate::askwhy` reads it). In diagnostics builds the taken ring
-//! members' title bytes are hashed at their creation and at
-//! each write lock's close and again each frame where no lock is open
-//! ([`check`]): a difference is a CPU write with no event.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -180,18 +173,6 @@ pub fn creating(bind: u16, mem_flags: u16, allocates: bool, initial_data: bool) 
     OBJECT.with(|o| o.borrow_mut().take());
 }
 
-/// Why a candidate of the creation under way is not taken (diagnostics).
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum Left {
-    /// A ring member of a ring whose members are not taken.
-    Ring,
-    /// A readback ring.
-    Readback,
-    /// Its range is the GPU's in part already.
-    Overlap,
-}
-
 /// The layer registers a buffer resource over `[start, start + len)`
 /// (`crate::shadow::register`): if it is the buffer the title is creating
 /// on this thread and the take's rule holds, the range is the GPU's from
@@ -230,18 +211,12 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
         && c.mem_flags & 3 <= 1
         && c.mem_flags & 0x1F80 != 0x980
         && crate::regions::in_wc_heap(start, len);
-    let left = if !candidate {
-        None
-    } else if c.ring && !c.taken_ring {
-        Some(Left::Ring)
-    } else if (c.mem_flags >> 3) & 2 != 0 {
-        Some(Left::Readback)
-    } else if !crate::regions::take(start, len) {
-        Some(Left::Overlap)
-    } else {
-        None
-    };
-    let taken = candidate && left.is_none();
+    // Not taken: a member of a ring whose members are not taken, a readback
+    // ring, or a range that is the GPU's in part already.
+    let taken = candidate
+        && !(c.ring && !c.taken_ring)
+        && (c.mem_flags >> 3) & 2 == 0
+        && crate::regions::take(start, len);
     c.registered = Some((start, len, taken));
     // A buffer object of `crate::bufobj` (the API's creation is its
     // registration). A taken buffer is left out of that class for its
@@ -407,8 +382,7 @@ static READ_LOCKS_TAKEN: AtomicU64 = AtomicU64::new(0);
 /// start (must be 0): [`created`] gives the old one back.
 static STALE_TAKES: AtomicU64 = AtomicU64::new(0);
 
-// ----- The registry of the heap's buffers -----
-
+// ----- The title's buffers -----
 
 /// A title resource as its object says (`rage_gpu_buffer`: mem_flags at
 /// +0x10, memory at +0x18, count at +8 and stride at +0xC give `len`, the
@@ -416,8 +390,8 @@ static STALE_TAKES: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, Debug)]
 pub struct Resource {
     pub mem_flags: u16,
-    /// The bind flags (0x80: unordered access, written by shaders).
-    /// Read by the diagnostics only (`crate::askwhy`).
+    /// The bind flags (0x80: unordered access, written by shaders), said in
+    /// the warnings.
     pub bind: u16,
     pub memory: usize,
     /// count * stride: the buffer's bytes.

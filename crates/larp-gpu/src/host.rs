@@ -1588,25 +1588,6 @@ pub fn on_failure(report: fn(&str) -> !) {
     let _ = ON_FAILURE.set(report);
 }
 
-/// What the runtime prints with the diagnostics report, after the GPU side's
-/// lines (`larp-hle`: the storage module's counts, the settings
-/// manager's update), in the order they were added.
-static ON_REPORT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
-
-/// Adds to what the runtime prints with each diagnostics report.
-pub fn on_report(report: fn()) {
-    ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).push(report);
-}
-
-/// What the runtime prints with each report in every build, release too
-/// (`larp-hle` gameinput's line).
-static ON_EVERY_REPORT: OnceLock<fn()> = OnceLock::new();
-
-/// Sets what the runtime prints with each report, in every build.
-pub fn on_every_report(report: fn()) {
-    let _ = ON_EVERY_REPORT.set(report);
-}
-
 /// Ends the run on a host GPU failure: what failed and the removal reason.
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
@@ -3250,7 +3231,7 @@ enum Step {
     Fill(usize, usize, usize),
     /// Brings a range (address, bytes) of a buffer's host copy up to date:
     /// once per submission, whichever lists ask, until a `Copy` or `Run`
-    /// intervenes. With who asked (diagnostics, `crate::askwhy`).
+    /// intervenes.
     Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
     /// Work that may write title memory.
     Run(Box<dyn Fn() + Send>),
