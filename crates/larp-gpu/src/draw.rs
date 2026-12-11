@@ -5061,10 +5061,9 @@ impl State {
             // barrier at the start of the host list after it, `crate::list`
             // `cut`), and the title bounds nothing itself;
             // a clamp pass per such
-            // record changed the counts of none. The list's budget does not
-            // apply to it. Records executed in parts are clamped: a clamp
-            // binds a compute pipeline of its own and copies clamped active
-            // records into a place of a scratch buffer.
+            // record changed the counts of none. A record executed in parts
+            // is split: the split binds a compute pipeline of its own and
+            // writes the parts into a place of a scratch buffer.
             let unclamped = parts.is_none();
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
@@ -5072,10 +5071,10 @@ impl State {
                 Some((args.buffer.clone(), offset))
             };
             let Some((bounded, at)) = bounded else {
-                why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                why("not split (no split pipeline, or arguments not 4-byte aligned)");
                 return false;
             };
-            // (A clamp bound its own compute pipeline and root.)
+            // (The split bound its own compute pipeline and root.)
             if !unclamped {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
