@@ -64,7 +64,7 @@
 //! `k` levels starts at entry `E - k`. Branch labels are the title's addresses.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use larp_game::hooks::Function;
@@ -439,26 +439,6 @@ fn memory(texture: u64) -> u64 {
 fn set_memory(texture: u64, value: u64) {
     // SAFETY: the title's texture.
     unsafe { put(texture as usize + 0x18, value) }
-}
-
-/// What leaves the title's CPU reader or its colour ramp without an
-/// image; each said once (a release build prints them).
-#[derive(Clone, Copy)]
-enum Warn {
-    /// The CPU reader's texture's memory is no handle.
-    Reader,
-    /// The reader's plain image does not fit the item.
-    ReaderImage,
-    /// The colour ramp's texture has no plain image.
-    RampTexture,
-}
-
-static WARNED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
-
-fn warn(kind: Warn, what: impl FnOnce() -> String) {
-    if !WARNED[kind as usize].swap(true, Ordering::Relaxed) {
-        tracing::warn!("mips: {}", what());
-    }
 }
 
 /// A branch of the title's function that is not transcribed (each named
@@ -1439,7 +1419,6 @@ extern "system" fn readback_once() -> u64 {
         }
         let handle = memory(texture);
         if !layer::is_handle(handle) {
-            warn(Warn::Reader, || format!("the CPU reader's texture's memory is no handle ({handle:#x})"));
             return 0;
         }
         let Some(image) = layer::cpu_image(handle) else {
@@ -1475,13 +1454,6 @@ extern "system" fn readback_once() -> u64 {
         };
         let fits = image.width == width && image.height == height && image.depth == depth;
         let Some((row, rows, pitch, slice)) = layout.filter(|_| fits) else {
-            warn(Warn::ReaderImage, || {
-                format!(
-                    "the CPU reader's image ({}x{}x{}) does not fit its item ({width}x{height}x{depth}, format {format}), \
-                     or the item's layout is not the title's plain one: its table is left empty",
-                    image.width, image.height, image.depth
-                )
-            });
             finish_readback(t, item);
             return 0;
         };
@@ -2103,7 +2075,6 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
         return image.as_ptr() as u64;
     }
     let Some(image) = layer::level_image(handle, 0) else {
-        warn(Warn::RampTexture, || format!("the colour ramp's texture at handle {handle:#x} has no plain image: not sampled"));
         return 0;
     };
     // SAFETY: `tex_level_row_pitch_q(width, format, level)`.

@@ -1690,7 +1690,7 @@ extern "system" fn bvh_freed(memory: u64) -> u64 {
 
 /// Detours `xmem_alloc_wc_256_or_break` and `xmem_free_bvh` in the image at `base`, both or
 /// neither (both entries compared first), and gives `larp_gpu::bvh` the structure arena's
-/// global and the allocation-failure counts. True when both are in place: only then may the
+/// global. True when both are in place: only then may the
 /// builder's imports be hooked (`run.rs` `bvh_builder`), so that the title's structure memory
 /// is the layer's buffers exactly when the layer builds the title's structures. Until the
 /// imports are hooked the detours run the functions as they were. Call before the title runs.
