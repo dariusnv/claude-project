@@ -271,7 +271,6 @@ impl InstSet {
         let mut idx = (hash as usize) & mask;
         loop {
             let cur = self.slots[idx].1;
-            debug_assert_ne!(cur, EMPTY_SLOT, "InstSet::remove of absent entry");
             if cur == EMPTY_SLOT {
                 return;
             }

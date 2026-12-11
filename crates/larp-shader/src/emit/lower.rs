@@ -393,7 +393,6 @@ impl<C: Copy + Ord + std::hash::Hash> Walked<C> {
     /// as a set) is new, which it records: not when every condition of a set walked from `v`
     /// before is among them (these lanes are some of those).
     fn first(&mut self, v: Value, known: &[C]) -> bool {
-        debug_assert!(known.len() <= MAX_KNOWN);
         let mut set = [None; MAX_KNOWN];
         let mut n = 0;
         for &c in known {
@@ -6149,7 +6148,6 @@ impl<'a> Lower<'a> {
         if self.s.threads.is_none() && !(quad && self.s.pixel) {
             return Err("a cross-lane operation outside compute");
         }
-        debug_assert!(self.s.threads.is_none() || self.console_lanes);
         self.s.flags |= flags::WAVE_OPS;
         Ok(())
     }

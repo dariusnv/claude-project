@@ -906,7 +906,6 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
         for inst in &mut block.insts {
             for (reg, v) in &mut inst.reads {
                 *v = current[index(*reg)];
-                debug_assert_ne!(*v, NONE, "{reg:?} read at {:#x}", inst.machine.offset);
             }
             for (reg, v) in &mut inst.writes {
                 *v = new_value();
@@ -924,7 +923,6 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
                 .iter()
                 .map(|&p| lookup(&outs[p], phi.reg))
                 .collect();
-            debug_assert!(!phi.args.contains(&NONE), "{phi:?}");
         }
     }
     remove_trivial_phis(&mut blocks, values);

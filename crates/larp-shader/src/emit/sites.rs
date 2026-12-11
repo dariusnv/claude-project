@@ -658,18 +658,6 @@ pub(crate) struct Plan {
     sites: Vec<Planned>,
 }
 
-impl Plan {
-    /// Sites substituted.
-    pub(crate) fn len(&self) -> usize {
-        self.sites.len()
-    }
-
-    /// How the sites are substituted, for the log line.
-    fn mode(&self) -> &'static str {
-        "in place of the walks"
-    }
-}
-
 /// The sites of the program with this hash, checked against `p` (the program as decoded,
 /// without substitution, whose resources `native` describes): `None` when the program is not
 /// listed; otherwise the plan, or the name of the first check that failed.
@@ -2996,7 +2984,7 @@ fn drop_unreachable(blocks: &mut Vec<Block>) {
 }
 
 /// `p`, the program in `c`, with its sites substituted when it is listed and every check
-/// passes; the outcome is logged by program.
+/// passes; a failure is logged by program.
 pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Program) -> Option<Program> {
     let hash = super::by_hash::hash(c);
     match plan(hash, native, p)? {
@@ -3009,10 +2997,7 @@ pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Prog
                 note(hash, "translated with its walks: a per-lane resource loop proven on the program is not proven with the queries");
                 None
             }
-            Ok(q) => {
-                note(hash, &format!("{} sites as host ray queries, {}", plan.len(), plan.mode()));
-                Some(q)
-            }
+            Ok(q) => Some(q),
             Err(e) => {
                 note(hash, &format!("translated with its walks: the substitution: {e}"));
                 None
