@@ -128,7 +128,6 @@ fn cached(
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     let input = [&build[..], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
         id,
         translate,

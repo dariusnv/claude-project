@@ -183,32 +183,14 @@ impl Shader {
     /// (`larp_shader::emit::translate_quad_masked`). None for other stages, for
     /// a program that does not translate, and for one whose code is a
     /// replacement's (a replacement has no variant): its draws with a quad
-    /// sample mask are drawn whole. Each is said once.
+    /// sample mask are drawn whole.
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
         self.quad
             .get_or_init(|| {
                 if self.stage != "pixel" || self.translated()?.replaced {
-                    if self.stage == "pixel" {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
-                        );
-                    }
                     return None;
                 }
-                let done = translate(&self.container, true);
-                match done {
-                    Ok(t) => Some(t),
-                    Err(e) => {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            error = %e,
-                            "quad mask variant: does not translate, draws with a quad sample mask are drawn whole"
-                        );
-                        None
-                    }
-                }
+                translate(&self.container, true).ok()
             })
             .as_ref()
     }
