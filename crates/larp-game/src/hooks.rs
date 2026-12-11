@@ -124,11 +124,6 @@ pub struct PiecesGlobals {
     pub window_a: usize,
     pub window_size: usize,
     pub window_b: usize,
-    /// The vtables a buffer object has at its creation when placed in a
-    /// streamed resource (`gbuf_place_from_resource`) and when a vertex
-    /// buffer (`gbuf_vertex_buffer_create`, a vertex copy's in the arena).
-    pub placed_vtable: usize,
-    pub vertex_vtable: usize,
 }
 
 /// The streaming pager's statements about its physical chunks, the bytes
@@ -183,11 +178,6 @@ pub struct StreamedChunks {
 /// memory.
 #[derive(Debug, Clone, Copy)]
 pub struct WcHeapWrites {
-    /// `gbuf_ring_lock_write(ring, lock) -> bool`: sets the lock's resource
-    /// to the ring's member for this frame and mode 2, then jumps to
-    /// `tex_lock`. Detoured in diagnostics builds only, for the watched
-    /// rings below.
-    pub ring_lock: Function,
     /// `tex_unlock(lock)`: the end of every write window; called even when
     /// the lock failed (the caller zeroed the lock).
     pub unlock: Function,
@@ -250,49 +240,6 @@ pub struct WcHeapWrites {
     /// memory only when the buffer allocated it (mem_flags bit 2), so a
     /// buffer on borrowed memory is named here only.
     pub buffer_release: Function,
-    /// The rings and the thread state of the open-lock diagnostic.
-    pub watched_rings: WatchedRings,
-}
-
-/// The two rings whose write lock stays open while the render side
-/// records and submits, and what the ring functions read of the calling
-/// thread to choose a member (`gbuf_ring_lock_write`, `gbuf_ring_current_index`).
-#[derive(Debug, Clone, Copy)]
-pub struct WatchedRings {
-    /// Offsets in the image of the globals that hold them
-    /// (`rage_gpu_buffer_ring *`: members +0, flags +0x18, counter +0x20).
-    pub rings: &'static [usize],
-    /// The thread's flags byte in the title's static TLS block, and the
-    /// bits tested: set, the snapshot count is used, else the live one.
-    pub thread_flags: usize,
-    pub thread_mask: u8,
-    /// Offsets of the live game tick count (a dword) and of the pointer to
-    /// the snapshot count.
-    pub live_counter: usize,
-    pub snapshot_counter: usize,
-}
-
-/// The title's viewport records (`g_frame_viewports_q`), from which its
-/// post-processing pass takes the planes and the field of view it gives
-/// its upscaler: the camera of the frame being drawn, for frame generation
-/// (`larp_gpu::dlssfg`).
-#[derive(Debug, Clone, Copy)]
-pub struct Viewports {
-    /// Offset in the image of the records, and the size of one.
-    pub table: usize,
-    pub record: usize,
-    /// Offsets in the image of the two indices of the record in use (two
-    /// dwords): the first for a thread whose flags have none of
-    /// `thread_mask`, the second for the others (the threads that draw).
-    pub index: [usize; 2],
-    /// The thread's flags in the title's static TLS block.
-    pub thread_flags: usize,
-    pub thread_mask: u32,
-    /// In a record: the camera matrix (sixteen floats: the rows right, up,
-    /// back and position in the world), and the near and far distance, the
-    /// vertical field of view in degrees and the aspect (four floats).
-    pub camera: usize,
-    pub perspective: usize,
 }
 
 /// The title's two stores of render-target memory sized for the console
@@ -438,9 +385,8 @@ pub struct UpscalerMode {
 /// (`larp_gpu` `copyback::buffers`): the title functions
 /// `apps/larp` `copyback.rs` replaces whole (each with its first
 /// instructions, compared before the replacement's jump is written), the
-/// query step's call it retargets, the title functions and globals the
-/// replacements use, and the points where the diagnostics check judges the
-/// water's reads.
+/// query step's call it retargets, and the title functions and globals the
+/// replacements use.
 #[derive(Debug, Clone, Copy)]
 pub struct CopyBack {
     /// `tex_rtgt_cpu_view_init_q(view, rtgt, _)`: a region map's CPU view.
@@ -469,20 +415,6 @@ pub struct CopyBack {
     pub query_read: CallSite,
     pub calls: CopyBackCalls,
     pub globals: CopyBackGlobals,
-    /// The read points the check judges: `tex_water_region_map_sample_q(query,
-    /// out, xy)`, whose query holds the views' count at +12 and their CPU
-    /// addresses at +24 and +120, 32 bytes apart.
-    pub region_sample: Function,
-    /// The CPU water query's samplers, which the check judges:
-    /// `tex_water_set_b_sample_cpu(kind, cells, count, out)` reads set B's
-    /// slot `(slot + 1) % 3` ([`WaterSetB`]); `tex_water_query_sample_set_a_q(entry,
-    /// xy, out, out)` reads set A through the CPU pointers in `entry` at
-    /// `set_a_pointers` (the current and the previous slot of each of its
-    /// three samplers).
-    pub set_b_sample: Function,
-    pub set_b: WaterSetB,
-    pub set_a_sample: Function,
-    pub set_a_pointers: &'static [usize],
 }
 
 /// A direct call in title code: where it is and its five bytes.
@@ -564,24 +496,6 @@ pub struct CopyBackGlobals {
     pub tls_thread_id_set: usize,
 }
 
-/// Water set B as `tex_water_set_b_sample_cpu` reads it: a ring of three
-/// slots of records `{+0x10 CPU pointer, +0x28 CPU pointer, +0x30 written
-/// flag}`; the GPU writes slot `[slot]`, the CPU reads `(slot + 1) % 3`.
-#[derive(Debug, Clone, Copy)]
-pub struct WaterSetB {
-    /// Offset in the image of `g_tex_water_set_b_slot`.
-    pub slot: usize,
-    /// Per kind (0, 1, 2; a kind past 1 reads as 2): offset in the image of
-    /// slot 0's first record, the stride of the slots, and the records a
-    /// slot has, `record` apart.
-    pub kinds: [(usize, usize, usize); 3],
-    pub record: usize,
-    /// Offsets in a record of its targets' CPU pointers and of its written
-    /// flag (1 once the slot's write is recorded).
-    pub pointers: [usize; 2],
-    pub written: usize,
-}
-
 /// The video player's statement that a decoded frame is complete, which
 /// the texture events (`larp_gpu` `texevents`) hear for the movie's
 /// planes: the decoder writes them through pointers it keeps, with no
@@ -611,82 +525,6 @@ pub struct VideoPlanes {
     /// Sets and planes a set the player has at most.
     pub sets: u32,
     pub planes: u32,
-}
-
-/// Mip streaming's decisions, for the diagnostics counts that follow each
-/// mip slot (`larp_gpu` `texevents` `mips`). Read in the title's code;
-/// a mip slot is named by the u16 at texinfo+6, the index into the slot array.
-#[derive(Debug, Clone, Copy)]
-pub struct MipCounts {
-    /// `tex_mip_job_add_entry_q(job, texinfo, target, prio) -> u32`: adds
-    /// one entry to the job, cur = the slot's +13 byte, wanted = r8b
-    /// `target` (a level count; more is a load). Returns 0 added, 1 the
-    /// job's page budget (job+36) passed, 2 its ring full. Four register
-    /// arguments, none on the stack; one caller,
-    /// `tex_mip_job_fill_from_requests_q` @0x144F9A598, which sets
-    /// `starved` on a 1.
-    pub add_entry: Function,
-    /// `tex_mip_request_eligible_q(class, slot, job, target, force) -> u8`:
-    /// ecx the class key (low 12 bits the class), dx the slot, r8 the job,
-    /// r9b the target, the fifth (force) on the stack. Unless force, 0
-    /// when `(slot+12 == 0 || n >= target) && job+0x90 >= limits[0]`, or
-    /// `job+0x70 >= limits[1]`, or `job+0x74 > limits[2]`, in that order
-    /// (n = class word +4 bits 24-26); then 0 when the slot's +10 word is
-    /// nonzero and the class has n >= 2 (or n == 1 with more than one
-    /// level entry): one job per texture. One caller, the same @0x144F9A4C8.
-    pub eligible: Function,
-    /// `tex_stream_budget_lower_caps(&saved, shortfall, lo, hi) -> u32`:
-    /// lowers the lowest-priority owners' caps one band until the
-    /// shortfall (rdx, bytes) is covered, adding what it saves to the i64
-    /// at rcx; does nothing for a shortfall of 0. Four register arguments.
-    pub lower_caps: Function,
-    /// `tex_stream_records_expire_q(map)`: ages every record and releases
-    /// the handle of each whose age reached its timeout, through
-    /// `release`. One argument.
-    pub expire: Function,
-    /// `tex_stream_handle_release(&handle)`: a live handle (low 29 bits
-    /// nonzero) leaves its owner's band; the handle := 0x80000000. One
-    /// argument; called from many sites.
-    pub release: Function,
-    /// `tex_stream_record_init_q(record, handle, band, ...)`: a stream
-    /// record made (seven arguments, three on the stack, the sixth a float).
-    pub record_init: Function,
-    /// `tex_stream_owner_set_band(owner, band)`: the owner's band (byte
-    /// +13 bits 4-6) moves to dl (0..3, 3 the finest; 4 none); returns at
-    /// once when it is already that band. Two arguments.
-    pub set_band: Function,
-    /// Offsets in the image: `g_tex_mip_slots` (a pointer to the 16-byte
-    /// slots: +0 texture, +10 load / +11 drop counters, +12 requested,
-    /// +13 last queued, +14 resident), `g_tex_mip_class_table` (56-byte
-    /// classes), the three job limits (u32 each, 4 apart), and
-    /// `g_mem_stream_starved` (byte, set when a job's page budget refused
-    /// an entry; cleared once a frame by `xmem_stream_pressure_frame_update_q`).
-    /// The texture's `rage_tex_desc` is at +0x38 (u16 width, height, u8
-    /// format at +7, mip levels at +0xA). Then `g_mem_stream_pressure`
-    /// (byte, 1 while frames are starved), `g_mem_stream_pressure_reserve`,
-    /// `g_mem_stream_pool_used`, `g_mem_stream_pool_budget` (u64 bytes
-    /// each), `g_frame_step_ms_q` (u32). Then what scales the stream
-    /// distance and the bands (`tex_stream_frame_tick_q`): `view`, the
-    /// streaming tick's viewport (f32 field of view, f32 aspect, u32
-    /// width); `scales`, four f32 (the projected scale at 3840x2160, the
-    /// current viewport's, s = exp2(-mip bias) and s squared); and
-    /// `mip_bias`, the samplers' global mip bias the upscaler sets (f32).
-    /// `motion`, the streaming motion state: +0x10 the speed (f32), +0x1D
-    /// the byte that lets `tex_stream_band_motion_demote_q` lower a rising
-    /// band, +0x30 `g_tex_stream_speed_threshold_q` (f32).
-    pub slots: usize,
-    pub classes: usize,
-    pub limits: usize,
-    pub starved: usize,
-    pub pressure: usize,
-    pub reserve: usize,
-    pub used: usize,
-    pub budget: usize,
-    pub step: usize,
-    pub view: usize,
-    pub scales: usize,
-    pub mip_bias: usize,
-    pub motion: usize,
 }
 
 /// The title's settings manager, through which the layer's settings
@@ -933,13 +771,6 @@ pub struct HeapEvents {
     /// handle with the frame counter, bound or not; a handle not stamped
     /// since it was written is bound for the first time. Once per draw.
     pub material_bind: Function,
-    /// `sub_144EE0570(geometry, record, ..)` (six arguments): writes one
-    /// 116-byte ray-tracing hit record at `record`; `*geometry` is the
-    /// material, and the record's dword at `hit_table_at` is not 0 when it
-    /// names the material's texture-index table (H[n], which it stamps).
-    /// Detoured in diagnostics builds only (`larp_gpu` `tableslots`).
-    pub hit_record: Function,
-    pub hit_table_at: usize,
     /// `gpupool_record48_rebuild_q(set) -> u64`: writes one 48-byte record
     /// of the record pool (R3) when the set's word at `rebuild_at` is
     /// negative at entry; returns the record's index in its low bits.
@@ -1073,11 +904,10 @@ pub struct FrameHeapGlobals {
 #[derive(Debug, Clone, Copy)]
 pub struct TransientPages {
     /// Offsets in the image, written once by `transient_pool_init`:
-    /// `g_transient_pool_base` (u64, page 0's address), `g_transient_pool_size`
-    /// (u64 bytes), `g_transient_page_count` and `g_transient_page_size`
-    /// (u32 each). Page i is [base + i * size, + size).
+    /// `g_transient_pool_base` (u64, page 0's address),
+    /// `g_transient_page_count` and `g_transient_page_size` (u32 each).
+    /// Page i is [base + i * size, + size).
     pub pool_base: usize,
-    pub pool_size: usize,
     pub page_count: usize,
     pub page_size: usize,
     /// In a submit batch: its first entry (a pointer). In an entry: the
@@ -1134,9 +964,6 @@ pub struct MaterialInstances {
     /// In P: t, the texture-index table's slots (a byte; 4 bytes each).
     pub table_slots_at: usize,
     pub table_slot: usize,
-    /// The title's global `g_desc_view_index_base`: the record of view slot
-    /// 0, from which a table's slot numbers count in records.
-    pub view_index_base: usize,
     /// In the bind descriptor (bytes): the table's root constant
     /// (`no_root_constant`: none) and its view flag (non-zero: bound as a
     /// view); either names the table. Then the count c of texture indices,
@@ -1161,23 +988,6 @@ pub struct RecordPool {
     pub records_at: usize,
     pub stride_at: usize,
     pub record: usize,
-}
-
-/// TEMPORARY (phone audio): the title's speech functions, detoured in a
-/// diagnostics build to log each line played and each change of a speech
-/// sound's prepare result (`apps/larp` `hooks.rs` `speech`).
-#[derive(Debug, Clone, Copy)]
-pub struct Speech {
-    /// `aud_speech_line_play_q(line, params) -> byte`: `line+48` points at
-    /// the line's description (+0 and +8 its two names, +16 its volume
-    /// type), `params+96` the route object's hash, `params+404` the player
-    /// index the route set; after it, `line+24` holds the speech sound
-    /// (state +532, 6 is dead) and that its owner at +456. 0 is failure.
-    pub line_play: Function,
-    /// `aud_speech_prepare_sound_q(owner, slot, a3)` and its override
-    /// `aud_speech_prepare_with_dsp_q`: 0 ready, 1 pending, 2 failed.
-    pub prepare_sound: Function,
-    pub prepare_with_dsp: Function,
 }
 
 /// The audio mixer's lock leak, and the title's mode without an audio
@@ -1292,7 +1102,6 @@ pub struct Hooks {
     pub record_set_guard: Option<RecordSetGuard>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
-    pub viewports: Option<Viewports>,
     /// `xmem_alloc_wc_256_or_break(size) -> address`: a block of ray-tracing structure memory
     /// from the write-combined heap (it calls `xmem_alloc_bvh_q(size, 1)` and breaks on a null
     /// return). Its callers: the structure arena's block (`xmem_bvh_arena_create_q`), each top
@@ -1312,9 +1121,6 @@ pub struct Hooks {
     /// range it handed out there, 0 for an address it did not hand out, and entry +0xC0 (this,
     /// address) whether the address lies in its block (`larp_gpu::bvh`).
     pub bvh_arena: Option<usize>,
-    /// Offset in the image of `g_mem_bvh_alloc_fail_count_q`: two qwords counting the title's
-    /// failed allocations of structure memory (read by diagnostics builds).
-    pub bvh_alloc_fail: Option<usize>,
     /// `desc_view_pool_free(slot)`: gives a slot of the view heap's pool of
     /// single views back by storing the free list's link into the first
     /// dword of the slot's 32-byte record; no device call. The only writer
@@ -1327,11 +1133,9 @@ pub struct Hooks {
     /// `lod_scale`).
     pub lod_scale: Option<LodScale>,
     pub copy_back: Option<CopyBack>,
-    pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
-    pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, its `sas` branch, 3c3ed03):
     /// the jump to where the title turns the last frame's camera towards
@@ -1446,8 +1250,6 @@ const HOOKS: &[Hooks] = &[Hooks {
             window_a: 0x9E1_DAC0,
             window_size: 0x9E1_DAC8,
             window_b: 0x9E1_DAD0,
-            placed_vtable: 0x61E_0350,
-            vertex_vtable: 0x65F_6FB0,
         },
         graphics_address_at: 0xDA40,
         graphics_size_at: 0xDA60,
@@ -1559,12 +1361,6 @@ const HOOKS: &[Hooks] = &[Hooks {
         table_at: 0x10,
     }),
     wcheap: Some(WcHeapWrites {
-        ring_lock: Function {
-            rva: 0x512_1550,
-            // Three pushes and the frame's allocation.
-            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
-            rip_relative: &[],
-        },
         unlock: Function {
             rva: 0x4E8_ABE0,
             // The lock kept in r8, the load of its unmap resource.
@@ -1628,27 +1424,6 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x56, 0x48, 0x83, 0xEC, 0x40],
             rip_relative: &[],
         },
-        watched_rings: WatchedRings {
-            // ymmword_147BE0328 (per-entity slots), g_gbuf_ring_14AB56208_q
-            // (fire voxel records).
-            rings: &[0x7BE_0328, 0xAB5_6208],
-            thread_flags: 0x12D8,
-            thread_mask: 6,
-            // g_frame_game_tick_count, g_frame_tick_count_render_ptr.
-            live_counter: 0xABC_E29C,
-            snapshot_counter: 0xABC_E2A8,
-        },
-    }),
-    viewports: Some(Viewports {
-        // g_frame_viewports_q; g_frame_render_thread +0x58 and +0x5C, as
-        // pass_postfx_chain_q picks between them.
-        table: 0xA94_BBB0,
-        record: 0x730,
-        index: [0xA21_0D10, 0xA21_0D14],
-        thread_flags: 0x12D8,
-        thread_mask: 0x26,
-        camera: 0xC0,
-        perspective: 0x6D0,
     }),
     subrender: Some(&crate::subrender::SUBRENDER),
     capacities: Some(Capacities {
@@ -1778,7 +1553,6 @@ const HOOKS: &[Hooks] = &[Hooks {
     // A push and the frame's allocation.
     bvh_free: Some(Function { rva: 0xBF_AFB0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] }),
     bvh_arena: Some(0x842_0808),
-    bvh_alloc_fail: Some(0x840_DB20),
     // mov rax, rcx; sub rax, [the pool's base], RIP-relative.
     view_pool_free: Some(Function {
         rva: 0x4FB_0580,
@@ -1849,49 +1623,6 @@ const HOOKS: &[Hooks] = &[Hooks {
             tls_thread_id: 0x1438,
             tls_thread_id_set: 0x1440,
         },
-        // push r15, r14, r13, r12.
-        region_sample: Function { rva: 0x51D_CFF0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
-        // push r14, rsi, rdi, rbp, rbx.
-        set_b_sample: Function { rva: 0x4_7640, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
-        set_b: WaterSetB {
-            slot: 0x7B9_9A38,
-            kinds: [(0x7B9_96B0, 0x40, 1), (0x7B9_9770, 0x78, 2), (0x7B9_98D8, 0x40, 1)],
-            record: 0x38,
-            pointers: [0x10, 0x28],
-            written: 0x30,
-        },
-        // push r15, r14, r13.
-        set_a_sample: Function { rva: 0x124_E100, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
-        set_a_pointers: &[0x20, 0x38, 0x60, 0x78, 0xA0, 0xB8],
-    }),
-    mip_counts: Some(MipCounts {
-        // push r15, r14, r13.
-        add_entry: Function { rva: 0xF_CFB0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
-        // push rsi; push rdi; and ecx, 0FFFh.
-        eligible: Function { rva: 0xF_CF00, entry: &[0x56, 0x57, 0x81, 0xE1, 0xFF, 0x0F, 0x00, 0x00], rip_relative: &[] },
-        // push r15, r14, r13.
-        lower_caps: Function { rva: 0x3E4_5000, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
-        // push r15, r14, r13.
-        expire: Function { rva: 0x4E4_63F0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
-        // push rsi; sub rsp, 20h.
-        release: Function { rva: 0x4E3_AF50, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
-        // push r14, rsi, rdi, rbp.
-        record_init: Function { rva: 0x51A_C1F0, entry: &[0x41, 0x56, 0x56, 0x57, 0x55], rip_relative: &[] },
-        // push r15, r14, rsi, rdi.
-        set_band: Function { rva: 0x4DA_C230, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57], rip_relative: &[] },
-        slots: 0x9C3_E108,
-        classes: 0x9C3_E1D0,
-        limits: 0x9C3_E1C0,
-        starved: 0x98D_26D0,
-        pressure: 0x98C_C2A6,
-        reserve: 0x98C_C298,
-        used: 0x98D_26D8,
-        budget: 0x9C3_E060,
-        step: 0xAB5_D020,
-        view: 0x712_8818,
-        scales: 0x712_8834,
-        mip_bias: 0x75B_3120,
-        motion: 0x98D_7800,
     }),
     video_planes: Some(VideoPlanes {
         // push rsi, rdi, rbx; sub rsp, 20h.
@@ -1935,9 +1666,6 @@ const HOOKS: &[Hooks] = &[Hooks {
         material_rebuild_textures: Function { rva: 0x249_A790, entry: &[0x55, 0x41, 0x57, 0x41, 0x56], rip_relative: &[] },
         // push r15, r14, r13.
         material_bind: Function { rva: 0x4DA_8BD0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
-        // push r15, r14, r13.
-        hit_record: Function { rva: 0x4EE_0570, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
-        hit_table_at: 64,
         // push r14, rsi, rdi, rbx.
         record_rebuild: Function { rva: 0x4F3_F640, entry: &[0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
         // push r15, r14, r13.
@@ -1988,7 +1716,6 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         transient: TransientPages {
             pool_base: 0x75D_F1B8,
-            pool_size: 0x75D_F1D0,
             page_count: 0x75D_F1C8,
             page_size: 0x75D_F1CC,
             batch_entries_at: 0x58,
@@ -2019,7 +1746,6 @@ const HOOKS: &[Hooks] = &[Hooks {
             param_constant: 3,
             table_slots_at: 3325,
             table_slot: 4,
-            view_index_base: 0xA94_3AA8,
             bind_root_at: 0,
             bind_view_at: 1,
             bind_textures_at: 2,
@@ -2044,12 +1770,6 @@ const HOOKS: &[Hooks] = &[Hooks {
             CallSite { rva: 0x359_DF10, bytes: [0xE8, 0x1B, 0xB5, 0xC0, 0xFD] },
         ],
         range_at: 0xF50,
-    }),
-    speech: Some(Speech {
-        // push r15, r14, r13 / push r15, r14, r12 / push r14, rsi, rdi, rbp, rbx.
-        line_play: Function { rva: 0x1AA_9BB0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
-        prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
-        prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
     audio_mix_unlock: Some(AudioMixUnlock {
         // je title+0x526_7CFB (the epilogue and ret that skip the unlock).
