@@ -293,9 +293,6 @@ struct Entry {
 
 const TABLE: &[Entry] = include!("sites/table.rs");
 
-/// Programs in the table.
-pub const PROGRAMS: usize = TABLE.len();
-
 /// Host structure views a program may query: the root SRVs [`SLOT_RTAS`]`..+RTAS_VIEWS`.
 pub const RTAS_VIEWS: u8 = 4;
 /// The root SRV `t<SLOT_RTAS + k>` in `ROOT_CBV_SPACE`: the host top-level structure for the
@@ -335,7 +332,7 @@ pub fn listed(hash: u64) -> bool {
     TABLE.iter().any(|e| e.hash == hash)
 }
 
-/// The place in the table (below [`PROGRAMS`]) of the program with this hash.
+/// The place in the table of the program with this hash.
 pub fn program(hash: u64) -> Option<usize> {
     TABLE.iter().position(|e| e.hash == hash)
 }

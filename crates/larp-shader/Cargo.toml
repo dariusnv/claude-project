@@ -38,3 +38,7 @@ host = ["dep:windows"]
 
 [lints]
 workspace = true
+
+# Data tables the code `include!`s, not modules.
+[package.metadata.cargo-shear]
+ignored-paths = ["src/emit/by_hash/*.rs", "src/emit/sites/table.rs"]
