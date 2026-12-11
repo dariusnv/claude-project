@@ -540,8 +540,6 @@ pub(crate) struct HostPipeline {
     /// (`larp_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
-    /// Its shaders, for reports of slow submissions.
-    pub(crate) name: String,
     /// The title's sample count and sample mask for it (1 and all enabled for
     /// compute): what the quad sample mask is compared with
     /// (`crate::draw::State::quad_class`).
@@ -562,25 +560,20 @@ enum Fallback<T> {
 }
 
 /// A graphics pipeline by `make(with_gs)`: with the rectangle geometry
-/// stage if `gs`, once more without it (after `retrying`) if the host
-/// refused that. A creation `passed_over` says was passed over, the first
-/// or the one without the geometry stage, is neither tried again nor
-/// refused.
+/// stage if `gs`, once more without it if the host refused that. A creation
+/// `passed_over` says was passed over, the first or the one without the
+/// geometry stage, is neither tried again nor refused.
 fn with_rect_fallback<T>(
     gs: bool,
     mut make: impl FnMut(bool) -> windows::core::Result<T>,
     passed_over: impl Fn() -> bool,
-    retrying: impl FnOnce(),
 ) -> Fallback<T> {
     let made = make(gs);
     if made.is_err() && passed_over() {
         return Fallback::PassedOver;
     }
     let (made, gs) = match made {
-        Err(_) if gs => {
-            retrying();
-            (make(false), false)
-        }
+        Err(_) if gs => (make(false), false),
         made => (made, gs),
     };
     match made {
@@ -849,7 +842,6 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -888,7 +880,6 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -905,10 +896,7 @@ impl HostPipeline {
         if g.topology.0 == RECTANGLES {
             let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
             let vs = &stages[0].0.translated()?.host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
-                Ok(gs) => rect_gs = Some(gs),
-                Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
-            }
+            rect_gs = larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])).ok();
         }
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
@@ -990,9 +978,6 @@ impl HostPipeline {
                 }
             },
             super::blobs::passed_over,
-            || {
-                tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
-            },
         );
         let pso = match made {
             Fallback::Made(pso, with_gs) => {
@@ -1014,7 +999,6 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
-            name: format!("{shaders:?}"),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
@@ -1296,17 +1280,7 @@ fn serialize_root_signature(
     // full before it is released.
     unsafe {
         let mut blob: Option<ID3DBlob> = None;
-        let mut error: Option<ID3DBlob> = None;
-        if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
-            if let Some(error) = error {
-                let text = std::slice::from_raw_parts(
-                    error.GetBufferPointer().cast::<u8>(),
-                    error.GetBufferSize(),
-                );
-                tracing::warn!("host root signature: not serialized: {}", String::from_utf8_lossy(text));
-            }
-            return Err(e);
-        }
+        D3D12SerializeVersionedRootSignature(&desc, &mut blob, None)?;
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());

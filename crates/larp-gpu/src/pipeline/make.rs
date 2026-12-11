@@ -958,8 +958,7 @@ fn listed() {
         }
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
+    if spawned.is_err() {
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     }
     progress();
@@ -1383,9 +1382,7 @@ fn workers() -> bool {
                         finished();
                     }
                 });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "host pipeline workers: one not started");
-            } else {
+            if spawned.is_ok() {
                 running = true;
             }
         }

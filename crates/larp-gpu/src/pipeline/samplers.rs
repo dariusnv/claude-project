@@ -106,10 +106,9 @@ pub(crate) fn prime(device: &ID3D12Device) {
     for w in &seeded {
         match root_with(device, w) {
             Ok(root) => roots.push(root),
-            Err(e) => {
+            Err(_) => {
                 // The places after it would be off: [`places`] then names
                 // every blob for this run alone.
-                tracing::warn!(error = %e, sampler = ?w, "static samplers: one was refused, pipelines with any are not kept");
                 let _ = MADE.set(Mutex::new(Made {
                     samplers: Vec::new(),
                     seeded_len: 0,
@@ -232,13 +231,7 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
         &PRIMED_TITLE_OK,
         made,
         samplers,
-        |w| match root_with(device, w) {
-            Ok(root) => Some(root),
-            Err(e) => {
-                tracing::warn!(error = %e, "static samplers: refused");
-                None
-            }
-        },
+        |w| root_with(device, w).ok(),
     )
 }
 

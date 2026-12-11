@@ -1431,7 +1431,7 @@ impl Picks {
     /// Appends every slot whose watched range meets any range in `changes`
     /// (which must be sorted and disjoint, as returned by [`joined`]),
     /// visiting each matching watched range at most once (matching the prior
-    /// linear scan so `out` and `why[2]` are never inflated by multi-bucket or
+    /// linear scan so `out` is never inflated by multi-bucket or
     /// multi-change duplicates).
     fn slots_meeting(&mut self, changes: &[(u64, u64)], out: &mut Vec<u32>) {
         if changes.is_empty() || self.by_watch.is_empty() {
@@ -2696,27 +2696,14 @@ impl State {
         match (self.roots_ref(compute).get(usize::from(slot)), root) {
             (Some(Root::Table(handle)), RootType::Table) => match self.heap_of(*handle) {
                 Some(heap) => (handle - heap.start) as u32,
-                None => {
-                    once!(
-                        handle = format_args!("{handle:#x}"),
-                        "descriptor table: outside the bound heaps, read as 0"
-                    );
-                    0
-                }
+                None => 0,
             },
             (Some(Root::Constants(c)), RootType::Constants) => {
                 c.get(dword as usize).copied().unwrap_or(0)
             }
             // The host's own ([`Self::host_word`]): no root argument.
             (_, RootType::Other(_)) => 0,
-            _ => {
-                once!(
-                    slot,
-                    ?root,
-                    "root argument: a shader reads one the title did not set, it reads 0"
-                );
-                0
-            }
+            _ => 0,
         }
     }
 
@@ -2771,7 +2758,6 @@ impl State {
             return 0;
         }
         if kind != USER_VIEW_ADDRESS && kind != USER_VIEW_ADDRESS + 1 {
-            once!(kind, "host value: a shader reads one this build does not know, it reads 0");
             return 0;
         }
         // The title address of the buffer view at that dword of the table,
@@ -2789,9 +2775,6 @@ impl State {
                     .or_else(|| crate::bvh::structure_view(view))
             })
             .unwrap_or(0);
-        if address == 0 {
-            once!(slot, dword, view = ?view, "buffer view address: a shader takes it of a view that is not there, it reads 0");
-        }
         if kind == USER_VIEW_ADDRESS {
             address as u32
         } else {
@@ -3187,7 +3170,6 @@ impl State {
                     }
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
-                        once!(slot, "root view: a shader reads one the title did not set");
                         // A root view left unset is undefined: zeros.
                         if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
                             return false;
@@ -3250,10 +3232,7 @@ impl State {
                 }
                 let address = match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::View(address, _)) => Some(address),
-                    _ => {
-                        once!(slot, "root view: a shader writes through one the title did not set");
-                        None
-                    }
+                    _ => None,
                 };
                 if !self.root_uav(list, address, param, compute, writes) {
                     return false;
@@ -3277,7 +3256,6 @@ impl State {
             let s = crate::shadow::find(a, 1)?;
             let flags = s.host_shape().1;
             if flags.0 & UNORDERED == 0 {
-                once!("root UAV: of a buffer whose host copy shaders cannot write");
                 return None;
             }
             Some(s)
@@ -3371,10 +3349,7 @@ impl State {
         match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
             (false, 0) => Some(gpu),
-            (false, _) => {
-                once!(address = format_args!("{address:#x}"), "root SRV: not on 16 bytes, it reads zeros");
-                None
-            }
+            (false, _) => None,
         }
     }
 
@@ -3652,7 +3627,6 @@ impl State {
         // The console's structure builder never runs (`crate::bvh`): reached only with its
         // calls not hooked.
         if crate::pipeline::is_builder(self.pipeline as This) {
-            once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
             return;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
@@ -3906,7 +3880,6 @@ impl State {
             let picks: &[u32] = if table_plan.halves.last().is_none_or(|&k| k < LIST_MOST) {
                 &table_plan.halves
             } else {
-                once!(slot, "table entry: one selected past the most a list holds is not written");
                 selected.clear();
                 selected.extend(table_plan.halves.iter().copied().filter(|&k| k < LIST_MOST));
                 &selected[..]
@@ -3954,15 +3927,6 @@ impl State {
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
-                if reach > built.count {
-                    once!(
-                        slot,
-                        reach,
-                        count = built.count,
-                        "table entry: a stage names or selects one at or past the table's size, it reads the null \
-                         slot"
-                    );
-                }
                 let start = words.len();
                 words.extend_from_slice(&built.words);
                 words.resize(start + len.max(reach as usize), host.title_null());
@@ -4495,15 +4459,9 @@ impl State {
         kept: Option<(Own, u32)>,
     ) -> Option<Entry> {
         use crate::descriptor::stage::{self, Got};
-        let count = |_what: usize| {
-        };
-        let (staged_kind, constant_kind, single_kind, null_kind, elsewhere_kind, constant_made_kind) = (0, 0, 0, 0, 0, 0);
         // The word kept for the entry, if it was of this kind.
         let kept_as = |own: Own| kept.and_then(|(was, word)| (was == own).then_some(word));
-        let as_constants = || {
-        };
         if title.is_none() {
-            count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
         let record = crate::descriptor::staged_record(handle);
@@ -4517,8 +4475,6 @@ impl State {
         {
             let ready = self.seen.ready(list, n, kind, q.texture);
             if ready.is_some() || !read {
-                count(staged_kind);
-                as_constants();
                 let lasts = ready.unwrap_or(Lasts::Counts);
                 return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
             }
@@ -4528,12 +4484,9 @@ impl State {
         let after = |view: &View, staged: Option<&stage::Taken>| {
             if read { readable(list, kind, view, staged) } else { None }
         };
-        let null_read = |_view: &View| {
-        };
         let view = match record {
             Some(r) if staged_here => match stage::take(&r) {
                 Got::Staged(taken) => {
-                    let why = 0;
                     let index = taken.index();
                     let n = stage::numbered(index);
                     match n {
@@ -4545,27 +4498,20 @@ impl State {
                         }
                     }
                     let texture = taken.is_texture();
-                    debug_assert_eq!(texture, crate::descriptor::host::is_texture_view(taken.view()));
-                    // (A view whose making noted something is made
-                    // readable at every use: the note is counted so.)
                     if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
                         && let Some(steady) = after(taken.view(), Some(&taken))
                         && let Some(n) = n
-                        && why == 0
                     {
                         self.seen.made_ready(list, n, steady);
                     }
                     // Owed at its next read unless the list's bits say the
                     // slot is ready for the kind.
                     let ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
-                    count(staged_kind);
-                    as_constants();
                     let lasts = ready.unwrap_or(Lasts::Counts);
                     return Some(Entry { word: index, owed: ready.is_none(), lasts, own: Own::None });
                 }
                 Got::Direct(view) | Got::Other(view) => Some(view),
                 Got::Refused(view) => {
-                    null_read(&view);
                     let index = match kept_as(Own::Refused) {
                         Some(index) => index,
                         None => {
@@ -4575,19 +4521,11 @@ impl State {
                         }
                     };
                     let steady = after(&view, None);
-                    count(single_kind);
-                    as_constants();
                     return Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
                 }
                 Got::Gone => None,
             },
-            _ => {
-                let view = crate::descriptor::view(handle);
-                if record.is_some() && view.as_ref().is_some_and(|v| !matches!(v, View::Constant(..))) {
-                    count(elsewhere_kind);
-                }
-                view
-            }
+            _ => crate::descriptor::view(handle),
         };
         let constants = |word: u32| Some(Entry { word, owed: false, lasts: Lasts::List, own: Own::Place });
         // A constant view's place, kept: its bytes were asked for when it was
@@ -4595,7 +4533,6 @@ impl State {
         if matches!(view, Some(View::Constant(..)))
             && let Some(word) = kept_as(Own::Place)
         {
-            count(constant_kind);
             return constants(word);
         }
         match view {
@@ -4605,26 +4542,19 @@ impl State {
             // hold no fewer than four bytes, which no fill writes.)
             Some(View::Constant(address, size)) if address == 0 || size == 0 => {
                 let index = self.null_constants(heap_key, host)?;
-                count(constant_kind);
                 constants(index)
             }
             // A constant view: where its constants lie, for the shader's
             // raw loads (`larp_shader::emit::SLOT_TABLES`).
             Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, address, size) {
                 Some(Constants::InHeap(units)) => {
-                    count(constant_kind);
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset)) => {
-                    let (index, made) = self.const_at_slot(heap_key, host, &buffer, offset, size)?;
-                    if made {
-                        count(constant_made_kind);
-                    }
-                    count(constant_kind);
+                    let index = self.const_at_slot(heap_key, host, &buffer, offset, size)?;
                     constants(index)
                 }
                 None => {
-                    count(null_kind);
                     Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
                 }
             },
@@ -4639,17 +4569,10 @@ impl State {
                         index
                     }
                 };
-                null_read(&view);
                 let steady = after(&view, None);
-                count(single_kind);
-                as_constants();
                 Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
             }
-            None => {
-                once!("table entry: one its layout names holds no view, it is given the null slot");
-                count(null_kind);
-                Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
-            }
+            None => Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None }),
         }
     }
 
@@ -4710,18 +4633,18 @@ impl State {
         buffer: &ID3D12Resource,
         offset: u64,
         size: u32,
-    ) -> Option<(u32, bool)> {
+    ) -> Option<u32> {
         // (With the room a constant buffer view of them had:
         // each source holds them on 256 bytes.)
         let aligned_size = u64::from(size).next_multiple_of(256);
         let key = (heap_key, buffer.as_raw() as usize, offset, aligned_size);
         if let Some(&cached) = self.const_at_cache.get(&key) {
-            return Some((cached, false));
+            return Some(cached);
         }
         let index = self.single(heap_key, host)?;
         host.raw_at(index, buffer, offset, aligned_size);
         self.const_at_cache.insert(key, index);
-        Some((index, true))
+        Some(index)
     }
 
     /// The slot of the list's own, in the view heap `heap_key`, that reads
@@ -4976,7 +4899,6 @@ impl State {
         if kind != DISPATCH && self.masked_out() {
             return true;
         }
-        let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
@@ -4992,9 +4914,6 @@ impl State {
             && kind == DRAW
             && self.topology == RECTANGLES
             && !p.inputs.iter().any(|e| !e.per_instance);
-        if made_rects {
-            once!("rectangles: indirect ones without vertex inputs drawn as their first triangle");
-        }
         let matches_kind = match kind {
             DRAW | INDEXED => {
                 (self.topology != RECTANGLES || made_rects || p.rects) && !p.compute && !p.mesh
@@ -5004,22 +4923,16 @@ impl State {
             _ => false,
         };
         if !matches_kind {
-            why(&format!(
-                "pipeline mismatch (compute {}, mesh {}, topology {})",
-                p.compute, p.mesh, self.topology
-            ));
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len) else {
-            why("arguments outside title buffers");
             return false;
         };
         let counter = match count {
             Some(at) => match self.memo.find(at, 4) {
                 Some(s) => Some((s, at)),
                 None => {
-                    why("count outside title buffers");
                     return false;
                 }
             },
@@ -5029,7 +4942,6 @@ impl State {
             .then(|| host_signature(kind, stride))
             .flatten()
         else {
-            why("no host signature");
             return false;
         };
         let offset = args.offset(arguments);
@@ -5071,7 +4983,6 @@ impl State {
                 Some((args.buffer.clone(), offset))
             };
             let Some((bounded, at)) = bounded else {
-                why("not split (no split pipeline, or arguments not 4-byte aligned)");
                 return false;
             };
             // (The split bound its own compute pipeline and root.)
@@ -5090,7 +5001,6 @@ impl State {
             _ => false,
         };
         if !ran {
-            why("prepare failed");
             return false;
         }
         // SAFETY: an open list with everything set; the scratch buffer and
@@ -5125,11 +5035,6 @@ impl State {
 fn groups_of(p: &HostPipeline, threads: [u32; 3]) -> [u32; 3] {
     let Some(stage) = p.stages.first() else { return threads };
     let Some(group) = stage.translated().threads.filter(|g| !g.contains(&0)) else {
-        once!(
-            pipeline = %p.name,
-            "dispatch: counted in threads, of a program without a thread-group size; the counts are dispatched as \
-             groups"
-        );
         return threads;
     };
     std::array::from_fn(|d| threads[d].div_ceil(group[d]))
@@ -5532,10 +5437,7 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 fn emit_topology(list: &HostList, topology: u32) {
     let host = match topology {
         RECTANGLES => 4,
-        TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
-            once!(topology, "topology: a console topology is drawn as a triangle list");
-            4
-        }
+        TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => 4,
         t => t,
     };
     // SAFETY: an open list.

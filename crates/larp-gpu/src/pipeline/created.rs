@@ -507,11 +507,10 @@ fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Resul
 }
 
 /// Appends what was put aside and the files lack: the containers first,
-/// so that the list names no shader the store has not. How many creations
-/// it wrote and how many the list holds then; `None` with no cache folder
-/// or nothing put aside. What a failed write leaves unwritten is put aside
-/// again.
-pub(crate) fn save() -> Option<io::Result<(usize, usize)>> {
+/// so that the list names no shader the store has not. `None` with no cache
+/// folder or nothing put aside. What a failed write leaves unwritten is put
+/// aside again.
+pub(crate) fn save() -> Option<io::Result<()>> {
     let dir = super::blobs::dir()?;
     // Held over the writes: one save at a time.
     let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
@@ -523,7 +522,7 @@ fn save_to(
     disk: &mut Option<Disk>,
     noted: &Mutex<Option<Noted>>,
     append_shaders: impl FnOnce(&Path, u64, &[Arc<Shader>]) -> io::Result<u64>,
-) -> Option<io::Result<(usize, usize)>> {
+) -> Option<io::Result<()>> {
     let (fresh, fresh_shaders, fresh_quads, fresh_drawn) = {
         let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
@@ -590,7 +589,6 @@ fn save_to(
             }
         }
     }
-    let count = new.len();
     disk.keys.extend(new.into_iter().map(|(key, _)| key));
     if !new_quads.is_empty() {
         match append_quads(&dir.join(QUADS_FILE), &new_quads) {
@@ -608,7 +606,7 @@ fn save_to(
         }
         disk.drawn.extend(new_drawn);
     }
-    Some(Ok((count, disk.keys.len())))
+    Some(Ok(()))
 }
 
 fn append_quads(path: &Path, keys: &[String]) -> io::Result<()> {
