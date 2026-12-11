@@ -328,22 +328,12 @@ fn finish(list: &crate::host::HostList, q: &Open) {
 /// A chunk of host slots: an occlusion heap and a mapped read-back buffer.
 fn chunk() -> Option<Chunk> {
     use windows::Win32::Graphics::Direct3D12::*;
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     let device = &crate::host::host()?.device;
     let mut heap: Option<ID3D12QueryHeap> = None;
     let mut back: Option<ID3D12Resource> = None;
     let mut data = std::ptr::null_mut();
     let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: u64::from(CHUNK) * 8,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        ..Default::default()
-    };
+    let desc = crate::host::buffer_desc(u64::from(CHUNK) * 8, D3D12_RESOURCE_FLAG_NONE);
     // SAFETY: plain object creation; a read-back buffer stays mapped (it
     // is read only after the lists that resolve into it have run).
     let made = unsafe {

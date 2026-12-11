@@ -10660,45 +10660,9 @@ impl Host {
             return Some(buffer);
         }
         crate::made::at("read-back buffer", size);
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_READBACK,
-            ..Default::default()
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a read-back buffer.
-        let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut buffer,
-            )
-        };
-        match made {
-            Ok(()) => buffer.inspect(|b| {
-                crate::hostmem::committed(pool, &heap, b);
-                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
-            }),
-            Err(e) => {
-                tracing::warn!(error = %e, size, "host buffers: no read-back buffer");
-                None
-            }
-        }
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let state = D3D12_RESOURCE_STATE_COPY_DEST;
+        self.committed_buffer(pool, heap, size, D3D12_RESOURCE_FLAG_NONE, state, false, "read-back buffer").map(|(b, _)| b)
     }
 
     /// [`Host::upload_buffer`] in the upload heaps there are only
@@ -10749,54 +10713,67 @@ impl Host {
             }
         }
         crate::made::at("upload buffer", size);
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_UPLOAD,
-            ..Default::default()
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let state = D3D12_RESOURCE_STATE_GENERIC_READ;
+        self.committed_buffer(pool, heap, size, D3D12_RESOURCE_FLAG_NONE, state, true, "upload buffer")
+    }
+
+    /// A committed buffer of `size` bytes in `heap`, in `state`, mapped whole
+    /// if `map`, counted in `pool` (`crate::hostmem`); `what` names it in the
+    /// warning when the host makes none. Buffers in the card's memory are
+    /// kept resident ahead of those in system memory.
+    fn committed_buffer(
+        &self,
+        pool: Pool,
+        heap: D3D12_HEAP_PROPERTIES,
+        size: u64,
+        flags: D3D12_RESOURCE_FLAGS,
+        state: D3D12_RESOURCE_STATES,
+        map: bool,
+        what: &str,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        let desc = buffer_desc(size.max(1), flags);
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of an upload buffer.
+        // SAFETY: plain creation of a buffer, and mapping of a CPU-visible one.
         let made = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
-                })
+            self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut buffer).and_then(|()| {
+                let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                if map { b.Map(0, None, Some(&mut data)) } else { Ok(()) }
+            })
         };
         match made {
-            Ok(()) => Some((
-                buffer.inspect(|b| {
-                    crate::hostmem::committed(pool, &heap, b);
-                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
-                })?,
-                data.cast(),
-            )),
+            Ok(()) => {
+                let buffer = buffer?;
+                let priority = if matches!(heap.Type, D3D12_HEAP_TYPE_DEFAULT | D3D12_HEAP_TYPE_GPU_UPLOAD) {
+                    crate::residency::Priority::Elevated
+                } else {
+                    crate::residency::Priority::Low
+                };
+                crate::hostmem::committed(pool, &heap, &buffer);
+                crate::residency::set_resource(&self.device, &buffer, priority);
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
-                tracing::warn!(error = %e, size, "host buffers: no upload buffer");
+                tracing::warn!(error = %e, size, "host buffers: no {what}");
                 None
             }
         }
+    }
+}
+
+/// The description of a buffer of `width` bytes with `flags`.
+pub(crate) fn buffer_desc(width: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: width,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+        ..Default::default()
     }
 }
 
@@ -12748,51 +12725,8 @@ impl Host {
             MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
             ..Default::default()
         };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
-        let mut buffer: Option<ID3D12Resource> = None;
-        let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
-                })
-        };
-        match made {
-            Ok(()) => Some((
-                buffer.inspect(|b| {
-                    crate::hostmem::committed(pool, &heap, b);
-                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
-                })?,
-                data.cast(),
-            )),
-            Err(e) => {
-                tracing::warn!(error = %e, size, "host buffers: no shared buffer");
-                None
-            }
-        }
+        let flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        self.committed_buffer(pool, heap, size, flags, D3D12_RESOURCE_STATE_COMMON, true, "shared buffer")
     }
 
     /// A buffer in the card's memory that the CPU maps (write-combined, over
@@ -12829,39 +12763,10 @@ impl Host {
         if !supported {
             return None;
         }
-        let reported_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
-            ..Default::default()
-        };
-        let mut buffer: Option<ID3D12Resource> = None;
-        let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
-            self.device
-                .CreateCommittedResource(&reported_heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
-                .and_then(|()| buffer.as_ref().ok_or_else(windows::core::Error::empty)?.Map(0, None, Some(&mut data)))
-        };
-        match made {
-            Ok(()) => Some((
-                buffer.inspect(|b| {
-                    crate::hostmem::committed(pool, &reported_heap, b);
-                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
-                })?,
-                data.cast(),
-            )),
-            Err(e) => {
-                tracing::warn!(error = %e, size, "host buffers: no buffer in the card's memory that the CPU maps");
-                None
-            }
-        }
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
+        let flags = if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE };
+        let what = "buffer in the card's memory that the CPU maps";
+        self.committed_buffer(pool, heap, size, flags, D3D12_RESOURCE_STATE_COMMON, true, what)
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect
@@ -12870,46 +12775,10 @@ impl Host {
     #[track_caller]
     pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
         crate::made::at("card buffer", size);
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a device-local buffer.
-        let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut buffer,
-            )
-        };
-        match made {
-            Ok(()) => buffer.inspect(|b| {
-                crate::hostmem::committed(pool, &heap, b);
-                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
-            }),
-            Err(e) => {
-                tracing::warn!(error = %e, size, "host buffers: no unordered-access buffer");
-                None
-            }
-        }
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        self.committed_buffer(pool, heap, size, flags, D3D12_RESOURCE_STATE_COMMON, false, "unordered-access buffer")
+            .map(|(b, _)| b)
     }
 
     /// Title memory synchronized with enhanced barriers. Creating the buffer
@@ -13008,20 +12877,7 @@ impl Host {
     /// [`Host::uav_buffer_in_heap`]'s: it takes no memory of its own and
     /// shows the heap's bytes from `from` on.
     pub(crate) fn uav_buffer_from(&self, heap: &ID3D12Heap, from: u64, size: u64) -> Option<ID3D12Resource> {
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
+        let desc = crate::poolheap::buffer_desc(size);
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation in a live heap.
         let made =
