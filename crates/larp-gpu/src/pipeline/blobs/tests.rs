@@ -304,33 +304,6 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
     driver.assert_calls(&[Call::Accepted(BLOB_A), Call::Accepted(BLOB_B)]);
 }
 
-/// The only user of [`in_play`] among the tests, so no other test writes
-/// these counters.
-#[test]
-fn in_play_splits_creations_from_their_blob_and_compiled() {
-    let scratch = Scratch::new();
-    let store = disk(&scratch.0, A);
-    let driver = Driver::default();
-    let (before_from_blob, before_compiled) = in_play_counts();
-
-    // No entry yet: compiled without one, its blob kept for the next.
-    in_play(|| driver.request(&store, BLOB_A, false));
-    // The kept blob: created from it.
-    in_play(|| driver.request(&store, BLOB_A, false));
-    driver.assert_calls(&[Call::Compiled, Call::Accepted(BLOB_A)]);
-
-    let (from_blob, compiled) = in_play_counts();
-    assert_eq!(compiled.n, before_compiled.n + 1);
-    assert_eq!(from_blob.n, before_from_blob.n + 1);
-    assert!(compiled.total_ms >= before_compiled.total_ms);
-    assert!(from_blob.total_ms >= before_from_blob.total_ms);
-
-    // Outside `in_play` a creation is not counted.
-    driver.request(&store, BLOB_A, false);
-    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
-    assert_eq!(in_play_counts(), (from_blob, compiled));
-}
-
 #[test]
 fn skip_if_on_disk_sets_passed_over_only_when_warming_and_present() {
     let scratch = Scratch::new();
@@ -350,14 +323,12 @@ fn skip_if_on_disk_sets_passed_over_only_when_warming_and_present() {
     assert!(!passed);
 
     // Warming with entry present: skips early before root signature / PSO build,
-    // records LAST_NAME for the warm manifest, and leaves PASSED_OVER to `make`.
+    // and records LAST_NAME for the warm manifest.
     let _ = take_last_name();
-    let before = PASSED_OVER.load(Relaxed);
     let (skipped, passed) = unless_on_disk(true, || skip_if_on_disk_in(Some(&store), PSO));
     assert!(skipped);
     assert!(passed);
     assert_eq!(take_last_name().as_deref(), Some(PSO));
-    assert_eq!(PASSED_OVER.load(Relaxed), before);
 }
 
 #[test]
@@ -387,8 +358,7 @@ fn skip_if_all_on_disk_requires_every_variant_on_disk() {
     assert!(!passed);
     assert_eq!(take_last_name(), None);
 
-    // Both variants present on disk: skips only while warming, records primary GS name,
-    // and leaves PASSED_OVER accounting to `make`.
+    // Both variants present on disk: skips only while warming, records primary GS name.
     assert!(store_gs_only.pack.append(FALLBACK_PSO, BLOB_A, false));
     let _ = take_last_name();
     let (skipped, passed) =
@@ -397,11 +367,9 @@ fn skip_if_all_on_disk_requires_every_variant_on_disk() {
     assert!(!passed);
     assert_eq!(take_last_name(), None);
 
-    let before = PASSED_OVER.load(Relaxed);
     let (skipped, passed) =
         unless_on_disk(true, || skip_if_all_on_disk_in(Some(&store_gs_only), &[GS_PSO, FALLBACK_PSO]));
     assert!(skipped);
     assert!(passed);
     assert_eq!(take_last_name().as_deref(), Some(GS_PSO));
-    assert_eq!(PASSED_OVER.load(Relaxed), before);
 }

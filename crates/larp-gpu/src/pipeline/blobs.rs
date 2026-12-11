@@ -367,43 +367,6 @@ pub(crate) fn save_created() {
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 
-/// The pipeline creations running now: thread, what (load, make), the
-/// pipeline, and since when (`crate::host::now_us`).
-static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new());
-
-thread_local! {
-    /// The pipeline this thread is making (its shaders), for [`CALLS`].
-    static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-}
-
-/// Names the pipeline this thread makes next: its shaders.
-pub(crate) fn label(text: String) {
-    LABEL.with(|l| *l.borrow_mut() = text);
-}
-
-/// A creation of this thread, listed in [`CALLS`] until dropped.
-struct Call(u32, u64);
-
-fn call(what: &'static str, name: &str) -> Call {
-    let (thread, since) = (crate::host::thread_id(), crate::host::now_us());
-    let label = LABEL.with(|l| l.borrow().clone());
-    CALLS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((thread, what, format!("{name} {label}"), since));
-    Call(thread, since)
-}
-
-impl Drop for Call {
-    fn drop(&mut self) {
-        CALLS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|c| (c.0, c.3) != (self.0, self.1));
-    }
-}
-
-
 /// A pipeline's name on disk: the hash of what its host
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
@@ -432,9 +395,6 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
-    /// This thread is making a pipeline a title thread waited for
-    /// ([`in_play`]).
-    static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -477,35 +437,6 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
 /// another way.
 pub(crate) fn passed_over() -> bool {
     WARMING.get().1
-}
-
-/// Runs `f` counting the pipelines it creates as in play: made by a title
-/// thread that waited for them ([`super::make::wait_for`]).
-pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
-    /// Puts the thread's earlier state back, also if `f` unwinds.
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            IN_PLAY_NOW.with(|now| now.set(self.0));
-        }
-    }
-    let _restore = Restore(IN_PLAY_NOW.with(|now| now.replace(true)));
-    f()
-}
-
-/// Counts a creation towards the in-play split when this thread is in
-/// [`in_play`]: with its blob or compiled without one, and the time in the
-/// driver's creation call.
-fn note_in_play(from_blob: bool, driver: Duration) {
-    if !IN_PLAY_NOW.with(std::cell::Cell::get) {
-        return;
-    }
-    let counts = if from_blob {
-        &COUNTS.in_play_from_blob
-    } else {
-        &COUNTS.in_play_compiled
-    };
-    counts.add(driver);
 }
 
 /// If this thread is warming a non-compute pipeline (`unless_on_disk`) and its
@@ -561,40 +492,14 @@ fn read(store: &Store, name: &str) -> Found {
     store.pack.read_blob(name).unwrap_or(Found::Absent)
 }
 
-/// A time measured many times: how many, the total and the longest, in
-/// microseconds.
-struct Timed([AtomicU64; 3]);
-
-impl Timed {
-    const fn new() -> Timed {
-        Timed([const { AtomicU64::new(0) }; 3])
-    }
-
-    fn add(&self, took: Duration) {
-        let us = took.as_micros() as u64;
-        self.0[0].fetch_add(1, Relaxed);
-        self.0[1].fetch_add(us, Relaxed);
-        self.0[2].fetch_max(us, Relaxed);
-    }
-
-    fn n(&self) -> u64 {
-        self.0[0].load(Relaxed)
-    }
-}
-
 struct Counts {
     /// Entries written; writes that failed; `GetCachedBlob` calls that
     /// failed.
     written: AtomicU64,
     write_failed: AtomicU64,
     blob_failed: AtomicU64,
-    /// Entries in the writer's queue now, and the most at once.
+    /// Entries in the writer's queue now.
     queue: AtomicU64,
-    queue_peak: AtomicU64,
-    /// Creation by a title thread that waited for it ([`in_play`]): with its
-    /// blob, and compiled without one.
-    in_play_from_blob: Timed,
-    in_play_compiled: Timed,
 }
 
 static COUNTS: Counts = Counts {
@@ -602,34 +507,7 @@ static COUNTS: Counts = Counts {
     write_failed: AtomicU64::new(0),
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
-    queue_peak: AtomicU64::new(0),
-    in_play_from_blob: Timed::new(),
-    in_play_compiled: Timed::new(),
 };
-
-/// In-play creations of one kind (with a blob or compiled without one), with
-/// the time in the driver's creation call.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct InPlay {
-    pub(crate) n: u64,
-    pub(crate) total_ms: f64,
-    pub(crate) longest_ms: f64,
-}
-
-/// In-play creations from their blob and compiled without one ([`in_play`]).
-pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
-    let one = |timed: &Timed| InPlay {
-        n: timed.n(),
-        total_ms: timed.0[1].load(Relaxed) as f64 / 1e3,
-        longest_ms: timed.0[2].load(Relaxed) as f64 / 1e3,
-    };
-    (one(&COUNTS.in_play_from_blob), one(&COUNTS.in_play_compiled))
-}
-
-/// Pipelines not created because their entry was there ([`unless_on_disk`])
-/// and nothing asked for them: counted by `super::make` once released, so one
-/// a draw asked for meanwhile, and that is made after all, is not counted.
-pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
@@ -655,15 +533,8 @@ fn pipeline_in<T>(
     }
     let replace = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
-            let created = Instant::now();
-            let made = {
-                let _call = call("load", name);
-                create(Some(&blob))
-            };
-            match made {
+            match create(Some(&blob)) {
                 Ok(pso) => {
-                    let driver = created.elapsed();
-                    note_in_play(true, driver);
                     LOADED.fetch_add(1, Relaxed);
                     return Ok(pso);
                 }
@@ -673,13 +544,7 @@ fn pipeline_in<T>(
         Found::Absent => false,
         Found::Damaged => true,
     };
-    let created = Instant::now();
-    let pso = {
-        let _call = call("make", name);
-        create(None)?
-    };
-    let driver = created.elapsed();
-    note_in_play(false, driver);
+    let pso = create(None)?;
     MADE.fetch_add(1, Relaxed);
     let Some(store) = store else { return Ok(pso) };
     let blob = cached_blob(&pso);
@@ -724,7 +589,7 @@ enum Job {
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     pending.insert(name.to_owned(), blob.clone());
-    COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+    COUNTS.queue.fetch_add(1, Relaxed);
     if !send(Job::Entry {
         pack: store.pack.clone(),
         pending: store.pending.clone(),
@@ -735,12 +600,6 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
     }
-}
-
-/// The most entries given to the writer and not written yet at once, since
-/// the start.
-pub(crate) fn queue_peak() -> u64 {
-    COUNTS.queue_peak.load(Relaxed)
 }
 
 /// Removes a completed job's blob if a later job has not replaced it.

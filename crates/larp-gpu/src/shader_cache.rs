@@ -15,15 +15,12 @@
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
 use larp_shader::emit::{HostShader, StaticSampler, UserData};
 use larp_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
-static HITS: AtomicU64 = AtomicU64::new(0);
-static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
@@ -33,11 +30,6 @@ pub fn use_shader_cache(dir: PathBuf) {
         }
         Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
     }
-}
-
-/// Shaders found in the cache and translated since the start.
-pub(crate) fn counts() -> (u64, u64) {
-    (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
 /// What identifies this translator: the BLAKE3 of its sources
@@ -128,12 +120,11 @@ fn translation(
 
 /// The cache entry's converter: the build, host wave mode, rules and
 /// container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
+/// translation out.
 struct Translate<F> {
     /// The converter's name: the translation or its quad mask variant.
     id: &'static str,
     translate: F,
-    ran: AtomicBool,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
@@ -145,7 +136,6 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         2
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
         Ok(encode(&shader))
     }
@@ -171,24 +161,16 @@ fn cached(
     let converter = Translate {
         id,
         translate,
-        ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
         if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
-            let counter = if converter.ran.load(Ordering::Relaxed) {
-                &MISSES
-            } else {
-                &HITS
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
             return Ok(shader);
         }
         let _ = std::fs::remove_file(&path);
     }
-    MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)
 }
 
@@ -413,16 +395,18 @@ fn page_boundary_shader_cache_replays_dispatch() {
         .expect("load shader translation")
     };
 
-    let before = counts();
+    static TRANSLATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     page_boundary::resident_boundary_load(&host, |container| {
-        lookup(&cache, container, |bytes| emit::translate(bytes).map_err(|e| e.to_string()))
+        lookup(&cache, container, |bytes| {
+            TRANSLATED.store(true, std::sync::atomic::Ordering::Relaxed);
+            emit::translate(bytes).map_err(|e| e.to_string())
+        })
     });
-    assert_eq!(counts(), (before.0, before.1 + 1), "cold dispatch must translate");
+    assert!(TRANSLATED.load(std::sync::atomic::Ordering::Relaxed), "cold dispatch must translate");
 
     let cache = Cache::open(&dir).expect("reopen populated shader cache");
     page_boundary::resident_boundary_load(&host, |container| {
         lookup(&cache, container, |_| panic!("disk cache did not serve the translation"))
     });
-    assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
 }

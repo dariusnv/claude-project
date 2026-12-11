@@ -311,14 +311,6 @@ impl Pending {
                 made
             },
         );
-        // Passed over and released: only now is it not made.
-        let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
-        if passed_over {
-            super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
-        }
-        if skipped {
-            super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
-        }
         let Some(made) = warmed else {
             notify_done();
             return;
@@ -329,9 +321,6 @@ impl Pending {
             || (made.is_some()
                 && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard));
         if made.is_none() || !self.release_if_unasked(keep_finished) {
-            if !compute {
-                KEPT_FOR_DRAWS.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            }
             let _ = self.made.set(made);
             self.done.store(true, Ordering::SeqCst);
         } else {
@@ -510,14 +499,6 @@ fn warm_or_make<T>(
     Some(host())
 }
 
-/// Which counters a pipeline [`warm_or_make`] passed over adds to:
-/// `super::blobs::PASSED_OVER`, and `super::manifest::SKIPPED` when the warm
-/// manifest passed it over (`skip`). Neither unless it was `released`: one a
-/// draw asked for meanwhile is made after all, and is counted as made.
-fn passed_over_counted(skip: bool, released: bool) -> (bool, bool) {
-    (released, released && skip)
-}
-
 /// Forgets what this thread's last description left for the warm manifest
 /// (`super::blobs::take_last_name`, `super::samplers::take_run_own`), before
 /// [`Pending::make`] describes a pipeline: what it notes is that pipeline's.
@@ -574,10 +555,6 @@ impl SystemCommit {
     }
 }
 
-/// Graphics pipelines kept for draws, including those retained at warmup
-/// ([`Pending::make`]).
-static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
-
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 /// Active waiters sleeping on [`DONE`], updated with `SeqCst` so
@@ -616,11 +593,6 @@ const WAIT_BUDGET: Duration = Duration::from_millis(500);
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
-
-/// Pipelines queued and not made yet.
-pub(crate) fn waiting() -> u64 {
-    WAITING.load(Ordering::Relaxed)
-}
 
 static WARM_PAIRS: std::sync::LazyLock<Mutex<HashMap<String, Vec<String>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -741,7 +713,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
         }
         BudgetedWait::DefaultPath => {
             if waits_for_all() {
-                wait_for(p, frame);
+                wait_for(p);
             } else {
                 wait(p, frame);
                 if p.made.is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
@@ -826,31 +798,6 @@ pub(crate) fn feed_watchdog_at(at: usize) {
 /// Title threads waiting in [`wait_for`] now.
 static IN_WAIT: AtomicU64 = AtomicU64::new(0);
 
-/// A stretch of time in which title threads waited for pipelines
-/// ([`wait_for`]), from the first wait to the last one's end with less
-/// than a second between waits.
-struct Episode {
-    began: Instant,
-    waits: u64,
-    longest: Duration,
-    /// When the last wait ended (`None` while one is under way).
-    ended: Option<Instant>,
-    /// When it was last said while under way ([`tell_episode`]).
-    told: Option<Instant>,
-}
-
-static EPISODE: Mutex<Option<Episode>> = Mutex::new(None);
-
-/// Every microsecond a title thread spent in a pipeline wait scope, sampled
-/// or not, including time in a compile past the frame's budget. Sequential
-/// waits for one draw add up; the scopes do not nest.
-static BLOCKED_US: AtomicU64 = AtomicU64::new(0);
-
-/// [`BLOCKED_US`] in ms, for the log.
-fn blocked_ms() -> f64 {
-    BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
-}
-
 /// Waits for `p` until it is made: on this thread if no worker has taken
 /// it, else until the worker is done. The watchdog is fed meanwhile
 /// ([`feeder`]).
@@ -864,24 +811,9 @@ fn blocked_ms() -> f64 {
 /// here, the title's next need is a compiler of its own beside the
 /// workers. (The budgeted waits leave compute to the workers: a compile
 /// can take many seconds, and those waits can end.)
-fn wait_for(p: &Arc<Pending>, frame: u64) {
+fn wait_for(p: &Arc<Pending>) {
     feeder();
-    if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
-        let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
-        match episode.as_mut() {
-            Some(e) => e.ended = None,
-            None => {
-                *episode = Some(Episode {
-                    began: Instant::now(),
-                    waits: 0,
-                    longest: Duration::ZERO,
-                    ended: None,
-                    told: None,
-                })
-            }
-        }
-    }
-    let started = Instant::now();
+    IN_WAIT.fetch_add(1, Ordering::Relaxed);
     let here = claim(p);
     if here {
         make_here(p);
@@ -894,106 +826,19 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         if !p.is_done() {
             let _waiter = DoneWaiter::enter(&DONE_WAITERS);
             let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut said = Duration::from_secs(60);
             while !p.is_done() {
                 held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
-                if started.elapsed() >= said {
-                    said *= 2;
-                    tracing::warn!(
-                        s = started.elapsed().as_secs(),
-                        being_made = waiting(),
-                        shaders = ?p.shaders,
-                        "pipeline: a draw or dispatch is still waiting for it"
-                    );
-                }
             }
         }
             }
-    let waited = started.elapsed();
-    BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-    if long_in_play(waited, holding_input()) {
-        // Said for the first 16 and then at each power of two: which pipeline
-        // a frame of the world stood for, and whether this thread made it.
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-        if nth <= 16 || nth.is_power_of_two() {
-            let (from_blob, compiled) = super::blobs::in_play_counts();
-            tracing::info!(
-                ms = waited.as_millis() as u64,
-                made_by_this_thread = here,
-                compute = p.computes(),
-                lasting = p.lasting(),
-                shaders = ?p.shaders,
-                nth,
-                frame,
-                pso = %p.key(),
-                quad = p.base.is_some(),
-                base_pso = p.base.as_ref().map(|base| base.key()),
-                created_in_play = from_blob.n + compiled.n,
-                created_in_play_from_blob = from_blob.n,
-                from_blob_driver_ms = format_args!("{:.1}", from_blob.total_ms),
-                from_blob_longest_ms = format_args!("{:.1}", from_blob.longest_ms),
-                created_in_play_compiled = compiled.n,
-                compiled_driver_ms = format_args!("{:.1}", compiled.total_ms),
-                compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
-                blocked_ms_total = format_args!("{:.3}", blocked_ms()),
-                "pipeline: a draw or dispatch waited for its pipeline in play"
-            );
-        }
-    }
-    let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(e) = episode.as_mut() {
-        e.waits += 1;
-        e.longest = e.longest.max(waited);
-        if IN_WAIT.fetch_sub(1, Ordering::Relaxed) == 1 {
-            e.ended = Some(Instant::now());
-        }
-    } else {
-        IN_WAIT.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-/// A wait for a pipeline long enough to be seen as a hitch.
-const LONG_WAIT: Duration = Duration::from_millis(250);
-
-/// Whether a wait of `waited` is said in the log ([`wait_for`]): a long one
-/// once the title has its input (while it is held at its menu every draw
-/// waits for the pipelines being made, and the count across the top says so).
-fn long_in_play(waited: Duration, holding: bool) -> bool {
-    !holding && waited >= LONG_WAIT
-}
-
-/// Ends the episode if no wait is under way and the last ended a second
-/// ago or more.
-fn end_episode() {
-    let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(e) = episode.as_ref() else { return };
-    let Some(ended) = e.ended else { return };
-    if IN_WAIT.load(Ordering::Relaxed) != 0 || ended.elapsed() < Duration::from_secs(1) {
-        return;
-    }
-    *episode = None;
-}
-
-/// Says an episode under way every 30 s (its end is said by
-/// [`end_episode`]; one may never end, with no single wait reaching the
-/// minute that [`wait_for`] warns at): how long so far, the pipelines
-/// made meanwhile (by anyone: loaded or compiled), and who is making what.
-fn tell_episode() {
-    const EVERY: Duration = Duration::from_secs(30);
-    let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(e) = episode.as_mut() else { return };
-    if e.told.unwrap_or(e.began).elapsed() < EVERY {
-        return;
-    }
-    e.told = Some(Instant::now());
+    IN_WAIT.fetch_sub(1, Ordering::Relaxed);
 }
 
 /// Starts, once, the thread that feeds the title's watchdog twice a second
 /// while pipelines are queued or being made ([`WAITING`]) or a title thread
 /// waits for one, or all the time ([`feeds_always`]) (its heartbeat changes,
 /// as when the title advances: the watchdog ends the title after 30 seconds
-/// without a change), and ends the wait episodes ([`end_episode`]).
+/// without a change).
 ///
 /// While the queue is not empty, and not only while a title thread waits
 /// in here: at its start the title maps its memory pool for some hundred
@@ -1025,8 +870,6 @@ fn feeder() {
                         tracing::info!("title's watchdog: fed while pipelines are being made");
                     }
                 }
-                end_episode();
-                tell_episode();
             }
         });
         if let Err(e) = spawned {
@@ -1093,12 +936,9 @@ fn claim(p: &Pending) -> bool {
 /// Makes `p` on this thread ([`claim`]ed): counted as a worker counts it,
 /// and the last one made says the queue ran out as a worker would (title
 /// threads can make the last ones of world entry).
-///
-/// Its creation is counted towards the in-play split
-/// ([`super::blobs::in_play`]).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    super::blobs::in_play(|| p.make());
+    p.make();
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     finished();
 }
@@ -1157,7 +997,6 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         until_made(p, left);
     }
     let whole = started.elapsed();
-    BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
     let waited = whole.min(left);
     let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
     if spent.frame == frame {
@@ -1334,10 +1173,6 @@ pub fn holding_input() -> bool {
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
-/// The title's render phases are built ([`wait_until_all_made`] returned):
-/// its creations from then are in play.
-static PHASES_DONE: AtomicBool = AtomicBool::new(false);
-
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
@@ -1363,7 +1198,6 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
-    publish_phase_flag(&QUEUE, &AVAILABLE, &PHASES_DONE, true);
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -1415,29 +1249,7 @@ fn progress() {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     publish_phase_flag(&QUEUE, &AVAILABLE, &HOLD, false);
-                    let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
-                    // The `_s` times are thread-seconds summed over every
-                    // thread since the start, as in the "host pipelines: all
-                    // made" line: they run past the wall time with workers
-                    // side by side.
-                    let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
-                    tracing::info!(
-                        made,
-                        resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
-                        loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
-                        skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
-                        created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
-                        manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
-                        translating_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[0])),
-                        waiting_for_translations_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[1])),
-                        workers_making_s = format_args!("{:.1}", secs(&WORKER_NS)),
-                        pipeline_queue_peak = HOLD_PEAK.load(Ordering::Relaxed),
-                        blob_writer_queue_peak = super::blobs::queue_peak(),
-                        shader_cache_hits,
-                        shader_cache_misses,
-                        worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
-                        "pipelines: every queued one is made, the title gets its input"
-                    );
+                    tracing::info!(made, "pipelines: every queued one is made, the title gets its input");
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1531,7 +1343,6 @@ fn run_with_frame_budget(
     let started = Instant::now();
     f(left);
     let whole = started.elapsed();
-    BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
     let waited = whole.min(left);
     let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
     // A frame that began meanwhile has its own budget.
@@ -1708,34 +1519,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
-            let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
-            HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
+            WAITING.fetch_add(1, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
-    }
-}
-
-/// Waits on `available` under `queue` until either `should_retire()` is true
-/// (returning `None` immediately without claiming work) or `pop(&mut q)` yields
-/// an item. Checking `should_retire()` before every `pop` â€” including after
-/// every condvar wake â€” ensures sleeping excess workers retire on a phase
-/// transition instead of claiming a post-transition burst item or sleeping
-/// indefinitely.
-fn wait_or_retire<Q, T>(
-    queue: &Mutex<Q>,
-    available: &Condvar,
-    mut should_retire: impl FnMut() -> bool,
-    mut pop: impl FnMut(&mut Q) -> Option<T>,
-) -> Option<T> {
-    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        if should_retire() {
-            return None;
-        }
-        if let Some(item) = pop(&mut q) {
-            return Some(item);
-        }
-        q = available.wait(q).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -1749,22 +1535,24 @@ fn publish_phase_flag<Q>(queue: &Mutex<Q>, available: &Condvar, flag: &AtomicBoo
     available.notify_all();
 }
 
-fn next(worker: usize, steady: usize, in_play: usize) -> Option<Arc<Pending>> {
-    wait_or_retire(
-        &QUEUE,
-        &AVAILABLE,
-        || leaves_for_phase(worker, steady, in_play, holding_input(), PHASES_DONE.load(Ordering::Acquire)),
-        |queue| queue.pop(worker),
-    )
+/// The next pipeline for worker `worker` to make, waited for.
+fn next(worker: usize) -> Arc<Pending> {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(p) = queue.pop(worker) {
+            return p;
+        }
+        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+    }
 }
 
-/// How many workers make pipelines: `(steady, while_held, in_play)`, three
-/// quarters of the CPU's threads (2 to 24) for all three.
-fn worker_count() -> (usize, usize, usize) {
+/// How many workers make pipelines: three quarters of the CPU's threads
+/// (2 to 24).
+fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let workers = (logical * 3 / 4).clamp(2, 24);
     tracing::info!(workers, logical, "host pipeline workers: started");
-    (workers, workers, workers)
+    workers
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
@@ -1782,31 +1570,12 @@ fn total_ram_gib() -> Option<u64> {
     }
 }
 
-/// Whether worker `index` leaves: one of those only the hold has
-/// ([`hold_workers_for`]), once the hold is over.
-fn leaves(index: usize, steady: usize, holding: bool) -> bool {
-    index >= steady && !holding
-}
-
-/// Whether worker `index` leaves given the current phase:
-/// - While `holding`: all `while_held` workers stay.
-/// - While `!holding && !phases_done`: workers `>= steady` leave.
-/// - Once `!holding && phases_done` (in play): workers `>= in_play` leave.
-fn leaves_for_phase(index: usize, steady: usize, in_play: usize, holding: bool, phases_done: bool) -> bool {
-    if holding {
-        return false;
-    }
-    let cap = if phases_done { in_play } else { steady };
-    index >= cap
-}
-
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let (steady, while_held, in_play) = worker_count();
-        for i in 0..while_held {
+        for i in 0..worker_count() {
             let builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             let spawned = builder.spawn(move || {
                     register_worker(i);
@@ -1819,29 +1588,19 @@ fn workers() -> bool {
                     };
                     let mut raised: Option<bool> = None;
                     loop {
-                        if leaves(i, steady, holding_input()) {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
-                            return;
-                        };
-                        let Some(p) = next(i, steady, in_play) else {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
-                            return;
-                        };
+                        let p = next(i);
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
                         // ([`until_made`] raises at each wake, and the next
                         // wake may be this pipeline made). Raised from the
                         // start, and set back after it ([`after_made`]).
-                        if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
-                            BOOSTS.fetch_add(1, Ordering::Relaxed);
-                        }
+                        boost_on_pop(lock, mark, &p, || set_own_thread_priority(true));
                         // Below the title's own threads (loading, recording);
                         // not over a raise a waiter made meanwhile
                         // ([`set_own_priority`]).
                         raised = set_own_priority(lock, mark, raised, false, |normal| {
                             set_own_thread_priority(normal);
                         });
-                        let began = Instant::now();
                         {
                             // Cleared however `make` ends: no stale maker
                             // for a waiter to raise.
@@ -1851,8 +1610,6 @@ fn workers() -> bool {
                         // Raised by a waiter: only the worker sets itself
                         // back, at its next pipeline ([`after_made`]).
                         raised = after_made(lock, mark, raised);
-                        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-                        WORKER_NS.fetch_add(ns(began.elapsed()), Ordering::Relaxed);
                         finished();
                     }
                 });
@@ -2052,10 +1809,7 @@ fn boost_maker_in(p: &Pending, locks: &[Mutex<()>], marks: &[AtomicU8], raise: i
 /// inversion). Once per worker until it sets itself back ([`after_made`]);
 /// never one that is done with `p` ([`boost_maker_in`]).
 fn boost_maker(p: &Pending) {
-    if std::thread::available_parallelism().is_ok_and(|n| n.get() <= 6) {
-        return;
-    }
-    let raised = boost_maker_in(p, &PRIORITY_LOCKS, &BOOSTED, |i| {
+    boost_maker_in(p, &PRIORITY_LOCKS, &BOOSTED, |i| {
         let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
         // SAFETY: a handle of ours with the right to set the priority, never closed.
         handle != 0
@@ -2064,13 +1818,7 @@ fn boost_maker(p: &Pending) {
                 SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) != 0
             }
     });
-    if raised {
-        BOOSTS.fetch_add(1, Ordering::Relaxed);
-    }
 }
-
-/// Workers raised by a waiting thread ([`boost_maker`]), since the start.
-static BOOSTS: AtomicU64 = AtomicU64::new(0);
 
 /// Gives up a pipeline's maker (`slot`, [`Pending::maker`]) when the worker
 /// whose id it holds (`id`, [`worker_id`]) is done with it, however
@@ -2096,12 +1844,6 @@ impl Drop for Making<'_> {
     }
 }
 
-/// The workers' time making pipelines since the start, in ns.
-static WORKER_NS: AtomicU64 = AtomicU64::new(0);
-
-/// The most pipelines waiting at once since the start; said when the hold
-/// ends ([`progress`]).
-static HOLD_PEAK: AtomicU64 = AtomicU64::new(0);
 
 
 #[cfg(test)]
@@ -2235,252 +1977,6 @@ mod tests {
     }
 
     #[test]
-    fn the_extra_workers_leave_after_the_hold() {
-        // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
-        assert!(!leaves(8, 9, false));
-        assert!(!leaves(9, 9, true));
-        assert!(leaves(9, 9, false));
-        assert!(leaves(11, 9, false));
-    }
-
-    #[test]
-    fn in_play_worker_cap_retires_extra_workers_only_after_phases_done() {
-        // While holding: all workers stay.
-        assert!(!leaves_for_phase(11, 9, 2, true, false));
-        assert!(!leaves_for_phase(11, 9, 2, true, true));
-        // During world load (!holding && !phases_done): 0..9 stay, 9+ leave.
-        assert!(!leaves_for_phase(2, 9, 2, false, false));
-        assert!(!leaves_for_phase(8, 9, 2, false, false));
-        assert!(leaves_for_phase(9, 9, 2, false, false));
-        // In play (!holding && phases_done): only 0..2 stay, 2+ retire.
-        assert!(!leaves_for_phase(0, 9, 2, false, true));
-        assert!(!leaves_for_phase(1, 9, 2, false, true));
-        assert!(leaves_for_phase(2, 9, 2, false, true));
-        assert!(leaves_for_phase(8, 9, 2, false, true));
-    }
-
-    #[test]
-    fn sleeping_excess_workers_retire_on_phase_done_with_no_subsequent_work() {
-        use std::collections::VecDeque;
-        use std::sync::{Arc, Barrier, Condvar, Mutex};
-
-        let queue = Arc::new(Mutex::new(VecDeque::<u32>::new()));
-        let available = Arc::new(Condvar::new());
-        let phases_done = Arc::new(AtomicBool::new(false));
-        let stop_all = Arc::new(AtomicBool::new(false));
-        let entered = Arc::new(Barrier::new(7)); // 6 workers + main
-        let retired = Arc::new(Mutex::new(Vec::<usize>::new()));
-
-        let mut handles = Vec::new();
-        for idx in 0..6usize {
-            let q = Arc::clone(&queue);
-            let cv = Arc::clone(&available);
-            let pd = Arc::clone(&phases_done);
-            let sa = Arc::clone(&stop_all);
-            let bar = Arc::clone(&entered);
-            let ret = Arc::clone(&retired);
-            handles.push(std::thread::spawn(move || {
-                bar.wait();
-                let claimed = wait_or_retire(
-                    &q,
-                    &cv,
-                    || sa.load(Ordering::Acquire) || leaves_for_phase(idx, 6, 2, false, pd.load(Ordering::Acquire)),
-                    |items| items.pop_front(),
-                );
-                assert_eq!(claimed, None, "no work was queued; worker {idx} must not claim anything");
-                if idx >= 2 {
-                    ret.lock().unwrap().push(idx);
-                }
-            }));
-        }
-
-        // Wait until all 6 workers have reached wait_or_retire and parked on the empty queue.
-        entered.wait();
-        std::thread::sleep(Duration::from_millis(30));
-
-        // Publish phase transition with NO subsequent work queued.
-        publish_phase_flag(&queue, &available, &phases_done, true);
-
-        // Excess workers 2..6 must wake and retire promptly without any work arriving.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let n = retired.lock().unwrap().len();
-            if n == 4 {
-                break;
-            }
-            assert!(Instant::now() < deadline, "expected 4 excess workers to retire, only {n} exited");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-
-        // Cleanly stop the 2 remaining eligible workers (0, 1) and join all threads.
-        publish_phase_flag(&queue, &available, &stop_all, true);
-        for h in handles {
-            h.join().unwrap();
-        }
-        let mut r = retired.lock().unwrap().clone();
-        r.sort_unstable();
-        assert_eq!(r, vec![2, 3, 4, 5]);
-    }
-
-    #[test]
-    fn hold_release_retires_hold_only_workers_so_notify_one_never_strands_work() {
-        use std::collections::VecDeque;
-        use std::sync::{Arc, Barrier, Condvar, Mutex};
-
-        let queue = Arc::new(Mutex::new(VecDeque::<u32>::new()));
-        let available = Arc::new(Condvar::new());
-        let holding = Arc::new(AtomicBool::new(true));
-        let stop_all = Arc::new(AtomicBool::new(false));
-        let entered = Arc::new(Barrier::new(7)); // 6 workers (steady=3, while_held=6) + main
-        let retired = Arc::new(Mutex::new(Vec::<usize>::new()));
-        let claimed = Arc::new(Mutex::new(Vec::<(usize, u32)>::new()));
-
-        let mut handles = Vec::new();
-        for idx in 0..6usize {
-            let q = Arc::clone(&queue);
-            let cv = Arc::clone(&available);
-            let h = Arc::clone(&holding);
-            let sa = Arc::clone(&stop_all);
-            let bar = Arc::clone(&entered);
-            let ret = Arc::clone(&retired);
-            let log = Arc::clone(&claimed);
-            handles.push(std::thread::spawn(move || {
-                bar.wait();
-                while let Some(item) = wait_or_retire(
-                    &q,
-                    &cv,
-                    || sa.load(Ordering::Acquire) || leaves_for_phase(idx, 3, 2, h.load(Ordering::Acquire), false),
-                    |items| items.pop_front(),
-                ) {
-                    log.lock().unwrap().push((idx, item));
-                }
-                if idx >= 3 {
-                    ret.lock().unwrap().push(idx);
-                }
-            }));
-        }
-
-        entered.wait();
-        std::thread::sleep(Duration::from_millis(30));
-
-        // Release menu hold under the queue mutex and broadcast to all sleepers.
-        publish_phase_flag(&queue, &available, &holding, false);
-
-        // All 3 hold-only workers (3..6) must exit promptly.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if retired.lock().unwrap().len() == 3 {
-                break;
-            }
-            assert!(Instant::now() < deadline, "hold-only workers did not retire on hold release");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-
-        // Now enqueue a single item with notify_one(): an eligible steady worker (0..3)
-        // must claim it immediately without getting stranded by a retiring hold-only worker.
-        {
-            let mut q = queue.lock().unwrap();
-            q.push_back(42);
-            available.notify_one();
-        }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if claimed.lock().unwrap().len() == 1 {
-                break;
-            }
-            assert!(Instant::now() < deadline, "single notify_one() item was stranded after hold release");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-
-        publish_phase_flag(&queue, &available, &stop_all, true);
-        for h in handles {
-            h.join().unwrap();
-        }
-        let log = claimed.lock().unwrap();
-        assert_eq!(log.len(), 1);
-        assert!(log[0].0 < 3 && log[0].1 == 42);
-    }
-
-    #[test]
-    fn post_transition_burst_is_claimed_only_by_in_play_workers() {
-        use std::collections::VecDeque;
-        use std::sync::{Arc, Barrier, Condvar, Mutex};
-
-        let queue = Arc::new(Mutex::new(VecDeque::<u32>::new()));
-        let available = Arc::new(Condvar::new());
-        let phases_done = Arc::new(AtomicBool::new(false));
-        let stop_all = Arc::new(AtomicBool::new(false));
-        let entered = Arc::new(Barrier::new(7)); // 6 workers + main
-        let claimed_by = Arc::new(Mutex::new(Vec::<(usize, u32)>::new()));
-
-        let mut handles = Vec::new();
-        for idx in 0..6usize {
-            let q = Arc::clone(&queue);
-            let cv = Arc::clone(&available);
-            let pd = Arc::clone(&phases_done);
-            let sa = Arc::clone(&stop_all);
-            let bar = Arc::clone(&entered);
-            let log = Arc::clone(&claimed_by);
-            handles.push(std::thread::spawn(move || {
-                bar.wait();
-                while let Some(item) = wait_or_retire(
-                    &q,
-                    &cv,
-                    || sa.load(Ordering::Acquire) || leaves_for_phase(idx, 6, 2, false, pd.load(Ordering::Acquire)),
-                    |items| items.pop_front(),
-                ) {
-                    log.lock().unwrap().push((idx, item));
-                }
-            }));
-        }
-
-        // Park all 6 workers on the empty queue before the phase transition.
-        entered.wait();
-        std::thread::sleep(Duration::from_millis(30));
-
-        // Transition to in-play and immediately enqueue a burst of 8 non-zero items.
-        {
-            let mut q = queue.lock().unwrap();
-            phases_done.store(true, Ordering::Release);
-            for item in 1..=8u32 {
-                q.push_back(item);
-            }
-            available.notify_all();
-        }
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if claimed_by.lock().unwrap().len() == 8 {
-                break;
-            }
-            assert!(Instant::now() < deadline, "burst was not drained in time");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-
-        publish_phase_flag(&queue, &available, &stop_all, true);
-        for h in handles {
-            h.join().unwrap();
-        }
-
-        let log = claimed_by.lock().unwrap();
-        assert_eq!(log.len(), 8);
-        for &(worker, item) in log.iter() {
-            assert!(worker < 2, "retired worker {worker} must not claim post-transition item {item}");
-        }
-        let mut items: Vec<u32> = log.iter().map(|&(_, item)| item).collect();
-        items.sort_unstable();
-        assert_eq!(items, (1..=8).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn a_wait_is_said_only_when_long_and_in_play() {
-        assert!(long_in_play(LONG_WAIT, false));
-        assert!(long_in_play(Duration::from_secs(5), false));
-        assert!(!long_in_play(LONG_WAIT - Duration::from_millis(1), false));
-        assert!(!long_in_play(Duration::from_secs(5), true));
-    }
-
-    #[test]
     fn guarded_pipeline_completions_sample_even_with_interleaved_demand_and_honor_a_pause() {
         let builds = AtomicU64::new(0);
         let low = AtomicBool::new(false);
@@ -2531,21 +2027,6 @@ mod tests {
         assert_eq!(budgeted_wait(false, false, None), BudgetedWait::DefaultPath);
         assert_eq!(budgeted_wait(true, false, b), BudgetedWait::DefaultPath);
         assert_eq!(budgeted_wait(false, false, b), BudgetedWait::Wait(Duration::from_millis(8)));
-    }
-
-    #[test]
-    fn blocked_time_counts_the_whole_wait_past_the_frame_budget() {
-        // A title thread making a pipeline itself does not stop at `left`:
-        // the counter keeps the compile past the budget, which the clamped
-        // value used for the give-back would drop.
-        static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
-        let before = BLOCKED_US.load(Ordering::Relaxed);
-        run_with_frame_budget(&SPENT, Duration::from_millis(2), 42, |left| {
-            assert!(left <= Duration::from_millis(2));
-            std::thread::sleep(Duration::from_millis(20));
-        });
-        let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
-        assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
     }
 
     #[test]
@@ -3010,21 +2491,10 @@ mod tests {
         assert_eq!(warm_or_make(false, || (None::<u8>, false), || panic!("no release"), || panic!("no remake")), Some(None));
     }
 
-    /// A pipeline passed over counts as passed over (and as skipped by the
-    /// manifest, if it was) only once released: refused because a draw asked
-    /// meanwhile, it is made after all and counted by neither.
+    /// A pipeline passed over that a draw asked for meanwhile is refused
+    /// release and made after all: `warm_or_make` returns what it made.
     #[test]
-    fn a_pipeline_passed_over_is_counted_only_once_released() {
-        for (skip, released, expected) in [
-            (true, true, (true, true)),
-            (false, true, (true, false)),
-            (true, false, (false, false)),
-            (false, false, (false, false)),
-        ] {
-            assert_eq!(passed_over_counted(skip, released), expected, "skip={skip} released={released}");
-        }
-        // Refused, then made: `warm_or_make` returns what it made, so
-        // `Pending::make` never reaches the count.
+    fn a_pipeline_asked_for_while_passed_over_is_made() {
         let p = pending("pixel", "refused then made");
         p.asked.store(1, Ordering::Relaxed);
         assert_eq!(warm_or_make(true, || panic!("undescribed"), || p.release_if_unasked(false), || Some(1)), Some(Some(1)));

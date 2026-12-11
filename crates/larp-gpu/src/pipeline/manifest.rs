@@ -28,7 +28,6 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
 use std::sync::{Mutex, OnceLock};
 
 const FILE: &str = "warm-manifest-v1.bin";
@@ -41,9 +40,6 @@ const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 /// [`load`]'s word for a manifest of another identity.
 const STALE: &str = "another build's, replaced at the next save";
-
-/// Pipelines passed over by the manifest.
-pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 type Entries = HashMap<[u8; 16], [u8; 16]>;
 

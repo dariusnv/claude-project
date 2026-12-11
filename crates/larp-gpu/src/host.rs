@@ -1405,12 +1405,6 @@ pub(crate) fn now_us() -> u64 {
     EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
 }
 
-/// The calling thread, as the log's other lines name threads.
-pub(crate) fn thread_id() -> u32 {
-    // SAFETY: a plain query.
-    unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
-}
-
 
 /// What the runtime does when the host GPU fails for good: report it like a
 /// crash and end the run. The console has no such state, and carrying on

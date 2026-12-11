@@ -219,29 +219,9 @@ impl Shader {
     }
 }
 
-/// The time taken to have a shader's translation (or its quad mask
-/// variant's), in ns since the start: by the thread that made it (with the
-/// cache's read and the console program's parse; a variant's includes its
-/// program's translation where that was made for it), and by threads that
-/// waited for another's to be made. Read by the "host pipelines: all made" line.
-pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// `cell`'s translation, made by `init` on first use, its time counted in
-/// [`TRANSLATION_NS`] unless it was there already.
+/// `cell`'s translation, made by `init` on first use.
 fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
-    if let Some(t) = cell.get() {
-        return t.as_ref();
-    }
-    let began = std::time::Instant::now();
-    let mut made_here = false;
-    let t = cell.get_or_init(|| {
-        made_here = true;
-        init()
-    });
-    let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-    t.as_ref()
+    cell.get_or_init(init).as_ref()
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
