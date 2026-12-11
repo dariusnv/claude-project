@@ -12,11 +12,6 @@
 //! driver's lock, and a recorder entering the driver meanwhile waits behind
 //! it. The jobs exist to make fewer such calls on the threads that wait
 //! (memory made once, ahead, and kept), not to move them.
-//!
-//! The thread runs in every run (its make-ahead jobs only under their
-//! switches), so that runs with the switches off and on take the same
-//! samples. The counters of what was made ahead, inline and committed are
-//! said in one line every few seconds ([`line`]), switches on or off.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
@@ -126,12 +121,6 @@ pub(crate) fn start_once() {
 
 /// Starts the thread (once, [`start_once`]).
 fn start() {
-    // Each switch says itself here, outside any lock.
-    let _ = (
-        true,
-        true,
-        true,
-    );
     sample_ram();
     let _ = now_ms();
     WORKER.get_or_init(|| match std::thread::Builder::new().name("larp-gpu-ahead".into()).spawn(run) {
@@ -217,14 +206,13 @@ fn run() {
                 continue;
             }
         };
-        let asked_at = PENDING[i].swap(0, AcqRel);
+        PENDING[i].swap(0, AcqRel);
         URGENT.fetch_and(!(1 << i), AcqRel);
         let step = catch_unwind(AssertUnwindSafe(JOBS[i].1)).unwrap_or_else(|_| {
             static SAID: [std::sync::Once; N] = [const { std::sync::Once::new() }; N];
             SAID[i].call_once(|| tracing::warn!(job = ?JOBS[i].0, "memory made ahead: a job panicked: retried later (said once)"));
             Step::Failed
         });
-        note(i, asked_at, step);
         match step {
             Step::Done => {
                 (later_until[i], failed_until[i]) = (None, None);
@@ -254,24 +242,6 @@ fn run() {
 /// How many times in a row a failed job is tried again with no new ask.
 const RETRIES: u32 = 3;
 
-/// Per job: runs, the sum and the most of the ms from an ask to its run's
-/// end, and failures.
-static RUNS: [[AtomicU64; 4]; N] = [const { [const { AtomicU64::new(0) }; 4] }; N];
-
-fn note(i: usize, asked_at: u64, step: Step) {
-    let r = &RUNS[i];
-    r[0].fetch_add(1, Relaxed);
-    // 0: no time (an ask landed between a look and the claim).
-    if asked_at != 0 {
-        let ms = now_ms().saturating_sub(asked_at);
-        r[1].fetch_add(ms, Relaxed);
-        r[2].fetch_max(ms, Relaxed);
-    }
-    if step == Step::Failed {
-        r[3].fetch_add(1, Relaxed);
-    }
-}
-
 // ---- The host's RAM, sampled off the lock-holding threads.
 
 /// Whether the host's free RAM is above its floor (`crate::host::host_ram_ok`)
@@ -290,11 +260,6 @@ fn sample_ram() -> bool {
     !RAM_OK.swap(ok, Relaxed) && ok
 }
 
-// ---- Counters, said in one line.
-
-/// Counted where it happens, read by [`line`]; cumulative from the start.
-pub(crate) mod counter {
-}
 
 
 

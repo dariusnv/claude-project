@@ -473,15 +473,6 @@ pub(crate) struct Global {
 pub(crate) const FULL: Global = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] };
 
 impl Global {
-    /// Whether what follows it reads indirect arguments behind it: SyncAfter
-    /// covers execute-indirect and AccessAfter names indirect arguments or
-    /// any access (the test vkd3d-proton makes,
-    /// `d3d12_barrier_invalidates_indirect_arguments`).
-    pub(crate) fn orders_indirect(&self) -> bool {
-        self.sync[1] & (SYNC_ALL | SYNC_EXECUTE_INDIRECT) != 0
-            && (self.access[1] == ACCESS_COMMON || self.access[1] & ACCESS_INDIRECT_ARGUMENT != 0)
-    }
-
     /// Whether D3D12 takes its access pair in a global barrier. A global
     /// barrier changes no texture's layout, so it "may not be used in
     /// transitions that otherwise would require a layout change"
@@ -517,15 +508,6 @@ impl Global {
 pub(crate) struct Read {
     /// Entries kept, as global barriers, in the title's order.
     pub(crate) kept: Vec<Global>,
-    /// Entries dropped: SyncBefore NONE; SyncAfter NONE (SyncBefore not).
-    pub(crate) dropped: [u32; 2],
-    /// Whether a kept entry orders execute-indirect after it
-    /// ([`Global::orders_indirect`]).
-    pub(crate) orders_indirect: bool,
-    /// Kept entries given the clamp's read ([`Read::widen`]).
-    widened: u32,
-    /// Kept entries given any access ([`Read::host_access`]).
-    any_access: u32,
     /// The call's texture entries as barriers on the host textures, in the
     /// title's order ([`Read::texture`]), and the host textures they
     /// borrow.
@@ -561,10 +543,6 @@ pub(crate) struct Read {
 /// outside the title's mappings, become [`FULL`] (counted).
 pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.kept.clear();
-    read.dropped = [0; 2];
-    read.orders_indirect = false;
-    read.widened = 0;
-    read.any_access = 0;
     read.textures.clear();
     read.copies.clear();
     read.says.clear();
@@ -572,13 +550,13 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.refused = 0;
     read.zeroed.clear();
     if groups.is_null() || count > MOST_GROUPS {
-        read.keep(FULL);
+        read.kept.push(FULL);
     } else {
         // SAFETY: the title passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
         for group in groups {
             if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
-                read.keep(FULL);
+                read.kept.push(FULL);
                 continue;
             }
             match group.kind {
@@ -602,7 +580,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     }
                 }
                 _ => {
-                    read.keep(FULL);
+                    read.kept.push(FULL);
                 }
             }
         }
@@ -618,14 +596,12 @@ impl Read {
     /// promise it.)
     fn widen(&mut self) {
         for g in &mut self.kept {
-            let before = *g;
             if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
                 g.sync[1] |= SYNC_COMPUTE_SHADING;
             }
             if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
                 g.access[1] |= ACCESS_SHADER_RESOURCE;
             }
-            self.widened += u32::from(*g != before);
         }
     }
 
@@ -637,7 +613,6 @@ impl Read {
         for g in &mut self.kept {
             if !g.global_takes() {
                 g.access = [ACCESS_COMMON, ACCESS_COMMON];
-                self.any_access += 1;
             }
         }
     }
@@ -710,21 +685,13 @@ impl Read {
         self.says.push((at, written_layout(r.layout[1])));
     }
 
-    fn keep(&mut self, g: Global) {
-        self.orders_indirect |= g.orders_indirect();
-        self.kept.push(g);
-    }
-
-    /// One entry of a group: kept, dropped, or made [`FULL`].
+    /// One entry of a group: kept, dropped (SyncBefore or SyncAfter NONE),
+    /// or made [`FULL`].
     fn take(&mut self, g: Global) {
         if !g.known() {
-            self.keep(FULL);
-        } else if g.sync[0] == SYNC_NONE {
-            self.dropped[0] += 1;
-        } else if g.sync[1] == SYNC_NONE {
-            self.dropped[1] += 1;
-        } else {
-            self.keep(g);
+            self.kept.push(FULL);
+        } else if g.sync[0] != SYNC_NONE && g.sync[1] != SYNC_NONE {
+            self.kept.push(g);
         }
     }
 }
@@ -874,9 +841,8 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 /// [`Read::widen`]) and its texture entries as texture barriers (nothing
 /// when no entry is left), with the copies of depth textures' twins ahead
 /// of and behind it ([`Read::twins`]). The list is told what the entries
-/// say of each texture (`HostList::stated`). Whether an entry orders
-/// execute-indirect after it.
-pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
+/// say of each texture (`HostList::stated`).
+pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) {
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
@@ -910,7 +876,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
-        read.orders_indirect
     })
 }
 

@@ -101,9 +101,9 @@ impl Queue {
 
     /// Stamps newly eligible entries starting at `self.stamped` and drains all
     /// entries whose wait is over (or that exceed `LIMIT`).
-    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
+    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64) {
         if self.entries.is_empty() {
-            return (Vec::new(), 0, 0);
+            return (Vec::new(), 0);
         }
         // Oldest first, so the frames and the stamps rise along the queue.
         let stamp_value = started.max(1);
@@ -116,7 +116,6 @@ impl Queue {
         }
         let mut ready = Vec::new();
         let mut early = 0u64;
-        let mut waited_frames = 0u64;
         while let Some(w) = self.entries.front() {
             let over = self.entries.len() > LIMIT;
             if !over && (w.stamp == 0 || finished < w.stamp) {
@@ -124,14 +123,13 @@ impl Queue {
             }
             let was_stamped = w.stamp != 0;
             early += u64::from(over && (!was_stamped || finished < w.stamp));
-            waited_frames += frame.saturating_sub(w.frame);
             ready.push(w.slot);
             self.entries.pop_front();
             if was_stamped {
                 self.stamped -= 1;
             }
         }
-        (ready, early, waited_frames)
+        (ready, early)
     }
 }
 
@@ -144,12 +142,8 @@ static HAS_WAITING: AtomicBool = AtomicBool::new(false);
 /// 0 until the detour is placed.
 static PUSH: AtomicUsize = AtomicUsize::new(0);
 
-const DEFERRED: usize = 0;
-const PUSHED: usize = 1;
-const EARLY: usize = 2;
-const WAITED_FRAMES: usize = 3;
-const COUNTS: usize = 6;
-static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+/// Slots pushed back before their lists had finished ([`LIMIT`]).
+static EARLY: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
 /// The slots in [`QUEUE`], by their record's address, so host descriptor
 /// mirroring keeps showing a freed slot's view (including buffer views) until
@@ -232,9 +226,8 @@ pub fn defer(slot: u64) {
         // again; the push writes this word.
         unsafe { (slot as *mut u32).write_unaligned(0) };
     }
-    FRAME[DEFERRED].fetch_add(1, Relaxed);
     let push = PUSH.load(Relaxed);
-    let (ready, early, waited_frames) = {
+    let (ready, early) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let frame = frame_now();
         q.push(slot, frame);
@@ -242,13 +235,13 @@ pub fn defer(slot: u64) {
             let (started, finished) = submissions();
             q.take_ready(frame, started, finished)
         } else {
-            (Vec::new(), 0, 0)
+            (Vec::new(), 0)
         };
         HAS_WAITING.store(!q.entries.is_empty(), Release);
         out
     };
     if push != 0 {
-        finish_send(push, ready, early, waited_frames);
+        finish_send(push, ready, early);
     }
 }
 
@@ -261,7 +254,7 @@ pub(crate) fn send() {
     if push == 0 || !HAS_WAITING.load(Acquire) {
         return;
     }
-    let (ready, early, waited_frames) = {
+    let (ready, early) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if q.entries.is_empty() {
             HAS_WAITING.store(false, Release);
@@ -275,26 +268,22 @@ pub(crate) fn send() {
         }
         out
     };
-    finish_send(push, ready, early, waited_frames);
+    finish_send(push, ready, early);
 }
 
-fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
-    if waited_frames > 0 {
-        FRAME[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
-    }
+fn finish_send(push: usize, ready: Vec<u64>, early: u64) {
     if early > 0 {
-        FRAME[EARLY].fetch_add(early, Relaxed);
+        EARLY.fetch_add(early, Relaxed);
         if EARLY_SAID.swap(1, Relaxed) == 0 {
             tracing::warn!(
                 "freed view slots: more than {LIMIT} wait to go back to the title's pool; the oldest go back before \
-                 their lists have finished (said once; counted in the periodic line)"
+                 their lists have finished (said once)"
             );
         }
     }
     if ready.is_empty() {
         return;
     }
-    FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
     if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         let mut removed = 0usize;
         for &slot in &ready {
@@ -343,9 +332,9 @@ mod tests {
         frame: u64,
         started: u64,
         finished: u64,
-    ) -> (Vec<u64>, u64, u64) {
+    ) -> (Vec<u64>, u64) {
         if q.is_empty() {
-            return (Vec::new(), 0, 0);
+            return (Vec::new(), 0);
         }
         for w in q.iter_mut() {
             if w.stamp != 0 {
@@ -358,18 +347,16 @@ mod tests {
         }
         let mut ready = Vec::new();
         let mut early = 0u64;
-        let mut waited_frames = 0u64;
         while let Some(w) = q.front() {
             let over = q.len() > LIMIT;
             if !over && (w.stamp == 0 || finished < w.stamp) {
                 break;
             }
             early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
-            waited_frames += frame.saturating_sub(w.frame);
             ready.push(w.slot);
             q.pop_front();
         }
-        (ready, early, waited_frames)
+        (ready, early)
     }
 
     #[test]
@@ -659,7 +646,7 @@ mod tests {
             c.store(0, SeqCst);
         }
         CLOCK_ON.store(true, SeqCst);
-        let early_before = FRAME[EARLY].load(SeqCst);
+        let early_before = EARLY.load(SeqCst);
 
         let records: *mut [[u32; 8]] =
             Box::into_raw(vec![[0u32; 8]; CHURN_SLOTS].into_boxed_slice());
@@ -777,7 +764,7 @@ mod tests {
         assert_eq!(queued, 0, "the queue drained");
         assert_eq!(waiting_count, 0, "WAITING drained");
         assert!(!HAS_WAITING.load(SeqCst));
-        assert_eq!(FRAME[EARLY].load(SeqCst), early_before, "none pushed early for the limit");
+        assert_eq!(EARLY.load(SeqCst), early_before, "none pushed early for the limit");
         assert!(frames > FRAMES, "frames went by ({frames})");
     }
 }

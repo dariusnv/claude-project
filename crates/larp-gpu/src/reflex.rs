@@ -20,19 +20,12 @@
 //!   generation that is where the frame is handed over: the driver puts the
 //!   number on the swap chain's next present, whichever picture that shows.
 //!
-//! A frame's number is given at its tick and has to stand on its present,
-//! which another thread makes a tick or two later. It goes there with the
-//! frame, by the three places where the title hands a frame on:
+//! A frame's present takes a number of its own, carried from the render
+//! thread to the present:
 //!
-//! - The update thread flips the frame heaps once in the tick, when the
-//!   render thread has finished the frame before and before it is let into
-//!   this one ([`frame_built`]): the tick's number waits there for the
-//!   render thread. A number still waiting from an earlier flip is of a
-//!   frame the render thread never began.
 //! - The render thread begins a frame by posting its token item to the
-//!   submit thread ([`frame_posted`], `Hooks::post_frame_token`): the
-//!   number joins a queue in the items' order, or with no number waiting
-//!   (a frame no tick built: the loading screen) a new one does.
+//!   submit thread ([`frame_posted`], `Hooks::post_frame_token`): a new
+//!   number joins a queue in the items' order.
 //! - The submit thread runs that item as the origin event and takes the
 //!   queue's oldest number; the present that follows carries it.
 //!
@@ -268,19 +261,12 @@ fn number() -> u64 {
 /// last one whose heaps flipped.
 static TICK: AtomicU64 = AtomicU64::new(0);
 
-/// The frame the update thread has built and the render thread has not
-/// begun, 0 for none.
-static BUILT: AtomicU64 = AtomicU64::new(0);
-
-/// A frame's number, and whether a tick gave it.
-type Frame = (u64, bool);
-
 /// Frames whose token item the render thread has posted and the submit
 /// thread has not run, oldest first, and the frame the submit thread is in.
 #[derive(Default)]
 struct Submitting {
-    posted: VecDeque<Frame>,
-    current: Option<Frame>,
+    posted: VecDeque<u64>,
+    current: Option<u64>,
 }
 
 /// The render thread ends a frame only when the submit thread has made the
@@ -292,9 +278,6 @@ fn submitting() -> std::sync::MutexGuard<'static, Submitting> {
     static SUBMITTING: OnceLock<Mutex<Submitting>> = OnceLock::new();
     SUBMITTING.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
 }
-
-static OF_A_TICK: AtomicU64 = AtomicU64::new(0);
-static OF_THEIR_OWN: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: &Api, frame: u64, kind: Kind) {
     let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
@@ -328,14 +311,10 @@ pub fn tick_end() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
-    let built = BUILT.swap(0, Relaxed);
-    if token != 0 {
+    if token != 0 || !ACTIVE.load(Relaxed) {
         return;
     }
-    if !ACTIVE.load(Relaxed) {
-        return;
-    }
-    let frame = if built != 0 { (built, true) } else { (number(), false) };
+    let frame = number();
     let mut submitting = submitting();
     submitting.posted.push_back(frame);
     while submitting.posted.len() > POSTED {
@@ -349,9 +328,9 @@ pub(crate) fn submit_begin() {
     let Some(api) = api() else { return };
     let frame = {
         let mut submitting = submitting();
-        let frame = submitting.posted.pop_front().unwrap_or_else(|| (number(), false));
+        let frame = submitting.posted.pop_front().unwrap_or_else(number);
         submitting.current = Some(frame);
-        frame.0
+        frame
     };
     mark(api, frame, Kind::SubmitStart);
 }
@@ -360,8 +339,7 @@ pub(crate) fn submit_begin() {
 /// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
-    let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
-    if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
+    let frame = submitting().current.take().unwrap_or_else(number);
     mark(api, frame, Kind::SubmitEnd);
     mark(api, frame, Kind::PresentStart);
     frame
@@ -374,8 +352,4 @@ pub(crate) fn present_end(frame: u64) {
     {
         mark(api, frame, Kind::PresentEnd);
     }
-}
-
-#[cfg(test)]
-mod tests {
 }

@@ -2712,7 +2712,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
-        let _orders = crate::barriers::title_groups(list, count, groups);
+        crate::barriers::title_groups(list, count, groups);
     }
 }
 
