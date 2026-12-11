@@ -1564,19 +1564,6 @@ pub(crate) fn log_removal_context() {
 }
 
 
-
-
-
-/// Of the preparing: title memory copies (microseconds, bytes), since the
-/// last frame-rate line.
-pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 2] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
-
-
-
-
 /// What the runtime does when the host GPU fails for good: report it like a
 /// crash and end the run. The console has no such state, and carrying on
 /// draws nothing at seconds per frame.
@@ -8163,10 +8150,6 @@ impl Host {
             static BATCH_POOL: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
         }
         let mut batch = BATCH_POOL.with(|b| std::mem::take(&mut *b.borrow_mut()));
-        // The time a settle of flights takes inside this preparing: the
-        // wait for the card and the copy-back have their own places on the
-        // frame line (one run showed them twice, "preparing" 250 ms for 135).
-        let mut settled = std::time::Duration::ZERO;
         // One write-watch asking for everything the submission refreshes
         // (`crate::watch::ask_once`): per copy, the span of its refreshed
         // ranges.
@@ -8231,10 +8214,7 @@ impl Host {
                 // (only for the flights that write what it reads), and the
                 // asking again (the landing wrote title memory).
                 if late && recheck_plan() && late_blocked(runs) == Some(WHY_READ) {
-                    let settling = std::time::Instant::now();
                     relay_wait(WHY_READ, |line| blocked_by(&line.written, &line.by_copy, runs).is_none());
-                    let waited = settling.elapsed();
-                    settled += waited;
                     crate::watch::ask_once(ranges);
                 }
                 // Behind flights: the title wrote memory that a flight's shaders
@@ -8242,9 +8222,7 @@ impl Host {
                 // are settled, and the asking made again: the copy-back wrote
                 // title memory, which other copies of it must see.
                 if behind && stale_under_flights(runs) {
-                    let settling = std::time::Instant::now();
                     self.settle(&mut submitted, WHY_STALE);
-                    settled += settling.elapsed();
                     crate::watch::ask_once(ranges);
                 }
             });
@@ -8274,10 +8252,7 @@ impl Host {
                 if !waits.is_empty() {
                     let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
                     if met(&line()) {
-                        let waiting = std::time::Instant::now();
                         relay_wait(WHY_READ, |line| !met(line));
-                        let waited = waiting.elapsed();
-                        settled += waited;
                     }
                 }
             }
@@ -8367,9 +8342,7 @@ impl Host {
         // write follows them in the same submission.
         let flown = late;
         if flown && self.card_results_low() {
-            let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_MOST);
-            settled += settling.elapsed();
         }
         self.texture_send(this_submission);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
@@ -8409,10 +8382,6 @@ impl Host {
         let card = self.card_before(runs, &back, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
-        }
-        if late {
-            let wait = std::time::Instant::now();
-            settled += wait.elapsed();
         }
         self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
@@ -9928,14 +9897,7 @@ impl HostList {
             return false;
         }
         for step in &self.deferred().copies {
-            // Timed only where it is counted (the CPU's copies, fills and
-            // steps of ours): most steps are refreshes and shader-write
-            // declarations, 14,000 a frame, and a clock read each was part
-            // of a run's 2.3% of the submitting thread in the clock.
-            let started = matches!(step, Step::Copy(..) | Step::Fill(..) | Step::Run(_) | Step::Host(_) | Step::HostRead(..))
-                .then(std::time::Instant::now);
-            let since = || started.map_or(0, |s| s.elapsed().as_micros() as u64);
-            let copied = match step {
+            match step {
                 &Step::Copy(dst, src, len) => {
                     // On the card, behind the flights ([`copy_late`]).
                     if let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
@@ -9954,7 +9916,6 @@ impl HostList {
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
-                    len
                 }
                 &Step::Fill(dst, src, len) => {
                     // On the card, in the list's prelude ([`fill_late`]).
@@ -9972,7 +9933,6 @@ impl HostList {
                     // Its source in place where views the runtime mapped
                     // show it (`crate::safecopy::read`).
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
-                    len
                 }
                 Step::Refresh(shadow, address, len) => {
                     // What other copies' shaders write there, from them on
@@ -10005,11 +9965,9 @@ impl HostList {
                         }
                     });
                     batch.add(shadow, *address, *len);
-                    continue;
                 }
                 Step::Exact(shadow, address, len) => {
                     batch.add_exact(shadow, *address, *len);
-                    continue;
                 }
                 Step::Run(work) | Step::Host(work) | Step::HostRead(_, _, work) => {
                     if matches!(step, Step::Run(_)) {
@@ -10021,7 +9979,6 @@ impl HostList {
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
                     }
-                    continue;
                 }
                 Step::GpuWrite(shadow, address, len) => {
                     // The shaders start from the title's data: this copy's
@@ -10033,11 +9990,8 @@ impl HostList {
                         batch.flush_one(shadow);
                     }
                     shadow.writing(*address, *len);
-                    continue;
                 }
-            };
-            PREPARING[0].fetch_add(since(), Ordering::Relaxed);
-            PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            }
         }
         had_deferred
     }
@@ -10138,23 +10092,15 @@ impl Batch {
         Self::update(gathered);
     }
 
-    /// Brings what was gathered for a copy up to date, timed.
+    /// Brings what was gathered for a copy up to date.
     fn update(gathered: Gathered) {
         let Gathered { shadow, from, to, .. } = &gathered;
         // (Plain refreshes there were: `from` is their lowest address.)
         if from <= to {
-            let started = std::time::Instant::now();
-            let copied = shadow.update(*from, to - from);
-            let us = started.elapsed().as_micros() as u64;
-            PREPARING[0].fetch_add(us, Ordering::Relaxed);
-            PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            shadow.update(*from, to - from);
         }
         if !gathered.exact.is_empty() {
-            let started = std::time::Instant::now();
-            let (_, copied, _) = shadow.take_exact(&gathered.exact);
-            let us = started.elapsed().as_micros() as u64;
-            PREPARING[0].fetch_add(us, Ordering::Relaxed);
-            PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            shadow.take_exact(&gathered.exact);
         }
     }
 
@@ -10170,7 +10116,6 @@ impl Batch {
         // not one per copy (skipped when `ask_once` already covers the submission).
         let ahead = self.refreshes.len() > 1 && !crate::watch::kept();
         if ahead {
-            let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
                 .refreshes
                 .iter()
@@ -10178,45 +10123,16 @@ impl Batch {
                 .map(|r| (r.from, r.to))
                 .collect();
             crate::watch::ask_ahead(&ranges);
-            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if self.refreshes.len() >= WIDE_FROM {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
-            // The time counted is the time it took, not the threads' sum.
-            let started = std::time::Instant::now();
-            let before = PREPARING[0].load(Ordering::Relaxed);
-            // Diagnostics ([`WIDE_REFRESH`]): each job's time, the longest,
-            // and the submitting thread's own share.
-            let me = std::thread::current().id();
-            let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
-            let n = self.refreshes.len() as u64;
             let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                 .refreshes
                 .drain(..)
-                .map(|gathered| {
-                    let times = times.clone();
-                    Box::new(move || {
-                        let at = std::time::Instant::now();
-                        Self::update(gathered);
-                        let us = at.elapsed().as_micros() as u64;
-                        times[0].fetch_add(us, Ordering::Relaxed);
-                        times[1].fetch_max(us, Ordering::Relaxed);
-                        if std::thread::current().id() == me {
-                            times[2].fetch_add(us, Ordering::Relaxed);
-                        }
-                    }) as Box<dyn FnOnce() + Send>
-                })
+                .map(|gathered| Box::new(move || Self::update(gathered)) as Box<dyn FnOnce() + Send>)
                 .collect();
             crate::shadow::wide_run(jobs);
-            let wall = started.elapsed().as_micros() as u64;
-            for (_, _) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
-                .into_iter()
-                .enumerate()
-            {
-            }
-            let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
-            PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else {
             for gathered in self.refreshes.drain(..) {
                 Self::update(gathered);
@@ -12200,7 +12116,6 @@ impl Host {
                         frame,
                         "swap chain: buffers made again for another size or format"
                     );
-                    self.log_video_memory();
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, width, height, "swap chain: not resized");
@@ -12300,7 +12215,6 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
-        self.log_video_memory();
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
@@ -12401,7 +12315,6 @@ impl Host {
                 tearing = TEARING.load(Ordering::Relaxed),
                 "swap chain: presenting to a window"
             );
-            self.log_video_memory();
             Ok(Presenter {
                 swap_chain,
                 width,
@@ -12558,18 +12471,6 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
-        // The card's budget moved by 256 MB or more since the last look:
-        // said at once, with what was in use at the last look, so the log
-        // has the moment. (It fell from 11,242 MB to some 10,300 MB with
-        // the first world frame in seven runs, and the memory line,
-        // seconds later, was the first to show it. We reserve nothing
-        // and make the swap chain once, at the start.)
-        static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-        let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
-        let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
-        if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
-            self.log_video_memory();
-        }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
@@ -12620,36 +12521,6 @@ impl Host {
             let umd = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()? as u64;
             Some(Self::nvidia_driver_version_from_umd(umd))
         })
-    }
-
-    /// Both of the system's memory groups for this process, in bytes: for
-    /// the card's own memory and then for the PC's memory shared with the
-    /// card, the budget, the use, what could still be reserved and what
-    /// is reserved (the layer reserves none).
-    pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
-        let adapter = self.adapter.as_ref()?;
-        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        // SAFETY: plain queries that fill our structures.
-        unsafe {
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
-                .ok()?;
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
-                .ok()?;
-        }
-        let all = |m: &DXGI_QUERY_VIDEO_MEMORY_INFO| {
-            [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
-        };
-        Some([all(&own), all(&shared)])
-    }
-
-    /// Logs [`Self::video_memory_groups`], with `when` it is said.
-    pub(crate) fn log_video_memory(&self) {
-        let Some([_, _]) = self.video_memory_groups() else {
-            return;
-        };
     }
 
     /// A buffer in system memory that the CPU maps (write-back, so reading

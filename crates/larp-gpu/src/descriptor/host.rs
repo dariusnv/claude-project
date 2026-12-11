@@ -303,13 +303,8 @@ impl HostHeap {
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
         };
         let make = |count: u32| -> windows::core::Result<ID3D12DescriptorHeap> {
-            // (A view heap's memory is in no pool of the account: the
-            // system's figures around its making say what it takes.)
-            if !sampler {
-                host.log_video_memory();
-            }
             // SAFETY: plain heap creation.
-            let heap = unsafe {
+            unsafe {
                 host.device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: kind,
@@ -317,11 +312,7 @@ impl HostHeap {
                         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                         NodeMask: 0,
                     })
-            };
-            if !sampler {
-                host.log_video_memory();
             }
-            heap
         };
         // A view heap: a null slot, the single slots and the staged views
         // past the title's.

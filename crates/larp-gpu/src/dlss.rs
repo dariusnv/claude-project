@@ -1157,17 +1157,8 @@ fn make_feature(
         map.set_u32(hint, ngx.preset);
     }
     let mut handle = std::ptr::null_mut();
-    // (What the feature takes of the card is in no pool of the account:
-    // the system's figures around its making say it.)
-    let memory = |_| {
-        if let Some(host) = crate::host::host() {
-            host.log_video_memory();
-        }
-    };
-    memory("right before the DLSS feature is made");
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list, NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
-    memory("right after the DLSS feature is made");
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };

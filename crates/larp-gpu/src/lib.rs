@@ -88,7 +88,7 @@ pub mod wcheap;
 pub mod wcdemand;
 
 pub use host::{hide_cursor, on_failure, window_message};
-pub use output_mode::{set_output_sizes, set_present_size};
+pub use output_mode::set_present_size;
 pub use titleviews::title_memory_view;
 pub use watch::{
     kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped, title_memory_remapping,
