@@ -10574,9 +10574,6 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
     if in_place && crate::safecopy::read(src, dst, len) {
         return true;
     }
-    if !in_place {
-        crate::safecopy::not_in_place(0, len);
-    }
     let mut done = 0;
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.

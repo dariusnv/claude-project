@@ -220,20 +220,6 @@ fn install() {
     });
 }
 
-/// Since the last frame-rate line, reads of title memory that went through
-/// the kernel, by why, as (reads, bytes): 0 into title memory (a title
-/// buffer copy), 1 unused, 2 the runtime was changing the
-/// range's mapping, 3 the guards' lock was held, 4 view memory the guards
-/// know but do not hold read-only now, 5 memory the guards do not keep.
-pub(crate) static NOT_IN_PLACE: [[std::sync::atomic::AtomicU64; 2]; 6] =
-    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 6];
-
-/// Counts a read the kernel does, `why` as in [`NOT_IN_PLACE`].
-pub(crate) fn not_in_place(why: usize, len: usize) {
-    NOT_IN_PLACE[why][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    NOT_IN_PLACE[why][1].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// Copies `len` bytes of title memory at `src` to `dst` with the routine's
 /// one instruction and nothing asked first: for a source the caller knows
 /// committed (the fed heap's memory, `crate::heapfeed`, shown whole by the
@@ -288,18 +274,13 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     }
     // While the runtime cannot change what the range shows; if it is
     // changing it now, the kernel reads it (and waits for it there).
-    let Some(_held) = crate::watch::title_memory_reading_now(src as usize, len) else {
-        not_in_place(2, len);
-        return false;
-    };
+    let Some(_held) = crate::watch::title_memory_reading_now(src as usize, len) else { return false };
     // A source that views the runtime mapped show whole, asked while
     // the mapping holds still: a step's or any other reader's.
     let shown = crate::titleviews::shown(src as usize, len);
     if !shown {
         // Known readable, asked while the mapping holds still.
-        let why = crate::watch::read_only_why(src as usize, len);
-        if why != 0 {
-            not_in_place(2 + usize::from(why), len);
+        if crate::watch::read_only_why(src as usize, len) != 0 {
             return false;
         }
     }

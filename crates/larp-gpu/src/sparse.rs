@@ -280,7 +280,7 @@ impl Sparse {
     }
 
     /// A span of the `len` bytes at `at` (from its start): every chunk they touch counts a user
-    /// more, and one with no memory takes a piece of a heap now. `None` (counted, said once)
+    /// more, and one with no memory takes a piece of a heap now. `None` (said once)
     /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not
     /// reached: its users' ranges lie in it).
     pub(crate) fn span(self: &Arc<Self>, at: u64, len: u64) -> Option<Span> {
@@ -308,8 +308,7 @@ impl Sparse {
                     SAID.call_once(|| {
                         tracing::warn!(
                             bytes = self.chunk,
-                            "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once, \
-                             counted)"
+                            "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once)"
                         );
                     });
                     return None;
