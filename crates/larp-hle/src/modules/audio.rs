@@ -1167,7 +1167,6 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
 
 pub(crate) fn module() -> HleModule {
     HleModule {
-        name: "audio",
         dlls: &["acphal.dll"],
         exports: vec![
             hle_export!(AcpHalAllocateShapeContexts),

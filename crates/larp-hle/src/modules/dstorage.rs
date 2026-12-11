@@ -57,7 +57,7 @@ const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
 
 type Out = *mut *mut c_void;
 
-static FACTORY_OBJECT: Object = Object::new("dstorage factory", &FACTORY_VTABLE);
+static FACTORY_OBJECT: Object = Object::new(&FACTORY_VTABLE);
 
 pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT {
     // SAFETY: the title passes a GUID (null tolerated).
@@ -146,7 +146,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, _iid: *const Guid, ou
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id));
+    let file = Instance::create(Object::new(&FILE_VTABLE), File::new(file, id));
     put(out, file)
 }
 
@@ -160,7 +160,7 @@ extern "system" fn create_status_array(
 ) -> HRESULT {
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let array = Instance::create(
-        Object::new("dstorage status array", &STATUS_VTABLE),
+        Object::new(&STATUS_VTABLE),
         StatusArray { entries },
     );
     put(out, array)
@@ -198,7 +198,7 @@ extern "system" fn create_queue(
     drop(lanes);
     put(
         out,
-        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id }),
+        Instance::create(Object::new(&QUEUE_VTABLE), Queue { id }),
     )
 }
 
@@ -212,22 +212,22 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
 }
 
 static FACTORY_VTABLE: Methods<16> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    missing::<3> as *const (),            // 0x18 (2020: queue creation)
+    missing as *const (),            // 0x18 (2020: queue creation)
     open_file as *const (),               // 0x20
     create_status_array as *const (),     // 0x28
-    missing::<6> as *const (),            // 0x30 (2020: CPU affinity)
-    missing::<7> as *const (),            // 0x38 (2020: debug flags)
+    missing as *const (),            // 0x30 (2020: CPU affinity)
+    missing as *const (),            // 0x38 (2020: debug flags)
     set_staging_buffer_size as *const (), // 0x40
-    missing::<9> as *const (),
+    missing as *const (),
     create_queue as *const (), // 0x50
-    missing::<11> as *const (),
-    missing::<12> as *const (),
-    missing::<13> as *const (),
-    missing::<14> as *const (),
-    missing::<15> as *const (),
+    missing as *const (),
+    missing as *const (),
+    missing as *const (),
+    missing as *const (),
+    missing as *const (),
 ]);
 
 // Files.
@@ -276,14 +276,14 @@ impl File {
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref_instance::<File> as *const (),
     release::<File> as *const (),
-    missing::<3> as *const (),
-    missing::<4> as *const (),
-    missing::<5> as *const (),
-    missing::<6> as *const (),
-    missing::<7> as *const (),
+    missing as *const (),
+    missing as *const (),
+    missing as *const (),
+    missing as *const (),
+    missing as *const (),
 ]);
 
 // Status arrays.
@@ -311,7 +311,7 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
 }
 
 static STATUS_VTABLE: Methods<5> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref_instance::<StatusArray> as *const (),
     release::<StatusArray> as *const (),
     is_complete as *const (),   // 0x18
@@ -1322,27 +1322,26 @@ fn into_destination(
 /// Spare slots follow, as on the factory: a method a newer interface adds
 /// logs its offset instead of jumping into whatever lies past the table.
 static QUEUE_VTABLE: Methods<16> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref_instance::<Queue> as *const (),
     release::<Queue> as *const (),
     enqueue_request as *const (), // 0x18
     enqueue_status as *const (),  // 0x20
-    missing::<5> as *const (),    // 0x28 (2020: fence signal)
+    missing as *const (),    // 0x28 (2020: fence signal)
     submit as *const (),          // 0x30
-    missing::<7> as *const (),    // 0x38 (2020: cancel by tag)
+    missing as *const (),    // 0x38 (2020: cancel by tag)
     close as *const (),           // 0x40
-    missing::<9> as *const (),    // 0x48 (2020: error event)
-    missing::<10> as *const (),   // 0x50 (2020: error record)
-    missing::<11> as *const (),   // 0x58 (2020: queue info)
-    missing::<12> as *const (),
-    missing::<13> as *const (),
-    missing::<14> as *const (),
-    missing::<15> as *const (),
+    missing as *const (),    // 0x48 (2020: error event)
+    missing as *const (),   // 0x50 (2020: error record)
+    missing as *const (),   // 0x58 (2020: queue info)
+    missing as *const (),
+    missing as *const (),
+    missing as *const (),
+    missing as *const (),
 ]);
 
 pub(crate) fn module() -> HleModule {
     HleModule {
-        name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
     }

@@ -44,10 +44,10 @@ pub const EVENTS: Guid = Guid::new(
     [0xa5, 0xca, 0xed, 0xf0, 0x54, 0x96, 0x0b, 0x4d],
 );
 
-pub static TITLE_OBJECT: Object = Object::new("title", &TITLE_VTABLE);
-pub static FEATURES_OBJECT: Object = Object::new("features", &FEATURES_VTABLE);
-pub static INVITES_OBJECT: Object = Object::new("invites", &INVITES_VTABLE);
-pub static EVENTS_OBJECT: Object = Object::new("events", &EVENTS_VTABLE);
+pub static TITLE_OBJECT: Object = Object::new(&TITLE_VTABLE);
+pub static FEATURES_OBJECT: Object = Object::new(&FEATURES_VTABLE);
+pub static INVITES_OBJECT: Object = Object::new(&INVITES_VTABLE);
+pub static EVENTS_OBJECT: Object = Object::new(&EVENTS_VTABLE);
 
 pub const INTERFACES: &[Interface] = &[
     (TITLE_PROVIDER, TITLE_IID, &TITLE_OBJECT),
@@ -152,7 +152,7 @@ extern "system" fn write_event(
 }
 
 static TITLE_VTABLE: Methods<5> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref as *const (),
     add_ref as *const (),
     title_id as *const (),        // 0x18
@@ -160,14 +160,14 @@ static TITLE_VTABLE: Methods<5> = Methods([
 ]);
 
 static FEATURES_VTABLE: Methods<4> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref as *const (),
     add_ref as *const (),
     is_feature_available as *const (), // 0x18
 ]);
 
 static INVITES_VTABLE: Methods<5> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref as *const (),
     add_ref as *const (),
     register as *const (),   // 0x18
@@ -175,7 +175,7 @@ static INVITES_VTABLE: Methods<5> = Methods([
 ]);
 
 static EVENTS_VTABLE: Methods<4> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref as *const (),
     add_ref as *const (),
     write_event as *const (), // 0x18

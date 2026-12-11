@@ -152,11 +152,6 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     // Values below 0x10000 are ordinals; we export by name only. A miss
     // fails as the host's does, with the last error set.
     if (name as usize) < 0x1_0000 {
-        tracing::warn!(
-            module = m.name,
-            ordinal = name as usize,
-            "GetProcAddress: by ordinal, not supported"
-        );
         host::set_last_error(ERROR_PROC_NOT_FOUND);
         return std::ptr::null_mut();
     }
@@ -165,7 +160,6 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     match m.exports.iter().find(|e| e.name == name) {
         Some(e) => e.address as *mut c_void,
         None => {
-            tracing::warn!(module = m.name, %name, "GetProcAddress: not implemented");
             host::set_last_error(ERROR_PROC_NOT_FOUND);
             std::ptr::null_mut()
         }
@@ -208,31 +202,20 @@ pub extern "system" fn DisableThreadLibraryCalls(module: *mut c_void) -> i32 {
     host::disable_thread_library_calls(module)
 }
 
-/// Title debug output goes to our log (no debugger needs to be attached).
-pub extern "system" fn OutputDebugStringA(text: *const u8) {
-    if !text.is_null() {
-        let text = narrow(text);
-        tracing::info!(target: "title", "{}", text.trim_end());
-    }
-}
+/// Title debug output is dropped: no debugger is attached to read it.
+pub extern "system" fn OutputDebugStringA(_text: *const u8) {}
 
 /// See [`OutputDebugStringA`].
-pub extern "system" fn OutputDebugStringW(text: *const u16) {
-    if !text.is_null() {
-        let text = wide(text);
-        tracing::info!(target: "title", "{}", text.trim_end());
-    }
-}
+pub extern "system" fn OutputDebugStringW(_text: *const u16) {}
 
-/// The CRT's `exit`, through which the title's entry point returns: logs
-/// the code, then exits on the host.
+/// The CRT's `exit`, through which the title's entry point returns: stops
+/// the rumble, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
-    tracing::info!(code, "title: exits");
     super::gameinput::shutdown();
     host::exit(code)
 }
 
-/// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
+/// The CRT's `abort` (also reached from `terminate`): logged.
 pub extern "C" fn abort() -> ! {
     tracing::error!("title: aborts");
     super::gameinput::shutdown();
@@ -274,10 +257,9 @@ extern "system" fn title_unhandled(info: *const c_void) -> i32 {
     }
 }
 
-/// See [`exit`]; only the current process is logged.
+/// Stops the rumble when the title ends its own process, as [`exit`] does.
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
-        tracing::info!(code, "title: terminates the process");
         super::gameinput::shutdown();
     }
     host::terminate_process(process, code)
@@ -312,20 +294,8 @@ fn find_module(path: &str) -> Option<*mut c_void> {
     }
     // Any other host DLL (wininet, urlmon, ...) is beyond what we guard, and
     // the console does not have it.
-    refuse(&file);
     host::set_last_error(ERROR_MOD_NOT_FOUND);
     Some(std::ptr::null_mut())
-}
-
-/// Logs a DLL name the title is refused, once.
-fn refuse(file: &str) {
-    static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let file = file.to_ascii_lowercase();
-    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-    if !refused.contains(&file) {
-        tracing::warn!(dll = file, "host DLL: outside the host policy, refused");
-        refused.push(file);
-    }
 }
 
 /// The title's `main` arguments: the count and the vector the C runtime's
@@ -394,7 +364,6 @@ const ERROR_PROC_NOT_FOUND: u32 = 127;
 
 pub(crate) fn module() -> HleModule {
     HleModule {
-        name: "kernel",
         dlls: &[
             "kernel32.dll",
             "kernelbase.dll",

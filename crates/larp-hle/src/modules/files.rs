@@ -636,7 +636,6 @@ extern "C" fn fiopen(path: *const c_char, mode: i32, protection: i32) -> File {
 
 pub(crate) fn module() -> HleModule {
     HleModule {
-        name: "files",
         dlls: &[
             "kernel32.dll",
             "kernelbase.dll",

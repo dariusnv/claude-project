@@ -6,10 +6,9 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use super::files;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -38,10 +37,9 @@ const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u8; 16] {
 
 // The URL rule.
 
-/// Where a resolver may read `url` from: `Ok` with the NUL-terminated
-/// string to hand to the host, or `Err((scheme, host))` for anything that
-/// is not a local file.
-fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
+/// Where a resolver may read `url` from: the NUL-terminated string to hand
+/// to the host, or `None` for anything that is not a local file.
+fn local(url: &[u16]) -> Option<Vec<u16>> {
     let text = String::from_utf16_lossy(url);
     let drive = |s: &str| {
         let b = s.as_bytes();
@@ -50,11 +48,11 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
     let host_of = |rest: &str| rest.split(['/', '\\']).next().unwrap_or("").to_string();
     let path = if let Some(rest) = text.strip_prefix(r"\\?\") {
         if !drive(rest) {
-            return Err(("unc".into(), host_of(rest.trim_start_matches("UNC\\"))));
+            return None;
         }
         text.clone()
-    } else if let Some(rest) = text.strip_prefix(r"\\").or_else(|| text.strip_prefix("//")) {
-        return Err(("unc".into(), host_of(rest)));
+    } else if text.starts_with(r"\\") || text.starts_with("//") {
+        return None;
     } else if drive(&text) {
         text.clone()
     } else if let Some((scheme, rest)) = text.split_once(':').filter(|(s, _)| {
@@ -65,13 +63,13 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
         let scheme = scheme.to_ascii_lowercase();
         let authority = rest.strip_prefix("//");
         if scheme != "file" {
-            return Err((scheme, authority.map(host_of).unwrap_or_default()));
+            return None;
         }
         let path = match authority {
             Some(rest) => {
                 let host = host_of(rest);
                 if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
-                    return Err((scheme, host));
+                    return None;
                 }
                 &rest[host.len()..]
             }
@@ -83,20 +81,20 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
             .take_while(|&b| b == b'/' || b == b'\\')
             .count();
         if leading_seps >= 2 {
-            return Err(("unc".into(), host_of(&decoded[leading_seps..])));
+            return None;
         }
         let path = decoded[leading_seps..].replace('/', "\\");
         if !drive(&path) {
             // A local file without a drive: the host resolves it as is.
-            return Ok(with_nul(url));
+            return Some(with_nul(url));
         }
         path
     } else {
         // A relative path.
-        return Ok(with_nul(url));
+        return Some(with_nul(url));
     };
     let wide: Vec<u16> = path.encode_utf16().collect();
-    Ok(files::translate(&wide).unwrap_or_else(|| with_nul(&wide)))
+    Some(files::translate(&wide).unwrap_or_else(|| with_nul(&wide)))
 }
 
 fn with_nul(s: &[u16]) -> Vec<u16> {
@@ -125,8 +123,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The URL to give the host, or the refusal (logged once per scheme and
-/// host).
+/// The URL to give the host, or the refusal.
 fn checked(url: *const u16) -> Result<Vec<u16>, HRESULT> {
     if url.is_null() {
         return Err(E_POINTER);
@@ -137,21 +134,7 @@ fn checked(url: *const u16) -> Result<Vec<u16>, HRESULT> {
         .count();
     // SAFETY: as above, `len` characters before the NUL.
     let wide = unsafe { std::slice::from_raw_parts(url, len) };
-    local(wide).map_err(|(scheme, host)| {
-        static REFUSED: Mutex<Option<HashSet<(String, String)>>> = Mutex::new(None);
-        let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-        if refused
-            .get_or_insert_with(HashSet::new)
-            .insert((scheme.clone(), host.clone()))
-        {
-            tracing::warn!(
-                scheme,
-                host,
-                "media: refused a URL that is not a local file"
-            );
-        }
-        UNSUPPORTED_SCHEME
-    })
+    local(wide).ok_or(UNSUPPORTED_SCHEME)
 }
 
 // The proxy resolver.
@@ -465,7 +448,6 @@ pub extern "system" fn MFCreateSourceResolver(out: *mut *mut Resolver) -> HRESUL
 
 pub(crate) fn module() -> HleModule {
     HleModule {
-        name: "media",
         dlls: &["mfplat.dll"],
         exports: vec![hle_export!(MFCreateSourceResolver)],
     }

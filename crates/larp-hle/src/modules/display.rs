@@ -45,9 +45,9 @@ pub const CAPTURE_IID_2026: Guid = Guid::new(
     [0xbd, 0x50, 0x8f, 0x0d, 0x25, 0x23, 0x6f, 0x9e],
 );
 
-pub static HDR_OBJECT: Object = Object::new("hdr", &HDR_VTABLE);
-pub static SHELL_OBJECT: Object = Object::new("shell", &SHELL_VTABLE);
-pub static CAPTURE_OBJECT: Object = Object::new("capture", &CAPTURE_VTABLE);
+pub static HDR_OBJECT: Object = Object::new(&HDR_VTABLE);
+pub static SHELL_OBJECT: Object = Object::new(&SHELL_VTABLE);
+pub static CAPTURE_OBJECT: Object = Object::new(&CAPTURE_VTABLE);
 
 pub const INTERFACES: &[Interface] = &[
     (HDR_PROVIDER, HDR_IID, &HDR_OBJECT),
@@ -128,15 +128,15 @@ extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut 
 }
 
 static HDR_VTABLE: Methods<5> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    missing::<3> as *const (),
+    missing as *const (),
     try_enable_hdr as *const (), // 0x20
 ]);
 
 static SHELL_VTABLE: Methods<6> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref as *const (),
     add_ref as *const (),
     launch_uri as *const (),       // 0x18
@@ -145,10 +145,10 @@ static SHELL_VTABLE: Methods<6> = Methods([
 ]);
 
 static CAPTURE_VTABLE: Methods<6> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    missing::<3> as *const (),    // 0x18 diagnostic screenshot
-    missing::<4> as *const (),    // 0x20 diagnostic clip
+    missing as *const (),    // 0x18 diagnostic screenshot
+    missing as *const (),    // 0x20 diagnostic clip
     take_screenshot as *const (), // 0x28
 ]);

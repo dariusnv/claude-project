@@ -38,8 +38,8 @@ const SANDBOX: &str = "RETAIL";
 /// Base64 of 32 bytes: 44 characters (45 bytes with the NUL).
 const DEVICE_ID: &str = "VkljdG9yeSBvZmZsaW5lIGRldmljZSBpZGVudGl0eSE=";
 
-pub static OBJECT: Object = Object::new("system", &VTABLE);
-pub static ANALYTICS_OBJECT: Object = Object::new("analytics", &ANALYTICS_VTABLE);
+pub static OBJECT: Object = Object::new(&VTABLE);
+pub static ANALYTICS_OBJECT: Object = Object::new(&ANALYTICS_VTABLE);
 
 /// The interface as the title (2026) asks for it; it calls the
 /// same three slots (0x18, 0x20, 0x28) with the same arguments.
@@ -115,7 +115,7 @@ extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut Anal
 }
 
 static VTABLE: Methods<6> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref as *const (),
     add_ref as *const (),
     console_id as *const (), // 0x18, by the older table; titles seen do not call it
@@ -124,7 +124,7 @@ static VTABLE: Methods<6> = Methods([
 ]);
 
 static ANALYTICS_VTABLE: Methods<4> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref as *const (),
     add_ref as *const (),
     analytics_info as *const (), // 0x18
@@ -260,7 +260,6 @@ mod device_type {
 
     pub(crate) fn module() -> HleModule {
         HleModule {
-            name: "device type",
             dlls: &["advapi32.dll", "api-ms-win-core-registry-*"],
             exports: vec![
                 hle_export!(RegOpenKeyW),

@@ -11,7 +11,6 @@ extern "system" fn Sleep(ms: u32) {
 
 pub(crate) fn module() -> HleModule {
     HleModule {
-        name: "waits",
         dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-synch-*"],
         exports: vec![hle_export!(Sleep)],
     }

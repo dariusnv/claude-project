@@ -239,7 +239,6 @@ pub extern "system" fn XDspSubmitCommand(
 
 pub(crate) fn module() -> HleModule {
     HleModule {
-        name: "dsp",
         dlls: &["chad.dll"],
         exports: vec![
             hle_export!(XDspConnectWithMaximumStreamLimit),

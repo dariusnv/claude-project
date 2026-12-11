@@ -27,7 +27,7 @@ pub const IID_2026: Guid = Guid::new(
     [0x99, 0xa3, 0x8d, 0xc0, 0x61, 0xf8, 0x37, 0xcc],
 );
 
-pub static OBJECT: Object = Object::new("game ui", &VTABLE);
+pub static OBJECT: Object = Object::new(&VTABLE);
 pub const INTERFACES: &[Interface] = &[(PROVIDER, IID_2026, &OBJECT)];
 
 type This = *const Object;
@@ -245,23 +245,23 @@ mod dialog {
 }
 
 static VTABLE: Methods<20> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    missing::<3> as *const (),        // 0x18 message dialog
-    missing::<4> as *const (),        // 0x20
-    missing::<5> as *const (),        // 0x28 send invite
-    missing::<6> as *const (),        // 0x30
+    missing as *const (),        // 0x18 message dialog
+    missing as *const (),        // 0x20
+    missing as *const (),        // 0x28 send invite
+    missing as *const (),        // 0x30
     profile_card_async as *const (),  // 0x38
     profile_card_result as *const (), // 0x40
-    missing::<9> as *const (),        // 0x48 achievements
-    missing::<10> as *const (),       // 0x50
-    missing::<11> as *const (),       // 0x58 player picker
-    missing::<12> as *const (),       // 0x60
-    missing::<13> as *const (),       // 0x68
-    missing::<14> as *const (),       // 0x70 error dialog
-    missing::<15> as *const (),       // 0x78
-    missing::<16> as *const (),       // 0x80 notification position
+    missing as *const (),        // 0x48 achievements
+    missing as *const (),       // 0x50
+    missing as *const (),       // 0x58 player picker
+    missing as *const (),       // 0x60
+    missing as *const (),       // 0x68
+    missing as *const (),       // 0x70 error dialog
+    missing as *const (),       // 0x78
+    missing as *const (),       // 0x80 notification position
     text_entry_async as *const (),    // 0x88
     text_entry_size as *const (),     // 0x90
     text_entry_result as *const (),   // 0x98

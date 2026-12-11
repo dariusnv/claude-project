@@ -30,7 +30,7 @@ pub const IID_2026: Guid = Guid::new(
     [0xba, 0xa0, 0x99, 0x99, 0xac, 0x4c, 0xb0, 0x40],
 );
 
-pub static OBJECT: Object = Object::new("package", &VTABLE);
+pub static OBJECT: Object = Object::new(&VTABLE);
 pub const INTERFACES: &[Interface] = &[(PROVIDER, IID_2026, &OBJECT)];
 
 /// The documented "could not resolve an identifier for the package".
@@ -260,7 +260,7 @@ extern "system" fn enumerate(
 }
 
 static VTABLE: Methods<40> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref as *const (),
     add_ref as *const (),
     current_identifier as *const (),    // 0x18
@@ -268,35 +268,35 @@ static VTABLE: Methods<40> = Methods([
     create_monitor as *const (),        // 0x28
     close_monitor as *const (),         // 0x30
     progress as *const (),              // 0x38
-    missing::<8> as *const (),          // 0x40 update a monitor
+    missing as *const (),          // 0x40 update a monitor
     register_progress as *const (),     // 0x48
-    missing::<10> as *const (),         // 0x50 unregister it
-    missing::<11> as *const (),         // 0x58 user locale
+    missing as *const (),         // 0x50 unregister it
+    missing as *const (),         // 0x58 user locale
     find_availability as *const (),     // 0x60
-    missing::<13> as *const (),         // 0x68 enumerate chunk availability
+    missing as *const (),         // 0x68 enumerate chunk availability
     change_order as *const (),          // 0x70
-    missing::<15> as *const (),         // 0x78 install chunks
+    missing as *const (),         // 0x78 install chunks
     install_chunks_async as *const (),  // 0x80
     install_chunks_result as *const (), // 0x88
     estimate_download as *const (),     // 0x90
     uninstall_chunks as *const (),      // 0x98
-    missing::<20> as *const (),         // 0xa0
-    missing::<21> as *const (),         // 0xa8
-    missing::<22> as *const (),         // 0xb0
-    missing::<23> as *const (),         // 0xb8 mount (deprecated)
-    missing::<24> as *const (),         // 0xc0 mount path size
+    missing as *const (),         // 0xa0
+    missing as *const (),         // 0xa8
+    missing as *const (),         // 0xb0
+    missing as *const (),         // 0xb8 mount (deprecated)
+    missing as *const (),         // 0xc0 mount path size
     mount_path as *const (),            // 0xc8
     close_mount as *const (),           // 0xd0
-    missing::<27> as *const (),         // 0xd8
-    missing::<28> as *const (),         // 0xe0 enumerate packages (older)
-    missing::<29> as *const (),         // 0xe8
-    missing::<30> as *const (),         // 0xf0
-    missing::<31> as *const (),         // 0xf8
-    missing::<32> as *const (),         // 0x100
-    missing::<33> as *const (),         // 0x108
+    missing as *const (),         // 0xd8
+    missing as *const (),         // 0xe0 enumerate packages (older)
+    missing as *const (),         // 0xe8
+    missing as *const (),         // 0xf0
+    missing as *const (),         // 0xf8
+    missing as *const (),         // 0x100
+    missing as *const (),         // 0x108
     uninstall_package as *const (),     // 0x110
-    missing::<35> as *const (),         // 0x118
-    missing::<36> as *const (),         // 0x120
+    missing as *const (),         // 0x118
+    missing as *const (),         // 0x120
     mount_async as *const (),           // 0x128
     mount_result as *const (),          // 0x130
     enumerate as *const (),             // 0x138

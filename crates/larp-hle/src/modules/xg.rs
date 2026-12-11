@@ -6,7 +6,7 @@
 //! The title imports `XGCreateTextureComputer` and
 //! `XGSuggestSwizzleMode` and calls these computer methods: Release (0x08),
 //! the layout (0x10), copies into (0x40) and out of (0x48) a subresource,
-//! and the 64 KiB tiling (0x50). The other slots log and fail.
+//! and the 64 KiB tiling (0x50). The other slots fail.
 #![allow(non_snake_case)]
 // Title code passes pointers the real library would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -554,17 +554,13 @@ extern "system" fn element_offset(
     let x = u32::try_from(x).unwrap_or(u32::MAX);
     match p.layout.offset(mip, x, y, z) {
         Ok(at) => p.offset + at,
-        Err(e) => {
-            tracing::warn!(?e, mip, x, y, z, "texture computer: texel outside its texture");
-            0
-        }
+        Err(_) => 0,
     }
 }
 
 /// Slots the title does not call: size, alignment, offsets, coordinates,
 /// view descriptor, tiled-resource query.
-extern "system" fn unused(this: This) -> HRESULT {
-    tracing::warn!(desc = ?computer(this).desc, "texture computer: method not implemented");
+extern "system" fn unused(_: This) -> HRESULT {
     E_NOTIMPL
 }
 
@@ -591,7 +587,6 @@ static VTABLE: Vtable = Vtable([
 
 pub(crate) fn module() -> HleModule {
     HleModule {
-        name: "xg",
         dlls: &["xg_xs.dll"],
         exports: vec![
             hle_export!(XGCreateTextureComputer),

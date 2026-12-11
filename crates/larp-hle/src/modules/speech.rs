@@ -28,7 +28,7 @@ pub const IID: Guid = Guid::new(
     [0x9e, 0x51, 0xd6, 0xad, 0x9b, 0x37, 0xaa, 0x7d],
 );
 
-pub static OBJECT: Object = Object::new("accessibility", &VTABLE);
+pub static OBJECT: Object = Object::new(&VTABLE);
 pub const INTERFACES: &[Interface] = &[(PROVIDER, IID, &OBJECT)];
 
 /// A WAVE file of 16 kHz mono 16-bit PCM with no samples: RIFF size 36,
@@ -95,14 +95,14 @@ extern "system" fn stream_data(
 }
 
 static VTABLE: Methods<22> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    missing::<3> as *const (),      // 0x18 closed captions
-    missing::<4> as *const (),      // 0x20
-    missing::<5> as *const (),      // 0x28 high contrast
-    missing::<6> as *const (),      // 0x30 speech to text
-    missing::<7> as *const (),      // 0x38
+    missing as *const (),      // 0x18 closed captions
+    missing as *const (),      // 0x20
+    missing as *const (),      // 0x28 high contrast
+    missing as *const (),      // 0x30 speech to text
+    missing as *const (),      // 0x38
     enumerate_voices as *const (),  // 0x40
     create as *const (),            // 0x48
     close as *const (),             // 0x50
@@ -112,9 +112,9 @@ static VTABLE: Methods<22> = Methods([
     close as *const (),             // 0x70 a stream
     stream_size as *const (),       // 0x78
     stream_data as *const (),       // 0x80
-    missing::<17> as *const (),     // 0x88 speech to text
-    missing::<18> as *const (),     // 0x90
-    missing::<19> as *const (),     // 0x98
-    missing::<20> as *const (),     // 0xa0
+    missing as *const (),     // 0x88 speech to text
+    missing as *const (),     // 0x90
+    missing as *const (),     // 0x98
+    missing as *const (),     // 0xa0
     create_stream as *const (),     // 0xa8 from SSML
 ]);

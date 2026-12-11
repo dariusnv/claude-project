@@ -35,7 +35,7 @@ pub const IID_2026: Guid = Guid::new(
     [0x8c, 0x37, 0x37, 0xbd, 0xe6, 0x2a, 0x07, 0xd6],
 );
 
-pub static OBJECT: Object = Object::new("persistent local storage", &VTABLE);
+pub static OBJECT: Object = Object::new(&VTABLE);
 pub const INTERFACES: &[Interface] = &[(PROVIDER, IID, &OBJECT), (PROVIDER, IID_2026, &OBJECT)];
 
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
@@ -155,7 +155,7 @@ extern "system" fn prompt_result(_: This, block: *mut AsyncBlock) -> HRESULT {
 }
 
 static VTABLE: Methods<8> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref as *const (),
     add_ref as *const (),
     path_size as *const (),        // 0x18

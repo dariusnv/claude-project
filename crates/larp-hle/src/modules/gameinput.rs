@@ -593,7 +593,6 @@ fn hand(out: Out, reading: Option<&Ref>) -> HRESULT {
 }
 
 extern "system" fn no_interface(_: *const c_void, _iid: *const c_void, out: Out) -> HRESULT {
-    tracing::warn!("input: QueryInterface not implemented");
     fail(out, E_NOINTERFACE)
 }
 /// The input object and devices live as long as the process.
@@ -737,7 +736,6 @@ extern "system" fn register_reading(
     _callback: *const c_void,
     out: *mut u64,
 ) -> HRESULT {
-    tracing::warn!("input: reading callbacks are never called");
     token(out)
 }
 
@@ -840,11 +838,9 @@ extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> 
 
 /// Dispatcher and aggregate device: no title of ours asks for them.
 extern "system" fn create_dispatcher(_: This, out: Out) -> HRESULT {
-    tracing::warn!("input: dispatcher not implemented");
     fail(out, E_NOTIMPL)
 }
 extern "system" fn create_aggregate(_: This, _kind: u32, out: Out) -> HRESULT {
-    tracing::warn!("input: aggregate device not implemented");
     fail(out, E_NOTIMPL)
 }
 extern "system" fn find_by_id(this: This, id: *const [u8; 32], out: Out) -> HRESULT {
@@ -939,11 +935,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
 }
 
 const RUMBLE_SET: u64 = 1 << 32;
-extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
-    tracing::warn!(
-        slot = format_args!("{SLOT:#x}"),
-        "input device: method not implemented"
-    );
+extern "system" fn unsupported(_: *const c_void) -> HRESULT {
     E_NOTIMPL
 }
 
@@ -953,22 +945,22 @@ static DEVICE: Table<21> = Table([
     add_ref as *const (),             // 0x10 Release
     device_info as *const (),         // 0x18
     device_status as *const (),       // 0x20
-    unsupported::<0x28> as *const (), // battery
-    unsupported::<0x30> as *const (), // force feedback
-    unsupported::<0x38> as *const (), //
-    unsupported::<0x40> as *const (), //
-    unsupported::<0x48> as *const (), // haptics
+    unsupported as *const (), // battery
+    unsupported as *const (), // force feedback
+    unsupported as *const (), //
+    unsupported as *const (), //
+    unsupported as *const (), // haptics
     set_rumble as *const (),          // 0x50
-    unsupported::<0x58> as *const (), // input synchronization
-    unsupported::<0x60> as *const (), //
-    unsupported::<0x68> as *const (), // power off
-    unsupported::<0x70> as *const (), // raw device access
-    unsupported::<0x78> as *const (), //
-    unsupported::<0x80> as *const (), //
-    unsupported::<0x88> as *const (), //
-    unsupported::<0x90> as *const (), //
-    unsupported::<0x98> as *const (), //
-    unsupported::<0xa0> as *const (), //
+    unsupported as *const (), // input synchronization
+    unsupported as *const (), //
+    unsupported as *const (), // power off
+    unsupported as *const (), // raw device access
+    unsupported as *const (), //
+    unsupported as *const (), //
+    unsupported as *const (), //
+    unsupported as *const (), //
+    unsupported as *const (), //
+    unsupported as *const (), //
 ]);
 
 fn reading<'a>(this: *const Reading) -> &'a Reading {
@@ -1069,7 +1061,6 @@ static READING: Table<25> = Table([
 
 pub(crate) fn module() -> HleModule {
     HleModule {
-        name: "gameinput",
         dlls: &["gameinput.dll"],
         // Titles import it by ordinal only.
         exports: vec![HleExport {

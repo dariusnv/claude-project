@@ -38,7 +38,7 @@ pub const DURABLES_IID: Guid = Guid::new(
     [0x97, 0xcd, 0xc5, 0x0a, 0xfb, 0xb3, 0xae, 0x5d],
 );
 
-pub static OBJECT: Object = Object::new("store", &VTABLE);
+pub static OBJECT: Object = Object::new(&VTABLE);
 pub const INTERFACES: &[Interface] = &[
     (PROVIDER, IID_2026, &OBJECT),
     (PROVIDER, DURABLES_IID, &OBJECT),
@@ -166,9 +166,7 @@ fn parse_owned(list: &str) -> Vec<String> {
     list.split([',', '\n', '\r']).map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty()).collect()
 }
 
-/// A durable's licence is valid if the user owns it ([`owned_ids`]). Every
-/// id asked is said once, with the answer, so the ids a title asks for can
-/// be read from the log.
+/// A durable's licence is valid if the user owns it ([`owned_ids`]).
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
@@ -177,13 +175,6 @@ extern "system" fn license_for_durables_async(
 ) -> HRESULT {
     let id = text(store_id).unwrap_or_default();
     let owned = owned_ids().iter().any(|o| o.eq_ignore_ascii_case(&id));
-    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
-        said.push(id.to_string());
-        tracing::info!(store_id = %id, owned, "store: durable licence asked");
-    }
-    drop(said);
     license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
@@ -365,21 +356,21 @@ extern "system" fn unregister(_: This, _: Handle, _token: u64, _wait: bool) -> b
 }
 
 static VTABLE: Methods<76> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref as *const (),
     add_ref as *const (),
     create_context as *const (),             // 0x18
     close as *const (),                      // 0x20
     associated_products_async as *const (),  // 0x28
     query_result as *const (),               // 0x30
-    missing::<7> as *const (),               // 0x38 products by id
-    missing::<8> as *const (),               // 0x40
+    missing as *const (),               // 0x38 products by id
+    missing as *const (),               // 0x40
     entitled_products_async as *const (),    // 0x48
     query_result as *const (),               // 0x50
-    missing::<11> as *const (),              // 0x58 product for the game
-    missing::<12> as *const (),              // 0x60
-    missing::<13> as *const (),              // 0x68 product for a package
-    missing::<14> as *const (),              // 0x70
+    missing as *const (),              // 0x58 product for the game
+    missing as *const (),              // 0x60
+    missing as *const (),              // 0x68 product for a package
+    missing as *const (),              // 0x70
     enumerate_products as *const (),         // 0x78
     has_more_pages as *const (),             // 0x80
     next_page_async as *const (),            // 0x88
@@ -389,42 +380,42 @@ static VTABLE: Methods<76> = Methods([
     license_result as *const (),             // 0xa8
     is_license_valid as *const (),           // 0xb0
     close as *const (),                      // 0xb8 a licence
-    missing::<24> as *const (),              // 0xc0 can acquire for store id
-    missing::<25> as *const (),              // 0xc8
-    missing::<26> as *const (),              // 0xd0 can acquire for package
-    missing::<27> as *const (),              // 0xd8
+    missing as *const (),              // 0xc0 can acquire for store id
+    missing as *const (),              // 0xc8
+    missing as *const (),              // 0xd0 can acquire for package
+    missing as *const (),              // 0xd8
     game_license_async as *const (),         // 0xe0
     game_license_result as *const (),        // 0xe8
-    missing::<30> as *const (),              // 0xf0 add-on licences
-    missing::<31> as *const (),              // 0xf8
-    missing::<32> as *const (),              // 0x100
+    missing as *const (),              // 0xf0 add-on licences
+    missing as *const (),              // 0xf8
+    missing as *const (),              // 0x100
     consumable_balance_async as *const (),   // 0x108
     status as *const (),                     // 0x110
     report_fulfillment_async as *const (),   // 0x118
-    missing::<36> as *const (),              // 0x120
+    missing as *const (),              // 0x120
     user_id_async as *const (),              // 0x128 collections id
     size_status as *const (),                // 0x130
     string_status as *const (),              // 0x138
     user_id_async as *const (),              // 0x140 purchase id
     size_status as *const (),                // 0x148
     string_status as *const (),              // 0x150
-    missing::<43> as *const (),              // 0x158 licence token
-    missing::<44> as *const (),              // 0x160
-    missing::<45> as *const (),              // 0x168
-    missing::<46> as *const (),              // 0x170
-    missing::<47> as *const (),              // 0x178
-    missing::<48> as *const (),              // 0x180
+    missing as *const (),              // 0x158 licence token
+    missing as *const (),              // 0x160
+    missing as *const (),              // 0x168
+    missing as *const (),              // 0x170
+    missing as *const (),              // 0x178
+    missing as *const (),              // 0x180
     purchase_ui_async as *const (),          // 0x188
-    missing::<50> as *const (),              // 0x190
-    missing::<51> as *const (),              // 0x198 rate and review
-    missing::<52> as *const (),              // 0x1a0
+    missing as *const (),              // 0x190
+    missing as *const (),              // 0x198 rate and review
+    missing as *const (),              // 0x1a0
     redeem_ui_async as *const (),            // 0x1a8
-    missing::<54> as *const (),              // 0x1b0
+    missing as *const (),              // 0x1b0
     updates_async as *const (),              // 0x1b8
     count_status as *const (),               // 0x1c0
     array_status as *const (),               // 0x1c8
-    missing::<58> as *const (),              // 0x1d0 download updates
-    missing::<59> as *const (),              // 0x1d8
+    missing as *const (),              // 0x1d0 download updates
+    missing as *const (),              // 0x1d8
     install_async as *const (),              // 0x1e0 updates
     status as *const (),                     // 0x1e8
     install_async as *const (),              // 0x1f0 packages by store id
@@ -435,11 +426,11 @@ static VTABLE: Methods<76> = Methods([
     unregister as *const (),                 // 0x218
     register as *const (),                   // 0x220 package licence lost
     unregister as *const (),                 // 0x228
-    missing::<70> as *const (),              // 0x230
+    missing as *const (),              // 0x230
     license_for_durables_async as *const (), // 0x238
     license_result as *const (),             // 0x240
-    missing::<73> as *const (),              // 0x248 associated products page
-    missing::<74> as *const (),              // 0x250
+    missing as *const (),              // 0x248 associated products page
+    missing as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
 ]);
 

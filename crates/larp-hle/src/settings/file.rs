@@ -8,10 +8,9 @@ pub(super) struct File {
     lines: Vec<String>,
 }
 
-/// One `key = value` line: its number (from 1), the key and the value,
-/// trimmed, without an inline comment.
+/// One `key = value` line: the key and the value, trimmed, without an
+/// inline comment.
 pub(super) struct Entry<'a> {
-    pub(super) line: usize,
     pub(super) key: &'a str,
     pub(super) value: &'a str,
 }
@@ -53,25 +52,8 @@ impl File {
         }
     }
 
-    /// Lines that are not entries, comments, blank or a section header.
-    pub(super) fn strays(&self) -> impl Iterator<Item = usize> + '_ {
-        self.lines.iter().enumerate().filter_map(|(i, l)| {
-            let t = l.trim();
-            let plain = t.is_empty()
-                || t.starts_with([';', '#'])
-                || (t.starts_with('[') && t.ends_with(']'));
-            (!plain && entry(l).is_none()).then_some(i + 1)
-        })
-    }
-
     pub(super) fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
-        self.lines.iter().enumerate().filter_map(|(i, l)| {
-            entry(l).map(|(key, value)| Entry {
-                line: i + 1,
-                key,
-                value,
-            })
-        })
+        self.lines.iter().filter_map(|l| entry(l).map(|(key, value)| Entry { key, value }))
     }
 
     /// `key = value` in place of the key's last line; a key the file does
@@ -166,7 +148,7 @@ pub(super) fn default_text() -> String {
 ; `default` leaves the title's own value (the layer's, for one of the layer's options): with every key at
 ; default this file changes nothing. The menu over the game (F10) shows the same options and writes
 ; each change here when Enter applies it, keeping these comments. Unknown keys and values not listed
-; are reported in the log and ignored.
+; are ignored.
 ",
     );
     for page in [Page::Picture, Page::Untested] {

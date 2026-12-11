@@ -256,7 +256,6 @@ pub extern "system" fn WinHttpSetOption(
 
 pub(crate) fn module() -> HleModule {
     HleModule {
-        name: "net",
         dlls: &["ws2_32.dll", "winhttp.dll"],
         exports: vec![
             hle_export!(connect),

@@ -54,7 +54,6 @@ pub fn feed_watchdog_at(at: usize) {
 
 pub(crate) fn module() -> HleModule {
     HleModule {
-        name: "d3d12x",
         dlls: &["d3d12_xs.dll"],
         exports: vec![
             HleExport {

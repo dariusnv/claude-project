@@ -1239,7 +1239,7 @@ pub fn XAsyncRun(block: *mut AsyncBlock, work: Option<Work>) -> HRESULT {
 // The object `QueryApiImpl` returns. Each method takes the object first,
 // then the API's arguments; slot offsets as titles call them.
 
-pub static OBJECT: Object = Object::new("task queue", &VTABLE);
+pub static OBJECT: Object = Object::new(&VTABLE);
 
 /// Its interface id is the provider's.
 pub const INTERFACES: &[Interface] = &[(PROVIDER, PROVIDER, &OBJECT)];
@@ -1367,7 +1367,7 @@ extern "system" fn m_set_process_queue(_: This, q: *const Queue) {
 extern "system" fn m_check_thread(_: This) {}
 
 static VTABLE: Methods<31> = Methods([
-    missing::<0> as *const (),         // 0x00 QueryInterface
+    missing as *const (),         // 0x00 QueryInterface
     add_ref as *const (),              // 0x08 AddRef
     add_ref as *const (),              // 0x10 Release: the object is static
     m_get_status as *const (),         // 0x18
@@ -1375,7 +1375,7 @@ static VTABLE: Methods<31> = Methods([
     m_cancel as *const (),             // 0x28
     m_run as *const (),                // 0x30
     m_begin as *const (),              // 0x38
-    missing::<8> as *const (),         // 0x40
+    missing as *const (),         // 0x40
     m_schedule as *const (),           // 0x48
     m_complete as *const (),           // 0x50
     m_get_result as *const (),         // 0x58
@@ -1387,16 +1387,16 @@ static VTABLE: Methods<31> = Methods([
     m_close as *const (),              // 0x88
     m_submit as *const (),             // 0x90
     m_submit_delayed as *const (),     // 0x98
-    missing::<20> as *const (),        // 0xa0 register a wait handle
-    missing::<21> as *const (),        // 0xa8 unregister it
+    missing as *const (),        // 0xa0 register a wait handle
+    missing as *const (),        // 0xa8 unregister it
     m_terminate as *const (),          // 0xb0
     m_register_monitor as *const (),   // 0xb8
     m_unregister_monitor as *const (), // 0xc0
     m_get_process_queue as *const (),  // 0xc8
     m_set_process_queue as *const (),  // 0xd0
-    missing::<27> as *const (),        // 0xd8 thread time-sensitivity
-    missing::<28> as *const (),        // 0xe0
+    missing as *const (),        // 0xd8 thread time-sensitivity
+    missing as *const (),        // 0xe0
     m_check_thread as *const (),       // 0xe8
-    missing::<30> as *const (),        // 0xf0
+    missing as *const (),        // 0xf0
 ]);
 

@@ -27,7 +27,7 @@ pub const IID_2026: Guid = Guid::new(
     [0xb5, 0xea, 0x44, 0x71, 0x3c, 0x7e, 0x83, 0xb3],
 );
 
-pub static OBJECT: Object = Object::new("networking", &VTABLE);
+pub static OBJECT: Object = Object::new(&VTABLE);
 pub const INTERFACES: &[Interface] =
     &[(PROVIDER, PROVIDER, &OBJECT), (PROVIDER, IID_2026, &OBJECT)];
 
@@ -135,20 +135,20 @@ extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
 }
 
 static VTABLE: Methods<18> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref as *const (),
     add_ref as *const (),
     udp_port as *const (),             // 0x18
     udp_port_async as *const (),       // 0x20
     udp_port_result as *const (),      // 0x28
-    missing::<6> as *const (),         // 0x30 port changed
-    missing::<7> as *const (),         // 0x38
+    missing as *const (),         // 0x30 port changed
+    missing as *const (),         // 0x38
     security_info_async as *const (),  // 0x40
     security_info_size as *const (),   // 0x48
     security_info_result as *const (), // 0x50
-    missing::<11> as *const (),        // 0x58 the same for UTF-16 URLs
-    missing::<12> as *const (),        // 0x60
-    missing::<13> as *const (),        // 0x68
+    missing as *const (),        // 0x58 the same for UTF-16 URLs
+    missing as *const (),        // 0x60
+    missing as *const (),        // 0x68
     verify_certificate as *const (),   // 0x70
     connectivity_hint as *const (),    // 0x78
     register as *const (),             // 0x80 hint changed (never)

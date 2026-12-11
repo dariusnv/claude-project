@@ -219,32 +219,12 @@ pub fn load(path: PathBuf) {
             title: None,
         })
         .collect();
-    for line in file.strays() {
-        tracing::warn!(
-            "settings: {} line {line}: not a `key = value` line, ignored",
-            path.display()
-        );
-    }
     for e in file.entries() {
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
-            tracing::warn!(
-                "settings: {} line {}: unknown key `{}`, ignored",
-                path.display(),
-                e.line,
-                e.key
-            );
             continue;
         };
-        match parse(o.def, e.value) {
-            Some(pick) => o.wanted = pick,
-            None => tracing::warn!(
-                "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
-                path.display(),
-                e.line,
-                e.value,
-                e.key,
-                file::values(o.def)
-            ),
+        if let Some(pick) = parse(o.def, e.value) {
+            o.wanted = pick;
         }
     }
     for o in &mut opts {
@@ -316,8 +296,7 @@ fn lod_hold(want: u32, at: usize) -> Option<u32> {
 ///
 /// Called at the entry of the settings manager update's condition, which
 /// the title asks every frame in the world, so the correction lands before
-/// the next frame; from a thread's loop when that condition is not watched
-/// (no hook of it in this build).
+/// the next frame.
 pub fn lod_scale_once() {
     let want = LOD_WANT.load(Ordering::Relaxed);
     lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed));

@@ -47,7 +47,6 @@ pub extern "system" fn SetThreadGroupAffinity(
 
 pub(crate) fn module() -> HleModule {
     HleModule {
-        name: "placement",
         dlls: &[
             "kernel32.dll",
             "kernelbase.dll",

@@ -75,9 +75,9 @@ fn found(found: bool, out: *mut Handle) -> HRESULT {
     }
 }
 
-pub static OBJECT: Object = Object::new("user", &VTABLE);
-pub static GAMERTAG_OBJECT: Object = Object::new("user gamertag", &GAMERTAG_VTABLE);
-pub static DEVICE_OBJECT: Object = Object::new("user devices", &DEVICE_VTABLE);
+pub static OBJECT: Object = Object::new(&VTABLE);
+pub static GAMERTAG_OBJECT: Object = Object::new(&GAMERTAG_VTABLE);
+pub static DEVICE_OBJECT: Object = Object::new(&DEVICE_VTABLE);
 
 pub const INTERFACES: &[Interface] = &[
     (PROVIDER, IID, &OBJECT),
@@ -265,13 +265,13 @@ extern "system" fn find_for_device(_: This, _device: *const c_void, _: *mut Hand
 // Unset slots (no title seen calls them): maximum users, gamer pictures,
 // the UTF-16 token calls, issue resolution.
 static VTABLE: Methods<35> = Methods([
-    missing::<0> as *const (),             // 0x00 QueryInterface
+    missing as *const (),             // 0x00 QueryInterface
     add_ref as *const (),                  // 0x08 AddRef
     add_ref as *const (),                  // 0x10 Release: the object is static
     duplicate as *const (),                // 0x18
     close as *const (),                    // 0x20
     compare as *const (),                  // 0x28
-    missing::<6> as *const (),             // 0x30 maximum users
+    missing as *const (),             // 0x30 maximum users
     add_async as *const (),                // 0x38
     add_result as *const (),               // 0x40
     get_local_id as *const (),             // 0x48
@@ -281,9 +281,9 @@ static VTABLE: Methods<35> = Methods([
     get_is_guest as *const (),             // 0x68
     get_state as *const (),                // 0x70
     get_gamertag as *const (),             // 0x78 older gamertag slot
-    missing::<16> as *const (),            // 0x80 gamer picture: begin
-    missing::<17> as *const (),            // 0x88 result size
-    missing::<18> as *const (),            // 0x90 result
+    missing as *const (),            // 0x80 gamer picture: begin
+    missing as *const (),            // 0x88 result size
+    missing as *const (),            // 0x90 result
     get_age_group as *const (),            // 0x98
     check_privilege as *const (),          // 0xa0
     resolve_privilege_async as *const (),  // 0xa8 with UI
@@ -291,26 +291,26 @@ static VTABLE: Methods<35> = Methods([
     token_async as *const (),              // 0xb8 token and signature
     token_size as *const (),               // 0xc0
     token_result as *const (),             // 0xc8
-    missing::<26> as *const (),            // 0xd0 the same, UTF-16: begin
-    missing::<27> as *const (),            // 0xd8 result size
-    missing::<28> as *const (),            // 0xe0 result
-    missing::<29> as *const (),            // 0xe8 resolve issue with UI: begin
-    missing::<30> as *const (),            // 0xf0 result
-    missing::<31> as *const (),            // 0xf8 the same, UTF-16: begin
-    missing::<32> as *const (),            // 0x100 result
+    missing as *const (),            // 0xd0 the same, UTF-16: begin
+    missing as *const (),            // 0xd8 result size
+    missing as *const (),            // 0xe0 result
+    missing as *const (),            // 0xe8 resolve issue with UI: begin
+    missing as *const (),            // 0xf0 result
+    missing as *const (),            // 0xf8 the same, UTF-16: begin
+    missing as *const (),            // 0x100 result
     register as *const (),                 // 0x108 change event
     unregister as *const (),               // 0x110
 ]);
 
 static GAMERTAG_VTABLE: Methods<4> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref as *const (),
     add_ref as *const (),
     get_gamertag as *const (), // 0x18
 ]);
 
 static DEVICE_VTABLE: Methods<6> = Methods([
-    missing::<0> as *const (),
+    missing as *const (),
     add_ref as *const (),
     add_ref as *const (),
     find_for_device as *const (), // 0x18

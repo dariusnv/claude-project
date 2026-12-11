@@ -679,7 +679,6 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
 
 pub(crate) fn module() -> HleModule {
     HleModule {
-        name: "apu",
         dlls: &["xapu.dll"],
         exports: vec![
             hle_export!(XApuConnect),

@@ -21,7 +21,6 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
@@ -55,34 +54,20 @@ impl Guid {
     }
 }
 
-impl std::fmt::Display for Guid {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let d = self.data4;
-        write!(
-            f,
-            "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            self.data1, self.data2, self.data3, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
-        )
-    }
-}
-
 /// A runtime object as title code calls it: its first word points at the
 /// method table. Ours are static, so reference counting is a no-op.
 #[repr(C)]
 pub struct Object {
     vtable: *const *const (),
-    /// Named in the log when a title calls a method we lack.
-    area: &'static str,
 }
 
 // SAFETY: the table is a static array of function addresses.
 unsafe impl Sync for Object {}
 
 impl Object {
-    pub const fn new<const N: usize>(area: &'static str, methods: &'static Methods<N>) -> Object {
+    pub const fn new<const N: usize>(methods: &'static Methods<N>) -> Object {
         Object {
             vtable: methods.0.as_ptr(),
-            area,
         }
     }
 }
@@ -117,16 +102,9 @@ pub extern "system" fn add_ref(_: *const Object) -> u32 {
     1
 }
 
-/// A slot nobody has needed yet; logged with its area. Wrong for a slot
-/// that returns `bool` or a value.
-pub extern "system" fn missing<const SLOT: usize>(this: *const Object) -> HRESULT {
-    // SAFETY: title code calls methods on objects we handed out.
-    let area = unsafe { (*this).area };
-    tracing::warn!(
-        area,
-        slot = format_args!("{:#x}", SLOT * 8),
-        "runtime: method not implemented"
-    );
+/// A slot nobody has needed yet. Wrong for a slot that returns `bool` or a
+/// value.
+pub extern "system" fn missing(_: *const Object) -> HRESULT {
     xasync::E_NOTIMPL
 }
 
@@ -200,14 +178,12 @@ pub extern "system" fn InitializeApiImplEx2(
 pub extern "system" fn UninitializeApiImpl() {
 }
 
-/// The object for an implemented (provider, interface id); others fail,
-/// each pair logged once.
+/// The object for an implemented (provider, interface id); others fail.
 pub extern "system" fn QueryApiImpl(
     provider: *const Guid,
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    static QUERIED: Mutex<Vec<(Guid, Guid)>> = Mutex::new(Vec::new());
     // SAFETY: the title passes pointers to GUIDs (null is tolerated).
     let (Some(&provider), Some(&iid)) = (unsafe { provider.as_ref() }, unsafe { iid.as_ref() })
     else {
@@ -224,27 +200,13 @@ pub extern "system" fn QueryApiImpl(
         unsafe { out.write((object as *const Object).cast_mut().cast()) };
         return S_OK;
     }
-    let mut queried = QUERIED.lock().unwrap_or_else(|e| e.into_inner());
-    if !queried.contains(&(provider, iid)) {
-        queried.push((provider, iid));
-        tracing::warn!(%provider, %iid, "runtime: API area not implemented");
-    }
     NOT_SUPPORTED
 }
 
-pub extern "system" fn XErrorReport(hr: HRESULT, message: *const c_char) {
-    let message = if message.is_null() {
-        "".into()
-    } else {
-        // SAFETY: a non-null message is a NUL-terminated string.
-        unsafe { CStr::from_ptr(message) }.to_string_lossy()
-    };
-    tracing::warn!(hr = format_args!("{:#010x}", hr as u32), %message, "XErrorReport: the title reports an error");
-}
+pub extern "system" fn XErrorReport(_hr: HRESULT, _message: *const c_char) {}
 
 pub(crate) fn module() -> HleModule {
     HleModule {
-        name: "xgameruntime",
         dlls: &["xgameruntime.dll"],
         exports: vec![
             hle_export!(XGameRuntimeInitialize),

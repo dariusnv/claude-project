@@ -1274,7 +1274,6 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 
 pub(crate) fn module() -> HleModule {
     HleModule {
-        name: "xmem",
         dlls: &["xmem.dll"],
         exports: vec![
             hle_export!(XMemAlloc),

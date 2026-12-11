@@ -287,9 +287,8 @@ pub(crate) fn end_title(then: Box<dyn FnOnce() + Send>) {
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
-    let finish = move |how: &str| {
+    let finish = move || {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
-        tracing::info!("title: ending ({how})");
         if let Some(then) = then.take() {
             then();
         }
@@ -300,11 +299,11 @@ pub(crate) fn end_title(then: Box<dyn FnOnce() + Send>) {
     // thread and wait for it inside the routine.
     std::thread::spawn(move || {
         constrain_then_suspend(&CONSTRAINED, &ROUTINES);
-        finish("suspended");
+        finish();
     });
     std::thread::spawn(move || {
         std::thread::sleep(SUSPEND_DEADLINE);
-        late("did not finish suspending in time");
+        late();
     });
 }
 
@@ -374,7 +373,6 @@ fn end() {
 
 pub(crate) fn module() -> HleModule {
     HleModule {
-        name: "lifecycle",
         dlls: &[
             "api-ms-win-core-psm-appnotify-*",
             "ext-ms-win-rtcore-ntuser-window-*",
