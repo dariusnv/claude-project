@@ -220,7 +220,6 @@ impl Drop for FenceRef {
 }
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
-    let _zone = larp_tracy::zone_fine!("fence: completed value");
     fence(this).value.load(Ordering::Acquire)
 }
 /// The value, for the layer's own looks.
@@ -270,7 +269,6 @@ impl Fence {
 }
 
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
-    let _zone = larp_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
     if event.is_null() {
         return fence.wait_null_event_with(value, || {
@@ -321,8 +319,6 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         return S_OK;
     }
     waiters.as_mut().unwrap().push((value, event as usize));
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::fence_asked(event as usize);
     S_OK
 }
 /// Moves the fence to `value` and sets the events that waited for it.
@@ -391,11 +387,6 @@ pub(crate) fn set(this: This, value: u64) {
     // `with_signal_guard` and `waiters` have both been released so no lock is
     // acquired while pinned.
     fence.changed.notify_all();
-    crate::framewaits::reached(this as usize, value);
-    #[cfg(feature = "diagnostics")]
-    for &event in inline[..inline_len].iter().chain(overflow.iter()) {
-        crate::copystat::fence_set(event);
-    }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     set(this, value);
@@ -975,35 +966,33 @@ mod tests {
 
         // Case 2: rewind 9 -> 3 while null-event caller waits for 2 => still
         // returns `S_OK` after locked re-check without calling `settle`.
-        {
-            let f = Arc::new(TestFence::new(9));
-            let loaded = Arc::new(Barrier::new(2));
-            let rewound = Arc::new(Barrier::new(2));
-            let settle_calls = Arc::new(AtomicUsize::new(0));
+        let f = Arc::new(TestFence::new(9));
+        let loaded = Arc::new(Barrier::new(2));
+        let rewound = Arc::new(Barrier::new(2));
+        let settle_calls = Arc::new(AtomicUsize::new(0));
 
-            let (f_w, b_l, b_r, sc) = (
-                Arc::clone(&f),
-                Arc::clone(&loaded),
-                Arc::clone(&rewound),
-                Arc::clone(&settle_calls),
-            );
-            let caller = std::thread::spawn(move || {
-                let _hook = test_hooks::on_after_fast_load(move || {
-                    b_l.wait();
-                    b_r.wait();
-                });
-                fence(f_w.ptr()).wait_null_event_with(2, || {
-                    sc.fetch_add(1, Ordering::Relaxed);
-                })
+        let (f_w, b_l, b_r, sc) = (
+            Arc::clone(&f),
+            Arc::clone(&loaded),
+            Arc::clone(&rewound),
+            Arc::clone(&settle_calls),
+        );
+        let caller = std::thread::spawn(move || {
+            let _hook = test_hooks::on_after_fast_load(move || {
+                b_l.wait();
+                b_r.wait();
             });
+            fence(f_w.ptr()).wait_null_event_with(2, || {
+                sc.fetch_add(1, Ordering::Relaxed);
+            })
+        });
 
-            loaded.wait();
-            set(f.ptr(), 3);
-            rewound.wait();
-            assert_eq!(caller.join().unwrap(), S_OK);
-            assert_eq!(settle_calls.load(Ordering::Relaxed), 0);
-            assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 0);
-        }
+        loaded.wait();
+        set(f.ptr(), 3);
+        rewound.wait();
+        assert_eq!(caller.join().unwrap(), S_OK);
+        assert_eq!(settle_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 0);
     }
 
     #[test]

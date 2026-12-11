@@ -7,7 +7,6 @@
 //!
 //! Set `LARP_NO_ADVISOR=1` to silence.
 
-#[cfg(windows)]
 pub fn check(heap: Option<Option<u32>>) {
     if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
         return;
@@ -27,13 +26,9 @@ pub fn check(heap: Option<Option<u32>>) {
     }
 }
 
-#[cfg(not(windows))]
-pub fn check(_heap: Option<Option<u32>>) {}
-
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
 /// meaningfully below its rated speed (e.g., 2133 vs 3200 MT/s).
-#[cfg(windows)]
 fn check_ram_below_rated() -> Option<(u16, u16)> {
     const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
     unsafe extern "system" {

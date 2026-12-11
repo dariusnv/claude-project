@@ -27,24 +27,6 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
-/// Measures how long `Sleep(1)` takes in diagnostics builds (1 ms vs 15.6 ms).
-#[cfg(feature = "diagnostics")]
-pub fn timing_probe() {
-    if !tracing::enabled!(tracing::Level::TRACE) {
-        return;
-    }
-    let _ = std::thread::Builder::new().name("larp timing probe".into()).spawn(|| {
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            let at = Instant::now();
-            // SAFETY: plain wait.
-            unsafe { windows_sys::Win32::System::Threading::Sleep(1) };
-            let ms = at.elapsed().as_secs_f32() * 1000.0;
-            tracing::trace!(ms, "Sleep(1): took");
-        }
-    });
-}
-
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 
@@ -256,58 +238,43 @@ fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
         tracing::warn!(size, held, "audio heap block not locked: 1 GiB cap");
         return false;
     }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Memory::VirtualLock;
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize,
-        };
-        // Grow the working-set quota so VirtualLock can keep these pages.
-        let process = unsafe { GetCurrentProcess() };
-        let (mut min, mut max) = (0usize, 0usize);
-        // SAFETY: this process, and two outputs for its working-set quota.
-        let got = unsafe { GetProcessWorkingSetSize(process, &mut min, &mut max) } != 0;
-        if got {
-            let need = size.saturating_mul(2).max(64 << 20);
-            let min = min.saturating_add(need);
-            let max = max.max(min).saturating_add(need);
-            // SAFETY: this process; the sizes are the current quota plus the block.
-            unsafe { SetProcessWorkingSetSize(process, min, max) };
-        }
-        // SAFETY: a heap block we just allocated, of `size` bytes.
-        let ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
-        if ok {
-            AUDIO_LOCKED.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
-            if size >= 1 << 20 {
-                tracing::info!(
-                    mb = size >> 20,
-                    "audio heap kept in the working set (LARP_AUDIO_LOCK)"
-                );
-            }
-        } else {
-            tracing::warn!(size, "VirtualLock of an audio heap block was refused");
-        }
-        ok
+    use windows_sys::Win32::System::Memory::VirtualLock;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize,
+    };
+    // Grow the working-set quota so VirtualLock can keep these pages.
+    let process = unsafe { GetCurrentProcess() };
+    let (mut min, mut max) = (0usize, 0usize);
+    // SAFETY: this process, and two outputs for its working-set quota.
+    let got = unsafe { GetProcessWorkingSetSize(process, &mut min, &mut max) } != 0;
+    if got {
+        let need = size.saturating_mul(2).max(64 << 20);
+        let min = min.saturating_add(need);
+        let max = max.max(min).saturating_add(need);
+        // SAFETY: this process; the sizes are the current quota plus the block.
+        unsafe { SetProcessWorkingSetSize(process, min, max) };
     }
-    #[cfg(not(windows))]
-    {
-        let _ = ptr;
-        false
+    // SAFETY: a heap block we just allocated, of `size` bytes.
+    let ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
+    if ok {
+        AUDIO_LOCKED.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+        if size >= 1 << 20 {
+            tracing::info!(
+                mb = size >> 20,
+                "audio heap kept in the working set (LARP_AUDIO_LOCK)"
+            );
+        }
+    } else {
+        tracing::warn!(size, "VirtualLock of an audio heap block was refused");
     }
+    ok
 }
 
 fn unlock_audio_pages(ptr: *mut u8, size: usize) {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Memory::VirtualUnlock;
-        // SAFETY: a block `lock_audio_pages` held with VirtualLock.
-        unsafe { VirtualUnlock(ptr.cast(), size) };
-        AUDIO_LOCKED.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (ptr, size);
-    }
+    use windows_sys::Win32::System::Memory::VirtualUnlock;
+    // SAFETY: a block `lock_audio_pages` held with VirtualLock.
+    unsafe { VirtualUnlock(ptr.cast(), size) };
+    AUDIO_LOCKED.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Sizes the heap once, before anything is allocated from it. The console
@@ -847,8 +814,6 @@ impl Xma {
             words = ?words.0[..10].iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>(),
             "XMA voice enabled"
         );
-        #[cfg(feature = "diagnostics")]
-        dump_input(index, words);
         // Going on from the context before it, if that one kept its carry.
         let channels = words.channels();
         let decoder = resume_carry(words, channels, words.rate());
@@ -1149,86 +1114,6 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     true
 }
 
-/// `LARP_XMA_DUMP=<dir>`: saves the context words (`<n>-<index>.ctx`)
-/// and input buffer 0 (`.xma`) of the first 32 voices enabled, to test
-/// the decoder on a title's streams outside the title.
-#[cfg(feature = "diagnostics")]
-fn dump_input(index: u32, context: ContextWords) {
-    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let Some(dir) = std::env::var_os("LARP_XMA_DUMP") else {
-        return;
-    };
-    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if n >= 32 {
-        return;
-    }
-    let dir = std::path::PathBuf::from(dir);
-    let words: Vec<u8> = (0..16).flat_map(|w| context.get(w).to_le_bytes()).collect();
-    let input = heap_bytes(
-        context.get(5) & !0x7ff,
-        context.field(0, 0, 12) as usize * xma::PACKET_BYTES,
-    );
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(dir.join(format!("{n:02}-{index}.ctx")), words);
-    let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
-}
-
-/// The ms of `LARP_VOICE_LOG=<ms>`, shared with the Opus decoder's log.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn voice_log_ms() -> Option<u128> {
-    static MS: OnceLock<Option<u128>> = OnceLock::new();
-    *MS.get_or_init(|| {
-        std::env::var("LARP_VOICE_LOG")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|&ms| ms > 0)
-    })
-}
-
-/// `LARP_VOICE_LOG=<ms>`: every `ms`, a line per enabled voice with the
-/// samples per channel decoded into its ring and taken from it by the title
-/// since it was enabled. A voice heard while these stand still would hold a
-/// lip sync clip that follows its play position.
-#[cfg(feature = "diagnostics")]
-fn voice_log(xma: &Xma) {
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    let Some(ms) = voice_log_ms() else {
-        return;
-    };
-    let mut last = lock(&LAST);
-    if last.is_some_and(|t| t.elapsed().as_millis() < ms) {
-        return;
-    }
-    *last = Some(Instant::now());
-    drop(last);
-    for (index, slot) in xma.slots.iter().enumerate() {
-        if slot.state.load(Ordering::Acquire) == SLOT_INACTIVE {
-            continue;
-        }
-        let Some(context) = xma.context(index as u32) else {
-            continue;
-        };
-        let voice = lock(&slot.voice);
-        let Some(voice) = voice.as_ref() else {
-            continue;
-        };
-        let (taken, words) = {
-            let ring = lock(&slot.ring);
-            (*ring, context.snapshot(&ring))
-        };
-        let taken = taken.blocks * SAMPLES_PER_BLOCK / words.channels();
-        tracing::info!(
-            index,
-            ms = voice.trace.since.elapsed().as_millis(),
-            produced = voice.trace.produced,
-            taken,
-            read_bit = words.field(2, 0, 26),
-            ended = voice.ended,
-            "XMA voice position"
-        );
-    }
-}
-
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
 /// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
@@ -1252,7 +1137,6 @@ fn wake_decoder() {
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
             .spawn(move || {
-                #[cfg(windows)]
                 if priority != 0 {
                     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
                     // SAFETY: this thread's own priority.
@@ -1261,8 +1145,6 @@ fn wake_decoder() {
                 let mut busy = Vec::new();
                 loop {
                     DIRTY.store(false, Ordering::SeqCst);
-                    #[cfg(feature = "diagnostics")]
-                    voice_log(&xma());
                     xma().pump(&mut busy);
                     if DIRTY.load(Ordering::Acquire) {
                         continue;
@@ -1778,8 +1660,6 @@ mod tests {
             let mut busy = Vec::new();
             for _ in 0..1000 {
                 decoder.pump(&mut busy);
-                #[cfg(feature = "diagnostics")]
-                voice_log(&decoder);
                 std::thread::yield_now();
             }
         });

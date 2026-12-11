@@ -21,9 +21,7 @@ use larp_formats::gfx::{
     self, Change, Contour, Depth, Edge, Movie, Placement, Point, ShapeBody, Sprite,
 };
 
-#[cfg(windows)]
 mod font;
-#[cfg(windows)]
 pub mod hook;
 mod playstation;
 
@@ -38,10 +36,6 @@ pub enum Style {
 
 impl Style {
     /// `movie` redrawn in this style, its lettering from `glyph`.
-    #[cfg_attr(
-        not(windows),
-        expect(dead_code, reason = "only the Windows hook redraws the movie")
-    )]
     pub(crate) fn redraw(
         self,
         movie: &[u8],
@@ -494,10 +488,6 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
 
 /// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
 /// outlines.
-#[cfg_attr(
-    not(any(windows, test)),
-    expect(dead_code, reason = "only the Windows hook draws key caps")
-)]
 pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,

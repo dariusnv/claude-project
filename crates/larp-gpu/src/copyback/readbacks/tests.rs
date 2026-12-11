@@ -220,48 +220,6 @@ fn check(
     }
 }
 
-#[cfg(feature = "diagnostics")]
-fn compare_full_object(
-    host: &Host,
-    queue: &ID3D12CommandQueue,
-    rb: &Readback,
-    ptr: *const u8,
-    number: u64,
-    equal: bool,
-) {
-    // SAFETY: the live guest object holds SIZE bytes and delivery happens on
-    // this thread. Save its contents before recording the diagnostic work.
-    let before = unsafe { std::slice::from_raw_parts(ptr, SIZE) }.to_vec();
-    let counters = [
-        VERIFY_COPIES,
-        VERIFY_EQUAL,
-        VERIFY_DIFFERENT,
-        COPY_BYTES,
-        LANDED_BYTES,
-    ];
-    let start = counters.map(|i| EVER[i].load(Relaxed));
-    locked(rb, true);
-    let list = host.new_list().unwrap();
-    list.close();
-    let behind = copyback::behind(host, &[&list], number, &mut Vec::new())
-        .expect("full-object diagnostic compare");
-    gpu_finished(
-        host,
-        queue,
-        &[Some(list.list.cast().unwrap()), Some(behind)],
-    );
-    list.land_readbacks_for_test();
-    // SAFETY: as above, now after delivery, through the same guest pointer.
-    assert_eq!(unsafe { std::slice::from_raw_parts(ptr, SIZE) }, before);
-    let end = counters.map(|i| EVER[i].load(Relaxed));
-    let delta: [u64; 5] = std::array::from_fn(|i| end[i] - start[i]);
-    eprintln!(
-        "full-object diagnostic compare: equal={}, different={}, COPY_BYTES={}, LANDED_BYTES={}",
-        delta[1], delta[2], delta[3], delta[4]
-    );
-    assert_eq!(delta, [1, u64::from(equal), u64::from(!equal), 0, 0]);
-}
-
 #[test]
 #[ignore = "requires a hardware D3D12 adapter with enhanced barriers"]
 fn readback_write_ranges_on_hardware() {
@@ -340,15 +298,6 @@ fn readback_write_ranges_on_hardware() {
             Some(*blake3::hash(landed).as_bytes())
         );
         assert_eq!(rb.landed_sent.load(Relaxed), crate::frame::current() + 1);
-        #[cfg(feature = "diagnostics")]
-        if i < 2 {
-            guest.fill(4..TAIL, 0x11);
-            let equal = i == 0;
-            if !equal {
-                guest.fill(SIZE / 2..SIZE / 2 + 1, 0x7e);
-            }
-            compare_full_object(host, &queue, rb, ptr, number + 1, equal);
-        }
         guest.release();
     }
 
@@ -389,31 +338,13 @@ fn test_readback(buf: &[u8]) -> Arc<Readback> {
     let rb = Arc::new(Readback {
         start: buf.as_ptr() as usize,
         len: buf.len(),
-        #[cfg(feature = "diagnostics")]
-        coherent: true,
         alive: Mutex::new(true),
-        #[cfg(feature = "diagnostics")]
-        copy: Mutex::new(Weak::new()),
         buffers: Mutex::default(),
         in_air: Mutex::default(),
         landed_sent: AtomicU64::new(0),
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         hash: Mutex::new(Some(*blake3::hash(buf).as_bytes())),
-        #[cfg(feature = "diagnostics")]
-        landings: AtomicU64::new(0),
-        #[cfg(feature = "diagnostics")]
-        reads: [const { AtomicU64::new(0) }; FOUND],
-        #[cfg(feature = "diagnostics")]
-        cpu_writes: AtomicU64::new(0),
-        #[cfg(feature = "diagnostics")]
-        verify: Mutex::new(None),
-        #[cfg(feature = "diagnostics")]
-        verified: AtomicU64::new(0),
-        #[cfg(feature = "diagnostics")]
-        checked: AtomicU64::new(0),
-        #[cfg(feature = "diagnostics")]
-        said: AtomicBool::new(false),
     });
     rb
 }

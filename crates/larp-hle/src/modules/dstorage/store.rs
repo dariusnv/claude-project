@@ -39,14 +39,6 @@ use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 
-/// `LARP_DSTORAGE_CACHE_CHECK=1`, diagnostics builds: a hit is decoded
-/// as well and the two compared.
-pub(crate) fn check() -> bool {
-    static CHECK: OnceLock<bool> = OnceLock::new();
-    cfg!(feature = "diagnostics")
-        && *CHECK.get_or_init(|| std::env::var_os("LARP_DSTORAGE_CACHE_CHECK").is_some_and(|v| v == "1"))
-}
-
 const MAGIC: &[u8; 16] = b"larp dstorage\0\0\0";
 /// The layout of the two files.
 const FORMAT: u32 = 1;
@@ -102,8 +94,6 @@ static STORED_BYTES: AtomicU64 = AtomicU64::new(0);
 static DUPLICATES: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static OVER_CAP: AtomicU64 = AtomicU64::new(0);
-static CHECKED: AtomicU64 = AtomicU64::new(0);
-static DIFFERENT: AtomicU64 = AtomicU64::new(0);
 static ENTRIES: AtomicU64 = AtomicU64::new(0);
 static DATA_END: AtomicU64 = AtomicU64::new(0);
 
@@ -847,68 +837,6 @@ impl Wanted<'_> {
         };
         let _ = enqueue_entry(store, &WRITING, entry);
     }
-
-    /// The check's result: the stored bytes against a decode of the same
-    /// request (`None`: the decode failed). The first mismatches are said.
-    pub(crate) fn checked(&self, request: &Request, stored: &[u8], decoded: Option<&[u8]>) {
-        CHECKED.fetch_add(1, Relaxed);
-        if decoded == Some(stored) {
-            return;
-        }
-        let n = DIFFERENT.fetch_add(1, Relaxed) + 1;
-        if n <= 8 || n.is_power_of_two() {
-            let first = decoded.map(|d| d.iter().zip(stored).position(|(a, b)| a != b));
-            tracing::warn!(
-                mismatches = n,
-                path = &*self.file.path,
-                offset = request.offset,
-                source_size = request.source_size,
-                destination_size = request.destination_size,
-                options = format_args!("{:#x}", request.options),
-                stored = stored.len(),
-                decoded = ?decoded.map(<[u8]>::len),
-                first_difference = ?first,
-                "dstorage store: a stored result differs from its decode"
-            );
-        }
-    }
-}
-
-/// The store's line of the diagnostics report.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report() {
-    let take = |a: &AtomicU64| a.swap(0, Relaxed);
-    let state = match STATE.load(Acquire) {
-        OFF => "off",
-        LOADING => "being read",
-        READY if FULL.load(Relaxed) => "full",
-        READY if !WRITING.load(Acquire) => "on, not writing",
-        READY => "on",
-        _ => "failed",
-    };
-    let mb = |b: u64| b as f64 / 1e6;
-    tracing::debug!(
-        "dstorage store ({state}): BCPack and zlib requests served {} ({:.1} MB), not found {}, bad entries {}, \
-         not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
-         already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
-         {:.2} GB; checked {}, different {}",
-        take(&HITS),
-        mb(take(&HIT_BYTES)),
-        take(&MISSES),
-        take(&BAD),
-        take(&MEMORY),
-        take(&UNREADY),
-        take(&UNKNOWN_FILE),
-        take(&STORED),
-        mb(take(&STORED_BYTES)),
-        take(&DUPLICATES),
-        take(&DROPPED),
-        take(&OVER_CAP),
-        ENTRIES.load(Relaxed),
-        DATA_END.load(Relaxed) as f64 / 1e9,
-        take(&CHECKED),
-        take(&DIFFERENT),
-    );
 }
 
 #[cfg(test)]

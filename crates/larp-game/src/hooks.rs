@@ -867,23 +867,6 @@ pub struct DescriptorTables {
     pub table_at: usize,
 }
 
-/// The render phases of a frame: the stretches the title's render thread
-/// and its recording workers record one after another, each a numbered
-/// kind of work.
-#[derive(Debug, Clone, Copy)]
-pub struct RenderPhases {
-    /// `frame_render_phase_invoke(phase)`: calls a phase's function with
-    /// its arguments, on the thread that records the phase into its
-    /// contexts; the runner of serial phases and the workers' task
-    /// function both go through it, and nothing else does.
-    pub invoke: Function,
-    /// The offset of the phase's number (32 bits) in the record it is
-    /// called with.
-    pub id: usize,
-    /// Our names for the numbers we know.
-    pub names: &'static [(u32, &'static str)],
-}
-
 /// The title's statements that a range of its graphics heap (regions R2 to
 /// R4) is written, for the heap as a card buffer (`larp_gpu` `heapfeed`).
 /// Each function is reached only by direct
@@ -1308,7 +1291,6 @@ pub struct Hooks {
     pub pieces: Option<Pieces>,
     pub streamed: Option<StreamedChunks>,
     pub stream_pager: Option<StreamPager>,
-    pub render_phases: Option<RenderPhases>,
     /// `frame_render_phases_create()`: builds every render phase once, in
     /// the session start that follows the start press. Its constructors
     /// create the title's second batch of pipelines, and it ends by
@@ -1598,60 +1580,6 @@ const HOOKS: &[Hooks] = &[Hooks {
         rva: 0x248_44D0,
         entry: &[0x48, 0x83, 0xEC, 0x58, 0x48, 0x8B, 0x05, 0x2D, 0x9E, 0x86, 0x04],
         rip_relative: &[7],
-    }),
-    render_phases: Some(RenderPhases {
-        // Two loads from the record (`mov edx, [rcx+18h]`, `mov rax,
-        // [rcx+8]`); a third and a jump follow.
-        invoke: Function { rva: 0x43C_3890, entry: &[0x8B, 0x51, 0x18, 0x48, 0x8B, 0x41, 0x08], rip_relative: &[] },
-        id: 0x1C,
-        names: &[
-            (1, "lighting"),
-            (2, "radar"),
-            (6, "video"),
-            (7, "script"),
-            (9, "trees"),
-            (10, "scene"),
-            (11, "scene, water"),
-            (15, "scene, post effects"),
-            (17, "water surface"),
-            (18, "reflection map"),
-            (19, "indirect lighting"),
-            (21, "paraboloid shadows"),
-            (22, "cascade shadows"),
-            (23, "cascade shadows 0"),
-            (24, "cascade shadows 1"),
-            (25, "cascade shadows 2"),
-            (26, "cascade shadows 3"),
-            (29, "phone"),
-            (30, "hud"),
-            (31, "front end"),
-            (32, "preamble"),
-            (33, "terrain virtual texture"),
-            (34, "height map"),
-            (35, "g-buffer"),
-            (38, "ped damage"),
-            (40, "rain update"),
-            (41, "rain collision map"),
-            (43, "mirror reflection"),
-            (44, "trail map"),
-            (45, "meshlet flush"),
-            (46, "ray-traced local shadows"),
-            (47, "ray-traced directional shadows"),
-            (48, "hair cascade shadows"),
-            (59, "lens distortion"),
-            (62, "begin of the frame's draws"),
-            (64, "end of the frame's draws"),
-            (65, "g-buffer, depth prepass"),
-            (66, "g-buffer, first"),
-            (69, "g-buffer, batch lod"),
-            (70, "g-buffer, lod"),
-            (73, "g-buffer, cutout"),
-            (74, "g-buffer, decals"),
-            (76, "g-buffer, trees"),
-            (77, "g-buffer, grass"),
-            (79, "g-buffer, hair"),
-            (82, "g-buffer, last"),
-        ],
     }),
     global_tables: Some(GlobalTables {
         // Each begins with four pushes (r15, r14, r13, r12).

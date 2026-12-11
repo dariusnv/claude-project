@@ -171,7 +171,6 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
-        let _zone = larp_tracy::zone!("shader cache: encode");
         Ok(encode(&shader))
     }
 }
@@ -208,7 +207,6 @@ fn cached(
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
         let read = {
-            let _zone = larp_tracy::zone!("shader cache: read");
             std::fs::read(&path).ok().and_then(|b| decode(&b))
         };
         if let Some(shader) = read {

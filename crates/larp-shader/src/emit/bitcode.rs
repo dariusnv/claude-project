@@ -466,7 +466,7 @@ impl Module {
         }
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub(super) fn typed_buffer_accesses(&self) -> impl Iterator<Item = (&str, [i64; 2], Option<i64>)> {
         self.insts.iter().filter_map(move |inst| {
             let Op::Call(func, args) = &inst.op else { return None };

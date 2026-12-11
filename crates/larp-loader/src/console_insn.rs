@@ -24,19 +24,14 @@
 //! Windows interface; the rest is compiled for Windows only.
 
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
-#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-#[cfg(windows)]
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache, M128A};
-#[cfg(windows)]
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOCACHE, PAGE_READONLY, PAGE_READWRITE,
     PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualProtect, VirtualQuery,
 };
-#[cfg(windows)]
 use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
-#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessorNumber};
 
 /// The host's page size: the faulting instruction's page is readable, the
@@ -464,26 +459,20 @@ impl Answers {
     }
 }
 
-#[cfg(windows)]
 thread_local! {
     static REGIONS: std::cell::Cell<Regions> = const { std::cell::Cell::new(Regions::EMPTY) };
     static ANSWERS: std::cell::Cell<Answers> = const { std::cell::Cell::new(Answers::EMPTY) };
 }
 
 /// Exceptions handled (diagnostics).
-#[cfg(windows)]
 static EMULATED: AtomicU64 = AtomicU64::new(0);
 /// Questions to Windows about memory (diagnostics).
-#[cfg(windows)]
 static QUERIES: AtomicU64 = AtomicU64::new(0);
 /// Bytes the zeroing loops zeroed (diagnostics).
-#[cfg(windows)]
 static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
-#[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
 /// A thread is replacing a `clwb` (see [`jump_over`]).
-#[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
 
 /// Does the work of the instruction at `ctx.Rip` if it is one the console's
@@ -494,7 +483,6 @@ static REPLACING: AtomicBool = AtomicBool::new(false);
 ///
 /// # Safety
 /// `ctx` is the faulting thread's context, from the exception being dispatched.
-#[cfg(windows)]
 pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     let rip = ctx.Rip;
     let mut bytes = [0u8; WINDOW];
@@ -538,7 +526,6 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
 ///
 /// # Safety
 /// As [`emulate`].
-#[cfg(windows)]
 unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
     match op {
         Op::Clzero { addr32 } => {
@@ -644,7 +631,6 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
 ///
 /// # Safety
 /// As [`emulate`].
-#[cfg(windows)]
 unsafe fn zero(ctx: &mut CONTEXT, limit: u64, end: u64) -> bool {
     let mut rax = ctx.Rax;
     let mut flags = None;
@@ -680,7 +666,6 @@ unsafe fn zero(ctx: &mut CONTEXT, limit: u64, end: u64) -> bool {
 }
 
 /// The general register of this number in `ctx`.
-#[cfg(windows)]
 fn gpr(ctx: &mut CONTEXT, number: usize) -> Option<&mut u64> {
     Some(match number {
         0 => &mut ctx.Rax,
@@ -704,7 +689,6 @@ fn gpr(ctx: &mut CONTEXT, number: usize) -> Option<&mut u64> {
 }
 
 /// What Windows says of the region that holds `at`.
-#[cfg(windows)]
 fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
     QUERIES.fetch_add(1, Relaxed);
     // SAFETY: the structure is plain data, which VirtualQuery fills.
@@ -718,7 +702,6 @@ fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
 /// be written. Writable: committed, read-write or execute-read-write (a
 /// caching modifier aside; a guard page is not). Asks Windows only when the
 /// thread remembers no such region.
-#[cfg(windows)]
 fn writable_end(at: u64) -> Option<u64> {
     let remembered = REGIONS.try_with(|r| {
         let mut regions = r.get();
@@ -747,7 +730,6 @@ fn writable_end(at: u64) -> Option<u64> {
 
 /// Whether the page after the one holding `rip` is readable, asked once per
 /// address and thread.
-#[cfg(windows)]
 fn next_page_readable(rip: u64) -> bool {
     if let Ok(Some(readable)) = ANSWERS.try_with(|a| a.get().get(rip)) {
         return readable;
@@ -786,7 +768,6 @@ fn next_page_readable(rip: u64) -> bool {
 ///
 /// # Safety
 /// `len` bytes at `at` are code of the process.
-#[cfg(windows)]
 unsafe fn jump_over(at: u64, len: usize) -> bool {
     let word = at & !7;
     let shift = 8 * (at - word);

@@ -470,9 +470,6 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
 
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
-/// The check of a record executed as made ([`record_check`]).
-#[cfg(feature = "diagnostics")]
-const CHECK: u32 = 8;
 
 /// Why an indirect dispatch of a program with a group base is executed as
 /// the title made it, not in parts ([`bounded`]): what keeps its record at
@@ -611,56 +608,6 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
 }
 
-/// Diagnostics: in `list`, before the execution of the record at `src` of a
-/// program [`bounded`] exempts, one group of the clamp's pipeline that reads
-/// the record and notes in the list's budget words whether a dimension
-/// passes [`PART`] (word 7) and the largest x (word 8). It writes no record
-/// and charges no budget: no barrier after it. The title's barrier that
-/// orders the clamp's read of a record (`crate::barriers` `Read::widen`)
-/// orders it. Replaces the list's compute root signature and pipeline
-/// (callers bind theirs after). False, with nothing recorded, if the
-/// record or the clamp is not there.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
-    let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
-    let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
-    // SAFETY: a live D3D12 buffer resource.
-    let base = unsafe { src.GetGPUVirtualAddress() };
-    let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
-        Some(_) => (base, src_offset as u32),
-        None => (base + src_offset, 0),
-    };
-    if !src_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
-        return false;
-    }
-    list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
-    let constants = [2u32, 12, 1, args_offset, CHECK, tag];
-    // SAFETY: an open list; our root signature and pipeline; the record's
-    // buffer and the list's budget words, live. Nothing is written but the
-    // budget's words 7 and 8, by atomics.
-    unsafe {
-        let l = &list.list;
-        l.SetComputeRootSignature(&c.root);
-        l.SetPipelineState(&c.pso);
-        l.SetComputeRootUnorderedAccessView(4, budget);
-        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-        l.SetComputeRootShaderResourceView(1, src_gpu);
-        l.SetComputeRootShaderResourceView(2, src_gpu);
-        // Not written in the check mode.
-        l.SetComputeRootUnorderedAccessView(3, budget);
-        l.Dispatch(1, 1, 1);
-    }
-    true
-}
-
-/// Diagnostics, from the budget words of a list's last run (word 7: exempt
-/// records that asked more than [`PART`] groups in a dimension; word 8: the
-/// largest x one asked; word 9: the tag of a program one of them was of,
-/// its hash's first eight digits), since the last report.
-#[cfg(feature = "diagnostics")]
-pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-
 /// The clamp into `list`'s scratch buffer `dst` from `at` bytes on, a place
 /// no earlier clamp of the recording wrote (`HostList::indirect_slot`):
 /// the scratch stays common, nothing orders the clamp's write after earlier
@@ -755,9 +702,6 @@ type Pass = (u64, u64, u64, [u32; 6], u32);
 /// Records `passes` into `l`, the passes alone (the caller orders them,
 /// [`clamp_into_at`]).
 fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: &[Pass]) {
-    // Diagnostics: counted.
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion, and the

@@ -1104,8 +1104,6 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
-    #[cfg(feature = "diagnostics")]
-    count_change(n, !pages.is_null());
     let mut physical = physical();
     // Pages already shown where the title maps them are left as they are.
     // Each change of mapping takes whole views away and maps them again,
@@ -1186,34 +1184,6 @@ pub extern "system" fn XMemMapPhysicalPages(
     address
 }
 
-#[cfg(feature = "diagnostics")]
-thread_local! {
-    /// Whether the thread is in `XMemMapPhysicalPagesScatter`.
-    static IN_SCATTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Diagnostics: an `XMemMapPhysicalPages` call of `n` pages, mapping them
-/// (`map`) or clearing them, counted by who called: the scattered mapping,
-/// or the title from where it returns to (taken from the stack; first frame
-/// skipped is this function, the second `XMemMapPhysicalPages`).
-#[cfg(feature = "diagnostics")]
-#[inline(never)]
-fn count_change(n: usize, map: bool) {
-    let origin = if IN_SCATTER.get() {
-        larp_gpu::MappingOrigin::Scatter
-    } else {
-        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
-        let mut frame = std::ptr::null_mut();
-        // SAFETY: room for one frame.
-        let found = unsafe { RtlCaptureStackBackTrace(2, 1, &mut frame, std::ptr::null_mut()) } == 1;
-        larp_gpu::MappingOrigin::Title {
-            at: if found { frame as usize } else { 0 },
-            image: crate::runtime::main_image().unwrap_or(0),
-        }
-    };
-    larp_gpu::mapping_change(origin, map, n as u64);
-}
-
 /// For the alias pool's layout on the host and its diagnostics line
 /// (`larp_gpu::regions::pool_pages`, `log_pool`): each 64 KiB page of `[from, to)` a view shows now, as its address and
 /// the physical page it shows, named by its section and its place there
@@ -1274,43 +1244,6 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
-    // Addresses that follow one another and are all mapped or all cleared
-    // go to `XMemMapPhysicalPages` as one run: one view for the pages that
-    // also follow one another in their section, one call to take a run
-    // away. A view per page made tens of thousands of views, and under
-    // Wine every view mapped or taken away costs a walk of the server's
-    // list of them all, under the lock over the process's memory map (0.3
-    // to 0.4 ms each with the world loaded). Windows cannot cut
-    // a mapped view, so a later change of one page of a run takes its view
-    // away whole and maps the rest again; a title thread touching the rest
-    // in that moment faults, waits and goes on
-    // (`larp_gpu::title_memory_remapping`'s handler).
-    #[cfg(feature = "diagnostics")]
-    {
-        // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
-        let (addresses, pages) = unsafe {
-            (std::slice::from_raw_parts(addresses, n), (!pages.is_null()).then(|| std::slice::from_raw_parts(pages, n)))
-        };
-        let clear = |i: usize| pages.is_none_or(|p| p[i] == 0);
-        let runs = (0..n)
-            .filter(|&i| i == 0 || addresses[i] as usize != addresses[i - 1] as usize + PAGE || clear(i) != clear(i - 1))
-            .count();
-        larp_gpu::mapping_note(0, 1);
-        larp_gpu::mapping_note(1, n as u64);
-        larp_gpu::mapping_note(2, runs as u64);
-    }
-    // The runs' calls below are counted as the scattered mapping's.
-    #[cfg(feature = "diagnostics")]
-    let _scattering = {
-        struct Scattering;
-        impl Drop for Scattering {
-            fn drop(&mut self) {
-                IN_SCATTER.set(false);
-            }
-        }
-        IN_SCATTER.set(true);
-        Scattering
-    };
     // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
     let address = |i: usize| unsafe { *addresses.add(i) };
     // SAFETY: as above.

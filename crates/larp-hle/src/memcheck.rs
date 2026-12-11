@@ -351,7 +351,6 @@ pub unsafe fn write<T: Plain>(at: usize, value: T) -> bool {
 // The watched copy (as `larp_gpu::safecopy`'s, with names of its own).
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
     ".section .text,\"xr\"",
     ".p2align 4",
@@ -383,7 +382,6 @@ std::arch::global_asm!(
     ".seh_endproc",
 );
 
-#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted on either side (part of `dst` may be written).
@@ -412,7 +410,6 @@ fn registered_once(cell: &OnceLock<bool>, register: impl FnOnce() -> bool) -> bo
     })
 }
 
-#[cfg(target_arch = "x86_64")]
 fn register_handler() -> bool {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -443,31 +440,18 @@ fn register_handler() -> bool {
     !unsafe { AddVectoredExceptionHandler(1, Some(on_fault)) }.is_null()
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-fn register_handler() -> bool {
-    false
-}
-
 /// The watched copy of `len` bytes from `src` to `dst`; false if a page
 /// faulted. Only after [`handler_registered`] said yes.
 fn watched_copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: one side is the caller's own buffer of `len` bytes, the
-        // other was checked; a fault on either goes to the failure return
-        // (the handler is registered: the callers ask first).
-        unsafe { larp_hle_memcheck_copy(dst, src, len) == 0 }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (dst, src, len);
-        false
-    }
+    // SAFETY: one side is the caller's own buffer of `len` bytes, the
+    // other was checked; a fault on either goes to the failure return
+    // (the handler is registered: the callers ask first).
+    unsafe { larp_hle_memcheck_copy(dst, src, len) == 0 }
 }
 
 /// The copies are x86_64 only: elsewhere every copy is refused, so the tests
 /// that expect one to succeed run on x86_64.
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{

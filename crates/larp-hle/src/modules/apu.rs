@@ -309,8 +309,6 @@ pub extern "system" fn XApuEnqueueCommand(
         }
         DEACTIVATE => {
             *slot = None;
-            #[cfg(feature = "diagnostics")]
-            opus_log(handle, stream, None);
         }
         RESET => {
             if let Some(s) = slot {
@@ -328,8 +326,6 @@ pub extern "system" fn XApuEnqueueCommand(
                 Some(s) => s.convert(connection, &command, &mut state_ref.pcm_scratch, &mut result),
                 None => result.error = INVALID_STREAM,
             }
-            #[cfg(feature = "diagnostics")]
-            opus_log(handle, stream, Some(result.frames));
         }
         _ => return INVALID_COMMAND,
     }
@@ -621,38 +617,6 @@ impl Converter {
             self.input.truncate(remaining);
             self.input_head = 0;
         }
-    }
-}
-
-/// `LARP_VOICE_LOG=<ms>`: every `ms`, a line per active stream with the
-/// frames decoded for it since it was activated (`None`: deactivated).
-#[cfg(feature = "diagnostics")]
-fn opus_log(connection: *const Connection, stream: usize, frames: Option<u32>) {
-    use std::collections::BTreeMap;
-    use std::time::Instant;
-    type Log = (Option<Instant>, BTreeMap<(usize, usize), u64>);
-    static LOG: Mutex<Log> = Mutex::new((None, BTreeMap::new()));
-    let Some(ms) = super::audio::voice_log_ms() else {
-        return;
-    };
-    let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
-    let key = (connection as usize, stream);
-    let Some(frames) = frames else {
-        log.1.remove(&key);
-        return;
-    };
-    *log.1.entry(key).or_default() += u64::from(frames);
-    if log.0.is_some_and(|t| t.elapsed().as_millis() < ms) {
-        return;
-    }
-    log.0 = Some(Instant::now());
-    for (&(connection, stream), &frames) in &log.1 {
-        tracing::info!(
-            connection = format_args!("{connection:#x}"),
-            stream,
-            frames,
-            "Opus stream position"
-        );
     }
 }
 

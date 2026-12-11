@@ -163,7 +163,6 @@ pub(crate) fn enabled() -> bool {
         return false;
     }
     (f & (FLAG_FORWARD | FLAG_LOG)) != 0
-        || (cfg!(feature = "diagnostics") && tracing::enabled!(tracing::Level::TRACE))
 }
 
 /// Whether decoded markers should be forwarded to host D3D12 APIs.
@@ -189,19 +188,7 @@ pub(crate) fn log_marker(source: &str, marker: &DecodedMarker) {
                 tracing::info!(target: "larp_gpu::pix", source, "pix: end event");
             }
         }
-    } else if cfg!(feature = "diagnostics") {
-        match marker.kind {
-            EventKind::BeginEvent => {
-                tracing::trace!(target: "larp_gpu::pix", source, name = %marker.name, "pix: begin event");
-            }
-            EventKind::SetMarker => {
-                tracing::trace!(target: "larp_gpu::pix", source, name = %marker.name, "pix: set marker");
-            }
-            EventKind::EndEvent => {
-                tracing::trace!(target: "larp_gpu::pix", source, "pix: end event");
-            }
-        }
-    }
+    } else {}
 }
 
 /// Logs an `InsertTimingMarker` opcode when marker logging is enabled.
@@ -210,9 +197,7 @@ pub(crate) fn log_timing_marker(source: &str, opcode: u8) {
     let f = flags();
     if f & FLAG_LOG != 0 {
         tracing::info!(target: "larp_gpu::pix", source, opcode, "pix: timing marker");
-    } else if cfg!(feature = "diagnostics") {
-        tracing::trace!(target: "larp_gpu::pix", source, opcode, "pix: timing marker");
-    }
+    } else {}
 }
 
 /// Encodes `text` as a bounded, NUL-terminated UTF-16LE slice in thread-local scratch

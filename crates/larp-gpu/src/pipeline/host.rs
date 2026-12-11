@@ -445,11 +445,6 @@ pub(crate) struct TablePlan {
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
     pub(crate) every_slot: bool,
-    /// The constant views in the table the shader reads (`constant_reads`):
-    /// dword of the view, end of its reads at fixed offsets, reads at
-    /// computed ones. Diagnostics builds.
-    #[cfg(feature = "diagnostics")]
-    pub(crate) constant_reads: Vec<(u32, u32, u32)>,
 }
 
 impl Plan {
@@ -519,13 +514,6 @@ impl Plan {
                         bits
                     },
                     every_slot: host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY)),
-                    #[cfg(feature = "diagnostics")]
-                    constant_reads: host
-                        .constant_reads
-                        .iter()
-                        .filter(|r| r.0 == slot)
-                        .map(|&(_, dword, end, computed)| (dword, end, computed))
-                        .collect(),
                 }
             })
             .collect();
@@ -573,7 +561,6 @@ pub(crate) struct HostPipeline {
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
     /// The title's sample count and sample mask for it (1 and all enabled for
     /// compute): what the quad sample mask is compared with
@@ -583,9 +570,6 @@ pub(crate) struct HostPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
-    /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
-    /// first mark and kept for the run.
-    pub(crate) card_name: std::sync::OnceLock<&'static str>,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -645,7 +629,6 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
         super::blobs::label(format!("{shaders:?}"));
@@ -915,7 +898,6 @@ impl HostPipeline {
                 samples: 1,
                 sample_mask: u32::MAX,
                 quad_stage: false,
-                card_name: std::sync::OnceLock::new(),
             });
         }
         let Some(g) = g else {
@@ -978,7 +960,6 @@ impl HostPipeline {
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
-                card_name: std::sync::OnceLock::new(),
             });
         }
 
@@ -1123,7 +1104,6 @@ impl HostPipeline {
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
-            card_name: std::sync::OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

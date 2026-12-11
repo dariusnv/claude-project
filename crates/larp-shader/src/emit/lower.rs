@@ -84,7 +84,7 @@ enum Val {
 
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
     /// For tests: each user-data `cbufferLoadLegacy` of the lowered IR, before clean-up, as
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
@@ -152,7 +152,6 @@ const fn barrier_mode(writes_uavs: bool) -> u32 {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    let _zone = larp_tracy::zone!("shader: lower");
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
@@ -4257,18 +4256,17 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
-        #[cfg(all(test, windows))]
+        #[cfg(test)]
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
             .map(|(name, props, mask)| (name.to_owned(), props, mask))
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
         let dxil = {
-            let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
         };
         Ok(Lowered {
-            #[cfg(all(test, windows))]
+            #[cfg(test)]
             typed_buffer_accesses,
             #[cfg(test)]
             user_rows,

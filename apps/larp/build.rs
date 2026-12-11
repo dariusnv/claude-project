@@ -85,7 +85,6 @@ fn dxc() -> PathBuf {
     if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
         return named.into();
     }
-    #[cfg(windows)]
     {
         let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
         let mut found: Vec<PathBuf> = std::fs::read_dir(kits)

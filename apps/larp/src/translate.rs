@@ -218,10 +218,6 @@ pub fn run(
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
                     s.spawn(|| {
-                        if larp_tracy::ON {
-                            let n = named.fetch_add(1, Ordering::Relaxed);
-                            larp_tracy::thread_name(&format!("larp-translate-{n}"));
-                        }
                         let mut t = Tally {
                             list,
                             ..Tally::default()
@@ -335,7 +331,6 @@ fn translate(
     // The hash a run's log names the shader by (`hash=` in "first bind",
     // "shader does not translate", "host pipeline refused").
     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
-    let _zone = larp_tracy::zone!("translate (offline)", "{hash}");
     let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;
     let Ok(container) = Container::parse(&bytes) else {
@@ -412,7 +407,6 @@ fn translate_program(
     t: &mut Tally,
     checks: &mut Checks,
 ) -> bool {
-    let _zone = larp_tracy::zone!("translate program", "{:?}", p.stage);
     t.programs += 1;
     let mut emitted = false;
     match larp_shader::spill::build(p) {

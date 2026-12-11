@@ -40,7 +40,6 @@
 //! expect none; one reader relies on it ([`copy_known`] of memory that
 //! may be gone). Guard pages and stack overflows are not taken.
 
-#[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
     ".section .text,\"xr\"",
     ".p2align 4",
@@ -152,7 +151,6 @@ std::arch::global_asm!(
     ".seh_endproc",
 );
 
-#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
@@ -166,7 +164,6 @@ unsafe extern "C" {
     static larp_read_in_place_avx2_fault: u8;
 }
 
-#[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn copy_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
     use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -186,7 +183,6 @@ unsafe fn copy_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -245,10 +241,6 @@ pub(crate) mod how {
     pub(crate) const VIEWS: u8 = 0;
     /// In place by the guards' rule (blocks read-only by our hand).
     pub(crate) const GUARDS: u8 = 1;
-    /// Done on the card (`host::copy_late`, `host::fill_late`): no
-    /// read on the CPU.
-    #[cfg(feature = "diagnostics")]
-    pub(crate) const CARD: u8 = 2;
     /// Through the kernel: the destination is title memory (a title buffer
     /// copy on the CPU), which is only written through it.
     pub(crate) const TITLE_DST: u8 = 3;
@@ -262,23 +254,6 @@ pub(crate) mod how {
     /// In place: the source lies whole in a heap of the title's committed
     /// at its reservation, for the run ([`super::read`]).
     pub(crate) const HEAPS: u8 = 7;
-    /// No read of title memory (nothing to copy, or a diagnostics copy
-    /// mode).
-    #[cfg(feature = "diagnostics")]
-    pub(crate) const NONE: u8 = 8;
-    #[cfg(feature = "diagnostics")]
-    pub(crate) const N: usize = 9;
-}
-
-/// Outside a step.
-#[cfg(feature = "diagnostics")]
-const NOT_STEP: u8 = u8::MAX;
-
-#[cfg(feature = "diagnostics")]
-thread_local! {
-    /// In a copy or fill step: [`how::NONE`] until its first read says how
-    /// it went; [`NOT_STEP`] outside one.
-    static STEP: std::cell::Cell<u8> = const { std::cell::Cell::new(NOT_STEP) };
 }
 
 /// While it lives, reads of title memory on this thread are a copy or
@@ -286,18 +261,11 @@ thread_local! {
 pub(crate) struct Step(());
 
 impl Step {
-    /// How the step's first read went ([`how`]).
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn how(&self) -> u8 {
-        STEP.with(|s| s.get())
-    }
 }
 
 impl Drop for Step {
     #[inline]
     fn drop(&mut self) {
-        #[cfg(feature = "diagnostics")]
-        STEP.with(|s| s.set(NOT_STEP));
     }
 }
 
@@ -305,79 +273,13 @@ impl Drop for Step {
 /// what it returns is dropped.
 #[inline]
 pub(crate) fn step() -> Step {
-    #[cfg(feature = "diagnostics")]
-    STEP.with(|s| s.set(how::NONE));
     Step(())
 }
 
 /// Notes how a read went, if it is a step's first.
 #[inline]
 pub(crate) fn step_read(how: u8) {
-    #[cfg(feature = "diagnostics")]
-    STEP.with(|s| {
-        if s.get() == how::NONE {
-            s.set(how);
-        }
-    });
-    #[cfg(not(feature = "diagnostics"))]
     let _ = how;
-}
-
-/// Diagnostics: copy and fill steps since the last line, by producer
-/// (`crate::host::StepFrom`) and [`how`] their first read went, as
-/// (steps, bytes).
-#[cfg(feature = "diagnostics")]
-static STEPS: [[[std::sync::atomic::AtomicU64; 2]; how::N]; crate::host::StepFrom::N] =
-    [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; how::N] }; crate::host::StepFrom::N];
-
-/// Diagnostics: counts a step of `from` of `len` bytes that went `how`.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn count_step(from: crate::host::StepFrom, how: u8, len: usize) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let row = &STEPS[from as usize][usize::from(how).min(how::N - 1)];
-    row[0].fetch_add(1, Relaxed);
-    row[1].fetch_add(len as u64, Relaxed);
-}
-
-/// Diagnostics: the steps' lines, one per producer that made steps, per
-/// frame.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn steps_line(frames: f64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    for from in crate::host::StepFrom::ALL {
-        let r: Vec<[f64; 2]> = STEPS[from as usize]
-            .iter()
-            .map(|r| [r[0].swap(0, Relaxed) as f64 / frames, r[1].swap(0, Relaxed) as f64 / 1e6 / frames])
-            .collect();
-        let (steps, mb) = r.iter().fold((0.0, 0.0), |(n, b), r| (n + r[0], b + r[1]));
-        if steps == 0.0 {
-            continue;
-        }
-        let kernel: f64 = [how::TITLE_DST, how::NOT_SHOWN, how::CHANGING, how::FAULTED]
-            .iter()
-            .map(|&h| r[usize::from(h)][0])
-            .sum();
-        let f = |h: u8| {
-            let r = r[usize::from(h)];
-            format!("{:.0} ({:.2} MB)", r[0], r[1])
-        };
-        tracing::debug!(
-            "  copy and fill steps per frame, {}: {steps:.0} steps, {mb:.2} MB; in place by the runtime's views {}, \
-             by the guards' rule {}, in a heap committed at its reservation {}; on the card {}; through the kernel {kernel:.0}: the destination title memory {}, \
-             views not showing every byte {}, the runtime changing the mapping {}, the copy in place faulted {}; \
-             no read {}",
-            from.name(),
-            f(how::VIEWS),
-            f(how::GUARDS),
-            f(how::HEAPS),
-            f(how::CARD),
-            f(how::TITLE_DST),
-            f(how::NOT_SHOWN),
-            f(how::CHANGING),
-            f(how::FAULTED),
-            f(how::NONE),
-        );
-    }
 }
 
 /// Copies `len` bytes of title memory at `src` to `dst` with the routine's
@@ -391,18 +293,10 @@ pub(crate) fn steps_line(frames: f64) {
 /// written): the caller then reads through the kernel or gives up. `dst`
 /// is mapped writable memory of ours of `len` bytes.
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        install();
-        // SAFETY: `dst` is the caller's mapped writable memory of `len`
-        // bytes; a fault reading the source goes to the failure return.
-        unsafe { copy_in_place(dst, src, len) == 0 }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (src, dst, len);
-        false
-    }
+    install();
+    // SAFETY: `dst` is the caller's mapped writable memory of `len`
+    // bytes; a fault reading the source goes to the failure return.
+    unsafe { copy_in_place(dst, src, len) == 0 }
 }
 
 /// Copies `len` bytes of title memory at `src` to `dst` in place; false if
@@ -430,64 +324,56 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// faults, the vectored handler sends it to the failure return, and the
 /// kernel reads the range (counted as "the copy faulted").
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        install();
-        // A heap the title committed at its reservation: no view of the
-        // runtime's, so nothing there is remapped or guarded and neither is
-        // asked.
-        if crate::regions::in_committed_heap(src as usize, len) {
-            // SAFETY: `dst` is the caller's mapped writable memory of `len`
-            // bytes; the source is committed readable memory of the
-            // title's for the run (a fault goes to the failure return).
-            let done = crate::vmcalls::timed(
-                || unsafe { copy_in_place(dst, src, len) } == 0,
-                |_| crate::vmcalls::Vm::ReadInPlace,
-            );
-            step_read(if done { how::HEAPS } else { how::FAULTED });
-            return done;
-        }
-        // While the runtime cannot change what the range shows; if it is
-        // changing it now, the kernel reads it (and waits for it there).
-        let Some(_held) = crate::watch::title_memory_reading_now(src as usize, len) else {
-            not_in_place(2, len);
-            step_read(how::CHANGING);
-            return false;
-        };
-        // A source that views the runtime mapped show whole, asked while
-        // the mapping holds still: a step's or any other reader's.
-        let shown = crate::titleviews::shown(src as usize, len);
-        let taken = if shown {
-            how::VIEWS
-        } else {
-            // Known readable, asked while the mapping holds still.
-            let why = crate::watch::read_only_why(src as usize, len);
-            if why != 0 {
-                not_in_place(2 + usize::from(why), len);
-                step_read(how::NOT_SHOWN);
-                return false;
-            }
-            how::GUARDS
-        };
+    install();
+    // A heap the title committed at its reservation: no view of the
+    // runtime's, so nothing there is remapped or guarded and neither is
+    // asked.
+    if crate::regions::in_committed_heap(src as usize, len) {
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
-        // bytes; the source's pages are committed and read-only by our
-        // hand, or shown by views the runtime mapped committed, and stay
-        // committed while `_held` is held.
+        // bytes; the source is committed readable memory of the
+        // title's for the run (a fault goes to the failure return).
         let done = crate::vmcalls::timed(
             || unsafe { copy_in_place(dst, src, len) } == 0,
             |_| crate::vmcalls::Vm::ReadInPlace,
         );
-        step_read(if done { taken } else { how::FAULTED });
-        done
+        step_read(if done { how::HEAPS } else { how::FAULTED });
+        return done;
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (src, dst, len);
-        false
-    }
+    // While the runtime cannot change what the range shows; if it is
+    // changing it now, the kernel reads it (and waits for it there).
+    let Some(_held) = crate::watch::title_memory_reading_now(src as usize, len) else {
+        not_in_place(2, len);
+        step_read(how::CHANGING);
+        return false;
+    };
+    // A source that views the runtime mapped show whole, asked while
+    // the mapping holds still: a step's or any other reader's.
+    let shown = crate::titleviews::shown(src as usize, len);
+    let taken = if shown {
+        how::VIEWS
+    } else {
+        // Known readable, asked while the mapping holds still.
+        let why = crate::watch::read_only_why(src as usize, len);
+        if why != 0 {
+            not_in_place(2 + usize::from(why), len);
+            step_read(how::NOT_SHOWN);
+            return false;
+        }
+        how::GUARDS
+    };
+    // SAFETY: `dst` is the caller's mapped writable memory of `len`
+    // bytes; the source's pages are committed and read-only by our
+    // hand, or shown by views the runtime mapped committed, and stay
+    // committed while `_held` is held.
+    let done = crate::vmcalls::timed(
+        || unsafe { copy_in_place(dst, src, len) } == 0,
+        |_| crate::vmcalls::Vm::ReadInPlace,
+    );
+    step_read(if done { taken } else { how::FAULTED });
+    done
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

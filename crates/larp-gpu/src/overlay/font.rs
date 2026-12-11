@@ -183,18 +183,9 @@ pub(super) fn rasterize_unicode(
     height_px: u32,
     traditional_cjk: bool,
 ) -> Option<Vec<u8>> {
-    #[cfg(windows)]
-    {
-        windows_gdi::rasterize(c, width_px, height_px, traditional_cjk)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (c, width_px, height_px, traditional_cjk);
-        None
-    }
+    windows_gdi::rasterize(c, width_px, height_px, traditional_cjk)
 }
 
-#[cfg(windows)]
 mod windows_gdi {
     use std::collections::HashMap;
     use std::ffi::c_void;

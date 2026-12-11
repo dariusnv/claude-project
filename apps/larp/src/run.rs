@@ -223,8 +223,6 @@ pub fn run(
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
-    #[cfg(feature = "diagnostics")]
-    diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
@@ -238,7 +236,6 @@ pub fn run(
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
-    crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
@@ -263,10 +260,6 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    #[cfg(feature = "diagnostics")]
-    crate::hooks::mip_counts(&hash, image.base());
-    #[cfg(feature = "diagnostics")]
-    crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
@@ -500,13 +493,6 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// The debugging aids (README): scheduled stack dumps.
-#[cfg(feature = "diagnostics")]
-fn diagnostics() {
-    larp_loader::dump_stacks_on_schedule();
-    larp_hle::modules::audio::timing_probe();
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.

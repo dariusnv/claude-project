@@ -170,15 +170,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn word_reads_a_value_that_is_not_utf8_as_unset() {
-        use std::os::unix::ffi::OsStrExt;
-        let value = OsStr::from_bytes(b"fre\xffe");
-        assert_eq!(word_in("LARP_TEST", Some(value), WORDS), None);
-    }
-
-    #[cfg(windows)]
     #[test]
     fn word_reads_a_value_that_is_not_utf16_text_as_unset() {
         use std::os::windows::ffi::OsStringExt;

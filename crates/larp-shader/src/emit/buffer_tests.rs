@@ -110,7 +110,6 @@ fn normalized_quotients_are_nearest_for_every_code() {
     }
 }
 
-#[cfg(windows)]
 mod gpu {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;

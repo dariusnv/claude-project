@@ -252,32 +252,6 @@ pub(crate) fn expected(key: &str) -> Option<String> {
     Some(to_hex(&name))
 }
 
-fn contains_batch_in(mode: Mode, entries: &Entries, keys: &[&str], out: &mut [bool]) {
-    debug_assert_eq!(keys.len(), out.len());
-    out.fill(false);
-    if mode != Mode::On || keys.is_empty() {
-        return;
-    }
-    for (key, slot) in keys.iter().zip(out.iter_mut()) {
-        *slot = hex16(key).is_some_and(|k| entries.contains_key(&k));
-    }
-}
-
-/// For each `key` in `keys`, sets `out[i]` to `true` when the manifest is
-/// active in [`Mode::On`] and contains an entry for `key`. Takes the
-/// manifest lock at most once for the whole batch.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn contains_batch(keys: &[&str], out: &mut [bool]) {
-    debug_assert_eq!(keys.len(), out.len());
-    out.fill(false);
-    let Some(loaded) = MANIFEST.get() else { return };
-    if loaded.mode != Mode::On || keys.is_empty() {
-        return;
-    }
-    let state = state(loaded);
-    contains_batch_in(loaded.mode, &state.entries, keys, out);
-}
-
 /// The title pipeline with `key` was made, loaded or passed over under the
 /// blob's name `name` (`blobs::take_last_name`). A key or name that is not
 /// 32 lower-case hex digits is not kept. A name that holds this run's own
@@ -508,7 +482,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         exe,
         translation: translation_settings(),
-        diagnostics: cfg!(feature = "diagnostics"),
+        diagnostics: false,
         replacements: crate::shader_replace::identity(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
         blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
@@ -919,76 +893,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn contains_batch_respects_mode_and_entries() {
-        let mut entries = Entries::new();
-        let k1 = to_hex(&name(1));
-        let k2 = to_hex(&name(2));
-        assert!(note_into(&mut entries, &k1, &to_hex(&name(0xaa))));
-        let keys = [k1.as_str(), k2.as_str(), "bad-key"];
-        let mut out = [true; 3];
-        contains_batch_in(Mode::On, &entries, &keys, &mut out);
-        assert_eq!(out, [true, false, false]);
-        contains_batch_in(Mode::Verify, &entries, &keys, &mut out);
-        assert_eq!(out, [false, false, false]);
-        contains_batch_in(Mode::Off, &entries, &keys, &mut out);
-        assert_eq!(out, [false, false, false]);
-        contains_batch(&[], &mut []);
-    }
-
-    #[ignore = "benchmark"]
-    #[test]
-    fn manifest_contains_batch_benchmark() {
-        use std::sync::Mutex;
-        use std::time::Instant;
-
-        const ENTRIES: usize = 8_000;
-        const BATCH: usize = 512;
-        const ROUNDS: usize = 200;
-
-        let mut entries = Entries::new();
-        for i in 0..ENTRIES {
-            let mut key_bytes = [0u8; 16];
-            key_bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
-            entries.insert(key_bytes, name(0xaa));
-        }
-        let query_keys: Vec<String> = (0..BATCH)
-            .map(|i| {
-                let mut key_bytes = [0u8; 16];
-                key_bytes[..8].copy_from_slice(&((i * 13) as u64).to_le_bytes());
-                to_hex(&key_bytes)
-            })
-            .collect();
-        let query_refs: Vec<&str> = query_keys.iter().map(String::as_str).collect();
-        let locked = Mutex::new(entries);
-
-        let t_per_key = Instant::now();
-        let mut hits_per_key = 0usize;
-        for _ in 0..ROUNDS {
-            for &k in &query_refs {
-                let guard = locked.lock().unwrap();
-                if hex16(k).is_some_and(|h| guard.contains_key(&h)) {
-                    hits_per_key += 1;
-                }
-            }
-        }
-        let per_key_ms = t_per_key.elapsed().as_secs_f64() * 1000.0;
-
-        let t_batch = Instant::now();
-        let mut out = vec![false; query_refs.len()];
-        let mut hits_batch = 0usize;
-        for _ in 0..ROUNDS {
-            let guard = locked.lock().unwrap();
-            contains_batch_in(Mode::On, &guard, &query_refs, &mut out);
-            hits_batch += out.iter().filter(|&&b| b).count();
-        }
-        let batch_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(hits_per_key, hits_batch);
-
-        println!(
-            "BENCH_PR_C_MANIFEST queries={} per_key_lock_ms={per_key_ms:.2} batched_lock_ms={batch_ms:.2} speedup={:.2}x",
-            BATCH * ROUNDS,
-            per_key_ms / batch_ms.max(0.001),
-        );
-    }
 }

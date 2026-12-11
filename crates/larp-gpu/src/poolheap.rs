@@ -487,32 +487,6 @@ fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[
     (info.SizeInBytes != u64::MAX && info.Alignment != 0).then_some((info.SizeInBytes, info.Alignment))
 }
 
-/// The diagnostics report's line.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report() {
-    let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].load(Relaxed));
-    let members = state().as_ref().map_or(0, |s| s.members.len());
-    tracing::debug!(
-        "memory of the alias pool, shared on the host (on: {}): {members} title objects in it now; layouts made {}, the last \
-         of {} members, {} MB with memory of its own each, {} MB in its heaps; host copies placed in a heap since the start: \
-         {} textures, {} buffers; made with memory of their own: {} not in the layout (made after it), {} of another \
-         description than laid out, {} whose placement the host refused (each expected 0); layouts put off because the \
-         pages' table was busy {}, heaps refused {}",
-        u8::from(crate::cardmem::share_pool()),
-        c[LAID_OUT],
-        LAST[0].load(Relaxed),
-        LAST[1].load(Relaxed) >> 20,
-        LAST[2].load(Relaxed) >> 20,
-        c[PLACED_TEXTURES],
-        c[PLACED_BUFFERS],
-        c[LATE],
-        c[UNLIKE],
-        c[REFUSED],
-        c[BUSY],
-        c[NO_HEAP],
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::heap_residency_priority;

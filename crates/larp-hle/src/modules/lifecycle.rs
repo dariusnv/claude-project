@@ -242,10 +242,7 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
-    #[cfg(windows)]
-    {
-        larp_gpu::on_presenter_message(Some(super::gameinput::mouse::handle_window_message));
-    }
+    larp_gpu::on_presenter_message(Some(super::gameinput::mouse::handle_window_message));
     if hwnd.is_null() {
         return;
     }
@@ -390,7 +387,6 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     // Not on the calling thread: titles hand the suspend to their window
     // thread and wait for it inside the routine.
     std::thread::spawn(move || {
-        larp_tracy::thread_name("larp: title suspend routines");
         super::placement::title_thread();
         constrain_then_suspend(&CONSTRAINED, &ROUTINES);
         finish("suspended");

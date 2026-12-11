@@ -541,7 +541,6 @@ pub(super) fn export(s: &State) -> String {
 }
 
 /// Selects `file` in Explorer, from a thread of its own (nothing waits).
-#[cfg(windows)]
 fn show_in_explorer(file: &Path) {
     use std::os::windows::process::CommandExt;
     let arg = format!("/select,\"{}\"", file.display());
@@ -552,9 +551,6 @@ fn show_in_explorer(file: &Path) {
         }
     });
 }
-
-#[cfg(not(windows))]
-fn show_in_explorer(_file: &Path) {}
 
 // ------------------------------------------------------------------ dialog
 
@@ -618,7 +614,6 @@ pub(super) fn start_picker(start: Option<PathBuf>) -> bool {
 
 /// The window the dialog belongs to: the foreground window if it is ours (the
 /// menu was just used in it), else none.
-#[cfg(windows)]
 fn game_window() -> isize {
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -634,14 +629,8 @@ fn game_window() -> isize {
     }
 }
 
-#[cfg(not(windows))]
-fn game_window() -> isize {
-    0
-}
-
 /// The native open-file dialog (`IFileOpenDialog`): the `.ini` chosen, none
 /// if cancelled.
-#[cfg(windows)]
 fn pick_file(owner: isize, start: Option<&Path>) -> Result<Option<PathBuf>, String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -696,11 +685,6 @@ fn pick_file(owner: isize, start: Option<&Path>) -> Result<Option<PathBuf>, Stri
         CoUninitialize();
         result.map_err(|e| e.to_string())
     }
-}
-
-#[cfg(not(windows))]
-fn pick_file(_owner: isize, _start: Option<&Path>) -> Result<Option<PathBuf>, String> {
-    Err("no file dialog on this host".to_owned())
 }
 
 /// What the file dialog gave: imported, or why not.
@@ -971,11 +955,8 @@ mod tests {
         assert!(rel.is_absolute(), "{rel:?}");
         assert_eq!(rel, absolute_clean(&cwd).join("larp-settings-export.ini"));
         assert!(!rel.to_string_lossy().starts_with(r"\\?\"));
-        #[cfg(windows)]
-        {
-            let slashes = absolute_clean(Path::new("C:/Games/larp/settings.ini"));
-            assert_eq!(slashes, Path::new(r"C:\Games\larp\settings.ini"));
-        }
+        let slashes = absolute_clean(Path::new("C:/Games/larp/settings.ini"));
+        assert_eq!(slashes, Path::new(r"C:\Games\larp\settings.ini"));
     }
 
     #[test]

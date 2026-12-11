@@ -177,10 +177,6 @@ pub(crate) struct Pending {
     /// before the render phases): made and kept, since the world draws it
     /// within seconds ([`created`]).
     world: AtomicBool,
-    /// Draws and dispatches dropped while it was being made: how many, the
-    /// first and the last frame ([`note_dropped`]).
-    #[cfg(feature = "diagnostics")]
-    dropped: Mutex<Option<(u64, u64, u64)>>,
     /// A budgeted wait already dropped a draw or dispatch with this
     /// pipeline: never budget-drop it again (`ready` waits in full), so a
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
@@ -229,8 +225,6 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
-            #[cfg(feature = "diagnostics")]
-            dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             done: AtomicBool::new(false),
             base: None,
@@ -254,8 +248,6 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
-            #[cfg(feature = "diagnostics")]
-            dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             done: AtomicBool::new(false),
             base: Some(base.clone()),
@@ -292,8 +284,6 @@ impl Pending {
                 let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
                 if let Some(p) = &made {
                     tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                    #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
                 }
                 made.map(Arc::new)
             }
@@ -401,16 +391,6 @@ impl Pending {
             drop(made);
         }
         notify_done();
-        #[cfg(feature = "diagnostics")]
-        if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            tracing::debug!(
-                count,
-                first,
-                last,
-                shaders = %self.named(),
-                "pipeline: made after draws or dispatches with it were dropped while it was being made"
-            );
-        }
     }
 
     /// Leaves a disk-warmed pipeline available to be queued by its first
@@ -466,18 +446,6 @@ impl Pending {
         self.computes()
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
     }
-
-    /// Its shaders with the title's names for them, from their containers
-    /// (diagnostics).
-    #[cfg(feature = "diagnostics")]
-    fn named(&self) -> String {
-        let named: Vec<String> = self
-            .shaders
-            .iter()
-            .map(|s| format!("{} {} {}", s.stage, s.hash, entry_name(&s.container).unwrap_or("?")))
-            .collect();
-        named.join(", ")
-    }
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
@@ -497,69 +465,10 @@ pub(crate) fn key_of_described<'a>(
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
 /// container hash, and all its graphics state holds.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
     let described = graphics.map(GraphicsState::describe);
     key_of_described(shaders, described.as_deref().unwrap_or(""))
-}
-
-/// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
-/// container holds it (diagnostics).
-#[cfg(feature = "diagnostics")]
-fn entry_name(container: &[u8]) -> Option<&str> {
-    const END: &[u8] = b"_Wrapped";
-    let end = container.windows(END.len()).position(|w| w == END)? + END.len();
-    let start = container[..end]
-        .iter()
-        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
-        .map_or(0, |i| i + 1);
-    std::str::from_utf8(&container[start..end]).ok()
-}
-
-/// A draw or dispatch with `p` was dropped while it was being made
-/// (diagnostics): its first such drop is said at once, with the shaders'
-/// names; how many there were, and in which frames, when it is made. (The
-/// frame lines' counts of drops by reason cover one second in five.)
-#[cfg(feature = "diagnostics")]
-pub(crate) fn note_dropped(p: &Pending) {
-    let frame = crate::frame::current();
-    let mut dropped = p.dropped.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((count, _, last)) = dropped.as_mut() {
-        *count += 1;
-        *last = frame;
-        return;
-    }
-    *dropped = Some((1, frame, frame));
-    drop(dropped);
-    tracing::debug!(
-        frame,
-        lasting = p.lasting(),
-        shaders = %p.named(),
-        "pipeline: a draw or dispatch dropped while it is being made (the first with this pipeline)"
-    );
-}
-
-/// Why a pipeline has no host pipeline (diagnostics): its shaders that do
-/// not translate, else "refused" or "being made"; `None` if it has one.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn missing(p: &Pending) -> Option<String> {
-    match p.made.get_cloned() {
-        Some(Some(_)) => None,
-        None => Some("being made".into()),
-        Some(None) => {
-            let failed: Vec<String> = p
-                .shaders
-                .iter()
-                .filter(|s| matches!(s.translated.get(), Some(None)))
-                .map(|s| format!("{} {}", s.stage, s.hash))
-                .collect();
-            Some(if failed.is_empty() {
-                format!("refused {:?}", p.shaders)
-            } else {
-                failed.join(" + ")
-            })
-        }
-    }
 }
 
 static KEEP_GRAPHICS_PIPELINES: OnceLock<bool> = OnceLock::new();
@@ -1155,7 +1064,6 @@ fn blocked_ms() -> f64 {
 /// workers. (The budgeted waits leave compute to the workers: a compile
 /// can take many seconds, and those waits can end.)
 fn wait_for(p: &Arc<Pending>, frame: u64) {
-    let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
         let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1478,7 +1386,6 @@ const LASTING_FRAME: Duration = Duration::from_secs(4);
 /// pipeline is waited for, not made here: one can take a driver many
 /// seconds, and a wait can end.
 fn wait_lasting(p: &Arc<Pending>, frame: u64) {
-    let _zone = larp_tracy::zone!("pipeline: wait past the frame's budget");
     /// The frame `frame_spent` is of; what was taken of it; what is
     /// banked ([`LASTING_BANK`]) and when that was last counted.
     struct Spent {
@@ -2117,19 +2024,14 @@ fn run_with_frame_budget(
     let whole = started.elapsed();
     BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
     let waited = whole.min(left);
-    {
-        let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
-        // A frame that began meanwhile has its own budget.
-        if spent.0 == Some(frame) {
-            spent.1 = spent.1.saturating_sub(left - waited);
-        }
+    let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
+    // A frame that began meanwhile has its own budget.
+    if spent.0 == Some(frame) {
+        spent.1 = spent.1.saturating_sub(left - waited);
     }
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::PipelineWaitUs, whole.as_micros() as u64);
 }
 
 fn wait(p: &Pending, frame: u64) {
-    let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
     static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
@@ -2150,7 +2052,6 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     if budget.is_zero() {
         return;
     }
-    let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
         until_made(p, left);
@@ -2455,7 +2356,6 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 
 /// Whether worker `index` leaves: one of those only the hold has
 /// ([`hold_workers_for`]), once the hold is over.
-#[cfg_attr(not(test), allow(dead_code))]
 fn leaves(index: usize, steady: usize, holding: bool) -> bool {
     index >= steady && !holding
 }
@@ -2579,11 +2479,9 @@ fn parse_raise_in_hold(value: Option<&str>) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("normal" | "1") => true,
         Some("below" | "below_normal" | "0") => false,
-        _ => RAISE_IN_HOLD_DEFAULT,
+        _ => false,
     }
 }
-
-const RAISE_IN_HOLD_DEFAULT: bool = false;
 
 /// Whether a worker runs at normal priority for the pipeline it makes next.
 fn raised_now(holding: bool, raise_in_hold: bool) -> bool {

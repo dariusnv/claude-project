@@ -27,11 +27,8 @@
 use std::ops::Range;
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, OpKind, Register};
-#[cfg(windows)]
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-#[cfg(windows)]
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-#[cfg(windows)]
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// A range of the image's data to move.
@@ -334,7 +331,6 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
 /// `base` is the title's image, mapped, of the build `moved` was written
 /// for; no title code runs yet, and none has run that could have kept an
 /// address inside a range.
-#[cfg(windows)]
 pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, MoveError> {
     // SAFETY: by contract.
     let (sites, lowest, highest, code) = unsafe { search(base, moved) }?;

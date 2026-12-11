@@ -85,10 +85,6 @@ struct Slot {
     arg: AtomicU64,
     /// Milliseconds since the process's clock began, as [`COARSE`] had it.
     since: AtomicU64,
-    /// Notes made ([`doing`]) and locks taken ([`took`]) by the thread
-    /// (diagnostics; only the thread itself counts, with a plain store).
-    #[cfg(feature = "diagnostics")]
-    counts: [AtomicU64; 2],
 }
 
 static SLOT: [Slot; SLOTS] = [const {
@@ -97,8 +93,6 @@ static SLOT: [Slot; SLOTS] = [const {
         what: AtomicU32::new(0),
         arg: AtomicU64::new(0),
         since: AtomicU64::new(0),
-        #[cfg(feature = "diagnostics")]
-        counts: [const { AtomicU64::new(0) }; 2],
     }
 }; SLOTS];
 
@@ -150,31 +144,6 @@ fn slot() -> Option<&'static Slot> {
 /// What [`doing`] returns: puts the slot back as it was when dropped.
 pub(crate) struct Noted {
     before: Option<(u32, u64, u64)>,
-    /// The profiler's zone of it (`larp_tracy`).
-    #[allow(dead_code)]
-    zone: larp_tracy::Zone,
-}
-
-/// The profiler's zone of `what`.
-fn zone(what: Doing) -> larp_tracy::Zone {
-    use larp_tracy::location as at;
-    if !larp_tracy::connected() {
-        return larp_tracy::Zone::off();
-    }
-    larp_tracy::Zone::at(match what {
-        Doing::Nothing => return larp_tracy::Zone::off(),
-        Doing::Idle => at!("idle"),
-        Doing::GuardsLock => at!("wait: the guards' lock"),
-        Doing::JournalLock => at!("wait: the write-watch journal's lock"),
-        Doing::ReadingWait => at!("wait: reading in place while the mapping changes"),
-        Doing::ChangeWait => at!("wait: a mapping change until reads in place end"),
-        Doing::Handler => at!("guard fault: a write to a guarded block"),
-        Doing::CardWait => at!("wait: the card (a fence)"),
-        Doing::LineWait => at!("wait: the line of flights"),
-        Doing::WideWait => at!("wait: the other threads' refresh jobs"),
-        Doing::PipelineWait => at!("pipeline: wait for another thread's"),
-        Doing::PipelineMake => at!("pipeline: make here"),
-    })
 }
 
 impl Drop for Noted {
@@ -191,29 +160,14 @@ impl Drop for Noted {
 /// what this returns is dropped: plain stores into the thread's own cache
 /// line, the time from [`COARSE`].
 pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
-    let zone = zone(what);
     let Some(s) = slot() else {
-        return Noted { before: None, zone };
+        return Noted { before: None };
     };
-    #[cfg(feature = "diagnostics")]
-    s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
     let before = (s.what.load(Relaxed), s.arg.load(Relaxed), s.since.load(Relaxed));
     s.arg.store(arg, Relaxed);
     s.since.store(coarse(), Relaxed);
     s.what.store(what as u32, Relaxed);
-    Noted { before: Some(before), zone }
-}
-
-/// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since
-/// the last call, all threads: summed from the slots.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn notes() -> [u64; 2] {
-    static LAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
-    std::array::from_fn(|i| {
-        let all: u64 = SLOT[..taken].iter().map(|s| s.counts[i].load(Relaxed)).sum();
-        all.saturating_sub(LAST[i].swap(all, Relaxed))
-    })
+    Noted { before: Some(before) }
 }
 
 /// The thread that last took a lock of [`crate::watch`] (0 the guards', 1
@@ -224,10 +178,6 @@ pub(crate) static TAKER: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(
 /// changes: a thread that takes the lock again and again within the same
 /// tenth of a second reads the line and leaves it shared.
 pub(crate) fn took(which: usize) {
-    #[cfg(feature = "diagnostics")]
-    if let Some(s) = slot() {
-        s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
-    }
     let (thread, at) = (u64::from(thread_id()), coarse());
     if TAKER[which][0].load(Relaxed) != thread {
         TAKER[which][0].store(thread, Relaxed);

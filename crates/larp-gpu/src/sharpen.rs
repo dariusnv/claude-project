@@ -438,9 +438,6 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     };
     let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
     let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
-    crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
-    #[cfg(feature = "diagnostics")]
-    list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
     let l = &list.list;
     // SAFETY: an open list; slots of our heap; the output, live, and our
     // texture, which the list keeps; our heap, root signature and pipeline,
@@ -488,18 +485,3 @@ pub fn status() -> String {
     }
 }
 
-/// The report's line (diagnostics builds), once DLSS has evaluated.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    if LAST_DLSS.load(Relaxed) == 0 {
-        return;
-    }
-    tracing::debug!(
-        "  sharpening (NIS on DLSS's picture) per frame: {:.2} passes; strength {:.2}; since the start {} copies of the \
-         output made{}",
-        PASSES.swap(0, Relaxed) as f64 / frames,
-        strength(),
-        MADE.load(Relaxed),
-        GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
-    );
-}

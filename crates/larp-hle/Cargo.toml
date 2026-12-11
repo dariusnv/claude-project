@@ -18,7 +18,6 @@ opus-pure.workspace = true
 zlib-rs.workspace = true
 blake3.workspace = true
 tracing.workspace = true
-larp-tracy.workspace = true
 # File dialog (`settings/share.rs`) and DualSense audio/haptics (`gameinput/haptics.rs`).
 windows = { workspace = true, features = [
     "Win32_Foundation",
@@ -55,12 +54,6 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Input_XboxController",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[features]
-# Debugging switches (scripted keys and the like).
-diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]
-# NVIDIA's Aftermath (`larp-gpu` `aftermath.rs`).
-aftermath = ["larp-gpu/aftermath"]
 
 [lints]
 workspace = true

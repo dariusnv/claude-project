@@ -46,7 +46,6 @@ pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use larp_gpu::bvh;
 pub use larp_gpu::cardmem;
-pub use larp_gpu::cardzones;
 pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
 pub use larp_gpu::mfg;
@@ -66,8 +65,6 @@ pub use larp_gpu::descriptor::view_slot_freeing;
 pub use larp_gpu::heapfeed;
 pub use larp_gpu::mips;
 pub use larp_gpu::slotfree;
-#[cfg(feature = "diagnostics")]
-pub use larp_gpu::tableslots;
 pub use larp_gpu::rootsize;
 pub use larp_gpu::pager;
 pub use larp_gpu::pieces;

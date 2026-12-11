@@ -92,17 +92,11 @@ fn state() -> State {
 }
 
 /// This thread's TLS array (`TEB.ThreadLocalStoragePointer`).
-#[cfg(target_arch = "x86_64")]
 fn tls_array() -> usize {
     let array: usize;
     // SAFETY: reads the TEB field of the calling thread.
     unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
     array
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn tls_array() -> usize {
-    0
 }
 
 fn flags_words(flags: Option<u8>) -> String {

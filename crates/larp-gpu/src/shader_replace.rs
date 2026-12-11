@@ -1293,22 +1293,6 @@ pub fn counts() -> [u64; 3] {
     [REPLACED.load(Relaxed), REFUSED.load(Relaxed), UNTRANSLATED.load(Relaxed)]
 }
 
-/// The diagnostics report's line.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report() {
-    let [replaced, refused, untranslated] = counts();
-    let without_translation = WITHOUT.load(Relaxed);
-    tracing::debug!(
-        replaced,
-        without_translation,
-        refused,
-        untranslated,
-        "shader replacements since the start: programs replaced, of which without a translation (an interface \
-         from the layout), files refused (when the folder was read or at the program's first use), files for \
-         programs that do not translate"
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};

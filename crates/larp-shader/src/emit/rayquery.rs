@@ -28,7 +28,7 @@
 //!                     outputs' values at E where it missed -> X
 //! ```
 
-use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, SAMPLE_DWORDS, SAMPLE_SITES, SAMPLES_AT, SAMPLES_KEPT, SITE_SAMPLES, SPARES, Synthetic, Tmin, USER_RTAS};
+use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RTAS, SPARES, Synthetic, Tmin, USER_RTAS};
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Shader, Term, V, Why, pred};
 use crate::native::RootType;
 
@@ -242,9 +242,6 @@ impl<'a> Lower<'a> {
         args.extend(direction);
         args.push(tmax);
         self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
-        if sites::counted() {
-            self.body_count(trace, s, 0);
-        }
         self.s.m.terminate(trace, Term::Br(join));
         self.cur = join;
         self.ray_queries.insert(s.site, OpenQuery { rq, traced, ray });
@@ -268,16 +265,8 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(c, Term::CondBr(traced, step, join));
         let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
         let fls = self.s.m.bool(false);
-        let mut into = vec![(fls, c), (more, step)];
-        if sites::counted() {
-            let count = self.s.m.new_block();
-            self.s.m.terminate(step, Term::CondBr(more, count, join));
-            self.body_count(count, s, 1);
-            self.s.m.terminate(count, Term::Br(join));
-            into.push((more, count));
-        } else {
-            self.s.m.terminate(step, Term::Br(join));
-        }
+        let into = vec![(fls, c), (more, step)];
+        self.s.m.terminate(step, Term::Br(join));
         self.cur = join;
         let phi = self.s.m.phi(join, i1);
         self.s.m.set_phi(phi, into);
@@ -387,9 +376,6 @@ impl<'a> Lower<'a> {
             None => yes,
         };
         let (commit, join) = emit_ray_commit(&mut self.s, c, rq, yes, site.flags);
-        if sites::counted() {
-            self.body_count(commit, s, 2);
-        }
         self.cur = join;
         Ok(())
     }
@@ -458,71 +444,12 @@ impl<'a> Lower<'a> {
         }
         regs.extend(s.committed_fields());
         vals.extend(fields.iter().copied());
-        if sites::counted() {
-            let (count, after) = (self.s.m.new_block(), self.s.m.new_block());
-            self.s.m.terminate(j, Term::CondBr(hit, count, after));
-            self.body_count(count, s, 3);
-            self.s.m.terminate(count, Term::Br(after));
-            self.cur = after;
-            if s.site < SAMPLE_SITES {
-                let front = self.s.m.cast(after, Cast::ZExt, front, i32t);
-                let [index, id, primitive] = [fields[2], fields[0], fields[4]];
-                let geometry = self.s.m.select(after, hit, geometry, zero);
-                let none = self.s.m.i32(0);
-                let record: Vec<V> =
-                    ray.iter().copied().chain([t, index, id, geometry, primitive, front, none, none]).collect();
-                self.body_sample(s, hit, &record);
-            }
-        }
         for (reg, v) in regs.into_iter().zip(vals) {
             self.write_placed(inst, reg, v, guard);
         }
         Ok(())
     }
 
-    /// Adds 1 to cell `cell` of site `s`'s counts, in block `block`.
-    fn body_count(&mut self, block: usize, s: Synthetic, cell: u32) {
-        let i32t = self.s.t.i32;
-        let h = self.s.root_uav_handle(SLOT_RT_COUNTS);
-        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
-        let byte = self.s.m.i32((s.site * 4 + cell) * 4);
-        let iu = self.s.m.undef(i32t);
-        self.s.op(block, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, byte, iu, iu, one]);
-    }
-
-    /// A site with a candidate body, at X': where it hit, the lane's sample ([`SAMPLES_AT`])
-    /// if it is among the first: `record` (the ray, the committed hit's t, instance index,
-    /// instance ID, geometry, primitive and front face, two dwords 0).
-    fn body_sample(&mut self, s: Synthetic, hit: V, record: &[V]) {
-        let (i32t, void) = (self.s.t.i32, self.s.t.void);
-        let c = self.cur;
-        let area = SAMPLES_AT + s.site * SITE_SAMPLES;
-        let (take, store, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(c, Term::CondBr(hit, take, join));
-        let h = self.s.root_uav_handle(SLOT_RT_COUNTS);
-        let (iu, zero, one, four) = (self.s.m.undef(i32t), self.s.m.i32(0), self.s.m.i32(1), self.s.m.i32(4));
-        let counter = self.s.m.i32(area * 4);
-        let n = self.s.op(take, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, counter, iu, iu, one]);
-        let limit = self.s.m.i32(SAMPLES_KEPT);
-        let room = self.s.m.cmp(take, pred::IULT, n, limit);
-        self.s.m.terminate(take, Term::CondBr(room, store, join));
-        let stride = self.s.m.i32(SAMPLE_DWORDS);
-        let first = self.s.m.i32(area + 1);
-        let at = self.s.m.bin(store, Bin::Mul, n, stride);
-        let at = self.s.m.bin(store, Bin::Add, first, at);
-        let at = self.s.m.bin(store, Bin::Mul, at, four);
-        let (mask, align) = (self.s.m.i8(0xF), self.s.m.i32(4));
-        for (q, quad) in record.chunks(4).enumerate() {
-            let off = self.s.m.i32(16 * q as u32);
-            let byte = self.s.m.bin(store, Bin::Add, at, off);
-            let mut args = vec![h, byte, iu];
-            args.extend(quad);
-            args.extend([mask, align]);
-            self.s.op(store, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
-        }
-        self.s.m.terminate(store, Term::Br(join));
-        self.cur = join;
-    }
 }
 
 /// Emits an inline opaque-only ray query in `block`, returning `(hit, t, join)`.
@@ -1009,7 +936,6 @@ mod tests {
         s.m.terminate(join, Term::Ret);
         let dxil = s.finish();
         assert!(dxil.starts_with(b"DXBC"));
-        #[cfg(windows)]
         if let Ok(mut v) = crate::emit::validator::Validator::load(
             crate::emit::validator::Validator::default_path().as_deref(),
         ) {

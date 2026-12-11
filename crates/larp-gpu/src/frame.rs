@@ -126,8 +126,6 @@ pub(crate) extern "system" fn wait(
     flags: u32,
     token: *mut u64,
 ) -> HRESULT {
-    larp_tracy::title_thread_name("title: waits for frame events");
-    let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
     let (mut tick, mut wait, interval) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
@@ -146,7 +144,6 @@ pub(crate) extern "system" fn wait(
         tick -= 1;
         wait = Duration::ZERO;
     }
-    crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
@@ -155,18 +152,11 @@ pub(crate) extern "system" fn wait(
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
-    #[cfg(feature = "diagnostics")]
-    {
-        use crate::copystat::{C, add};
-        add(C::PaceWaits, 1);
-        add(C::PaceUs, wait.min(limit).as_micros() as u64);
-    }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         // The title's frame as it begins one: the origin event's new token.
-        larp_tracy::frame_mark_named!("title frame (origin event)");
         static LAST_ORIGIN: Mutex<Option<Instant>> = Mutex::new(None);
         let now = Instant::now();
         if let Some(prev) = LAST_ORIGIN.lock().unwrap_or_else(|e| e.into_inner()).replace(now) {
@@ -180,17 +170,6 @@ pub(crate) extern "system" fn wait(
             unsafe { token.write(frame) };
         }
     }
-    #[cfg(feature = "diagnostics")]
-    tracing::trace!(
-        kind,
-        timeout_ms,
-        flags,
-        hr,
-        tick,
-        wait_us = wait.as_micros() as u64,
-        frame = current(),
-        "frame wait: returned"
-    );
     hr
 }
 

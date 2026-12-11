@@ -488,8 +488,6 @@ impl LoadedImage {
             .stack_size(stack)
             .spawn(move || {
                 on_start();
-                #[cfg(feature = "diagnostics")]
-                crate::tls_watch::arm_this_thread();
                 for (name, dll) in &dlls {
                     // SAFETY: forwarded from the caller of `spawn_main`.
                     unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;

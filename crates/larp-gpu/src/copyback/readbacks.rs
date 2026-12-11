@@ -30,8 +30,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
-#[cfg(feature = "diagnostics")]
-use std::sync::Weak;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -52,14 +50,8 @@ macro_rules! once {
 pub(crate) struct Readback {
     pub(crate) start: usize,
     pub(crate) len: usize,
-    /// In the coherent heap (else the write-combined heap).
-    #[cfg(feature = "diagnostics")]
-    coherent: bool,
     /// False once released. Holds release off while a landing is writing.
     alive: Mutex<bool>,
-    /// Its copy on the card, once made (the check's compares).
-    #[cfg(feature = "diagnostics")]
-    copy: Mutex<Weak<Shadow>>,
     /// Read-back buffers with the submission that last used each.
     buffers: Mutex<Vec<(ID3D12Resource, u64)>>,
     /// The frames the copies in the air were sent in, oldest first.
@@ -74,31 +66,7 @@ pub(crate) struct Readback {
     /// The hash of its title memory as the layer last left it (a landing)
     /// or sent it up (an upload); `None` before either.
     hash: Mutex<Option<[u8; 32]>>,
-    #[cfg(feature = "diagnostics")]
-    landings: AtomicU64,
-    /// Read locks by what they found ([`Found`]).
-    #[cfg(feature = "diagnostics")]
-    reads: [AtomicU64; FOUND],
-    /// CPU writes found at a lock's close.
-    #[cfg(feature = "diagnostics")]
-    cpu_writes: AtomicU64,
-    /// With the check: title memory's hash at a read with no copy in the
-    /// air, with `seq` and `sent` then, for a copy that only compares; and
-    /// the frame of the last such read, plus one.
-    #[cfg(feature = "diagnostics")]
-    verify: Mutex<Option<([u8; 32], u64, u64)>>,
-    #[cfg(feature = "diagnostics")]
-    verified: AtomicU64,
-    /// The frame the check last judged a read in, plus one.
-    #[cfg(feature = "diagnostics")]
-    checked: AtomicU64,
-    #[cfg(feature = "diagnostics")]
-    said: AtomicBool,
 }
-
-/// What a read lock found.
-#[cfg(feature = "diagnostics")]
-const FOUND: usize = 4;
 
 impl Readback {
     fn lock_alive(&self) -> std::sync::MutexGuard<'_, bool> {
@@ -107,11 +75,6 @@ impl Readback {
 
     /// Its copy on the card is `shadow` (`crate::shadow`, when it is made).
     pub(crate) fn copy_made(&self, shadow: &Arc<Shadow>) {
-        #[cfg(feature = "diagnostics")]
-        {
-            *self.copy.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(shadow);
-        }
-        #[cfg(not(feature = "diagnostics"))]
         let _ = shadow;
     }
 
@@ -191,11 +154,8 @@ enum Compared {
     /// Sample differed from `self.hash` (or `self.hash` was `None`) at an
     /// uncontested even `seq`.
     Different {
-        #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
         now: [u8; 32],
-        #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
         seq: u64,
-        #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
         had_hash: bool,
     },
 }
@@ -251,23 +211,6 @@ const CPU_WRITE_BYTES: usize = 29;
 const CPU_WRITES_IN_AIR: usize = 30;
 const CPU_WRITES_NO_COPY: usize = 31;
 const CLOSE_NOT_JUDGED: usize = 32;
-/// The check.
-#[cfg(feature = "diagnostics")]
-const C_READS: usize = 33;
-#[cfg(feature = "diagnostics")]
-const C_EQUAL: usize = 34;
-#[cfg(feature = "diagnostics")]
-const C_DIFFERENT: usize = 35;
-#[cfg(feature = "diagnostics")]
-const C_NOT_HASHED: usize = 36;
-#[cfg(feature = "diagnostics")]
-const VERIFY_COPIES: usize = 37;
-#[cfg(feature = "diagnostics")]
-const VERIFY_EQUAL: usize = 38;
-#[cfg(feature = "diagnostics")]
-const VERIFY_DIFFERENT: usize = 39;
-#[cfg(feature = "diagnostics")]
-const VERIFY_SKIPPED: usize = 40;
 const N: usize = 41;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
@@ -275,10 +218,6 @@ static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 fn add(i: usize, n: u64) {
     EVER[i].fetch_add(n, Relaxed);
 }
-
-/// With the check: compares asked for and not yet sent.
-#[cfg(feature = "diagnostics")]
-static VERIFY_WAITING: AtomicBool = AtomicBool::new(false);
 
 // ----- Naming -----
 
@@ -289,31 +228,13 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
     let rb = Arc::new(Readback {
         start,
         len,
-        #[cfg(feature = "diagnostics")]
-        coherent,
         alive: Mutex::new(true),
-        #[cfg(feature = "diagnostics")]
-        copy: Mutex::new(Weak::new()),
         buffers: Mutex::default(),
         in_air: Mutex::default(),
         landed_sent: AtomicU64::new(0),
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         hash: Mutex::new(None),
-        #[cfg(feature = "diagnostics")]
-        landings: AtomicU64::new(0),
-        #[cfg(feature = "diagnostics")]
-        reads: [const { AtomicU64::new(0) }; FOUND],
-        #[cfg(feature = "diagnostics")]
-        cpu_writes: AtomicU64::new(0),
-        #[cfg(feature = "diagnostics")]
-        verify: Mutex::new(None),
-        #[cfg(feature = "diagnostics")]
-        verified: AtomicU64::new(0),
-        #[cfg(feature = "diagnostics")]
-        checked: AtomicU64::new(0),
-        #[cfg(feature = "diagnostics")]
-        said: AtomicBool::new(false),
     });
     // What the layer leaves there to begin with is what the creation left:
     // a lock closed before the card copy is made (the title's forced reads)
@@ -399,10 +320,6 @@ pub(super) struct Copy {
     buffer: ID3D12Resource,
     /// Sorted, joined ranges copied, as offsets in the object.
     ranges: Vec<(usize, usize)>,
-    /// A copy that only compares (the check): title memory's hash at a
-    /// read, with the object's `seq` and `sent` then.
-    #[cfg(feature = "diagnostics")]
-    verify: Option<([u8; 32], u64, u64)>,
 }
 
 impl Copy {
@@ -465,27 +382,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             shadow,
             buffer,
             ranges: joined(ranges),
-            #[cfg(feature = "diagnostics")]
-            verify: None,
         });
-    }
-    #[cfg(feature = "diagnostics")]
-    if VERIFY_WAITING.swap(false, Relaxed) {
-        let all: Vec<Arc<Readback>> = objects().values().cloned().collect();
-        for rb in all {
-            let Some(v) = rb.verify.lock().unwrap_or_else(|e| e.into_inner()).take() else { continue };
-            let copy = rb.copy.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
-            let Some(shadow) = copy.filter(|_| !out.iter().any(|c| Arc::ptr_eq(&c.rb, &rb))) else {
-                add(VERIFY_SKIPPED, 1);
-                continue;
-            };
-            let Some(buffer) = rb.buffer(host, number) else {
-                add(VERIFY_SKIPPED, 1);
-                continue;
-            };
-            let len = rb.len;
-            out.push(Copy { rb, shadow, buffer, ranges: vec![(0, len)], verify: Some(v) });
-        }
     }
     out
 }
@@ -533,13 +430,8 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
     }
     let mut backs = Vec::with_capacity(copies.len());
     for c in copies {
-        #[cfg(feature = "diagnostics")]
-        let compare = c.verify.is_some();
-        #[cfg(not(feature = "diagnostics"))]
         let compare = false;
         if compare {
-            #[cfg(feature = "diagnostics")]
-            add(VERIFY_COPIES, 1);
         } else {
             add(COPIES, 1);
             add(COPY_BYTES, c.bytes());
@@ -566,16 +458,10 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
 /// The copies of a submission that has run: each range written at the
 /// title's address as the layer's own write.
 pub(crate) fn land(backs: Vec<Back>) {
-    let _zone = larp_tracy::zone!("copies back: readback objects land");
     let frame = crate::frame::current();
     for back in backs {
         let c = &back.copy;
         let rb = &c.rb;
-        #[cfg(feature = "diagnostics")]
-        if let Some(v) = c.verify {
-            verify(c, v);
-            continue;
-        }
         rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         let waited = frame.saturating_sub(back.frame);
         add(LATENCY_FRAMES, waited);
@@ -609,8 +495,6 @@ pub(crate) fn land(backs: Vec<Back>) {
         // the check compare title memory with.
         rb.finish_land(title_hash(rb));
         rb.landed_sent.store(back.frame + 1, Relaxed);
-        #[cfg(feature = "diagnostics")]
-        rb.landings.fetch_add(1, Relaxed);
         add(LANDED, 1);
         add(LANDED_BYTES, c.bytes());
     }
@@ -662,12 +546,6 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
             0
         }
     };
-    #[cfg(feature = "diagnostics")]
-    {
-        rb.reads[found].fetch_add(1, Relaxed);
-        check(rb, in_air.is_none(), frame);
-    }
-    #[cfg(not(feature = "diagnostics"))]
     let _ = found;
 }
 
@@ -689,8 +567,6 @@ pub(crate) fn closing(rb: &Readback) {
     }
     add(CPU_WRITES, 1);
     add(CPU_WRITE_BYTES, rb.len as u64);
-    #[cfg(feature = "diagnostics")]
-    rb.cpu_writes.fetch_add(1, Relaxed);
     if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
         add(CPU_WRITES_IN_AIR, 1);
     }
@@ -701,226 +577,5 @@ pub(crate) fn closing(rb: &Readback) {
 
 // ----- The check -----
 
-/// The check at a read lock (diagnostics builds), once a frame per
-/// object: title memory against what the layer last left there; and every
-/// few frames, with no copy in the air, a copy behind the next submission
-/// that only compares the card's bytes with title memory at this read.
-#[cfg(feature = "diagnostics")]
-fn check(rb: &Readback, nothing_in_air: bool, frame: u64) {
-    if rb.checked.swap(frame + 1, Relaxed) == frame + 1 {
-        return;
-    }
-    add(C_READS, 1);
-    let (have, seq, equal) = match rb.compare_seqlocked(|| title_hash(rb)) {
-        Compared::NotJudged => {
-            add(C_NOT_HASHED, 1);
-            return;
-        }
-        Compared::Equal(have, seq) => (have, seq, Some(true)),
-        Compared::Different { now, seq, had_hash } => (now, seq, had_hash.then_some(false)),
-    };
-    const VERIFY_EVERY: u64 = 8;
-    let last = rb.verified.load(Relaxed);
-    if nothing_in_air && (last == 0 || frame + 1 >= last + VERIFY_EVERY) {
-        rb.verified.store(frame + 1, Relaxed);
-        *rb.verify.lock().unwrap_or_else(|e| e.into_inner()) = Some((have, seq, rb.sent.load(Relaxed)));
-        VERIFY_WAITING.store(true, Relaxed);
-    }
-    match equal {
-        None => add(C_NOT_HASHED, 1),
-        Some(true) => add(C_EQUAL, 1),
-        Some(false) => {
-            add(C_DIFFERENT, 1);
-            if !rb.said.swap(true, Relaxed) {
-                tracing::debug!(
-                    start = format_args!("{:#x}", rb.start),
-                    len = rb.len,
-                    "readback objects checked: title memory at a read lock differs from what the layer last left \
-                     there (said once per object)"
-                );
-            }
-        }
-    }
-}
-
-/// A copy that only compares: the card's bytes, unchanged by any landing,
-/// upload or copy sent since the read, against title memory's hash then.
-#[cfg(feature = "diagnostics")]
-fn verify(copy: &Copy, (hash, seq, sent): ([u8; 32], u64, u64)) {
-    let rb = &copy.rb;
-    if !*rb.lock_alive() || rb.seq.load(Ordering::Acquire) != seq || rb.sent.load(Relaxed) != sent {
-        add(VERIFY_SKIPPED, 1);
-        return;
-    }
-    let mut data = std::ptr::null_mut();
-    let read = D3D12_RANGE { Begin: 0, End: rb.len };
-    // SAFETY: our read-back buffer of the object's size, written by the
-    // submission that has run.
-    if unsafe { copy.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
-        add(VERIFY_SKIPPED, 1);
-        return;
-    }
-    // SAFETY: mapped above, `len` bytes.
-    let card = *blake3::hash(unsafe { std::slice::from_raw_parts(data.cast::<u8>().cast_const(), rb.len) }).as_bytes();
-    // SAFETY: mapped above; nothing written.
-    unsafe { copy.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
-    if card == hash {
-        add(VERIFY_EQUAL, 1);
-    } else {
-        add(VERIFY_DIFFERENT, 1);
-        static SAID: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if !said.contains(&rb.start) {
-            said.push(rb.start);
-            tracing::warn!(
-                start = format_args!("{:#x}", rb.start),
-                len = rb.len,
-                "readback objects checked: the card's bytes differ from title memory at a read lock with no copy in \
-                 the air (said once per object)"
-            );
-        }
-    }
-}
-
 // ----- The report -----
 
-/// The frame lines (diagnostics; `super::report`).
-#[cfg(feature = "diagnostics")]
-pub(super) fn report(frames: f64) {
-    static LAST: Mutex<[u64; N]> = Mutex::new([0; N]);
-    let ever: [u64; N] = std::array::from_fn(|i| EVER[i].load(Relaxed));
-    let d: [u64; N] = {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        let d = std::array::from_fn(|i| ever[i] - last[i]);
-        *last = ever;
-        d
-    };
-    let per = |i: usize| d[i] as f64 / frames;
-    let mb = |i: usize| d[i] as f64 / 1e6 / frames;
-    // Now, by heap and size: objects, and since their making copies sent,
-    // landed, read locks by what they found, CPU writes found.
-    #[derive(Default)]
-    struct Group {
-        n: u64,
-        sent: u64,
-        landed: u64,
-        reads: [u64; FOUND],
-        cpu: u64,
-    }
-    let mut groups: BTreeMap<(bool, usize), Group> = BTreeMap::new();
-    let mut now = [(0u64, 0u64); 2];
-    for rb in objects().values() {
-        let g = groups.entry((rb.coherent, rb.len)).or_default();
-        g.n += 1;
-        g.sent += rb.sent.load(Relaxed);
-        g.landed += rb.landings.load(Relaxed);
-        for (i, r) in rb.reads.iter().enumerate() {
-            g.reads[i] += r.load(Relaxed);
-        }
-        g.cpu += rb.cpu_writes.load(Relaxed);
-        let h = &mut now[usize::from(rb.coherent)];
-        h.0 += 1;
-        h.1 += rb.len as u64;
-    }
-    let landed = d[LANDED] + d[GONE] + d[NOT_MAPPED];
-    tracing::debug!(
-        "  copies back of readback objects (the GPU's from their creation, copied back behind the submissions that \
-         write them; never refreshed or asked about): now {} in the coherent heap ({:.3} MB), {} in the write-combined \
-         heap ({:.3} MB); since the start made {} / {} ({:.2} / {:.2} MB), released {}, let go under a creation over them \
-         {} (expected 0). Per frame: submissions writing one {:.1}; copies {:.1} ({:.3} MB); not made: no read-back \
-         buffer {:.2}, no list {:.2}; read-back buffers made {:.2} ({:.3} MB); landed {:.1} ({:.3} MB), frames from send \
-         to landing mean {:.2} (most since the start {}); not written: released {:.2}, not mapped {:.2}",
-        now[1].0,
-        now[1].1 as f64 / 1e6,
-        now[0].0,
-        now[0].1 as f64 / 1e6,
-        ever[MADE + 1],
-        ever[MADE],
-        ever[MADE_BYTES + 1] as f64 / 1e6,
-        ever[MADE_BYTES] as f64 / 1e6,
-        ever[RELEASED],
-        ever[OVER],
-        per(WRITER_SUBMISSIONS),
-        per(COPIES),
-        mb(COPY_BYTES),
-        per(NO_BUFFER),
-        per(NO_LIST),
-        per(BUFFERS),
-        mb(BUFFER_BYTES),
-        per(LANDED),
-        mb(LANDED_BYTES),
-        if landed > 0 { d[LATENCY_FRAMES] as f64 / landed as f64 } else { 0.0 },
-        ever[LATENCY_MOST],
-        per(GONE),
-        per(NOT_MAPPED),
-    );
-    tracing::debug!(
-        "  readback objects' locks per frame: read locks {:.2}: every copy sent had landed (the newest GPU write \
-         handed back) {:.2}, a newer copy in the air (the last landed handed back, its copy sent up to 1 frame before \
-         {:.2}, 2 {:.2}, 3 or more {:.2}), a copy in the air and none landed {:.2}, no copy ever sent (the GPU never \
-         wrote it) {:.2}; locks that may write {:.2} (since the start {}); at a lock's close {:.2}: title memory as the \
-         layer left it {:.2}, a CPU write found and the object sent up whole {:.2} ({:.3} MB; of them with a copy in the \
-         air {:.2}, before its card copy was made {:.2}), not judged {:.2}; the read waits for no copy (0 ms); since the \
-         start {} read locks, {} with a copy in the air, {} CPU writes found",
-        per(READ_CURRENT)
-            + per(READ_IN_AIR)
-            + per(READ_IN_AIR + 1)
-            + per(READ_IN_AIR + 2)
-            + per(READ_NOTHING)
-            + per(READ_NEVER),
-        per(READ_CURRENT),
-        per(READ_IN_AIR),
-        per(READ_IN_AIR + 1),
-        per(READ_IN_AIR + 2),
-        per(READ_NOTHING),
-        per(READ_NEVER),
-        per(WRITE_LOCKS),
-        ever[WRITE_LOCKS],
-        per(CLOSES),
-        per(CLOSE_UNCHANGED),
-        per(CPU_WRITES),
-        mb(CPU_WRITE_BYTES),
-        per(CPU_WRITES_IN_AIR),
-        per(CPU_WRITES_NO_COPY),
-        per(CLOSE_NOT_JUDGED),
-        (READ_CURRENT..=READ_NEVER).map(|i| ever[i]).sum::<u64>(),
-        (READ_IN_AIR..=READ_NOTHING).map(|i| ever[i]).sum::<u64>(),
-        ever[CPU_WRITES],
-    );
-    for ((coherent, len), g) in &groups {
-        tracing::debug!(
-            "  readback objects of {len} B in the {} heap: {} now; since their making copies sent {}, landed {}; read \
-             locks {} (every copy landed {}, a newer copy in the air {}, a copy in the air and none landed {}, never \
-             written {}); CPU writes found at a lock's close {}",
-            if *coherent { "coherent" } else { "write-combined" },
-            g.n,
-            g.sent,
-            g.landed,
-            g.reads.iter().sum::<u64>(),
-            g.reads[0],
-            g.reads[1],
-            g.reads[2],
-            g.reads[3],
-            g.cpu,
-        );
-    }
-    tracing::debug!(
-        "  readback objects checked per frame, read locks judged (once a frame per \
-         object) {:.2}: title memory against what the layer last left there: equal {:.2}, different {:.2}, not \
-         hashed {:.2}; copies that only compare {:.2}: the card's bytes equal to title memory at the read {:.2}, \
-         different {:.2} (expected 0), not judged {:.2}; since the start {} judged, {} different, {} compares, {} \
-         the card different",
-        per(C_READS),
-        per(C_EQUAL),
-        per(C_DIFFERENT),
-        per(C_NOT_HASHED),
-        per(VERIFY_COPIES),
-        per(VERIFY_EQUAL),
-        per(VERIFY_DIFFERENT),
-        per(VERIFY_SKIPPED),
-        ever[C_READS],
-        ever[C_DIFFERENT],
-        ever[VERIFY_EQUAL] + ever[VERIFY_DIFFERENT],
-        ever[VERIFY_DIFFERENT],
-    );
-}

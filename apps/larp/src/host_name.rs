@@ -56,18 +56,11 @@ pub fn with_file_name(full: &[u16], name: &str) -> Vec<u16> {
     out
 }
 
-#[cfg(windows)]
 use imp::rename_main_module;
-
-#[cfg(not(windows))]
-fn rename_main_module(_name: &str) -> Option<()> {
-    None
-}
 
 /// Keeps the main module under `LARP_HOST_NAME` until dropped (see `apply`).
 pub struct Guard {
     /// Held for its drop, which restores the main module's name.
-    #[cfg(windows)]
     _renamed: Option<imp::Renamed>,
     name: Option<String>,
 }
@@ -88,7 +81,6 @@ impl Guard {
 pub fn apply() -> Guard {
     let Some(name) = configured() else {
         return Guard {
-            #[cfg(windows)]
             _renamed: None,
             name: None,
         };
@@ -101,12 +93,10 @@ pub fn apply() -> Guard {
     }
     Guard {
         name: renamed.is_some().then_some(name),
-        #[cfg(windows)]
         _renamed: renamed,
     }
 }
 
-#[cfg(windows)]
 mod imp {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
@@ -288,7 +278,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     fn module_file_name() -> String {
         use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
         let mut buf = [0u16; 1024];
@@ -299,7 +288,6 @@ mod tests {
     }
 
     /// What a mod reads in `DllMain`, while renamed and after.
-    #[cfg(windows)]
     #[test]
     fn module_file_name_follows_and_comes_back() {
         let before = module_file_name();

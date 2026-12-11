@@ -716,7 +716,7 @@ pub fn set_levels(handle: u64, first: u32) {
 /// before ([`read_into`] counts it).
 pub fn wants_reads(handle: u64) -> bool {
     with_mips(|m| match mip_record(m, handle) {
-        Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
+        Ok(r) => !r.changes.back().is_some_and(|c| !c.issued && c.found),
         Err(_) => true,
     })
 }
@@ -763,7 +763,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                     // check, which the change does not wait for.
                     Some(c) if c.found => {
                         if let (true, Some(name), Some(shape), Some(hosted)) =
-                            (kept_check(), c.name, c.shape.clone(), c.hosted.clone())
+                            (false, c.name, c.shape.clone(), c.hosted.clone())
                         {
                             check = Some(Box::new(Check {
                                 name,
@@ -910,7 +910,6 @@ pub unsafe extern "system" fn view(resource: *const [u32; 14], desc: *const [u32
 /// [`view`], also for device method 0x230 called with a handle
 /// (`via_device`: a view writer the front end does not replace; counted).
 pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_device: bool) {
-    let _zone = larp_tracy::zone_fine!("mips: a view of a handle");
     let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     add(if via_device { VIEWS_DEVICE } else { VIEWS }, 1);
     let first = crate::resource::first_mip(desc);
@@ -1124,7 +1123,7 @@ pub fn landed(into: Destination, ok: bool) {
                 hosted.try_precreate();
             }
             let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, false);
             if d.upload.is_some() {
                 made_ahead(&hosted);
             }
@@ -1275,7 +1274,6 @@ impl<T: Send + 'static> Ahead<T> {
     fn start(name: &'static str, most: usize, work: impl Fn(T) + Send + 'static) -> Option<Ahead<T>> {
         let (to, from) = std::sync::mpsc::sync_channel::<T>(most);
         let run = move || {
-            larp_tracy::thread_name(name);
             let mut panics = 0u64;
             while let Ok(thing) = from.recv() {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err() {
@@ -1457,7 +1455,6 @@ fn detile(
     count: usize,
     hashes: bool,
 ) -> Detiled {
-    let _zone = larp_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
         upload: None,
         base: std::ptr::null(),
@@ -1666,10 +1663,6 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
                                 subresources.push((from, to));
-                                #[cfg(feature = "diagnostics")]
-                                {
-                                    bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
-                                }
                                 if let Some(&h) = r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice))) {
                                     hashes.insert((level, slice), h);
                                 }
@@ -1697,7 +1690,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         }
     }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
-    let hashes = kept_check().then(|| Arc::new(hashes));
+    let hashes = false.then(|| Arc::new(hashes));
     let indexed = match c.name {
         Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
         _ => None,
@@ -2418,22 +2411,6 @@ pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
 }
 
-/// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
-/// answered from the store is still read and detiled as before, and the
-/// hash of each piece it detiles is compared with the hash of what filled
-/// the found texture there ([`Stored::hashes`], made at its fill and
-/// carried through the card copies of the levels a change keeps). The
-/// found texture is the one shown all the same.
-fn kept_check() -> bool {
-    #[cfg(feature = "diagnostics")]
-    {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("LARP_KEPT_CHECK").is_some_and(|v| v == "1"))
-    }
-    #[cfg(not(feature = "diagnostics"))]
-    false
-}
-
 /// How many differences [`compare`] says, each with its piece.
 const DIFFERENCES_SAID: u64 = 8;
 static DIFFERENCES: AtomicU64 = AtomicU64::new(0);
@@ -2582,7 +2559,6 @@ thread_local! {
 /// thread took the job, the detile runs here, as it always did (counted
 /// by `FALLBACK`).
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
-    let _zone = larp_tracy::zone!("mips: a loaded texture handed out");
     add(LOADED_HANDED, 1);
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
@@ -3535,7 +3511,6 @@ pub(crate) fn sent(handle: u64) {
 /// None, with the premise said: not a live loaded handle, a texture with a
 /// resource object (its state is the title's lists'), a level not held.
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
-    let _zone = larp_tracy::zone!("mips: a loaded level's image");
     enum Got {
         Image(CpuImage),
         Card(Arc<Hosted>, Plan),
@@ -3655,7 +3630,6 @@ pub fn placed_row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {
 /// handle, a level's image not to be had, a layout with no address for an
 /// element.
 pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
-    let _zone = larp_tracy::zone!("mips: a loaded texture's memory rebuilt");
     let layout = with_mips(|m| match record(m, handle) {
         Ok(r) if r.loaded.is_some() => r.shown.as_ref().map(|(_, shape, _)| shape.layout().clone()),
         _ => None,
@@ -3983,9 +3957,6 @@ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 #[inline]
 fn add(i: usize, n: u64) {
-    #[cfg(feature = "diagnostics")]
-    FRAME[i].fetch_add(n, Relaxed);
-    #[cfg(not(feature = "diagnostics"))]
     let _ = (i, n, &FRAME);
 }
 
@@ -3999,134 +3970,6 @@ pub(crate) fn remade(n: u64) {
 /// premises found wrong since the start, when one of the counts moved since
 /// the line last said them.
 pub(crate) fn line(frames: f64) {
-    #[cfg(feature = "diagnostics")]
-    {
-        let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
-        let mb = |i: usize| c[i] / 1e6;
-        if c.iter().any(|&n| n > 0.0) {
-            let (live, buffers) = with_mips(|m| (m.slots.iter().filter(|s| s.record.is_some()).count(), m.buffers.len()));
-            tracing::debug!(
-                "mip handles per frame: handed out {:.2} whole, {:.2} in place; level sets grown {:.2}, shrunk {:.2}; \
-                 released {:.2}; reads into transient buffers {:.2}, {:.2} MB; detiled {:.2} MB (reads with no upload \
-                 memory {:.2}, slices not detiled {:.2}); card copies {:.1} subresources, {:.2} MB; views of handles \
-                 {:.1}, through device 0x230 {:.2}; textures exchanged {:.2}, slots made again {:.1}; resource \
-                 objects asked for at a handle {:.2}; now {live} handles, {buffers} buffers waiting for bytes",
-                c[HANDED_WHOLE],
-                c[HANDED_IN_PLACE],
-                c[GROWN],
-                c[SHRUNK],
-                c[RELEASED],
-                c[READS],
-                mb(READ_BYTES),
-                mb(DETILED_BYTES),
-                c[NO_UPLOAD],
-                c[NOT_DETILED],
-                c[CARD_COPIES],
-                mb(CARD_BYTES),
-                c[VIEWS],
-                c[VIEWS_DEVICE],
-                c[EXCHANGED],
-                c[SLOTS_REMADE],
-                c[OBJECTS_ASKED],
-            );
-            let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
-            tracing::debug!(
-                "loaded handles per frame: handed out {:.2}, released {:.2} ({:.2} named by nothing when made); detiled at the place {:.2} MB ({:.2} handed to the detile thread, {:.2} on the placing thread, {:.3} ms spent at landings); staged at the detile thread {:.3} MB of a {:.3} MB cap; resource objects made at a handle {:.2}; level images from upload memory {:.2}, read back from the card {:.2} (waited {:.3} ms each); pages given up {:.3} MB (discarded {:.3}, reset {:.3}); texture bytes on shared pages {:.3} MB; textures outside the arena {:.2} ({:.3} MB); noted textures not taken (released, or outside the place's chunks) {:.2}",
-                c[LOADED_HANDED],
-                c[LOADED_RELEASED],
-                c[UNNAMED],
-                mb(LOADED_BYTES),
-                c[DEFERRED],
-                c[FALLBACK],
-                c[LANDING_US] / 1e3,
-                STAGED.load(Relaxed) as f64 / 1e6,
-                staged_cap() as f64 / 1e6,
-                c[OBJECTS_MADE],
-                c[IMAGES_UPLOAD],
-                c[IMAGES_CARD],
-                c[WAIT_US] / 1e3 / images,
-                mb(DISCARDED_BYTES) + mb(RESET_BYTES),
-                mb(DISCARDED_BYTES),
-                mb(RESET_BYTES),
-                mb(SHARED_BYTES),
-                c[OUTSIDE_ARENA],
-                mb(OUTSIDE_BYTES),
-                c[NOTES_UNUSED],
-            );
-        }
-        let [waits, wait_ns, wait_most_ns] = crate::texevents::early_waits();
-        if (EARLY_MADE..=EARLY_HELD_BYTES).any(|i| c[i] > 0.0) || waits > 0 {
-            let u = crate::texevents::early_undrained();
-            tracing::debug!(
-                "mip handles' textures made early per frame: made {:.2}, the host had no memory for {:.2} (left to the \
-                 drain), made already {:.2}, held by nothing {:.2}; not made early: {EARLY_MOST} made early waiting \
-                 for their drain {:.2}, {} MB of them {:.2}, the queue full {:.2}, no thread {:.2}; panics {:.2}; made \
-                 early and not drained now {} ({:.1} MB), at most {} and {:.1} MB; drains that waited for one being \
-                 made early {:.3} ({waits} in all, {:.1} us each, at most {:.1} us)",
-                c[EARLY_MADE],
-                c[EARLY_NOT_MADE],
-                c[EARLY_ALREADY],
-                c[EARLY_UNHELD],
-                c[EARLY_HELD_BACK],
-                EARLY_BYTES_MOST >> 20,
-                c[EARLY_HELD_BYTES],
-                c[EARLY_FULL],
-                c[EARLY_NO_THREAD],
-                c[EARLY_PANICKED],
-                u.count,
-                u.bytes as f64 / 1048576.0,
-                u.count_most,
-                u.bytes_most as f64 / 1048576.0,
-                waits as f64 / frames,
-                wait_ns as f64 / 1e3 / waits.max(1) as f64,
-                wait_most_ns as f64 / 1e3,
-            );
-        }
-        let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));
-        let found = [FROM_SHOWN, FROM_KEPT, NOT_FOUND, KEPT_ENTERED, DROPPED, CHECK_COMPARED, CHECK_UNCOMPARED];
-        if kept > 0 || found.iter().any(|&i| c[i] > 0.0) {
-            let card = crate::cardmem::figures().map_or("not reported".to_owned(), |f| {
-                let heaps = crate::texheap::bytes().map_or(String::new(), |[heaps, taken]| {
-                    format!(
-                        "; the host textures' heaps: {} MB, {} MB of them free ({} MB asked free by the budget now)",
-                        heaps >> 20,
-                        heaps.saturating_sub(taken) >> 20,
-                        (f.used + f.reserve()).saturating_sub(f.target()) >> 20
-                    )
-                });
-                format!(
-                    "{} MB in use against a target of {} MB (a budget of {} MB, the reserve {} MB){heaps}",
-                    f.used >> 20,
-                    f.target() >> 20,
-                    f.budget >> 20,
-                    f.reserve() >> 20
-                )
-            });
-            tracing::debug!(
-                "kept mip textures per frame: changes answered from a shown texture {:.2}, from a kept one {:.2}, not \
-                 found {:.2}; reads not made {:.2}, {:.2} MB; textures kept {:.2}, dropped for the limit {:.2} ({:.2} \
-                 MB), kept ones replaced by a new texture of their name {:.2}, new textures of a name shown elsewhere \
-                 (not indexed) {:.2}; the check: pieces compared {:.1}, different {:.2} (expected 0), with nothing to \
-                 compare {:.1}; now {kept} kept textures, {:.1} MB, {} shown; the card: {card}",
-                c[FROM_SHOWN],
-                c[FROM_KEPT],
-                c[NOT_FOUND],
-                c[READS_SAVED],
-                mb(READ_BYTES_SAVED),
-                c[KEPT_ENTERED],
-                c[DROPPED],
-                mb(DROPPED_BYTES),
-                c[SUPERSEDED],
-                c[NOT_INDEXED],
-                c[CHECK_COMPARED],
-                c[CHECK_DIFFERENT],
-                c[CHECK_UNCOMPARED],
-                kept_bytes as f64 / 1e6,
-                stored - kept,
-            );
-        }
-    }
-    #[cfg(not(feature = "diagnostics"))]
     let _ = frames;
     // Said when a count moved since the line last said them: the counts
     // only rise, so their sum tells.

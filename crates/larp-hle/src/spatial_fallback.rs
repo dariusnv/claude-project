@@ -193,22 +193,15 @@ unsafe extern "system" fn hook_spatial_init(
     }
 
     // Failure path: guard against any panic unwinding across the FFI boundary.
-    #[cfg(windows)]
-    {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: inside the title's audio init call with valid arguments.
-            unsafe { recover_spatial_init(orig, this, device, headphones, device_changed, config) }
-        })) {
-            Ok(recovered) => recovered,
-            Err(_) => {
-                tracing::warn!("audio: panic during spatial audio fallback recovery");
-                0
-            }
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: inside the title's audio init call with valid arguments.
+        unsafe { recover_spatial_init(orig, this, device, headphones, device_changed, config) }
+    })) {
+        Ok(recovered) => recovered,
+        Err(_) => {
+            tracing::warn!("audio: panic during spatial audio fallback recovery");
+            0
         }
-    }
-    #[cfg(not(windows))]
-    {
-        0
     }
 }
 
@@ -256,7 +249,6 @@ impl SpatialStep {
     }
 }
 
-#[cfg(windows)]
 mod win_probe {
     use std::ffi::c_void;
     use std::mem::ManuallyDrop;
@@ -556,7 +548,6 @@ mod win_probe {
     }
 }
 
-#[cfg(windows)]
 use win_probe::recover_spatial_init;
 
 #[cfg(test)]

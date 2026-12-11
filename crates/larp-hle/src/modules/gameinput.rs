@@ -32,7 +32,6 @@ mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
-#[cfg(any(windows, test))]
 mod touchpad;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
@@ -49,20 +48,12 @@ pub(crate) fn playstation_touchpad_map_enabled() -> bool {
 /// Stops rumble and releases DualSense adaptive trigger resistance on all open
 /// PlayStation pads before process exit (#875).
 pub fn stop_playstation_rumble() -> bool {
-    #[cfg(windows)]
-    {
-        playstation::stop_rumble()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    playstation::stop_rumble()
 }
 
 /// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
 /// any of the four slots right now. Asked once at start for the prompt style:
 /// an empty slot can take up to ~67 ms to answer.
-#[cfg(windows)]
 pub fn xinput_pad_present() -> bool {
     use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
     (0..4u32).any(|slot| {
@@ -72,21 +63,13 @@ pub fn xinput_pad_present() -> bool {
     })
 }
 
-#[cfg(not(windows))]
-pub fn xinput_pad_present() -> bool {
-    false
-}
-
 /// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble curve,
 /// dynamic lightbar, and USB PadHaptics audio hooks, and registers a console
 /// control handler so Ctrl+C / console close releases active triggers cleanly.
 pub fn install_dualsense_triggers() {
-    #[cfg(windows)]
-    {
-        playstation::install_hook();
-        haptics::install();
-        install_console_ctrl_handler();
-    }
+    playstation::install_hook();
+    haptics::install();
+    install_console_ctrl_handler();
 }
 
 /// Updates the DualSense LED light bar colour live from the F10 menu
@@ -98,27 +81,12 @@ pub fn set_dualsense_lightbar(spec: Option<&str>) {
 /// Toggles USB PadHaptics live from the F10 menu when the mixer hook is active.
 /// Returns `false` if haptics was disabled at startup and requires a restart.
 pub fn set_dualsense_haptics(mode: &str) -> bool {
-    #[cfg(windows)]
-    {
-        haptics::set_live_mode(mode)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = mode;
-        false
-    }
+    haptics::set_live_mode(mode)
 }
 
 /// Whether the PadHaptics mixer hook is installed for live toggling.
 pub fn dualsense_haptics_live() -> bool {
-    #[cfg(windows)]
-    {
-        haptics::is_hooked()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    haptics::is_hooked()
 }
 
 /// Updates the USB PadHaptics actuator gain live in dB from the F10 menu.
@@ -136,15 +104,11 @@ pub fn set_dualsense_trigger_intensity(spec: &str) {
 /// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
 /// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
 pub fn shutdown() {
-    #[cfg(windows)]
-    {
-        haptics::stop();
-        playstation::stop_rumble();
-        host::stop_xinput_rumble();
-    }
+    haptics::stop();
+    playstation::stop_rumble();
+    host::stop_xinput_rumble();
 }
 
-#[cfg(windows)]
 fn install_console_ctrl_handler() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     #[link(name = "kernel32")]
@@ -437,32 +401,6 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     // (The panel also reads the key itself now and then, for when the title does not poll.)
     larp_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F9));
     keys.retain(|k| k.virtual_key != F9);
-    keys
-}
-
-/// Diagnostics: F7 captures the next frame with its targets
-/// (`larp_gpu::capture::key`); F8, while the pass recorder is on
-/// (`larp_gpu::passrec`), starts or stops its continuous recording. The
-/// title is not given a key taken here.
-#[cfg(feature = "diagnostics")]
-fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    const KEYS: [u8; 2] = [0x76, 0x77];
-    static HELD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-    let taken = [true, larp_gpu::passrec::on()];
-    for (i, key) in KEYS.into_iter().enumerate() {
-        if !taken[i] {
-            continue;
-        }
-        let held = keys.iter().any(|k| k.virtual_key == key);
-        if HELD[i].swap(held, Ordering::Relaxed) != held && held {
-            if i == 0 {
-                larp_gpu::capture::key();
-            } else {
-                larp_gpu::passrec::key();
-            }
-        }
-    }
-    keys.retain(|k| !KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
     keys
 }
 
@@ -893,7 +831,6 @@ impl Hub {
         larp_gpu::queue::on_present(stats::presented);
         hub.poll();
         std::thread::spawn(move || {
-            larp_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
             loop {
                 std::thread::sleep(POLL);
@@ -901,7 +838,6 @@ impl Hub {
             }
         });
         std::thread::spawn(move || {
-            larp_tracy::thread_name("gameinput: rumble");
             loop {
                 std::thread::sleep(POLL);
                 hub.rumble();
@@ -946,8 +882,6 @@ impl Hub {
             stats::poll_host(wait, typed.elapsed());
             (pads, keys)
         };
-        #[cfg(feature = "diagnostics")]
-        let keys = record_keys(keys);
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
@@ -1810,7 +1744,6 @@ mod host {
             EMPTY.call_once(|| {
                 empty_slots();
                 std::thread::spawn(|| {
-                    larp_tracy::thread_name("gameinput: empty slots");
                     loop {
                         std::thread::sleep(EMPTY_SLOT_RECHECK);
                         empty_slots();
@@ -1977,7 +1910,6 @@ mod menu_share {
         LazyLock::new(|| if super::super::trainer() { map() } else { None });
     static BEAT: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
 
-    #[cfg(windows)]
     fn map() -> Option<&'static Page> {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         // SAFETY: a fresh committed page at a fixed address, or null if it is taken.
@@ -1992,11 +1924,6 @@ mod menu_share {
         page.magic.store(MAGIC, Ordering::Release);
         tracing::info!("trainer menu page mapped (LARP_TRAINER=1)");
         Some(page)
-    }
-
-    #[cfg(not(windows))]
-    fn map() -> Option<&'static Page> {
-        None
     }
 
     /// Publishes the host pads' `buttons`; returns the buttons to hold back from the title.

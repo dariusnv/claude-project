@@ -204,7 +204,6 @@ pub fn track(
     stage: HwStage,
     lanes: Option<&Structured>,
 ) -> Result<Resources, ShaderError> {
-    let _zone = larp_tracy::zone!("shader: resource tracking");
     let t = Tracer::new(p, layout, stage, lanes)?;
     let mut out = Resources {
         params: p

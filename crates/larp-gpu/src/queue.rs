@@ -302,21 +302,6 @@ fn submit_cut(this: This, lists: &[This]) {
     } else {
         0
     };
-    #[cfg(feature = "diagnostics")]
-    crate::capture::op(this as usize, || {
-        let named: Vec<String> = lists
-            .iter()
-            .map(|&l| match crate::list::host_list(l) {
-                Some(h) => format!("{:#x}", std::ptr::from_ref(h) as usize),
-                None => format!("title {l:?}"),
-            })
-            .collect();
-        format!(
-            "SUBMIT queue kind {:?} held {} lists {named:?} (the first {first} run at once, the rest part by part)",
-            Some(queue(this).kind),
-            first < lists.len()
-        )
-    });
     if first > 0 && crate::host::late() {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
@@ -446,10 +431,6 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                         }
                     }
                     Held::Run(mut lists, mut order, mut after) => {
-                        // Diagnostics: the fed heap's check names the
-                        // lists a released part (`crate::heapfeed::Released`).
-                        #[cfg(feature = "diagnostics")]
-                        let _released = crate::heapfeed::Released::part();
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
@@ -492,10 +473,6 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                 if !can_merge {
                                     break;
                                 }
-                                #[cfg(feature = "diagnostics")]
-                                if peek > 0 {
-                                    crate::copystat::add(crate::copystat::C::PartsTogether, 1);
-                                }
                                 for _ in 0..peek {
                                     match held.remove(0) {
                                         Held::Wait(..) => {}
@@ -522,22 +499,8 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                     order.extend(more_order.into_iter().map(|i| i + base));
                                 }
                             }
-                            #[cfg(feature = "diagnostics")]
-                            crate::capture::op(q, || {
-                                format!(
-                                    "RUN held submission of {} lists (forced {all})",
-                                    order.len()
-                                )
-                            });
                             host.execute_late(lists, order, hq, after);
                         } else {
-                            #[cfg(feature = "diagnostics")]
-                            crate::capture::op(q, || {
-                                format!(
-                                    "RUN held submission of {} lists (forced {all})",
-                                    order.len()
-                                )
-                            });
                             let _ = after;
                             let ran = {
                                 let runs: Vec<&crate::host::HostList> =
@@ -556,8 +519,6 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                             }
                         }
                         if all {
-                            #[cfg(feature = "diagnostics")]
-                            crate::copystat::add(crate::copystat::C::Forced, 1);
                             static ONCE: AtomicBool = AtomicBool::new(false);
                             if !ONCE.swap(true, Ordering::Relaxed) {
                                 tracing::warn!(
@@ -606,7 +567,6 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
         return;
     }
     let opt = crate::perf_flags::opt_release_held();
-    let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     // Only speculative queue/helper/watcher passes may return on contention;
     // fence signals stay synchronous so a rapid fence rewind cannot hide an
     // intermediate signal value, and present drains synchronously.
@@ -642,7 +602,6 @@ fn release_held_at_present(late: bool) {
     if lock(waiting_queues()).is_empty() {
         return;
     }
-    let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     let guard = releasing(Releaser::Present);
     RECHECK.store(false, Ordering::SeqCst);
     if late {
@@ -836,14 +795,6 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        larp_tracy::title_thread_name("title: submits");
-        let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
-        #[cfg(feature = "diagnostics")]
-        crate::passes::submitted(
-            this as usize,
-            if this.is_null() { u32::MAX } else { queue(this).kind },
-            lists.iter().flat_map(|&l| crate::list::host_parts(l)),
-        );
         if !this.is_null() {
             submit_cut(this, lists);
             return;
@@ -851,21 +802,6 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         let kept = hold(this, || {
             let (taken, order) = crate::list::detach(lists);
             Held::Run(taken, order, [0; 2])
-        });
-        // Diagnostics: the order submissions are made in, next to the
-        // commands of the frame's `ops` file (which are in recording order).
-        #[cfg(feature = "diagnostics")]
-        crate::capture::op(this as usize, || {
-            let kind = (!this.is_null()).then(|| queue(this).kind);
-            // The lists as the frame's other lines name them (their host sides).
-            let named: Vec<String> = lists
-                .iter()
-                .map(|&l| match crate::list::host_list(l) {
-                    Some(h) => format!("{:#x}", std::ptr::from_ref(h) as usize),
-                    None => format!("title {l:?}"),
-                })
-                .collect();
-            format!("SUBMIT queue kind {kind:?} held {kept} lists {named:?}")
         });
         if kept {
             return;
@@ -1026,9 +962,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
-    let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
-    crate::framewaits::signalled(fence as usize, value);
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
@@ -1052,7 +986,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
-    let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
     if !this.is_null() {
         let now = crate::fence::value(fence);
@@ -1063,8 +996,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
                 tracing::debug!(kind = queue(this).kind, now, value, "queues: a queue is told to wait for a fence");
             }
         }
-        #[cfg(feature = "diagnostics")]
-        crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
         let behind = {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
@@ -1176,10 +1107,6 @@ impl Written {
                 at.cast::<u64>().write_unaligned(value);
             }
         }
-        // Into a live piece's system copy: the piece does not see it
-        // (counted).
-        #[cfg(feature = "diagnostics")]
-        crate::pieces::ours(at as usize, bytes, crate::pieces::Ours::BottomOfPipe);
         // Into the heap fed in the card's memory: likewise.
         crate::heapfeed::layer_wrote(at as usize, bytes);
     }
@@ -1244,13 +1171,7 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
-    larp_tracy::title_thread_name("title: presents");
-    let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::present_begins();
-    #[cfg(feature = "diagnostics")]
-    crate::passrec::present_begins();
     // The present is sent ahead too: what waits for a value a flight will
     // write runs behind that flight, and nothing is settled here; what a
     // queue holds runs in its own order before anything is forced. Both the
@@ -1276,35 +1197,7 @@ extern "system" fn present(
     // still held a submission at a present" (once).
     release_held_at_present(crate::host::late());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-    if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
-        let (draws, dispatches) = crate::list::take_counts();
-        let (drawn, dispatched) = {
-            static DRAWN: AtomicU64 = AtomicU64::new(0);
-            static DISPATCHED: AtomicU64 = AtomicU64::new(0);
-            let since = |last: &AtomicU64, now: u64| now - last.swap(now, Ordering::Relaxed);
-            (
-                since(&DRAWN, crate::draw::drawn()),
-                since(&DISPATCHED, crate::draw::dispatched()),
-            )
-        };
-        tracing::debug!(
-            frame,
-            draws,
-            drawn,
-            dispatches,
-            dispatched,
-            "present: draws and dispatches since the last line, and those run on the host"
-        );
-        if frame >= 256 {
-            let (hits, misses) = crate::shader_cache::counts();
-            tracing::debug!(hits, misses, "shaders: from the cache and translated so far");
-        }
-    }
     crate::capture::frame_drew(frame, crate::draw::drawn());
-    #[cfg(feature = "diagnostics")]
-    if crate::capture::listed(frame) {
-        crate::capture::dump_targets(frame);
-    }
     let all: &[Plane] = if planes > 0 && !plane_parameters.is_null() {
         // SAFETY: the title passes `planes` plane descriptions.
         unsafe { std::slice::from_raw_parts(plane_parameters, planes as usize) }
@@ -1330,10 +1223,6 @@ extern "system" fn present(
         && let Some((texture, _)) = crate::resource::host_side(resource)
         && let Some(host) = crate::host::host()
     {
-        #[cfg(feature = "diagnostics")]
-        if crate::capture::listed(frame) {
-            tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
-        }
         // The planes other than the base, in their order, each by its first
         // resource.
         let over: Vec<_> = all
@@ -1346,52 +1235,13 @@ extern "system" fn present(
         let reflex = crate::reflex::present_begin();
         let shown = host.present(&texture, &over, frame);
         crate::reflex::present_end(reflex);
-        #[cfg(feature = "diagnostics")]
-        blinks(frame, resource, shown);
-        #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
     }
-    // Diagnostics: the pass recorder's frame, triggers and saves.
-    #[cfg(feature = "diagnostics")]
-    crate::passrec::presented(frame);
     if let Some(hook) = ON_PRESENT.get() {
         hook();
     }
     // The profiler's frame: from present to present.
-    larp_tracy::frame_mark();
     S_OK
-}
-/// Diagnostics: logs a presented frame that is black after one that was
-/// not, with what was presented and how many draws ran since.
-#[cfg(feature = "diagnostics")]
-fn blinks(frame: u64, resource: This, shown: Option<bool>) {
-    static LAST: std::sync::Mutex<(bool, u64, u64)> = std::sync::Mutex::new((false, 0, 0));
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let drawn = crate::draw::drawn();
-    let black = shown.unwrap_or(false);
-    let draws = crate::draw::take_frame();
-    if black && !last.0 {
-        last.2 += 1;
-        tracing::debug!(
-            frame,
-            resource = ?resource,
-            draws = drawn - last.1,
-            copied = shown.is_some(),
-            black_frames = last.2,
-            levels = ?crate::capture::recent_levels(),
-            "present: a black frame after a frame that was not"
-        );
-        for d in draws {
-            tracing::trace!("present: black frame {frame}, draw: {d}");
-        }
-        AFTER.store(frame + 6, Ordering::Relaxed);
-    }
-    // Six frames on: the levels around it (a fade or a single drop).
-    static AFTER: AtomicU64 = AtomicU64::new(0);
-    if AFTER.load(Ordering::Relaxed) == frame {
-        tracing::debug!(frame, levels = ?crate::capture::recent_levels(), "present: levels six frames after the black frame");
-    }
-    *last = (black, drawn, last.2);
 }
 
 /// Suspend (0xb8 in newer queues): the title calls it on its way to being

@@ -20,7 +20,6 @@ larp-shader = { path = "crates/larp-shader" }
 larp-formats = { path = "crates/larp-formats" }
 larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
-larp-tracy = { path = "crates/larp-tracy" }
 
 # External crates
 anyhow = "1.0.104"
@@ -73,15 +72,3 @@ debug = "line-tables-only"
 # Across crates: every title call enters `larp-hle` and crosses into
 # `larp-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
-
-# The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p larp --features diagnostics`),
-# kept in its own folder so it does not evict the plain release build.
-[profile.diag]
-inherits = "release"
-
-# The profiling build: release code generation plus the `tracy` feature
-# (`cargo build --profile tracy -p larp --features tracy`), in its own
-# folder beside release and diag.
-[profile.tracy]
-inherits = "release"

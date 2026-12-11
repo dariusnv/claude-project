@@ -549,7 +549,7 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
 /// holds it open) stops the move: the old folder stays as it is, and the
 /// move is made whole at a later open. Before, the blob was left out of the
 /// new version, and the next open deleted the old folder with it.
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[test]
 fn a_blob_that_cannot_be_read_is_not_lost_when_the_old_layout_is_moved() {
     use std::os::windows::fs::OpenOptionsExt as _;

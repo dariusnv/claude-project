@@ -148,12 +148,6 @@ const DEFERRED: usize = 0;
 const PUSHED: usize = 1;
 const EARLY: usize = 2;
 const WAITED_FRAMES: usize = 3;
-/// Host slots made null while their slot waits here: of texture and other
-/// views (must be 0: `crate::texevents::freed_held` and [`waits`] keep them
-/// until [`send`]), and of buffer views (expected 0: [`waits`] keeps freed
-/// buffer slots intact while in-flight lists may still read them).
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-const NULLED_WAITING: usize = 4;
 const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
@@ -333,90 +327,16 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
 /// description) for the periodic line, and the first [`SAID`] since the
 /// start or the title's last frame reset ([`frame_reset`]) said with `how`
 /// (who made it null). What it showed, if it was so counted.
-#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 pub(crate) fn nulled(handle: u64, buffer: bool, what: impl FnOnce() -> String, how: impl FnOnce() -> String) -> Option<String> {
-    #[cfg(feature = "diagnostics")]
-    if PUSH.load(Relaxed) != 0
-        && WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&handle))
-    {
-        FRAME[NULLED_WAITING + usize::from(buffer)].fetch_add(1, Relaxed);
-        if !buffer {
-            let what = what();
-            if NULLED_SAID.fetch_add(1, Relaxed) < SAID {
-                tracing::trace!(
-                    "freed view slots: the host slot of {handle:#x} made null while the slot is held back: it showed \
-                     {what}; {} (frame {})",
-                    how(),
-                    crate::frame::current()
-                );
-            }
-            *NULLED_BY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(what.clone()).or_insert(0) += 1;
-            return Some(what);
-        }
-    }
     None
 }
 
-/// The title's frame reset begins (`crate::dlss::resetting`): diagnostics
-/// builds say the next [`SAID`] nulls of [`nulled`] again, those of what the
-/// reset releases.
-pub(crate) fn frame_reset() {
-    #[cfg(feature = "diagnostics")]
-    {
-        NULLED_SAID.store(0, Relaxed);
-        tracing::debug!("freed view slots: the title's frame reset begins (frame {})", crate::frame::current());
-    }
-}
-
-/// The nulls [`nulled`] says at most, from the start and from each frame
-/// reset.
-#[cfg(feature = "diagnostics")]
-const SAID: u64 = 200;
-#[cfg(feature = "diagnostics")]
-static NULLED_SAID: AtomicU64 = AtomicU64::new(0);
-/// Since the last line: the nulls [`nulled`] counted of texture and other
-/// views, by what the slot showed.
-#[cfg(feature = "diagnostics")]
-static NULLED_BY: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
 
 /// The periodic line (diagnostics builds): per frame, the frees held back
 /// and the slots pushed, how long they waited, those pushed early for the
 /// limit (must be 0), and the host slots made null while they waited
 /// ([`nulled`]), then those of texture and other views by what they showed.
 pub(crate) fn line(frames: f64) {
-    #[cfg(feature = "diagnostics")]
-    {
-        let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64);
-        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).entries.len();
-        if c[DEFERRED] > 0.0 || waiting > 0 {
-            tracing::debug!(
-                "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \
-                 on average), {:.2} given back early for the limit of {LIMIT} waiting (expected 0); host slots made \
-                 null while their slot was held back: of texture and other views {:.2} (expected 0), of buffer views \
-                 {:.2}; now {waiting} wait, the most since the start {}",
-                c[DEFERRED] / frames,
-                c[PUSHED] / frames,
-                if c[PUSHED] > 0.0 { c[WAITED_FRAMES] / c[PUSHED] } else { 0.0 },
-                c[EARLY] / frames,
-                c[NULLED_WAITING] / frames,
-                c[NULLED_WAITING + 1] / frames,
-                MOST.load(Relaxed),
-            );
-        }
-        let by = NULLED_BY.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-        if !by.is_empty() {
-            let mut by: Vec<(String, u64)> = by.into_iter().collect();
-            by.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let kinds = by.len();
-            let most: Vec<String> = by.iter().take(16).map(|(what, n)| format!("{n} of {what}")).collect();
-            tracing::debug!(
-                "freed view slots: host slots of texture and other views made null while held back since the last \
-                 line, by what they showed ({kinds} kinds, the 16 most): {}",
-                most.join("; ")
-            );
-        }
-    }
-    #[cfg(not(feature = "diagnostics"))]
     let _ = frames;
 }
 

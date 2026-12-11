@@ -50,9 +50,6 @@ pub(crate) enum Class {
     WcHeap = 1,
 }
 
-#[cfg(feature = "diagnostics")]
-pub(crate) const CLASSES: usize = 2;
-
 /// A final range: title addresses `[start, end)` (for a streamed chunk the
 /// address the GPU is given).
 pub(crate) struct Final {
@@ -65,15 +62,6 @@ pub(crate) struct Final {
     /// window A; a write-combined buffer's memory (its allocation, which a
     /// release names).
     pub(crate) origin: usize,
-    /// Which title event made it final (diagnostics: the check says it).
-    #[cfg(feature = "diagnostics")]
-    pub(crate) how: &'static str,
-    /// The title's frames above that event (diagnostics, with the class's
-    /// check switch: the check says them).
-    #[cfg(feature = "diagnostics")]
-    chain: [u64; crate::writers::DEPTH],
-    #[cfg(feature = "diagnostics")]
-    check: check::State,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -457,23 +445,11 @@ pub(crate) fn in_class(class: Class, at: usize) -> bool {
     FINALS.in_class(class, at)
 }
 
-/// The final ranges sharing a byte with `[from, to)`, in address order
-/// (diagnostics: the write-combined heap's refreshes are classified by
-/// them).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn meeting(from: usize, to: usize) -> Vec<Arc<Final>> {
-    if !touches(from, to) {
-        return Vec::new();
-    }
-    overlapping(&finals().map, from, to)
-}
-
 /// Why final ranges stopped being final.
 #[derive(Clone, Copy)]
 #[repr(u8)]
 pub(crate) enum Ended {
     /// An event of the title's over them (counted only).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     Replaced,
     /// `xmem_stream_free_single_chunk_q`.
     Released,
@@ -494,20 +470,8 @@ pub(crate) enum Ended {
     Allocated,
 }
 
-#[cfg(feature = "diagnostics")]
-pub(crate) const ENDS: usize = 8;
-
 /// Diagnostics: `gone` stopped being final for `why`.
 fn gone_for(gone: &[Arc<Final>], why: Ended) {
-    #[cfg(feature = "diagnostics")]
-    for f in gone {
-        counts::gone(f.class, f.end - f.start);
-        counts::ended(f.class, why);
-        if f.class == Class::WcHeap && matches!(why, Ended::CopiedBack | Ended::Written) {
-            crate::wcheap::ended_by_us(f);
-        }
-    }
-    #[cfg(not(feature = "diagnostics"))]
     let _ = (gone, why);
 }
 
@@ -517,21 +481,6 @@ pub(crate) fn end(from: usize, to: usize, why: Ended) {
     if !touches(from, to) {
         return;
     }
-    #[cfg(feature = "diagnostics")]
-    if matches!(why, Ended::LockOpened) {
-        let over = overlapping(&finals().map, from, to);
-        if over.is_empty() {
-            return;
-        }
-        // A lock of the title's is open and its pointer not yet back with the
-        // title: the last moment the range's bytes are as its event left them.
-        for f in &over {
-            check::again(f, "the next lock");
-        }
-    } else if !has_overlapping(&finals().map, from, to) {
-        return;
-    }
-    #[cfg(not(feature = "diagnostics"))]
     if !has_overlapping(&finals().map, from, to) {
         return;
     }
@@ -552,9 +501,6 @@ pub(crate) fn end_origin(class: Class, origin: usize, why: Ended) {
 /// (diagnostics). Returns the range's generation.
 pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize, how: &'static str) -> u64 {
     let generation = GENERATION.fetch_add(1, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    let chain = if check::on(class) { crate::writers::title_chain() } else { Default::default() };
-    #[cfg(not(feature = "diagnostics"))]
     let _ = how;
     let entry = Arc::new(Final {
         start,
@@ -562,17 +508,9 @@ pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize, how: &
         generation,
         class,
         origin,
-        #[cfg(feature = "diagnostics")]
-        how,
-        #[cfg(feature = "diagnostics")]
-        chain,
-        #[cfg(feature = "diagnostics")]
-        check: Default::default(),
     });
     let gone = FINALS.insert_replacing(entry);
     gone_for(&gone, Ended::Replaced);
-    #[cfg(feature = "diagnostics")]
-    counts::made(class, end - start);
     generation
 }
 
@@ -600,13 +538,6 @@ pub(crate) fn written(at: usize, len: usize, copy_back: bool) {
 /// nothing final changes. Counted where it meets a final range (the
 /// premise is that no new bytes come of it; the check would see them).
 pub(crate) fn remapped(at: usize, len: usize) {
-    #[cfg(feature = "diagnostics")]
-    if touches(at, at.saturating_add(len)) {
-        for f in overlapping(&finals().map, at, at.saturating_add(len)) {
-            counts::add(f.class, counts::REMAPS, 1);
-        }
-    }
-    #[cfg(not(feature = "diagnostics"))]
     let _ = (at, len);
 }
 
@@ -631,19 +562,6 @@ impl Held {
             return;
         }
         merge_interval(&mut entry.1, a, b);
-    }
-
-    /// Diagnostics: how many bytes of `[a, b)` of `f` the copy holds at
-    /// `f`'s generation.
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn holds(&self, f: &Final, a: usize, b: usize) -> usize {
-        let held = self.lock();
-        match held.get(&f.start) {
-            Some((generation, parts)) if *generation == f.generation => {
-                (b - a) - missing(parts, a, b).iter().map(|r| r.1 - r.0).sum::<usize>()
-            }
-            _ => 0,
-        }
     }
 }
 
@@ -740,10 +658,6 @@ pub(crate) fn refresh(
     }
     let mut plain = Vec::new();
     let mut upload: Vec<(usize, usize, &Arc<Final>)> = Vec::new();
-    #[cfg(feature = "diagnostics")]
-    let mut passed: Vec<&Arc<Final>> = Vec::new();
-    #[cfg(feature = "diagnostics")]
-    let mut skipped = [0usize; CLASSES];
     {
         let mut h = held.lock();
         // Entries of ranges no longer final, inside what is asked: gone.
@@ -762,14 +676,6 @@ pub(crate) fn refresh(
                 *entry = (f.generation, Vec::new());
             }
             let wanted = missing(&entry.1, a, b);
-            #[cfg(feature = "diagnostics")]
-            {
-                let taking: usize = wanted.iter().map(|r| r.1 - r.0).sum();
-                if taking < b - a {
-                    skipped[f.class as usize] += b - a - taking;
-                    passed.push(f);
-                }
-            }
             upload.extend(wanted.into_iter().map(|(x, y)| (x, y, f)));
             at = b;
         }
@@ -781,356 +687,9 @@ pub(crate) fn refresh(
     for &(a, b, f) in &upload {
         copied += copy(a, b);
         held.mark(f, a, b);
-        #[cfg(feature = "diagnostics")]
-        {
-            counts::uploaded(f.class, path, b - a);
-            check::taken(f);
-        }
     }
-    #[cfg(feature = "diagnostics")]
-    {
-        let nothing_else = upload.is_empty() && plain.is_empty();
-        let mut met = [false; CLASSES];
-        for f in &finals {
-            met[f.class as usize] = true;
-        }
-        for class in [Class::Streamed, Class::WcHeap] {
-            if met[class as usize] {
-                counts::skipped(class, path, skipped[class as usize], nothing_else);
-            }
-        }
-        for f in passed {
-            check::passed(f);
-        }
-    }
-    #[cfg(not(feature = "diagnostics"))]
     let _ = path;
     Some((plain, copied))
-}
-
-/// Diagnostics: a root view bound with the engine's size, `[at, at +
-/// len)`: counted as lying in one streamed chunk's final range, partly in
-/// such ranges, or in none.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn view_bound(at: usize, len: usize) {
-    let end = at.saturating_add(len.max(1));
-    let over: Vec<Arc<Final>> = if touches(at, end) {
-        overlapping(&finals().map, at, end).into_iter().filter(|f| f.class == Class::Streamed).collect()
-    } else {
-        Vec::new()
-    };
-    let which = match over.as_slice() {
-        [] => counts::VIEWS_OUTSIDE,
-        [f] if f.start <= at && end <= f.end => counts::VIEWS_INSIDE,
-        _ => counts::VIEWS_PARTLY,
-    };
-    counts::add(Class::Streamed, which, 1);
-}
-
-/// Diagnostics: who reads title memory, as the reader says just before the
-/// read ([`reading`]); the reads inside final ranges are counted by it
-/// ([`read`]).
-#[cfg(feature = "diagnostics")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum Reader {
-    /// Nothing said: fills of list memory, descriptors, compares and
-    /// checks of ours.
-    Other = 0,
-    /// A buffer's refresh as before (pages never copied, said written, not
-    /// watched).
-    Refresh,
-    /// A root view taken by the engine's size.
-    BySize,
-    /// A final range's one copy.
-    Once,
-    /// The check's checksums.
-    Check,
-}
-
-#[cfg(feature = "diagnostics")]
-pub(crate) const READERS: usize = 5;
-
-#[cfg(feature = "diagnostics")]
-thread_local! {
-    static READING: std::cell::Cell<Reader> = const { std::cell::Cell::new(Reader::Other) };
-}
-
-/// Diagnostics: the next read of title memory on this thread is made by
-/// `reader`.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn reading(reader: Reader) {
-    READING.set(reader);
-}
-
-/// Diagnostics: title memory `[from, from + len)` was read (the regions'
-/// `read_any`, which every read goes through): the bytes of it inside
-/// final ranges are counted by the reader, per class.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn read(from: usize, len: usize) {
-    let reader = READING.replace(Reader::Other);
-    let to = from.saturating_add(len);
-    if !touches(from, to) {
-        return;
-    }
-    for f in overlapping(&finals().map, from, to) {
-        counts::add(f.class, counts::READ_INSIDE + reader as usize, (f.end.min(to) - f.start.max(from)) as u64);
-    }
-}
-
-/// The counts per class, taken by the classes' reports.
-#[cfg(feature = "diagnostics")]
-pub(crate) mod counts {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-    use super::{CLASSES, Class, ENDS, Ended, Path, READERS};
-
-    /// Final ranges now and their bytes.
-    static NOW: [[AtomicU64; 2]; CLASSES] = [const { [const { AtomicU64::new(0) }; 2] }; CLASSES];
-
-    /// Ranges made final, and their bytes.
-    pub(crate) const MADE: usize = 0;
-    pub(crate) const MADE_BYTES: usize = 1;
-    /// By [`Ended`] ([`ENDS`]).
-    pub(crate) const ENDED: usize = 2;
-    pub(crate) const REMAPS: usize = ENDED + ENDS;
-    /// By [`Path`] (two): pieces passed over, their bytes, refreshes
-    /// passed over whole (nothing asked, nothing copied); uploads and
-    /// their bytes.
-    pub(crate) const SKIPS: usize = REMAPS + 1;
-    pub(crate) const SKIP_BYTES: usize = SKIPS + 2;
-    pub(crate) const SKIPPED_WHOLE: usize = SKIP_BYTES + 2;
-    pub(crate) const UPLOADS: usize = SKIPPED_WHOLE + 2;
-    pub(crate) const UPLOAD_BYTES: usize = UPLOADS + 2;
-    pub(crate) const VIEWS_INSIDE: usize = UPLOAD_BYTES + 2;
-    pub(crate) const VIEWS_PARTLY: usize = VIEWS_INSIDE + 1;
-    pub(crate) const VIEWS_OUTSIDE: usize = VIEWS_PARTLY + 1;
-    /// Bytes read inside final ranges, by `Reader` ([`READERS`]).
-    pub(crate) const READ_INSIDE: usize = VIEWS_OUTSIDE + 1;
-    pub(crate) const CHECKS: usize = READ_INSIDE + READERS;
-    pub(crate) const CHECK_BYTES: usize = CHECKS + 1;
-    pub(crate) const N: usize = CHECK_BYTES + 1;
-
-    /// Per frame (taken at each report).
-    static FRAME: [[AtomicU64; N]; CLASSES] = [const { [const { AtomicU64::new(0) }; N] }; CLASSES];
-    /// Since the start: ranges ended by copy-backs (final ranges shaders
-    /// wrote), checked ranges whose title bytes differed, ranges whose
-    /// bytes could not be read for a checksum.
-    static EVER: [[AtomicU64; 3]; CLASSES] = [const { [const { AtomicU64::new(0) }; 3] }; CLASSES];
-    pub(crate) const EVER_COPIED_BACK: usize = 0;
-    pub(crate) const EVER_CHANGED: usize = 1;
-    pub(crate) const EVER_UNREADABLE: usize = 2;
-
-    pub(crate) fn add(class: Class, what: usize, n: u64) {
-        FRAME[class as usize][what].fetch_add(n, Relaxed);
-    }
-
-    /// The counts since the last take.
-    pub(crate) fn take(class: Class) -> [u64; N] {
-        std::array::from_fn(|i| FRAME[class as usize][i].swap(0, Relaxed))
-    }
-
-    /// Final ranges now and their bytes.
-    pub(crate) fn now(class: Class) -> (u64, u64) {
-        (NOW[class as usize][0].load(Relaxed), NOW[class as usize][1].load(Relaxed))
-    }
-
-    pub(crate) fn ever(class: Class, what: usize) -> u64 {
-        EVER[class as usize][what].load(Relaxed)
-    }
-
-    pub(super) fn ever_add(class: Class, what: usize) -> u64 {
-        EVER[class as usize][what].fetch_add(1, Relaxed) + 1
-    }
-
-    pub(super) fn made(class: Class, size: usize) {
-        add(class, MADE, 1);
-        add(class, MADE_BYTES, size as u64);
-        NOW[class as usize][0].fetch_add(1, Relaxed);
-        NOW[class as usize][1].fetch_add(size as u64, Relaxed);
-    }
-
-    pub(super) fn gone(class: Class, size: usize) {
-        NOW[class as usize][0].fetch_sub(1, Relaxed);
-        NOW[class as usize][1].fetch_sub(size as u64, Relaxed);
-    }
-
-    pub(super) fn ended(class: Class, why: Ended) {
-        add(class, ENDED + why as usize, 1);
-        if matches!(why, Ended::CopiedBack) {
-            ever_add(class, EVER_COPIED_BACK);
-        }
-    }
-
-    pub(super) fn skipped(class: Class, path: Path, bytes: usize, whole: bool) {
-        if bytes > 0 {
-            add(class, SKIPS + path as usize, 1);
-            add(class, SKIP_BYTES + path as usize, bytes as u64);
-        }
-        if whole {
-            add(class, SKIPPED_WHOLE + path as usize, 1);
-        }
-    }
-
-    pub(super) fn uploaded(class: Class, path: Path, bytes: usize) {
-        add(class, UPLOADS + path as usize, 1);
-        add(class, UPLOAD_BYTES + path as usize, bytes as u64);
-    }
-}
-
-/// The class's check switch (`LARP_STREAMED_FINAL_CHECK=1`,
-/// `LARP_WCHEAP_FINAL_CHECK=1`): whether the title's bytes of final
-/// ranges stay what their first copy took.
-#[cfg(feature = "diagnostics")]
-pub(crate) mod check {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-    use std::sync::{Mutex, OnceLock};
-
-    use super::{CLASSES, Class, Final, Reader, counts};
-
-    pub(crate) fn on(class: Class) -> bool {
-        static ON: [OnceLock<bool>; CLASSES] = [const { OnceLock::new() }; CLASSES];
-        *ON[class as usize].get_or_init(|| {
-            let (variable, words) = match class {
-                Class::Streamed => (
-                    "LARP_STREAMED_FINAL_CHECK",
-                    "streamed chunks checked (LARP_STREAMED_FINAL_CHECK=1): each final range's title bytes are \
-                     checksummed at its first copy and again, once a frame, whenever a copy of it is passed over",
-                ),
-                Class::WcHeap => (
-                    "LARP_WCHEAP_FINAL_CHECK",
-                    "write-combined heap checked (LARP_WCHEAP_FINAL_CHECK=1): each final range's title bytes are \
-                     checksummed at its first copy and again, once a frame, whenever a copy of it is passed over; no \
-                     lock of the title's is open on a final range, so a change is a write outside every lock seen",
-                ),
-            };
-            let on = std::env::var_os(variable).is_some_and(|v| v == "1");
-            if on {
-                tracing::debug!("{words}");
-            }
-            on
-        })
-    }
-
-    /// A final range's checksum and what the check did with it.
-    #[derive(Default)]
-    pub(super) struct State {
-        /// Taken at the range's first copy: `None` not yet, `Some(None)` its
-        /// bytes could not be read.
-        sum: Mutex<Option<Option<u64>>>,
-        /// The frame (plus one) it was last checksummed again in.
-        frame: AtomicU64,
-        /// Its difference was said.
-        said: AtomicBool,
-    }
-
-    /// The checksum of title memory `[start, end)`, read as a copy reads
-    /// it; `None` if a page of it cannot be read.
-    fn sum(class: Class, start: usize, end: usize) -> Option<u64> {
-        thread_local! {
-            static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
-        SCRATCH.with(|s| {
-            let mut s = s.borrow_mut();
-            s.clear();
-            s.resize(end - start, 0);
-            super::reading(Reader::Check);
-            if !crate::host::read_into(start as *const u8, &mut s) {
-                return None;
-            }
-            counts::add(class, counts::CHECK_BYTES, (end - start) as u64);
-            let hash = blake3::hash(&s);
-            let mut first = [0u8; 8];
-            first.copy_from_slice(&hash.as_bytes()[..8]);
-            Some(u64::from_le_bytes(first))
-        })
-    }
-
-    /// A copy took part of `f` from title memory: its checksum is taken
-    /// if it has none.
-    pub(super) fn taken(f: &Final) {
-        if !on(f.class) {
-            return;
-        }
-        let mut kept = f.check.sum.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.is_none() {
-            let now = sum(f.class, f.start, f.end);
-            if now.is_none() {
-                counts::ever_add(f.class, counts::EVER_UNREADABLE);
-            }
-            *kept = Some(now);
-        }
-    }
-
-    /// A copy passed over part of `f`: once a frame, its title bytes are
-    /// checksummed again and held against the first.
-    pub(super) fn passed(f: &Final) {
-        if !on(f.class) {
-            return;
-        }
-        let frame = crate::frame::current() + 1;
-        if f.check.frame.swap(frame, Relaxed) == frame {
-            return;
-        }
-        again(f, "a copy passing over it");
-    }
-
-    /// `f`'s title bytes are checksummed again and held against the first
-    /// (`found`: at what).
-    pub(super) fn again(f: &Final, found: &'static str) {
-        if !on(f.class) {
-            return;
-        }
-        let Some(Some(first)) = *f.check.sum.lock().unwrap_or_else(|e| e.into_inner()) else {
-            return;
-        };
-        counts::add(f.class, counts::CHECKS, 1);
-        let Some(now) = sum(f.class, f.start, f.end) else {
-            return;
-        };
-        // The range ended while its bytes were read (a lock of the title's
-        // opened, a release, a placement): what was read may be the next
-        // write, which says nothing about this range.
-        if now != first && !super::finals().map.get(&f.start).is_some_and(|g| g.generation == f.generation) {
-            return;
-        }
-        // A write of ours ends the range before it is made
-        // (`super::written`): a range still final whose bytes differ was
-        // written by something else.
-        if now != first && !f.check.said.swap(true, Relaxed) {
-            let n = counts::ever_add(f.class, counts::EVER_CHANGED);
-            match f.class {
-                Class::Streamed => tracing::warn!(
-                    address = format_args!("{:#x}", f.start),
-                    title_address = format_args!("{:#x}", f.origin),
-                    size = f.end - f.start,
-                    generation = f.generation,
-                    ranges_so_far = n,
-                    "streamed chunks: a final range's title bytes changed after its placement \
-                     (LARP_STREAMED_FINAL_CHECK; said once per range)"
-                ),
-                Class::WcHeap => tracing::warn!(
-                    address = format_args!("{:#x}", f.start),
-                    buffer = format_args!("{:#x}", f.origin),
-                    size = f.end - f.start,
-                    generation = f.generation,
-                    made_final_by = f.how,
-                    its_callers = crate::writers::chain_text(&f.chain),
-                    found_at = found,
-                    ranges_so_far = n,
-                    "write-combined heap: a final range's title bytes changed with no lock of the title's open on it \
-                     (LARP_WCHEAP_FINAL_CHECK; said once per range)"
-                ),
-            }
-        }
-    }
-}
-
-/// The frame lines of each class, with the regions' (diagnostics).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    crate::streamed::report(frames);
-    crate::wcheap::report(frames);
 }
 
 #[cfg(test)]
@@ -1144,12 +703,6 @@ mod tests {
             generation,
             class,
             origin,
-            #[cfg(feature = "diagnostics")]
-            how: "test",
-            #[cfg(feature = "diagnostics")]
-            chain: Default::default(),
-            #[cfg(feature = "diagnostics")]
-            check: Default::default(),
         })
     }
 

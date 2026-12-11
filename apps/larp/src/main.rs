@@ -14,7 +14,6 @@ mod hud_virtual;
 mod inspect;
 mod mips;
 mod mods;
-#[cfg(windows)]
 mod nvprofile;
 mod pieces;
 mod run;
@@ -45,18 +44,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
 /// is checked while the allocator runs or collects, so idle time alone
 /// does not promise the memory back.
-#[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
-/// In diagnostics builds every block of ours is counted on its way to
-/// mimalloc (`larp_gpu` `copystat`'s memory lines). Only this binary's own
-/// `diagnostics` feature selects it: other binaries and the tests, and a
-/// build that turns on just `larp-gpu/diagnostics` (feature unification
-/// included), leave their allocator uncounted and those counters at zero.
-#[cfg(feature = "diagnostics")]
-#[global_allocator]
-static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
 
 #[derive(Parser)]
 #[command(
@@ -172,7 +161,6 @@ enum Command {
 /// Show or set Windows' GPU timeout (`TdrDelay`, `TdrDdiDelay`) so slow
     /// frames are not reset as a hung GPU. Setting needs Administrator and a
     /// restart of Windows.
-    #[cfg(windows)]
     Tdr {
         /// Seconds the GPU may take before Windows resets it (2 to 60).
         #[arg(long, value_name = "SECONDS")]
@@ -183,7 +171,6 @@ enum Command {
     },
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
-    #[cfg(windows)]
     NvProfile {
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
         #[arg(long, value_name = "MB")]
@@ -227,8 +214,6 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 fn main() -> Result<()> {
     agility::choose();
     larp_core::logging::init();
-    larp_tracy::thread_name("larp-main");
-    larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
@@ -278,19 +263,14 @@ fn main() -> Result<()> {
             // A proxy or mod reads the process' name once, in its
             // `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`) has to
             // be in place by then, or a patch gated on that name stays off.
-            #[cfg(windows)]
 let own = nvprofile::own_name();
             // After a run that ended in a device removal with a short GPU
             // timeout: offer to raise it (`tdr_cmd.rs`).
-            #[cfg(windows)]
             if execute {
                 tdr_cmd::offer(std::env::current_exe().ok().as_deref());
             }
             let host = execute.then(host_name::apply);
-            #[cfg(windows)]
             let heap = nvprofile::query_heap_mb(&own);
-            #[cfg(not(windows))]
-            let heap = None;
             larp_hle::settings::shader_heap_is(heap);
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
@@ -312,9 +292,7 @@ let own = nvprofile::own_name();
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
-        #[cfg(windows)]
         Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
-        #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
             let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
             if remove {
@@ -362,7 +340,6 @@ mod tests {
         .is_ok());
     }
 
-    #[cfg(windows)]
     #[test]
     fn nv_profile_remove_rejects_install_and_executable_arguments() {
         for args in [["--mb", "1024"], ["--exe", "other.exe"]] {

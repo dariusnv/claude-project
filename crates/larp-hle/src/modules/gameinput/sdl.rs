@@ -264,7 +264,6 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
     let (ready, started) = std::sync::mpsc::sync_channel(0);
     let theirs = shared.clone();
     std::thread::spawn(move || {
-        larp_tracy::thread_name("gameinput: sdl");
         run(ready, &theirs);
     });
     match started.recv_timeout(START_WAIT) {

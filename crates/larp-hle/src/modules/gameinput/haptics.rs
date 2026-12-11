@@ -30,7 +30,6 @@
 //! seconds.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-#[cfg(windows)]
 use std::sync::Condvar;
 use std::sync::Mutex;
 
@@ -281,7 +280,6 @@ unsafe fn take(group: usize) {
 /// Starts the WASAPI player thread and enables ring capture once (at startup
 /// when a PlayStation pad is present or `LARP_DS_HAPTICS=1`, or later when a
 /// PlayStation pad connects after launch).
-#[cfg(windows)]
 fn start_player() {
     if STOPPING.load(Ordering::Acquire) || PLAYER_STARTED.swap(true, Ordering::AcqRel) {
         return;
@@ -307,19 +305,15 @@ fn start_player() {
     );
 }
 
-#[cfg(windows)]
 static WAKE_SEQ: Mutex<u64> = Mutex::new(0);
-#[cfg(windows)]
 static WAKE: Condvar = Condvar::new();
 
-#[cfg(windows)]
 fn wake_seq() -> u64 {
     *WAKE_SEQ
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-#[cfg(windows)]
 fn wake_player() {
     let mut seq = WAKE_SEQ
         .lock()
@@ -328,7 +322,6 @@ fn wake_player() {
     WAKE.notify_all();
 }
 
-#[cfg(windows)]
 fn wait_for_retry(since_seq: u64, timeout: std::time::Duration) {
     let guard = WAKE_SEQ
         .lock()
@@ -342,7 +335,6 @@ fn wait_for_retry(since_seq: u64, timeout: std::time::Duration) {
 /// launch so USB PadHaptics starts automatically even if the pad was asleep or
 /// unplugged at startup, and wakes an already-running player thread immediately
 /// on USB replug instead of waiting out the 3-second retry sleep.
-#[cfg(windows)]
 pub(super) fn on_playstation_connected() {
     if HOOKED.load(Ordering::Acquire)
         && !STOPPING.load(Ordering::Acquire)
@@ -363,7 +355,6 @@ pub(super) fn set_gain_db(db: f32) {
 }
 
 /// Whether the PadHaptics mixer hook is installed (so live toggling is available).
-#[cfg(windows)]
 pub(super) fn is_hooked() -> bool {
     HOOKED.load(Ordering::Acquire)
 }
@@ -371,7 +362,6 @@ pub(super) fn is_hooked() -> bool {
 /// Applies a live USB PadHaptics mode (`"0"`, `"1"`, or `"auto"`) from the F10
 /// menu. Returns `true` if applied immediately, or `false` if the mixer hook
 /// was disabled at startup (requires restart).
-#[cfg(windows)]
 pub(super) fn set_live_mode(mode: &str) -> bool {
     if !HOOKED.load(Ordering::Acquire) || STOPPING.load(Ordering::Acquire) {
         return false;
@@ -413,7 +403,6 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
 
 /// Stops ring capture and signals the WASAPI player thread to stop on exit.
 /// Safe and idempotent when called repeatedly or when haptics was never started.
-#[cfg(windows)]
 pub(super) fn stop() {
     STOPPING.store(true, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
@@ -423,12 +412,12 @@ pub(super) fn stop() {
     wake_player();
 }
 
-#[cfg(all(windows, test))]
+#[cfg(test)]
 pub(super) fn player_started_for_test() -> bool {
     PLAYER_STARTED.load(Ordering::Acquire)
 }
 
-#[cfg(all(windows, test))]
+#[cfg(test)]
 pub(super) fn reset_for_test() {
     STOPPING.store(false, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
@@ -441,7 +430,6 @@ pub(super) fn reset_for_test() {
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
-#[cfg(windows)]
 pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
@@ -533,7 +521,6 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 }
 
 /// Plays the ring on the controller's audio endpoint.
-#[cfg(windows)]
 mod player {
     use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave, lock};
     use std::sync::atomic::Ordering;
@@ -803,7 +790,6 @@ mod player {
 
 /// Hooks the mixer when `LARP_DS_HAPTICS` is on (default on when a PlayStation
 /// controller is detected; `0` disables), once, in the main image.
-#[cfg(windows)]
 pub(super) fn install() {
     static INSTALLED: AtomicBool = AtomicBool::new(false);
     if INSTALLED.swap(true, Ordering::AcqRel) {
@@ -852,7 +838,6 @@ mod tests {
         assert_eq!(out, [0.0; 4]);
     }
 
-    #[cfg(windows)]
     #[test]
     fn endpoint_names() {
         assert!(player::is_dualsense(
@@ -862,7 +847,6 @@ mod tests {
         assert!(!player::is_dualsense("Speakers (Realtek(R) Audio)"));
     }
 
-    #[cfg(windows)]
     #[test]
     fn endpoint_selection_skips_failing_and_stereo_endpoints_to_reach_usb_4ch() {
         let candidates = vec![
@@ -893,7 +877,6 @@ mod tests {
         assert_eq!(none, None);
     }
 
-    #[cfg(windows)]
     #[test]
     fn wake_player_interrupts_reconnect_wait_promptly() {
         use std::time::{Duration, Instant};

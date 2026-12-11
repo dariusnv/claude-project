@@ -539,7 +539,6 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
-#[cfg(windows)]
 fn total_ram_gib() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut mem = MEMORYSTATUSEX {
@@ -548,11 +547,6 @@ fn total_ram_gib() -> Option<u64> {
     };
     // SAFETY: `dwLength` is initialized to the struct size and Windows fills the buffer.
     (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullTotalPhys >> 30)
-}
-
-#[cfg(not(windows))]
-fn total_ram_gib() -> Option<u64> {
-    None
 }
 
 /// Physical-RAM worker tiers matching `larp_gpu::pipeline::make::memory_cap`.
@@ -641,8 +635,6 @@ fn scheduler() -> Option<&'static Scheduler> {
             .count();
         scheduler.workers_started.store(started, Ordering::Release);
         tracing::debug!(workers = started, normal_workers, "dstorage: workers");
-        #[cfg(feature = "diagnostics")]
-        larp_gpu::on_report(stats::report);
     });
     available(scheduler)
 }
@@ -665,22 +657,8 @@ pub fn use_cache(dir: std::path::PathBuf) {
     store::open(dir);
 }
 
-/// Requests waiting for a worker and running, over every queue.
-#[cfg(feature = "diagnostics")]
-fn depth_now() -> (usize, usize) {
-    let Some(scheduler) = scheduler() else {
-        return (0, 0);
-    };
-    let lanes = scheduler.lock();
-    lanes
-        .lanes
-        .values()
-        .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
-}
-
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler, normal_priority: bool) {
-    #[cfg(windows)]
     if !normal_priority {
         // SAFETY: pseudo-handle is valid for the current thread; keep excess
         // decompression workers below title threads while normal_workers avoid lock inversion.
@@ -917,7 +895,6 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
-            stats::status_written(status.submitted);
         }
     }
 }
@@ -1220,7 +1197,6 @@ fn queue(this: QueueRef, command: Command) {
 }
 
 extern "system" fn submit(this: QueueRef) {
-    let _zone = larp_tracy::zone!("dstorage: the title submits");
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
@@ -1275,7 +1251,6 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
-    let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
     if options & PAGE_DESTINATION != 0 {
@@ -1337,13 +1312,6 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
-        if store::check() {
-            let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
-                .ok();
-            wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
-        }
         let n = bytes.len().min(size);
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
@@ -1417,7 +1385,6 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    let _zone = larp_tracy::zone!("dstorage: inflate");
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
@@ -1517,7 +1484,6 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
 fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
@@ -1529,7 +1495,6 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
 
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
-    let _zone = larp_tracy::zone!("dstorage: read");
     stats::timed(Phase::Read, || read_from(request, out))
 }
 
@@ -1575,7 +1540,6 @@ fn into_destination(
     len: usize,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
-    let _zone = larp_tracy::zone!("dstorage: into the destination");
     match into {
         Some(Destination::Title) => {}
         Some(Destination::Buffer(_)) => {

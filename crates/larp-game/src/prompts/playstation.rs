@@ -727,10 +727,6 @@ fn redrawn(
 
 /// `movie` with PlayStation symbols in the known icons, the lettering of
 /// L1, R1, L2, R2, L3 and R3 drawn with `glyph`'s outlines.
-#[cfg_attr(
-    not(any(windows, test)),
-    expect(dead_code, reason = "only the Windows hook draws the symbols")
-)]
 pub(crate) fn playstation(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,

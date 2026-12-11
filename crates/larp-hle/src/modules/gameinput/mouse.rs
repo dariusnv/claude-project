@@ -75,7 +75,6 @@ static MOUSE_PRESSED: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
 static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
-#[cfg(windows)]
 static CAPTURE_STATE_LOCK: Mutex<()> = Mutex::new(());
 static STORE_INIT: AtomicBool = AtomicBool::new(false);
 static MNK_LIVE_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -2104,7 +2103,6 @@ pub fn look_invert_y() -> bool {
     INVERT_Y.load(Ordering::Relaxed)
 }
 
-#[cfg(any(windows, test))]
 fn needs_raw_input_registration(current_target: usize, hwnd: usize, force_retarget: bool) -> bool {
     if hwnd == 0 || current_target == hwnd {
         return false;
@@ -2112,12 +2110,10 @@ fn needs_raw_input_registration(current_target: usize, hwnd: usize, force_retarg
     force_retarget || current_target == 0
 }
 
-#[cfg(any(windows, test))]
 fn active_capture_matches(captured: bool, capture_hwnd: usize, hwnd: usize) -> bool {
     captured && hwnd != 0 && capture_hwnd == hwnd
 }
 
-#[cfg(any(windows, test))]
 fn owns_window_focus(capture_hwnd: usize, raw_input_hwnd: usize, hwnd: usize) -> bool {
     if hwnd == 0 {
         return false;
@@ -2128,42 +2124,35 @@ fn owns_window_focus(capture_hwnd: usize, raw_input_hwnd: usize, hwnd: usize) ->
     raw_input_hwnd == 0 || raw_input_hwnd == hwnd
 }
 
-#[cfg(windows)]
 thread_local! {
     static THREAD_HIDDEN_BY_HWND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(windows)]
 fn thread_hidden_by_hwnd() -> usize {
     THREAD_HIDDEN_BY_HWND.with(std::cell::Cell::get)
 }
 
-#[cfg(all(windows, test))]
+#[cfg(test)]
 fn set_thread_hidden_by_hwnd_for_test(hwnd: usize) {
     THREAD_HIDDEN_BY_HWND.with(|cell| cell.set(hwnd));
 }
 
-#[cfg(windows)]
 fn is_captured() -> bool {
     CAPTURED.load(Ordering::Acquire)
 }
 
-#[cfg(windows)]
 fn capture_hwnd() -> usize {
     CAPTURE_HWND.load(Ordering::Acquire)
 }
 
-#[cfg(windows)]
 fn raw_input_hwnd() -> usize {
     *RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[cfg(windows)]
 fn owns_capture(hwnd: usize) -> bool {
     active_capture_matches(is_captured(), capture_hwnd(), hwnd)
 }
 
-#[cfg(windows)]
 fn hide_cursor_on_this_thread(hwnd: usize) {
     if hwnd == 0 {
         return;
@@ -2178,14 +2167,12 @@ fn hide_cursor_on_this_thread(hwnd: usize) {
     }
 }
 
-#[cfg(windows)]
 fn show_cursor_on_this_thread() {
     if THREAD_HIDDEN_BY_HWND.with(|cell| cell.replace(0)) != 0 {
         os_show_cursor();
     }
 }
 
-#[cfg(windows)]
 fn reconcile_thread_cursor() {
     let hidden_for = thread_hidden_by_hwnd();
     if hidden_for != 0 && !owns_capture(hidden_for) {
@@ -2193,7 +2180,7 @@ fn reconcile_thread_cursor() {
     }
 }
 
-#[cfg(all(windows, test))]
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MockOsOp {
     RegisterRaw(usize),
@@ -2204,10 +2191,10 @@ enum MockOsOp {
     PostCursorSync(usize),
 }
 
-#[cfg(all(windows, test))]
+#[cfg(test)]
 type RegisterHook = Arc<dyn Fn(usize) -> bool + Send + Sync>;
 
-#[cfg(all(windows, test))]
+#[cfg(test)]
 struct MockOsState {
     register_result: bool,
     register_hook: Option<RegisterHook>,
@@ -2216,16 +2203,15 @@ struct MockOsState {
     thread_cursor_counts: HashMap<std::thread::ThreadId, (usize, usize)>,
 }
 
-#[cfg(all(windows, test))]
+#[cfg(test)]
 static MOCK_OS: Mutex<Option<MockOsState>> = Mutex::new(None);
 
-#[cfg(all(windows, test))]
+#[cfg(test)]
 fn with_mock_os<R>(f: impl FnOnce(&mut MockOsState) -> R) -> Option<R> {
     let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
     guard.as_mut().map(f)
 }
 
-#[cfg(windows)]
 fn os_register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     #[cfg(test)]
     if let Some((default_ok, hook)) = with_mock_os(|mock| {
@@ -2244,7 +2230,6 @@ fn os_register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
 }
 
-#[cfg(windows)]
 fn os_clip_center(hwnd: windows_sys::Win32::Foundation::HWND) {
     #[cfg(test)]
     if with_mock_os(|mock| mock.ops.push(MockOsOp::ClipCenter(hwnd as usize))).is_some() {
@@ -2253,7 +2238,6 @@ fn os_clip_center(hwnd: windows_sys::Win32::Foundation::HWND) {
     clip_cursor_to_client_center(hwnd);
 }
 
-#[cfg(windows)]
 fn os_hide_cursor() {
     #[cfg(test)]
     if with_mock_os(|mock| {
@@ -2274,7 +2258,6 @@ fn os_hide_cursor() {
     }
 }
 
-#[cfg(windows)]
 fn os_show_cursor() {
     #[cfg(test)]
     if with_mock_os(|mock| {
@@ -2295,7 +2278,6 @@ fn os_show_cursor() {
     }
 }
 
-#[cfg(windows)]
 fn os_unclip() {
     #[cfg(test)]
     if with_mock_os(|mock| mock.ops.push(MockOsOp::Unclip)).is_some() {
@@ -2307,7 +2289,6 @@ fn os_unclip() {
     }
 }
 
-#[cfg(windows)]
 fn os_post_cursor_sync(hwnd: usize) {
     if hwnd == 0 {
         return;
@@ -2322,7 +2303,6 @@ fn os_post_cursor_sync(hwnd: usize) {
     }
 }
 
-#[cfg(windows)]
 fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
     #[cfg(test)]
     if let Some(delta) = with_mock_os(|mock| mock.raw_mouse_delta) {
@@ -2356,22 +2336,18 @@ fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
     Some((m.lLastX, m.lLastY))
 }
 
-#[cfg(windows)]
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     let _ = register_raw_mouse_if_unset(hwnd as usize);
 }
 
-#[cfg(windows)]
 fn register_raw_mouse_if_unset(hwnd: usize) -> bool {
     register_raw_mouse_inner(hwnd, false)
 }
 
-#[cfg(windows)]
 fn register_raw_mouse_for(hwnd: usize) -> bool {
     register_raw_mouse_inner(hwnd, true)
 }
 
-#[cfg(windows)]
 fn register_raw_mouse_inner(hwnd: usize, force_retarget: bool) -> bool {
     if hwnd == 0 || !mnk_enabled() {
         return false;
@@ -2420,7 +2396,6 @@ fn register_raw_mouse_inner(hwnd: usize, force_retarget: bool) -> bool {
     }
 }
 
-#[cfg(windows)]
 fn clear_raw_input_hwnd(hwnd: usize) -> bool {
     if hwnd == 0 {
         return false;
@@ -2437,7 +2412,6 @@ fn clear_raw_input_hwnd(hwnd: usize) -> bool {
 /// Pins the OS cursor to a 1×1 clip at the client centre while captured.
 /// Full-client `ClipCursor` lets the pointer ride the edges and stalls relative
 /// Raw Input deltas; centre-lock matches Darner/FPS relative-mouse behaviour (#1063).
-#[cfg(windows)]
 fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
@@ -2470,7 +2444,6 @@ fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
 /// (`capture == false`) or when capture acquisition fails (`hwnd` is null,
 /// KB+M is disabled, or `RegisterRawInputDevices` fails — leaving any existing
 /// capture owner undisturbed).
-#[cfg(windows)]
 pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) -> bool {
     let target = hwnd as usize;
     if capture {
@@ -2545,7 +2518,6 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
 /// What the open world map does with a window message: whether the mouse is
 /// let go for it (and taken back once the map closes), and whether the
 /// message goes to the map (`crate::mapmouse`) instead of the play handling.
-#[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MapRoute {
     let_go: bool,
@@ -2556,7 +2528,6 @@ struct MapRoute {
 /// `LARP_MAP_MOUSE=wheel` (`wheel_only`) the mouse is never let go and the
 /// map gets the wheel alone: moves, raw input and the buttons stay on the
 /// captured path, as in play.
-#[cfg(windows)]
 fn map_route(wheel_only: bool, message: u32) -> MapRoute {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
     if wheel_only {
@@ -2580,13 +2551,11 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
     MapRoute { let_go: true, to_map }
 }
 
-#[cfg(windows)]
 fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
     message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
 }
 
-#[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
     message: u32,
@@ -3511,7 +3480,6 @@ mod tests {
     static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
-    #[cfg(windows)]
     fn gamepad_cursor_hides_only_over_foreground_client_area() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
         assert!(should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, true));
@@ -3827,7 +3795,6 @@ mod tests {
         assert!((effective_look_sensitivity(0.8, 0.5, true) - 0.4).abs() < 1e-6);
     }
 
-    #[cfg(windows)]
     #[test]
     fn on_the_map_the_wheel_mode_keeps_the_mouse_and_gives_the_map_the_wheel_alone() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -4484,10 +4451,8 @@ mod tests {
         assert!(!owns_window_focus(0, 0x2000, 0x1000));
     }
 
-    #[cfg(windows)]
     struct MockOsGuard;
 
-    #[cfg(windows)]
     impl MockOsGuard {
         fn install() -> Self {
             let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4539,7 +4504,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     impl Drop for MockOsGuard {
         fn drop(&mut self) {
             let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4547,7 +4511,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     struct CaptureStateReset {
         prev_presenter_handler: Option<larp_gpu::WindowMessageHandler>,
         install_presenter: bool,
@@ -4567,7 +4530,6 @@ mod tests {
         wheel_accum: i32,
     }
 
-    #[cfg(windows)]
     impl CaptureStateReset {
         fn save_and_reset(install_presenter: bool) -> Self {
             let _ = mnk_enabled();
@@ -4614,7 +4576,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     impl Drop for CaptureStateReset {
         fn drop(&mut self) {
             if self.install_presenter {
@@ -4722,7 +4683,6 @@ mod tests {
         assert_eq!(got, vec![PathBuf::from("controls.ini")]);
     }
 
-    #[cfg(windows)]
     #[test]
     fn syskeydown_f10_releases_mouse_capture_without_releasing_on_other_syskeys() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -4783,7 +4743,6 @@ mod tests {
         assert!(!mouse_captured());
     }
 
-    #[cfg(windows)]
     #[test]
     fn presenter_hwnd_captures_retargets_raw_input_and_handles_f10_focus_and_teardown() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -5031,7 +4990,6 @@ mod tests {
         assert_eq!(raw_input_hwnd(), 0);
     }
 
-    #[cfg(windows)]
     #[test]
     fn per_thread_cursor_balances_across_thread_transfer_release_and_same_thread_retarget() {
         use std::sync::mpsc::sync_channel;
@@ -5208,7 +5166,6 @@ mod tests {
         assert_eq!(MockOsGuard::thread_cursor_counts(tid_main), (1, 1));
     }
 
-    #[cfg(windows)]
     #[test]
     fn raw_input_hwnd_serializes_concurrent_registrations_and_teardowns() {
         use std::sync::Barrier;
@@ -5314,7 +5271,6 @@ mod tests {
         assert_eq!(raw_input_hwnd(), 0);
     }
 
-    #[cfg(windows)]
     #[test]
     fn failed_raw_input_retarget_preserves_prior_capture_and_wm_input_ignores_non_owner() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -5388,7 +5344,6 @@ mod tests {
         assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::RegisterRaw(HWND_B)]);
     }
 
-    #[cfg(windows)]
     #[test]
     fn disabled_mnk_releases_capture_only_for_owning_hwnd() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;

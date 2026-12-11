@@ -12,7 +12,6 @@ blake3.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
 larp-core.workspace = true
-larp-tracy.workspace = true
 anyhow.workspace = true
 larp-formats.workspace = true
 larp-pipeline.workspace = true
@@ -39,12 +38,6 @@ cc = "1"
 
 [dev-dependencies]
 larp-shader = { workspace = true, features = ["host"] }
-
-[features]
-# Debugging switches (frame capture, the host debug layer, per-draw data).
-diagnostics = []
-# NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
-aftermath = []
 
 [lints]
 workspace = true

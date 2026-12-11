@@ -15,10 +15,7 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
-mod submitzones;
 pub mod framewaits;
-#[cfg(feature = "aftermath")]
-mod aftermath;
 mod allocators;
 mod askwhy;
 mod texheap;
@@ -35,9 +32,6 @@ mod drivercache;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
-/// What ends the host's render passes, counted.
-#[cfg(feature = "diagnostics")]
-mod passes;
 pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
@@ -47,9 +41,6 @@ mod bufobj;
 pub mod slotfree;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
 mod shows;
-/// Diagnostics: the slots a material's texture-index table names, by what each names.
-#[cfg(feature = "diagnostics")]
-pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
@@ -64,16 +55,6 @@ mod mvfg;
 pub mod capture;
 pub mod console;
 pub mod copyback;
-#[cfg(feature = "diagnostics")]
-mod constcheck;
-#[cfg(feature = "diagnostics")]
-pub mod passrec;
-#[cfg(feature = "diagnostics")]
-mod copystat;
-/// The diagnostics build's counting allocator, for the binary to wrap its
-/// own in.
-#[cfg(feature = "diagnostics")]
-pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
@@ -82,7 +63,6 @@ pub mod dxgi;
 pub mod fence;
 pub mod frame;
 mod finals;
-pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod halves;
@@ -92,8 +72,6 @@ mod host;
 pub mod nvapi;
 mod indirect;
 pub mod list;
-#[cfg(feature = "diagnostics")]
-mod loopreport;
 pub mod object;
 pub mod overlay;
 mod output_mode;
@@ -117,16 +95,8 @@ mod memory;
 mod shadow;
 mod safecopy;
 mod staging;
-#[cfg(feature = "diagnostics")]
-mod nullviews;
-#[cfg(feature = "diagnostics")]
-mod skinstat;
 pub mod signature;
 pub mod texevents;
-#[cfg(feature = "diagnostics")]
-mod pickwatch;
-#[cfg(feature = "diagnostics")]
-mod texlevels;
 mod tdr;
 mod texture;
 mod titleviews;
@@ -138,8 +108,6 @@ mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
-#[cfg(feature = "diagnostics")]
-mod writers;
 
 pub use host::{
     WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
@@ -153,11 +121,6 @@ pub use titleviews::title_memory_view;
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.
 pub fn mapping_call<T>(unmap: bool, f: impl FnOnce() -> T) -> T {
-    let _zone = if unmap {
-        larp_tracy::zone!("title memory: unmap a view")
-    } else {
-        larp_tracy::zone!("title memory: map a view")
-    };
     vmcalls::timed(f, |_| if unmap { vmcalls::Vm::Unmap } else { vmcalls::Vm::Map })
 }
 /// The runtime's memory-map calls other than mapping a view into a
@@ -172,9 +135,6 @@ pub enum MappingCall {
 /// timed with our own memory-map calls in diagnostics builds; `ok` says
 /// whether it did what it was asked (a split that failed is counted apart).
 pub fn mapping_call_of<T>(kind: MappingCall, f: impl FnOnce() -> T, ok: impl FnOnce(&T) -> bool) -> T {
-    let _zone = match kind {
-        MappingCall::Split => larp_tracy::zone!("title memory: split a placeholder"),
-    };
     vmcalls::timed(f, |r| match kind {
         MappingCall::Split if ok(r) => vmcalls::Vm::Split,
         MappingCall::Split => vmcalls::Vm::SplitFailed,
@@ -186,9 +146,6 @@ pub fn mapping_call_of<T>(kind: MappingCall, f: impl FnOnce() -> T, ok: impl FnO
 /// 4 placeholder splits not made as the range was known to be one
 /// placeholder, 5 of those mappings failing all the same).
 pub fn mapping_note(what: usize, n: u64) {
-    #[cfg(feature = "diagnostics")]
-    vmcalls::mapping_note(what, n);
-    #[cfg(not(feature = "diagnostics"))]
     let _ = (what, n);
 }
 /// Where a change of title memory's mapping comes from ([`mapping_change`]).
@@ -204,9 +161,6 @@ pub enum MappingOrigin {
 /// Diagnostics: one change of title memory's mapping from `origin`, mapping
 /// (`map`) or clearing `pages` pages.
 pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
-    #[cfg(feature = "diagnostics")]
-    vmcalls::mapping_change(origin, map, pages);
-    #[cfg(not(feature = "diagnostics"))]
     let _ = (origin, map, pages);
 }
 pub use watch::{

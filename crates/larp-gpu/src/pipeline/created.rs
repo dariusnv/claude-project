@@ -1701,70 +1701,6 @@ mod seed_tests {
         }
     }
 
-    /// Another program replaces the shader store between the seed and the
-    /// first save with one exactly as long but holding other containers: the
-    /// save must not trust the seed's hashes, or it leaves out a container
-    /// the list it appends to names. Covers replacement by rename, in-place
-    /// rewrite with a later timestamp, and in-place rewrite with the exact
-    /// same timestamp (e.g. FAT 2 s granularity or unclosed writer handles).
-    #[test]
-    fn a_first_save_rereads_when_a_file_is_replaced_with_same_length_contents() {
-        let a = super::super::shader("pixel", b"stored shader container A");
-        let b = super::super::shader("pixel", b"stored shader container B");
-        assert_eq!(a.container.len(), b.container.len());
-        assert_ne!(a.hash, b.hash);
-        for mode in ["renamed", "in-place", "in-place-same-mtime"] {
-            let dir = temp_dir(&format!("replaced-{mode}"));
-            let path = dir.join(SHADERS_FILE);
-            let seeded = file_of(SHADERS_TAG, &[&a.container], None);
-            std::fs::write(&path, &seeded).unwrap();
-            let seed = Mutex::new(None);
-            assert!(seed_like_listed(&dir, &seed).unwrap());
-            let mut disk = seed.into_inner().unwrap();
-            assert!(disk.as_ref().unwrap().shaders.contains(&a.hash));
-            // Untouched, the seed is trusted.
-            assert!(disk.as_ref().unwrap().still_seeded(&dir), "mode={mode}");
-
-            let replaced = file_of(SHADERS_TAG, &[&b.container], None);
-            assert_eq!(replaced.len(), seeded.len());
-            match mode {
-                "renamed" => {
-                    let staged = dir.join("staged.bin");
-                    std::fs::write(&staged, &replaced).unwrap();
-                    std::fs::rename(&staged, &path).unwrap();
-                }
-                "in-place" => {
-                    let then = std::fs::metadata(&path).unwrap().modified().unwrap();
-                    let mut file = OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
-                    file.write_all(&replaced).unwrap();
-                    file.set_modified(then + std::time::Duration::from_secs(2)).unwrap();
-                }
-                "in-place-same-mtime" => {
-                    let then = std::fs::metadata(&path).unwrap().modified().unwrap();
-                    let mut file = OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
-                    file.write_all(&replaced).unwrap();
-                    file.set_modified(then).unwrap();
-                    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), then);
-                }
-                _ => unreachable!(),
-            }
-            assert_eq!(std::fs::metadata(&path).unwrap().len(), seeded.len() as u64);
-            assert!(!disk.as_ref().unwrap().still_seeded(&dir), "mode={mode}: replacement seen");
-
-            let noted = Mutex::new(Some(Noted::default()));
-            let mut record = Record::new(false);
-            record.shader(&a);
-            let key = super::super::make::key_of(std::iter::once((a.stage, a.hash.as_str())), None);
-            noted.lock().unwrap().as_mut().unwrap().note(&key, &record, std::slice::from_ref(&a));
-            assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((1, 1)))), "mode={mode}");
-
-            let mut stored = Vec::new();
-            visit_shaders(&std::fs::read(&path).unwrap(), |_, body| stored.push(body.to_vec()));
-            assert_eq!(stored, [b.container.clone(), a.container.clone()], "mode={mode}: A written again");
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-    }
-
     #[test]
     fn an_unreadable_file_is_an_error_and_seeds_nothing() {
         // A folder where a file belongs: not a missing file, an error.
@@ -1966,5 +1902,69 @@ mod seed_tests {
              batch512_locks={lock_acquires_512} batch512_ms={batched_ms:.2}",
             seq_ms / par_ms.max(0.001),
         );
+    }
+
+    /// Another program replaces the shader store between the seed and the
+    /// first save with one exactly as long but holding other containers: the
+    /// save must not trust the seed's hashes, or it leaves out a container
+    /// the list it appends to names. Covers replacement by rename, in-place
+    /// rewrite with a later timestamp, and in-place rewrite with the exact
+    /// same timestamp (e.g. FAT 2 s granularity or unclosed writer handles).
+    #[test]
+    fn a_first_save_rereads_when_a_file_is_replaced_with_same_length_contents() {
+        let a = super::super::shader("pixel", b"stored shader container A");
+        let b = super::super::shader("pixel", b"stored shader container B");
+        assert_eq!(a.container.len(), b.container.len());
+        assert_ne!(a.hash, b.hash);
+        for mode in ["renamed", "in-place", "in-place-same-mtime"] {
+            let dir = temp_dir(&format!("replaced-{mode}"));
+            let path = dir.join(SHADERS_FILE);
+            let seeded = file_of(SHADERS_TAG, &[&a.container], None);
+            std::fs::write(&path, &seeded).unwrap();
+            let seed = Mutex::new(None);
+            assert!(seed_like_listed(&dir, &seed).unwrap());
+            let mut disk = seed.into_inner().unwrap();
+            assert!(disk.as_ref().unwrap().shaders.contains(&a.hash));
+            // Untouched, the seed is trusted.
+            assert!(disk.as_ref().unwrap().still_seeded(&dir), "mode={mode}");
+
+            let replaced = file_of(SHADERS_TAG, &[&b.container], None);
+            assert_eq!(replaced.len(), seeded.len());
+            match mode {
+                "renamed" => {
+                    let staged = dir.join("staged.bin");
+                    std::fs::write(&staged, &replaced).unwrap();
+                    std::fs::rename(&staged, &path).unwrap();
+                }
+                "in-place" => {
+                    let then = std::fs::metadata(&path).unwrap().modified().unwrap();
+                    let mut file = OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+                    file.write_all(&replaced).unwrap();
+                    file.set_modified(then + std::time::Duration::from_secs(2)).unwrap();
+                }
+                "in-place-same-mtime" => {
+                    let then = std::fs::metadata(&path).unwrap().modified().unwrap();
+                    let mut file = OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+                    file.write_all(&replaced).unwrap();
+                    file.set_modified(then).unwrap();
+                    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), then);
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), seeded.len() as u64);
+            assert!(!disk.as_ref().unwrap().still_seeded(&dir), "mode={mode}: replacement seen");
+
+            let noted = Mutex::new(Some(Noted::default()));
+            let mut record = Record::new(false);
+            record.shader(&a);
+            let key = super::super::make::key_of(std::iter::once((a.stage, a.hash.as_str())), None);
+            noted.lock().unwrap().as_mut().unwrap().note(&key, &record, std::slice::from_ref(&a));
+            assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((1, 1)))), "mode={mode}");
+
+            let mut stored = Vec::new();
+            visit_shaders(&std::fs::read(&path).unwrap(), |_, body| stored.push(body.to_vec()));
+            assert_eq!(stored, [b.container.clone(), a.container.clone()], "mode={mode}: A written again");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

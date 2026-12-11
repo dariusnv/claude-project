@@ -15,7 +15,6 @@
 //! our copying, logged with the copy statistics.
 
 // Only diagnostics builds count and log.
-#![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
@@ -72,21 +71,12 @@ const COUNTS: usize = 23;
 /// Why a buffer's host copy read title memory.
 #[derive(Clone, Copy)]
 pub(crate) enum Why {
-    /// The page was never copied before.
-    First,
-    /// The write watch or the guards said the page was written since.
-    Written,
-    /// The memory is not watched: copied whole at every refresh.
-    Unwatched,
     /// A root view read by the engine's size: copied whole, nothing asked.
     BySize,
     /// A final range, copied once per generation (`crate::finals`).
     Final,
 }
 
-const WHYS: usize = 5;
-const WHY_WORDS: [&str; WHYS] =
-    ["never copied before", "said written", "not watched", "a root view by size", "a final range's one copy"];
 
 struct Region {
     base: usize,
@@ -622,32 +612,6 @@ impl<const INLINE: usize> RangeSet<INLINE> {
             .iter()
             .any(|&(b, e)| b < end && at < e)
     }
-
-    #[cfg(feature = "diagnostics")]
-    fn parts(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
-        let count = self.count.load(Acquire);
-        if count == 0 || from >= to {
-            return Vec::new();
-        }
-        let mut parts = Vec::new();
-        let inline = count.min(INLINE);
-        for i in 0..inline {
-            let b = self.slots[i].0.load(Relaxed);
-            let e = self.slots[i].1.load(Relaxed);
-            if b < to && from < e {
-                parts.push((from.max(b), to.min(e)));
-            }
-        }
-        if count > INLINE {
-            for &(b, e) in self.overflow.read().unwrap_or_else(|e| e.into_inner()).iter() {
-                if b < to && from < e {
-                    parts.push((from.max(b), to.min(e)));
-                }
-            }
-        }
-        parts.sort_unstable();
-        parts
-    }
 }
 
 /// Inline capacity for [`WC_HEAPS`], [`COHERENT`], [`COMMITTED`],
@@ -777,12 +741,6 @@ pub(crate) fn in_wc_heap(at: usize, len: usize) -> bool {
 #[inline]
 pub(crate) fn meets_wc_heap(at: usize, len: usize) -> bool {
     WC_HEAPS.meets(at, len)
-}
-
-/// The parts of `[from, to)` in the write-combined heap, in order.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn wc_heap_parts(from: usize, to: usize) -> Vec<(usize, usize)> {
-    WC_HEAPS.parts(from, to)
 }
 
 /// Whether these arguments of `XMemVirtualAlloc` are the write-combined
@@ -929,11 +887,6 @@ pub(crate) fn untake(start: usize) -> bool {
     true
 }
 
-/// Taken buffers now and their bytes.
-pub(crate) fn taken_now() -> [u64; 2] {
-    std::array::from_fn(|i| TAKEN_NOW[i].load(Relaxed))
-}
-
 /// The alias pool's reservations now: (start, end).
 pub(crate) fn pool_ranges() -> Vec<(usize, usize)> {
     OWNED.pool_ranges()
@@ -980,195 +933,6 @@ static MAPPED_PAGES: std::sync::OnceLock<MappedPages> = std::sync::OnceLock::new
 /// ([`pool_pages`]) and its line ([`log_pool`]).
 pub fn mapped_pages_from(pages: MappedPages) {
     let _ = MAPPED_PAGES.set(pages);
-}
-
-/// Logs what the alias pool's reservation holds on the card and in
-/// physical pages: the host copies of buffers in it (`crate::shadow`), of
-/// textures in it (`textures`: each one's title memory, start and end, and
-/// its host copy's bytes, from `crate::resource::census`), and the
-/// physical pages the title mapped under it ([`MappedPages`]): how many
-/// distinct ones, how many of its addresses show one, and which of them
-/// lie under a host copy. The title maps one physical page under several
-/// resources whose passes do not overlap; a host copy is memory of its own
-/// per resource.
-///
-/// `LARP_ALIAS_POOL_DUMP=1`: with it, a line for each resource of the
-/// pool the layer knows (`all`: every texture whose object lies in it,
-/// with its host copy's bytes or 0 and its kind; and the buffers' host
-/// copies), with the physical pages under it as numbers of this dump's own
-/// (runs `a-b`): which resources the title has share pages, for working out
-/// offline how the host could share memory between them.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn log_pool(textures: &[(usize, usize, u64)], all: &[(usize, usize, u64, usize)]) {
-    const PAGE: usize = 64 << 10;
-    let mib = |v: u64| v as f64 / (1 << 20) as f64;
-    let pool = pool_ranges();
-    if pool.is_empty() {
-        tracing::debug!("memory of the alias pool: no reservation of it alive");
-        return;
-    }
-    let reserved: usize = pool.iter().map(|&(s, e)| e - s).sum();
-    // The ranges of each kind of host copy, by start, each with the
-    // highest end up to it (windows may overlap): an address page lies
-    // under one of them if the highest end among those starting before the
-    // page's end is past the page's start.
-    fn under(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-        ranges.sort_unstable();
-        let mut high = 0;
-        for range in &mut ranges {
-            high = high.max(range.1);
-            range.1 = high;
-        }
-        ranges
-    }
-    fn lies(ranges: &[(usize, usize)], at: usize) -> bool {
-        let i = ranges.partition_point(|&(s, _)| s < at + PAGE);
-        i > 0 && ranges[i - 1].1 > at
-    }
-    // Buffers' copies and windows', each as `crate::shadow` makes it in
-    // the card's memory (64 KiB steps).
-    let mut buffers = [0u64; 4];
-    let mut buffer_ranges = Vec::new();
-    static DUMP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("LARP_ALIAS_POOL_DUMP").is_some_and(|v| v == "1"));
-    let mut window_ranges = Vec::new();
-    for &(from, to) in &pool {
-        for (start, len, window) in crate::shadow::owned_in(from as u64, to as u64) {
-            let i = if window { 2 } else { 0 };
-            buffers[i] += 1;
-            buffers[i + 1] += len.next_multiple_of(PAGE as u64);
-            let range = (start as usize, (start + len) as usize);
-            if window { window_ranges.push(range) } else { buffer_ranges.push(range) }
-        }
-    }
-    let buffer_raw = buffer_ranges.clone();
-    let buffer_ranges = under(buffer_ranges);
-    let window_ranges = under(window_ranges);
-    let texture_ranges = under(textures.iter().map(|&(s, e, _)| (s, e)).collect());
-    let texture_host: u64 = textures.iter().map(|t| t.2).sum();
-    let texture_title: u64 = textures.iter().map(|t| (t.1 - t.0) as u64).sum();
-    let pages = match MAPPED_PAGES.get() {
-        None => "physical pages not known: larp_hle gave no way to ask".to_owned(),
-        Some(ask) => {
-            // Asked with no lock of ours held: `larp_hle` calls into
-            // this crate under its own lock.
-            let mut mapped = Vec::new();
-            let known = pool.iter().all(|&(from, to)| ask(from, to, &mut mapped));
-            if known && *DUMP {
-                // The physical pages by a number of this dump's, in the
-                // order of their own names.
-                let mut names: Vec<[usize; 2]> = mapped.iter().map(|m| m.1).collect();
-                names.sort_unstable();
-                names.dedup();
-                let number: std::collections::HashMap<[usize; 2], usize> = names.iter().enumerate().map(|(i, &n)| (n, i)).collect();
-                let by_address: std::collections::BTreeMap<usize, usize> = mapped.iter().map(|&(at, page)| (at, number[&page])).collect();
-                let line = |kind: &str, start: usize, end: usize, host: u64| {
-                    let mut runs = String::new();
-                    let mut run: Option<(usize, usize)> = None;
-                    let close = |run: (usize, usize), runs: &mut String| {
-                        if !runs.is_empty() {
-                            runs.push(',');
-                        }
-                        if run.0 == run.1 { runs.push_str(&run.0.to_string()) } else { runs.push_str(&format!("{}-{}", run.0, run.1)) }
-                    };
-                    for (_, &page) in by_address.range(start & !(PAGE - 1)..end) {
-                        run = match run {
-                            Some((a, b)) if page == b + 1 => Some((a, page)),
-                            Some(r) => {
-                                close(r, &mut runs);
-                                Some((page, page))
-                            }
-                            None => Some((page, page)),
-                        };
-                    }
-                    if let Some(r) = run {
-                        close(r, &mut runs);
-                    }
-                    tracing::debug!("alias pool dump: {kind} at {start:#x} title bytes {} host bytes {host} pages {runs}", end - start);
-                };
-                tracing::debug!("alias pool dump: begins, {} physical pages, {} textures, {} buffers", names.len(), all.len(), buffer_raw.len());
-                for &(start, end, host, kind) in all {
-                    line(crate::resource::KINDS[kind], start, end, host);
-                }
-                for &(start, end) in &buffer_raw {
-                    line("buffer", start, end, ((end - start) as u64).next_multiple_of(PAGE as u64));
-                }
-                tracing::debug!("alias pool dump: ends");
-            }
-            // Per address page: under a buffer's copy (1), a texture's (2),
-            // a window's (4). Per physical page: how many address pages
-            // show it, and the kinds of copy any of them lies under.
-            let mut by_address = [0u64; 4];
-            let mut physical: std::collections::HashMap<[usize; 2], (u64, u8)> =
-                std::collections::HashMap::with_capacity(mapped.len());
-            for &(at, page) in &mapped {
-                let kinds = u8::from(lies(&buffer_ranges, at))
-                    | u8::from(lies(&texture_ranges, at)) << 1
-                    | u8::from(lies(&window_ranges, at)) << 2;
-                for (bit, n) in by_address.iter_mut().take(3).enumerate() {
-                    *n += u64::from(kinds >> bit & 1);
-                }
-                by_address[3] += u64::from(kinds == 0);
-                let entry = physical.entry(page).or_default();
-                entry.0 += 1;
-                entry.1 |= kinds;
-            }
-            let shared: u64 = physical.values().filter(|p| p.0 > 1).map(|p| p.0).sum();
-            let most = physical.values().map(|p| p.0).max().unwrap_or(0);
-            // Distinct physical pages any of whose address pages lies under
-            // a buffer's copy, a texture's, either, a window's, none of
-            // these at any address.
-            let mut distinct = [0u64; 5];
-            for &(_, kinds) in physical.values() {
-                distinct[0] += u64::from(kinds & 1 != 0);
-                distinct[1] += u64::from(kinds & 2 != 0);
-                distinct[2] += u64::from(kinds & 3 != 0);
-                distinct[3] += u64::from(kinds & 4 != 0);
-                distinct[4] += u64::from(kinds == 0);
-            }
-            let page_mib = |n: u64| mib(n * PAGE as u64);
-            let [b, t, e, w, none] = distinct;
-            if !known {
-                "physical pages not known this time: a mapping call held their table".to_owned()
-            } else {
-                format!(
-                    "address pages mapped {} ({:.1} MiB) of {}; distinct physical pages under them {} ({:.1} MiB); \
-                     address pages whose physical page another address page of the pool shows too {}, the most address \
-                     pages one physical page shows at {most}; distinct physical pages any of whose address pages lies \
-                     under a buffer's host copy {b} ({:.1} MiB), a texture's {t} ({:.1} MiB), either {e} ({:.1} MiB), a \
-                     window's {w} ({:.1} MiB), none of these at any address {none} ({:.1} MiB); address pages under a \
-                     buffer's host copy {}, a texture's {}, a window's {}, none {}",
-                    mapped.len(),
-                    page_mib(mapped.len() as u64),
-                    reserved / PAGE,
-                    physical.len(),
-                    page_mib(physical.len() as u64),
-                    shared,
-                    page_mib(b),
-                    page_mib(t),
-                    page_mib(e),
-                    page_mib(w),
-                    page_mib(none),
-                    by_address[0],
-                    by_address[1],
-                    by_address[2],
-                    by_address[3],
-                )
-            }
-        }
-    };
-    tracing::debug!(
-        "memory of the alias pool: reserved {} ({:.1} MiB); host copies of buffers in it {} {:.1} MiB, of windows \
-         outside buffers {} {:.1} MiB, of textures {} {:.1} MiB ({:.1} MiB of title memory); {pages}",
-        pool.iter().map(|&(s, e)| format!("{s:#x}+{:#x}", e - s)).collect::<Vec<_>>().join(", "),
-        mib(reserved as u64),
-        buffers[0],
-        mib(buffers[1]),
-        buffers[2],
-        mib(buffers[3]),
-        textures.len(),
-        mib(texture_host),
-        mib(texture_title),
-    );
 }
 
 /// The owned ranges as they change with a reservation of `[base, base +
@@ -1333,22 +1097,6 @@ fn counters(regions: &[Region], at: usize) -> (&[AtomicU64; COUNTS], usize) {
     (smallest(regions, at).map_or(&OUTSIDE, |r| &r.counts), border)
 }
 
-/// One event at `from` with `bytes[from..to)` split at the borders of the
-/// reservations.
-fn count(from: usize, to: usize, event: Count, bytes: Count) {
-    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    let mut at = from;
-    while at < to {
-        let (c, border) = counters(&regions, at);
-        if at == from {
-            c[event as usize].fetch_add(1, Relaxed);
-        }
-        let upto = border.min(to);
-        c[bytes as usize].fetch_add((upto - at) as u64, Relaxed);
-        at = upto;
-    }
-}
-
 /// The console's "GPU execute-read" label in a reservation's protection:
 /// on the graphics heap only the transient pool carries it (R2;
 /// the census line of reservation
@@ -1377,58 +1125,10 @@ fn in_execute_read_slow(regions: &[Region], at: usize, end: usize) -> bool {
         && !regions.iter().any(|r| r.base > at && r.base < end && r.len < holder.len)
 }
 
-/// The base of the smallest reservation that holds `address`, 0 if none does.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn base_of(address: usize) -> usize {
-    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    regions
-        .iter()
-        .filter(|r| r.base <= address && address - r.base < r.len)
-        .min_by_key(|r| r.len)
-        .map_or(0, |r| r.base)
-}
-
-/// The reservation at `base` (as [`base_of`] gives it) in words: its range
-/// and what it is, by the class the layer knows it as, else by its labels.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn describe(base: usize) -> String {
-    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    let Some(r) = regions.iter().filter(|r| r.base == base).min_by_key(|r| r.len) else {
-        return "memory in no reservation".to_owned();
-    };
-    let class = if in_wc_heap(r.base, r.len) {
-        "the write-combined heap".to_owned()
-    } else if owned(r.base, r.len) {
-        "the alias pool".to_owned()
-    } else {
-        format!("flags {:#x}, protection {:#x}: {}", r.flags, r.protect, words(r.flags, r.protect))
-    };
-    format!("reservation {:#x}+{:#x} ({class})", r.base, r.len)
-}
-
-/// A refresh of a host copy was asked about title memory `[from, from + len)`
-/// and took `us`. The time goes to the reservation the range starts in.
-pub(crate) fn refreshed(from: usize, len: usize, us: u64) {
-    count(from, from + len, Count::Refreshes, Count::Asked);
-    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    counters(&regions, from).0[Count::RefreshUs as usize].fetch_add(us, Relaxed);
-}
-
-/// Title memory `[from, to)` was read into a buffer's host copy.
-pub(crate) fn read(from: usize, to: usize) {
-    count(from, to, Count::Reads, Count::Read);
-}
-
 /// Title memory `[from, to)` is read into a buffer's host copy for this
 /// reason (counted beside [`read`]; what no caller gives a reason for shows
 /// as the difference).
 pub(crate) fn why(from: usize, to: usize, why: Why) {
-    #[cfg(feature = "diagnostics")]
-    crate::finals::reading(match why {
-        Why::First | Why::Written | Why::Unwatched => crate::finals::Reader::Refresh,
-        Why::BySize => crate::finals::Reader::BySize,
-        Why::Final => crate::finals::Reader::Once,
-    });
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     let mut at = from;
     while at < to {
@@ -1437,13 +1137,6 @@ pub(crate) fn why(from: usize, to: usize, why: Why) {
         c[Count::Why as usize + why as usize].fetch_add((upto - at) as u64, Relaxed);
         at = upto;
     }
-}
-
-/// A refresh that starts at `from` spent `us` asking which pages were
-/// written.
-pub(crate) fn asked(from: usize, us: u64) {
-    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    counters(&regions, from).0[Count::AskUs as usize].fetch_add(us, Relaxed);
 }
 
 /// Reservations told since the start ([`reserved`]): what a list taken
@@ -1505,61 +1198,6 @@ pub(crate) fn graphics_heap() -> Vec<(u64, u64)> {
         }
     }
     runs
-}
-
-/// `len` bytes at `from` were read by one of the two functions every read
-/// of title memory goes through (`crate::host::copy_mapped`, `read_into`).
-pub(crate) fn read_any(from: usize, len: usize) {
-    count(from, from + len, Count::AllReads, Count::AllRead);
-    #[cfg(feature = "diagnostics")]
-    crate::finals::read(from, len);
-}
-
-/// Title memory `[from, from + len)` was compared with what shaders left in
-/// its host copy after a submission, and `written` bytes of it put back.
-pub(crate) fn compared(from: usize, len: usize, written: usize) {
-    count(from, from + len, Count::Compares, Count::Compared);
-    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    counters(&regions, from).0[Count::WrittenBack as usize].fetch_add(written as u64, Relaxed);
-}
-
-/// A refresh of a host copy of memory the GPU owns was
-/// asked for `[from, from + len)` and not made.
-pub(crate) fn kept(from: usize, len: usize) {
-    count(from, from + len, Count::Kept, Count::KeptBytes);
-}
-
-/// Shaders of a list may write `[from, from + len)` of
-/// a host copy of memory the GPU owns; nothing is snapshotted, compared or
-/// put back.
-pub(crate) fn unbacked(from: usize, len: usize) {
-    count(from, from + len, Count::Unbacked, Count::UnbackedBytes);
-}
-
-/// A GPU copy of the title's of `len` bytes from `src`
-/// to `dst` was done on the card between host copies; counted where the
-/// side the GPU owns is (the destination if both are).
-pub(crate) fn on_card(dst: usize, src: usize, len: usize) {
-    let at = if owned(dst, len) { dst } else { src };
-    count(at, at + len, Count::OnCard, Count::OnCardBytes);
-}
-
-/// A copy done in title memory writes `[to, to + len)`.
-pub(crate) fn into(to: usize, len: usize) {
-    if !touches_owned(to, len) {
-        return;
-    }
-    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    let mut at = to;
-    while at < to + len {
-        let (c, border) = counters(&regions, at);
-        let upto = border.min(to + len);
-        // (Only where the GPU owns the memory: the line is the pool's.)
-        if owned(at, 1) {
-            c[Count::Into as usize].fetch_add((upto - at) as u64, Relaxed);
-        }
-        at = upto;
-    }
 }
 
 /// What still went through title memory where the GPU
@@ -1707,184 +1345,6 @@ pub(crate) fn stale_read(at: usize, len: usize, from: &'static std::panic::Locat
             "title memory read inside a buffer the GPU owns: the bytes there are not what the GPU holds \
              (a reader's first 16 said, then each that doubles its count)"
         );
-    }
-}
-
-/// The stale reads by reader since the start, most bytes first.
-pub(crate) fn stale_readers() -> Vec<(String, u64, u64)> {
-    let by = STALE_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out: Vec<(String, u64, u64)> = by.iter().map(|e| (e.0.to_string(), e.1, e.2)).collect();
-    out.sort_by(|a, b| b.2.cmp(&a.2));
-    out
-}
-
-/// The console's protection bits in words.
-fn words(flags: u64, protect: u32) -> String {
-    let mut w = Vec::new();
-    w.push(match flags & 3 {
-        1 => "reached by the CPU only",
-        2 => "reached by the GPU only",
-        3 => "reached by both",
-        _ => "reached by neither",
-    });
-    w.push(match protect & 0xff {
-        1 => "CPU no access",
-        2 => "CPU read-only",
-        4 => "CPU read-write",
-        _ => "CPU other",
-    });
-    for (bit, word) in [
-        (0x400, "write-combined"),
-        (0x800, "GPU no access"),
-        (0x1000, "GPU read-only"),
-        (0x2000, "GPU read-write"),
-        (0x4000, "GPU execute"),
-        (0x8000, "GPU execute-read"),
-        (0x1_0000, "GPU execute-read-write"),
-        (0x2_0000, "GPU coherent"),
-        (0x4_0000, "GPU uncached"),
-    ] {
-        if protect & bit != 0 {
-            w.push(word);
-        }
-    }
-    w.join(", ")
-}
-
-/// Logs the counts per frame, the reservations with most bytes read first,
-/// and once the whole table.
-pub(crate) fn log(frames: f64) {
-    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    static TABLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    if TABLE.swap(regions.len(), Relaxed) != regions.len() {
-        tracing::debug!("  the title's reservations: {} (an address belongs to the smallest that holds it)", regions.len());
-        let mut all: Vec<&Region> = regions.iter().collect();
-        all.sort_by_key(|r| (r.base, std::cmp::Reverse(r.len)));
-        for r in all {
-            tracing::debug!(
-                "  reservation {:#x}+{:#x} ({:.1} MB): allocation type {:#x}, XMem flags {:#x}, protection {:#x} ({})",
-                r.base,
-                r.len,
-                r.len as f64 / 1e6,
-                r.kind,
-                r.flags,
-                r.protect,
-                words(r.flags, r.protect),
-            );
-        }
-    }
-    let take = |c: &[AtomicU64; COUNTS]| -> [f64; COUNTS] { std::array::from_fn(|i| c[i].swap(0, Relaxed) as f64 / frames) };
-    let mut rows: Vec<(String, [f64; COUNTS])> = regions
-        .iter()
-        .map(|r| {
-            (
-                format!("{:#x}+{:#x} (flags {:#x}, protection {:#x}: {})", r.base, r.len, r.flags, r.protect, words(r.flags, r.protect)),
-                take(&r.counts),
-            )
-        })
-        .collect();
-    rows.push(("none (memory in no reservation)".to_string(), take(&OUTSIDE)));
-    rows.retain(|(_, c)| c.iter().any(|&v| v > 0.0));
-    rows.sort_by(|a, b| b.1[Count::AllRead as usize].total_cmp(&a.1[Count::AllRead as usize]));
-    let sum = |i: Count| rows.iter().map(|(_, c)| c[i as usize]).sum::<f64>();
-    tracing::debug!(
-        "  title memory by the title's reservations, per frame: {:.0} refreshes of buffers' host copies asked about {:.1} MB \
-         in {:.1} ms; {:.1} MB read into those copies in {:.0} reads; {:.1} MB read for any purpose in {:.0} reads; {:.1} MB \
-         compared after submissions in {:.0} ranges, {:.2} MB of it written back (bytes are split at the reservations' \
-         borders; a refresh's time and a range's written-back bytes go where it starts)",
-        sum(Count::Refreshes),
-        sum(Count::Asked) / 1e6,
-        sum(Count::RefreshUs) / 1e3,
-        sum(Count::Read) / 1e6,
-        sum(Count::Reads),
-        sum(Count::AllRead) / 1e6,
-        sum(Count::AllReads),
-        sum(Count::Compared) / 1e6,
-        sum(Count::Compares),
-        sum(Count::WrittenBack) / 1e6,
-    );
-    for (name, c) in rows {
-        let v = |i: Count| c[i as usize];
-        tracing::debug!(
-            "  by reservation {name}: {:.0} refreshes asked about {:.1} MB in {:.1} ms; {:.2} MB read into copies in {:.0} \
-             reads; {:.2} MB read for any purpose in {:.0} reads; {:.2} MB compared in {:.0} ranges, {:.3} MB written back",
-            v(Count::Refreshes),
-            v(Count::Asked) / 1e6,
-            v(Count::RefreshUs) / 1e3,
-            v(Count::Read) / 1e6,
-            v(Count::Reads),
-            v(Count::AllRead) / 1e6,
-            v(Count::AllReads),
-            v(Count::Compared) / 1e6,
-            v(Count::Compares),
-            v(Count::WrittenBack) / 1e6,
-        );
-        let given: f64 = (0..WHYS).map(|i| c[Count::Why as usize + i]).sum();
-        if v(Count::Read) > 0.0 || v(Count::AskUs) > 0.0 {
-            let whys: Vec<String> = (0..WHYS)
-                .filter(|&i| c[Count::Why as usize + i] > 0.0)
-                .map(|i| format!("{} {:.2} MB", WHY_WORDS[i], c[Count::Why as usize + i] / 1e6))
-                .collect();
-            tracing::debug!(
-                "    its refreshes asked what was written for {:.1} ms; read into copies because: {}; no reason given {:.2} MB",
-                v(Count::AskUs) / 1e3,
-                if whys.is_empty() { "nothing".to_owned() } else { whys.join(", ") },
-                (v(Count::Read) - given).max(0.0) / 1e6,
-            );
-        }
-        if (Count::Kept as usize..=Count::Into as usize).any(|i| c[i] > 0.0) {
-            tracing::debug!(
-                "    owned by the GPU: {:.0} refreshes of its host copies not made ({:.1} MB asked); {:.0} ranges shaders \
-                 may write not compared ({:.1} MB); {:.1} of the title's copies done on the card between host copies \
-                 ({:.2} MB); {:.3} MB written into its title memory by copies done there",
-                v(Count::Kept),
-                v(Count::KeptBytes) / 1e6,
-                v(Count::Unbacked),
-                v(Count::UnbackedBytes) / 1e6,
-                v(Count::OnCard),
-                v(Count::OnCardBytes) / 1e6,
-                v(Count::Into) / 1e6,
-            );
-        }
-    }
-    {
-        let owned: Vec<(usize, usize)> =
-            owned_map().map.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&s, v)| (s, v.0 - s)).collect();
-        let [copies, bytes, windows] = crate::shadow::owned_copies();
-        let refused: Vec<String> = REFUSED
-            .iter()
-            .zip(REFUSED_WORDS)
-            .filter(|(n, _)| n.load(Relaxed) > 0)
-            .map(|(n, w)| format!("{} {w}", n.load(Relaxed)))
-            .collect();
-        let [taken, taken_bytes] = taken_now();
-        tracing::debug!(
-            "  memory the GPU owns: {} alias pool ranges ({}) and {taken} taken buffers of the write-combined heap \
-             ({:.1} MB); {copies} host copies alive in the card's memory ({:.1} MB), {windows} of them windows \
-             outside buffers; since the start: {}",
-            owned.len(),
-            owned.iter().map(|(b, n)| format!("{b:#x}+{n:#x}")).collect::<Vec<_>>().join(", "),
-            taken_bytes as f64 / 1e6,
-            bytes as f64 / 1e6,
-            if refused.is_empty() { "nothing went through title memory".to_owned() } else { refused.join("; ") },
-        );
-        if ANY_TAKEN.load(Relaxed) || STALE[0].load(Relaxed) > 0 {
-            let frame = [STALE[2].swap(0, Relaxed), STALE[3].swap(0, Relaxed)];
-            let readers = stale_readers();
-            tracing::debug!(
-                "  memory the GPU owns, title memory read inside taken buffers by readers with no path to the card \
-                 (stale bytes): per frame {:.1} reads, {:.3} MB; since the start {} reads, {:.2} MB; by reader: {}",
-                frame[0] as f64 / frames,
-                frame[1] as f64 / 1e6 / frames,
-                STALE[0].load(Relaxed),
-                STALE[1].load(Relaxed) as f64 / 1e6,
-                if readers.is_empty() {
-                    "none".to_owned()
-                } else {
-                    readers.iter().take(12).map(|(at, n, b)| format!("{at} {n} reads {:.2} MB", *b as f64 / 1e6)).collect::<Vec<_>>().join(", ")
-                },
-            );
-        }
     }
 }
 
@@ -2232,15 +1692,13 @@ mod tests {
                 for step in 0..ITERS {
                     let slot = step & 31;
                     let base = 0x1000_0000 + slot * 0x1_0000;
-                    {
-                        let mut t = idx_ref.write();
-                        if t.map.contains_key(&base) {
-                            assert!(t.remove_taken(base).is_some());
-                        } else {
-                            assert!(t.insert_taken(base, base + 0x4000));
-                        }
-                        idx_ref.fast.publish(&t);
+                    let mut t = idx_ref.write();
+                    if t.map.contains_key(&base) {
+                        assert!(t.remove_taken(base).is_some());
+                    } else {
+                        assert!(t.insert_taken(base, base + 0x4000));
                     }
+                    idx_ref.fast.publish(&t);
                 }
                 done_ref.store(true, Release);
             });

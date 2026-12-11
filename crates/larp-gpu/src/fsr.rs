@@ -273,7 +273,6 @@ fn title_version(desc: *const u8) -> Option<u32> {
 /// none). Returns the context and the runtime's result; a refused context
 /// has no runtime, and its dispatches record nothing.
 pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
-    let _zone = larp_tracy::zone!("upscaler: FidelityFX context");
     let name = library.name();
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<CreateUpscale>().read_unaligned() };
@@ -395,22 +394,12 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
-/// What the card's time in a dispatch of `library`'s upscaler goes under
-/// (`crate::cardzones`).
-pub(crate) fn card_name(library: ffx::Library) -> &'static str {
-    match library {
-        ffx::Library::Amd => "layer: FSR upscaling",
-        ffx::Library::Ditto => "layer: DittoSR upscaling",
-    }
-}
-
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
 /// the host texture is, the runtime's views being made of it), and the
 /// layer's sharpening ([`crate::sharpen`]; the title asks none).
 pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
-    let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
     let Some(runtime) = ctx.runtime.clone() else {
@@ -422,8 +411,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        // Time the dispatch as its own zone in the `LARP_CARD_TIMES` sums.
-        crate::cardzones::own(list, "layer: upscaler (FSR)");
         let named = title.resources.map(|r| r.resource as This);
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
@@ -461,7 +448,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     None => ffx::Resource::NONE,
                 };
             }
-            crate::cardzones::own(list, card_name(runtime.library));
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
@@ -495,7 +481,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         list.hold(Box::new(runtime.clone()));
         if result != ffx::OK {
             once_failed("dispatching", result);
-            crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
             return;
         }
         EVALUATED.fetch_add(1, Relaxed);
@@ -520,28 +505,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
             },
         );
-        crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);
     }
     code
-}
-
-/// The FSR part of the upscaler's report line (diagnostics builds).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) -> String {
-    let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;
-    format!(
-        "FidelityFX (FSR, DittoSR) {:.2} dispatched, {:.2} failed, {:.2} with nothing recorded (no host list, resource or context); since \
-         the start {} contexts made, {} destroyed, {} refused",
-        per(&EVALUATED),
-        per(&FAILED),
-        per(&SKIPPED),
-        CREATED.load(Relaxed),
-        DESTROYED.load(Relaxed),
-        REFUSED.load(Relaxed),
-    )
 }
 
 

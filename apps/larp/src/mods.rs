@@ -22,7 +22,6 @@ use std::sync::OnceLock;
 /// Non-system `winmm.dll` proxy loaded beside `larp.exe` by [`load_winmm`].
 static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
 
-#[cfg(windows)]
 fn load_library(path: &Path) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::GetLastError;
@@ -36,17 +35,6 @@ fn load_library(path: &Path) -> Result<(), u32> {
     } else {
         Ok(())
     }
-}
-
-#[cfg(not(windows))]
-fn load_library(_path: &Path) -> Result<(), u32> {
-    Err(0)
-}
-
-/// Whether an external MFG Unlocker DLL was loaded.
-#[allow(dead_code)]
-pub fn mfg_loaded() -> bool {
-    larp_hle::mfg::external_loaded()
 }
 
 /// Whether MFG Unlocker is asked for: `LARP_MFG_UNLOCKER=1`/`true`/`on` (the
@@ -432,7 +420,6 @@ pub fn load_all(host: crate::host_name::Guard) {
 /// Loads (or finds) `winmm.dll` and says which one it is: the proxy beside
 /// `larp.exe`, loaded by its full path, or Windows' own. Skips loading if
 /// an external MFG Unlocker already loaded.
-#[cfg(windows)]
 fn load_winmm(host_name: Option<&str>) {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, LoadLibraryW};
@@ -504,9 +491,6 @@ fn load_winmm(host_name: Option<&str>) {
         println!("mods           winmm.dll beside larp.exe NOT in use: Windows' own was loaded first");
     }
 }
-
-#[cfg(not(windows))]
-fn load_winmm(_host_name: Option<&str>) {}
 
 #[cfg(test)]
 mod load_folders_tests {

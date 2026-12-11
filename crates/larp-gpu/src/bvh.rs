@@ -15,8 +15,6 @@
 //! or not at all (`apps/larp` `bvh_builder`); without them nothing builds the title's
 //! structures, and the builder's own programs never run (`crate::pipeline`, `of_builder`).
 
-#[cfg(feature = "diagnostics")]
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Set once the four are in place (see [`hooked`]).
@@ -115,7 +113,6 @@ pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
 /// answer for the D3D12 inputs at `inputs` (`crate::rt`), or without host ray tracing the
 /// DLL's own.
 pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
-    let _zone = larp_tracy::zone!("ray tracing: the title asks a structure's sizes");
     match crate::rt::prebuild(inputs as u64, stream as u64) {
         Some(sizes) if !info.is_null() => {
             // SAFETY: the title's out-parameter, 24 bytes it gave for the answer.
@@ -135,7 +132,6 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
 /// In place of `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X(
 /// list, count, descs)`: the host structures alone.
 pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *const u8) {
-    let _zone = larp_tracy::zone!("ray tracing: the title builds structures");
     crate::rt::built(list, count, descs);
 }
 
@@ -144,7 +140,6 @@ pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *cons
 /// call is an HRESULT (E_INVALIDARG for a source that is not dehydrated); the host
 /// build does not read the source, and answers S_OK.
 pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
-    let _zone = larp_tracy::zone!("ray tracing: the title rehydrates structures");
     crate::rt::rehydrated(list, count, descs, cpu);
     0
 }
@@ -153,7 +148,6 @@ pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *
 /// source, mode)` (the title compacts with it): the host structures alone (a compaction
 /// compacts the host's).
 pub extern "system" fn copy(_this: usize, list: usize, dest: u64, source: u64, mode: u32) {
-    let _zone = larp_tracy::zone!("ray tracing: the title copies a structure");
     crate::rt::copied(list, dest, source, mode);
 }
 
@@ -226,109 +220,6 @@ pub(crate) fn in_arena(at: u64) -> bool {
     // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
     let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(entry as usize) };
     owns(arena, at) != 0
-}
-
-/// The title's count of failed allocations of structure memory since its start (the larger of
-/// its two qwords: `rt_scene_render_update` copies the one into the other at each update and
-/// the allocators add to one); `None` where not known for this build.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn alloc_failures() -> Option<u64> {
-    let at = FAILURES.load(Ordering::Acquire) as u64;
-    if at == 0 {
-        return None;
-    }
-    Some(read::<u64>(at)?.max(read::<u64>(at + 8)?))
-}
-
-/// Binds since the last report of each program that walks structures ([`walker_bound`]).
-#[cfg(feature = "diagnostics")]
-static WALKS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
-
-/// A compute program that reads title memory by address, or traces a host structure, is bound for a dispatch (diagnostics): one of the title's programs with a node
-/// test, the only ones that do either (64 of them; [`WALKERS`] names the 13 read so far).
-/// Counted by program for the report.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn walker_bound(hash: &str) {
-    let mut w = WALKS.lock().unwrap_or_else(|e| e.into_inner());
-    match w.iter_mut().find(|e| e.0 == hash) {
-        Some(e) => e.1 += 1,
-        None => w.push((hash.to_owned(), 1)),
-    }
-}
-
-/// The frame line (diagnostics).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    let mut walks = std::mem::take(&mut *WALKS.lock().unwrap_or_else(|e| e.into_inner()));
-    if !walks.is_empty() {
-        walks.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let text: Vec<String> = walks
-            .iter()
-            .map(|(hash, n)| {
-                let name = WALKERS.iter().find(|w| w.0 == hash).map_or("", |w| w.1);
-                format!("{hash} {name} {:.2}", *n as f64 / frames)
-            })
-            .collect();
-        tracing::debug!(
-            "  programs that walk structures, binds for a dispatch per frame ({} programs): {}",
-            walks.len(),
-            text.join(", ")
-        );
-    }
-    crate::memory::report(frames);
-}
-
-/// The title's programs that walk structures (`image_bvh*`): larp hash,
-/// name.
-#[cfg(feature = "diagnostics")]
-const WALKERS: [(&str, &str); 13] = [
-    ("0873f80dd84a3c5c", "RaytraceShadows_Mixed"),
-    ("17829ac71aab4e8d", "RTDistantShadowTraceTemporalUpsample4X32_Tiled"),
-    ("32ed072b9f845048", "LaserLightShadowRaytracing"),
-    ("3592426e3e9142d8", "Primary_GatherVBuffer_WithFar"),
-    ("36f04a4ed0ad1d9b", "GatherAlphaVBuffer_WithFar"),
-    ("559d9f0184e15fe3", "TraceShadowRays_Checkerboard"),
-    ("6d7fe7745ab9c6d8", "RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar"),
-    ("a1b20bc47e3c9597", "RTDistantShadowTrace32_Tiled"),
-    ("afeea48bbb9913ad", "RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled"),
-    ("b58eb3ca6ee46427", "IrradianceCache_GatherVBuffer_WithFar"),
-    ("e8c962358d862e3f", "RTDistantShadowTraceLeakPlug32_Tiled"),
-    ("f22a76fcb967ee59", "ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar"),
-    ("f607780aa8e502d0", "IrradianceCache_ShadowTrace_WithFar"),
-];
-
-/// In the timing run (`LARP_GPU_TIMING`): the card's time of each program that walks
-/// structures (diagnostics). `by`: the commands' time by what they ran (`copystat.rs`): count,
-/// microseconds, the longest.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
-    let hash_of = |what: &str| -> Option<String> {
-        let at = what.find("[compute ")? + "[compute ".len();
-        Some(what[at..].chars().take(16).collect())
-    };
-    let ms = |us: u64| us as f64 / 1e3 / frames;
-    let mut walks: Vec<(&'static str, u64, u64, u64)> = Vec::new();
-    for (what, (n, us, longest)) in by {
-        let Some(hash) = hash_of(what) else { continue };
-        if let Some((_, name)) = WALKERS.iter().find(|(h, _)| *h == hash) {
-            match walks.iter_mut().find(|w| w.0 == *name) {
-                Some(w) => (w.1, w.2, w.3) = (w.1 + n, w.2 + us, w.3.max(*longest)),
-                None => walks.push((name, *n, *us, *longest)),
-            }
-        }
-    }
-    walks.sort_by_key(|w| std::cmp::Reverse(w.2));
-    let walk_text: Vec<String> = walks
-        .iter()
-        .map(|(name, n, us, longest)| {
-            format!("{name} {:.2} ms in {:.1} (longest {:.2} ms)", ms(*us), *n as f64 / frames, *longest as f64 / 1e3)
-        })
-        .collect();
-    tracing::debug!(
-        "  the card's time (timing run), ray tracing: the programs that walk structures {:.1} ms a frame: {}",
-        ms(walks.iter().map(|w| w.2).sum()),
-        if walk_text.is_empty() { "none".to_owned() } else { walk_text.join(", ") },
-    );
 }
 
 #[cfg(test)]

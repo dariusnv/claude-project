@@ -231,20 +231,6 @@ impl Bools {
         b
     }
 
-    /// A table with the nodes and variables of `self`, without its memo of results.
-    fn same_nodes(&self) -> Self {
-        Bools {
-            nodes: self.nodes.clone(),
-            unique: self.unique.clone(),
-            memo: vec![[u32::MAX; 4]; MEMO_MIN],
-            memo_stored: 0,
-            atoms: self.atoms.clone(),
-            born: self.born.clone(),
-            ids: self.ids.clone(),
-            overflow: self.overflow,
-        }
-    }
-
     /// `x`, a node of `other`, as a node here: its Shannon expansion rebuilt in this
     /// table's order, so the same function. `memo` holds the nodes of `other` this
     /// made before. Every atom of `other` has a variable here.
@@ -658,15 +644,6 @@ impl Reordered {
         if self.b.overflowed() {
             return None;
         }
-        if cfg!(feature = "diagnostics") {
-            let (back, memo) = self.back.get_or_insert_with(|| (of.same_nodes(), Map::default()));
-            let again = back.import(&self.b, r, memo);
-            // (a copy too full to finish proves nothing either way)
-            assert!(
-                back.overflowed() || again == x,
-                "a lane boolean reordered for lowering is another function"
-            );
-        }
         Some(r)
     }
 
@@ -798,7 +775,6 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
-    let _zone = larp_tracy::zone!("shader: structurise");
     let mut l = Lanes::new(program)?;
     l.wide = wide.clone();
     for &b in wide {
@@ -2069,17 +2045,5 @@ mod tests {
         let mut fresh = Bools::new();
         same_as_reference(&mut fresh, 0xE703_7ED1_A0B4_28DB, 9, 4_000, usize::MAX);
         assert_eq!(b.nodes, fresh.nodes);
-    }
-
-    #[test]
-    fn same_nodes_keeps_the_numbering() {
-        let mut b = Bools::new();
-        same_as_reference(&mut b, 0x8EBC_6AF0_9C88_C6E3, 8, 3_000, usize::MAX);
-        let mut c = b.same_nodes();
-        unique_holds_every_node(&mut c);
-        let n = b.nodes.len() as u32;
-        let (x, y) = (Bool(n - 1), Bool(n - 2));
-        assert_eq!(b.xor(x, y), c.xor(x, y));
-        assert_eq!(b.nodes, c.nodes);
     }
 }

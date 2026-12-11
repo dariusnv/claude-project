@@ -1676,64 +1676,6 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
     Ok(())
 }
 
-/// The title's function that calls a render phase, as it was; the offset
-/// of the phase's number in its record; and for each number the names of
-/// its zone on the card's rows and of its zone on the recording thread.
-static PHASE_INVOKE: AtomicUsize = AtomicUsize::new(0);
-static PHASE_ID: AtomicUsize = AtomicUsize::new(0);
-static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
-
-/// In place of the title's call of a render phase: the same call, with the
-/// phase named to the layer for as long as it records
-/// (`larp_hle::cardzones::title_records`), and a zone on this thread.
-extern "system" fn phase_invoke(phase: usize) -> u64 {
-    // SAFETY: the address the detour stored, of the function's moved start.
-    let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
-    // SAFETY: the title's record of the phase, which it is about to read.
-    let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
-    let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
-    let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
-    let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
-    let result = original(phase);
-    larp_hle::cardzones::title_records(before);
-    result
-}
-
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
-pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
-        return;
-    }
-    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
-    let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
-        tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
-        return;
-    };
-    PHASE_ID.store(phases.id, Ordering::Relaxed);
-    let _ = PHASE_NAMES.set(
-        (0..256u32)
-            .map(|id| -> (&'static str, &'static str) {
-                let text = match phases.names.iter().find(|(n, _)| *n == id) {
-                    Some((_, name)) => format!("phase {id}: {name}"),
-                    None => format!("phase {id}"),
-                };
-                let recorded = format!("title records {text}");
-                (Box::leak(text.into_boxed_str()), Box::leak(recorded.into_boxed_str()))
-            })
-            .collect(),
-    );
-    let f = phases.invoke;
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`, and no title code runs yet.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
-        Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
-    }
-}
-
 /// `frame_render_phases_create` as it was.
 static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 
@@ -1993,10 +1935,6 @@ pub fn descriptor_tables(blake3_hex: &str, base: usize) {
     }
 }
 
-/// The title's functions as they were, for the write-combined heap's
-/// detours below.
-#[cfg(feature = "diagnostics")]
-static RING_LOCK: AtomicUsize = AtomicUsize::new(0);
 static TEX_UNLOCK: AtomicUsize = AtomicUsize::new(0);
 static RELEASE_PARTS: AtomicUsize = AtomicUsize::new(0);
 static RING_FILL: AtomicUsize = AtomicUsize::new(0);
@@ -2006,10 +1944,6 @@ static TAKEN_RINGS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 /// The functions that make rings whose members are buffer objects, as they
 /// were.
 static OBJECT_RINGS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
-/// The open-lock diagnostic's rings: where their globals are, and their
-/// offsets in the image (their names).
-#[cfg(feature = "diagnostics")]
-static WATCHED_RINGS: [(AtomicUsize, AtomicUsize); 2] = [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 2];
 
 /// A title buffer's fields the write-combined heap's events need, as
 /// `larp_game::hooks::WcHeapWrites` lays them out, and its bind flags
@@ -2047,57 +1981,6 @@ pub(crate) unsafe fn lock_at(lock: *const u8) -> larp_hle::wcheap::Lock {
             mode: lock.add(0x3C).read(),
             resource: (!resource.is_null()).then(|| resource_at(resource)),
         }
-    }
-}
-
-/// In place of `gbuf_ring_lock_write(ring, lock) -> bool` (diagnostics
-/// builds): the function (which ends in `tex_lock`, told above), then a
-/// lock of a watched ring is told to the open-lock diagnostic.
-#[cfg(feature = "diagnostics")]
-extern "system" fn ring_locked(ring: usize, lock: *mut u8) -> u64 {
-    // SAFETY: as above, two arguments.
-    let original: extern "system" fn(usize, *mut u8) -> u64 =
-        unsafe { std::mem::transmute(RING_LOCK.load(Ordering::Acquire)) };
-    let result = original(ring, lock);
-    if result & 0xff != 0 {
-        watched_ring_locked(ring, lock);
-    }
-    result
-}
-
-/// A ring lock that succeeded, if the ring is one the open-lock
-/// diagnostic watches: its member locked, its members and its counter.
-#[cfg(feature = "diagnostics")]
-fn watched_ring_locked(ring: usize, lock: *const u8) {
-    for (global, name) in &WATCHED_RINGS {
-        let global = global.load(Ordering::Relaxed);
-        // SAFETY: the title's global, eight bytes in its mapped image.
-        if global == 0 || unsafe { (global as *const usize).read_volatile() } != ring {
-            continue;
-        }
-        // SAFETY: the ring the title locked and the lock it passed, alive
-        // for this call (`rage_gpu_buffer_ring`: members +0, flags +0x18,
-        // counter +0x20; the lock's resource +0x30; a member's memory
-        // +0x18).
-        unsafe {
-            let ring_at = ring as *const u8;
-            let count: u8 = if ring_at.add(0x18).cast::<u32>().read_unaligned() & 2 != 0 { 3 } else { 2 };
-            let resource = lock.add(0x30).cast::<usize>().read_unaligned();
-            let mut members = [0usize; 3];
-            let mut member = None;
-            for i in 0..count as usize {
-                let buffer = ring_at.add(8 * i).cast::<usize>().read_unaligned();
-                if buffer != 0 {
-                    members[i] = (buffer as *const u8).add(0x18).cast::<usize>().read_unaligned();
-                }
-                if buffer == resource {
-                    member = Some(i as u8);
-                }
-            }
-            let counter = ring_at.add(0x20).cast::<u64>().read_unaligned();
-            larp_hle::wcheap::watched_ring_locked(name.load(Ordering::Relaxed), ring, member, members, count, counter);
-        }
-        return;
     }
 }
 
@@ -2260,33 +2143,6 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
             Err(e) => tracing::warn!(
                 "hook: a creation of object rings at title+{:#x} not placed: {e}; its rings' members are \
                  mirrored (write-combined heap)",
-                f.rva
-            ),
-        }
-    }
-    // The open-lock diagnostic's rings and its detour of the ring lock.
-    #[cfg(feature = "diagnostics")]
-    {
-        let watched = &writes.watched_rings;
-        for ((global, name), &rva) in WATCHED_RINGS.iter().zip(watched.rings) {
-            global.store(base + rva, Ordering::Relaxed);
-            name.store(rva, Ordering::Relaxed);
-        }
-        larp_hle::wcheap::watch_rings(larp_hle::wcheap::RingWatch {
-            tls_index: larp_loader::title_tls_index(),
-            flags_at: watched.thread_flags,
-            flags_mask: watched.thread_mask,
-            live_counter: base + watched.live_counter,
-            snapshot_counter: base + watched.snapshot_counter,
-        });
-        let f = &writes.ring_lock;
-        let hook = ring_locked as *const () as usize;
-        // SAFETY: as above.
-        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &RING_LOCK) } {
-            Ok(()) => tracing::debug!("hook: gbuf_ring_lock_write at title+{:#x} (write-combined heap, diagnostics)", f.rva),
-            Err(e) => tracing::debug!(
-                "hook: gbuf_ring_lock_write at title+{:#x} not placed: {e}; the watched rings' line is empty \
-                 (write-combined heap, diagnostics)",
                 f.rva
             ),
         }
@@ -2738,8 +2594,6 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
 
 /// `frame_settings_mgr_apply` and `frame_settings_mgr_update` as they were.
 static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
-#[cfg(feature = "diagnostics")]
-static SETTINGS_UPDATE: AtomicUsize = AtomicUsize::new(0);
 /// `frame_settings_mgr_needs_update` as it was.
 static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
 
@@ -2755,18 +2609,6 @@ extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) 
     let original: extern "system" fn(usize, usize, u32) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
     original(manager, settings, flag)
-}
-
-/// In place of `frame_settings_mgr_update(manager)`, in a diagnostics
-/// build: counted (`larp_hle::settings`). The function takes its one
-/// argument in rcx and returns in al.
-#[cfg(feature = "diagnostics")]
-extern "system" fn settings_updated(manager: usize) -> u64 {
-    // SAFETY: the title's settings manager.
-    unsafe { larp_hle::settings::updating(manager) };
-    // SAFETY: the function as it was, with its argument.
-    let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_UPDATE.load(Ordering::Acquire)) };
-    original(manager)
 }
 
 /// In place of `frame_settings_mgr_needs_update(manager)`, the condition
@@ -2887,17 +2729,6 @@ pub fn settings(blake3_hex: &str, base: usize) {
             false
         }
     };
-    #[cfg(feature = "diagnostics")]
-    {
-        let f = &m.update;
-        // SAFETY: as above.
-        match unsafe {
-            larp_loader::detour(base + f.rva, f.entry, f.rip_relative, settings_updated as *const () as usize, &SETTINGS_UPDATE)
-        } {
-            Ok(()) => tracing::debug!("hook: frame_settings_mgr_update at title+{:#x} (counted)", f.rva),
-            Err(e) => tracing::debug!("settings: frame_settings_mgr_update at title+{:#x} not placed: {e}; its calls are not counted", f.rva),
-        }
-    }
     larp_hle::settings::hooked(m, live);
 }
 
@@ -3062,164 +2893,6 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Mip streaming's decisions as they were, for the diagnostics counts
-/// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
-/// records' expiry, handle release, record init, owner band (the swap-in's
-/// count is taken by its replacement, `crate::mips`).
-#[cfg(feature = "diagnostics")]
-static MIP_COUNTS: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
-
-/// # Safety
-/// Slot `i` of [`MIP_COUNTS`] holds the function as it was, of type `F`.
-#[cfg(feature = "diagnostics")]
-unsafe fn mip_original<F: Copy>(i: usize) -> F {
-    let at = MIP_COUNTS[i].load(Ordering::Acquire);
-    // SAFETY: by the contract, a function pointer of type `F`.
-    unsafe { std::mem::transmute_copy(&at) }
-}
-
-/// In place of `tex_mip_job_add_entry_q(job, texinfo, target, prio)`:
-/// four register arguments, nothing read above its return address; `rax`
-/// (0 added, 1 the job's pages, 2 its ring) passed back.
-#[cfg(feature = "diagnostics")]
-extern "system" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64) -> u64 {
-    use larp_hle::texevents::mips;
-    // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(0) };
-    let queued = mips::queued(texinfo as usize);
-    let outcome = original(job, texinfo, target, prio);
-    mips::asked(texinfo as usize, target as u8, queued, outcome as u32);
-    outcome
-}
-
-/// In place of `tex_mip_request_eligible_q(class, slot, job, target,
-/// force)`: the fifth argument is on the stack and is passed on there;
-/// the result is al.
-#[cfg(feature = "diagnostics")]
-extern "system" fn mip_eligible(class: u64, slot: u64, job: u64, target: u64, force: u64) -> u64 {
-    // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(1) };
-    let result = original(class, slot, job, target, force);
-    larp_hle::texevents::mips::eligible(
-        class as u32,
-        slot as u16,
-        job as usize,
-        target as u8,
-        force as u8 != 0,
-        result as u8 != 0,
-    );
-    result
-}
-
-/// In place of `tex_stream_budget_lower_caps(&saved, shortfall, lo, hi)`.
-#[cfg(feature = "diagnostics")]
-extern "system" fn mip_lower_caps(saved: u64, shortfall: u64, lo: u64, hi: u64) -> u64 {
-    // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(2) };
-    let read = || {
-        if saved == 0 {
-            return 0;
-        }
-        // SAFETY: the title's i64 the function adds to, alive through its call.
-        unsafe { (saved as *const i64).read_unaligned() }
-    };
-    let before = read();
-    let result = original(saved, shortfall, lo, hi);
-    larp_hle::texevents::mips::lowered(shortfall as i64, read().wrapping_sub(before));
-    result
-}
-
-/// In place of `tex_stream_records_expire_q(map)`: the thread marked while
-/// it runs.
-#[cfg(feature = "diagnostics")]
-extern "system" fn mip_expire(map: u64) -> u64 {
-    // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64) -> u64 = unsafe { mip_original(3) };
-    larp_hle::texevents::mips::expiring(true);
-    let result = original(map);
-    larp_hle::texevents::mips::expiring(false);
-    result
-}
-
-/// In place of `tex_stream_handle_release(&handle)`: a live handle counted
-/// before the call (which clears it).
-#[cfg(feature = "diagnostics")]
-extern "system" fn mip_release(handle: u64) -> u64 {
-    // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64) -> u64 = unsafe { mip_original(4) };
-    // SAFETY: the title's handle dword, alive through its own call.
-    if handle != 0 && unsafe { (handle as *const u32).read_unaligned() } & 0x1FFF_FFFF != 0 {
-        larp_hle::texevents::mips::released();
-    }
-    original(handle)
-}
-
-/// In place of `tex_stream_record_init_q`: seven arguments, the last three
-/// on the stack (the sixth a float, passed on by its bits).
-#[cfg(feature = "diagnostics")]
-extern "system" fn mip_record_init(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 {
-    // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(5) };
-    larp_hle::texevents::mips::record_made();
-    original(a, b, c, d, e, f, g)
-}
-
-/// In place of `tex_stream_owner_set_band(owner, band)`: the owner's band
-/// (+13 bits 4-6) read before the call.
-#[cfg(feature = "diagnostics")]
-extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
-    // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64) -> u64 = unsafe { mip_original(6) };
-    // SAFETY: the title's owner, alive through its own call.
-    let old = if owner != 0 { (unsafe { (owner as *const u8).add(13).read() } >> 4) & 7 } else { 4 };
-    larp_hle::texevents::mips::band_set(old, band as u8);
-    original(owner, band)
-}
-
-/// Diagnostics builds: detours mip streaming's decisions and the stream
-/// records' life in the image at `base`, if it is a build we have them
-/// for, for the counts that follow each mip slot and the stream memory's
-/// state (`larp_gpu::texevents::mips`). Call before the title runs.
-#[cfg(feature = "diagnostics")]
-pub fn mip_counts(blake3_hex: &str, base: usize) {
-    let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
-        tracing::debug!("hook: none for this build (mip counts): mip slots are not followed");
-        return;
-    };
-    larp_hle::texevents::mips::hooked(larp_hle::texevents::mips::Globals {
-        slots: base + m.slots,
-        classes: base + m.classes,
-        limits: base + m.limits,
-        starved: base + m.starved,
-        pressure: base + m.pressure,
-        reserve: base + m.reserve,
-        used: base + m.used,
-        budget: base + m.budget,
-        step: base + m.step,
-        view: base + m.view,
-        scales: base + m.scales,
-        mip_bias: base + m.mip_bias,
-        motion: base + m.motion,
-    });
-    let detours: [(&str, &larp_game::hooks::Function, usize); 7] = [
-        ("tex_mip_job_add_entry_q", &m.add_entry, mip_add_entry as *const () as usize),
-        ("tex_mip_request_eligible_q", &m.eligible, mip_eligible as *const () as usize),
-        ("tex_stream_budget_lower_caps", &m.lower_caps, mip_lower_caps as *const () as usize),
-        ("tex_stream_records_expire_q", &m.expire, mip_expire as *const () as usize),
-        ("tex_stream_handle_release", &m.release, mip_release as *const () as usize),
-        ("tex_stream_record_init_q", &m.record_init, mip_record_init as *const () as usize),
-        ("tex_stream_owner_set_band", &m.set_band, mip_set_band as *const () as usize),
-    ];
-    for (i, (name, f, hook)) in detours.into_iter().enumerate() {
-        // SAFETY: the table is for this exact image (its hash), mapped at
-        // `base`, and no title code runs yet.
-        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MIP_COUNTS[i]) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (mip counts)", f.rva),
-            Err(e) => tracing::debug!("hook: {name} at title+{:#x} not placed: {e} (mip counts)", f.rva),
-        }
-    }
-}
-
 /// `tex_bink_writeback_frame_planes` as it was, and where its player's
 /// fields are (`larp_game::hooks::VideoPlanes`).
 static WRITEBACK: AtomicUsize = AtomicUsize::new(0);
@@ -3325,127 +2998,6 @@ pub fn video_planes(blake3_hex: &str, base: usize) {
     }
 }
 
-/// TEMPORARY (phone audio): `aud_speech_line_play_q` and the two speech
-/// prepares as they were.
-#[cfg(feature = "diagnostics")]
-static LINE_PLAY: AtomicUsize = AtomicUsize::new(0);
-#[cfg(feature = "diagnostics")]
-static PREPARE_SOUND: AtomicUsize = AtomicUsize::new(0);
-#[cfg(feature = "diagnostics")]
-static PREPARE_WITH_DSP: AtomicUsize = AtomicUsize::new(0);
-
-/// A title string of at most 96 bytes, or `-` for a null pointer.
-#[cfg(feature = "diagnostics")]
-fn title_str(at: usize) -> String {
-    if at == 0 {
-        return "-".into();
-    }
-    // SAFETY: a string the title reads in the same function.
-    let bytes = (0..96).map(|i| unsafe { ((at + i) as *const u8).read() }).take_while(|&b| b != 0);
-    String::from_utf8_lossy(&bytes.collect::<Vec<_>>()).into_owned()
-}
-
-/// In place of `aud_speech_line_play_q(line, params)`: the function, and a
-/// line naming the line, its volume type and route, the player index the
-/// route set, the result and the speech sound and owner it made, which the
-/// prepare lines name.
-#[cfg(feature = "diagnostics")]
-extern "system" fn speech_line_play(line: usize, params: usize) -> u64 {
-    // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize) -> u64 = unsafe { std::mem::transmute(LINE_PLAY.load(Ordering::Acquire)) };
-    // SAFETY: the title's line and its sound parameters, which the function reads.
-    let ((context, other, kind), route, player) = unsafe {
-        let desc = ((line + 48) as *const usize).read();
-        let names = if desc == 0 {
-            ("-".to_string(), "-".to_string(), u32::MAX)
-        } else {
-            (
-                title_str((desc as *const usize).read()),
-                title_str(((desc + 8) as *const usize).read()),
-                ((desc + 16) as *const u32).read(),
-            )
-        };
-        (names, ((params + 96) as *const u32).read(), ((params + 404) as *const u8).read())
-    };
-    let result = original(line, params);
-    // SAFETY: as above; the sound the function stored, live unless its state is 6.
-    let (sound, owner) = unsafe {
-        let sound = ((line + 24) as *const usize).read();
-        let live = sound != 0 && ((sound + 532) as *const u32).read() != 6;
-        (sound, if live { ((sound + 456) as *const usize).read() } else { 0 })
-    };
-    tracing::debug!(
-        %context,
-        %other,
-        volume_type = kind,
-        route = format_args!("{route:#010x}"),
-        player,
-        played = result as u8,
-        sound = format_args!("{sound:#x}"),
-        owner = format_args!("{owner:#x}"),
-        "speech line"
-    );
-    result
-}
-
-/// The last result each speech owner's prepare gave, by function.
-#[cfg(feature = "diagnostics")]
-fn speech_prepared(which: &'static str, owner: usize, slot: usize, result: u32) {
-    static LAST: std::sync::Mutex<Option<std::collections::HashMap<(&'static str, usize), u32>>> = std::sync::Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let before = last.get_or_insert_with(Default::default).insert((which, owner), result);
-    if before != Some(result) {
-        tracing::debug!(
-            owner = format_args!("{owner:#x}"),
-            slot = format_args!("{slot:#x}"),
-            before = ?before,
-            result,
-            "speech {which}: result changed (0 ready, 1 pending, 2 failed)"
-        );
-    }
-}
-
-#[cfg(feature = "diagnostics")]
-extern "system" fn speech_prepare_sound(owner: usize, slot: usize, a3: usize) -> u64 {
-    // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(PREPARE_SOUND.load(Ordering::Acquire)) };
-    let result = original(owner, slot, a3);
-    speech_prepared("prepare", owner, slot, result as u32);
-    result
-}
-
-#[cfg(feature = "diagnostics")]
-extern "system" fn speech_prepare_with_dsp(owner: usize, slot: usize, a3: usize) -> u64 {
-    // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(PREPARE_WITH_DSP.load(Ordering::Acquire)) };
-    let result = original(owner, slot, a3);
-    speech_prepared("prepare with DSP presets", owner, slot, result as u32);
-    result
-}
-
-/// TEMPORARY (phone audio): detours the title's speech line play and its
-/// speech prepares, in a diagnostics build, to log what each line does.
-/// Call before the title runs.
-#[cfg(feature = "diagnostics")]
-pub fn speech(blake3_hex: &str, base: usize) {
-    let Some(s) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.speech) else {
-        tracing::warn!("hook: none for this build (speech): no speech lines are logged");
-        return;
-    };
-    let hooks: [(&str, larp_game::hooks::Function, usize, &AtomicUsize); 3] = [
-        ("aud_speech_line_play_q", s.line_play, speech_line_play as *const () as usize, &LINE_PLAY),
-        ("aud_speech_prepare_sound_q", s.prepare_sound, speech_prepare_sound as *const () as usize, &PREPARE_SOUND),
-        ("aud_speech_prepare_with_dsp_q", s.prepare_with_dsp, speech_prepare_with_dsp as *const () as usize, &PREPARE_WITH_DSP),
-    ];
-    for (name, f, hook, original) in hooks {
-        // SAFETY: the table is for this exact image (its hash), mapped at
-        // `base`, and no title code runs yet.
-        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (speech lines)", f.rva),
-            Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (speech lines)", f.rva),
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {

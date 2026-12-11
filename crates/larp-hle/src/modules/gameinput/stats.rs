@@ -360,26 +360,24 @@ pub(super) fn changed(device: usize, sequence: u64, at: u64, state: &PadState) {
     }
     let frame = frame();
     let mut s = stats();
-    {
-        s.made[device] += 1;
-        if active(state) {
-            let s = &mut *s;
-            for other in (0..PAD_DEVICES).filter(|&o| o != device) {
-                let found = s.recent[other]
-                    .iter()
-                    .rev()
-                    .take_while(|(_, then)| at.saturating_sub(*then) <= TRAIL_WINDOW_US)
-                    .find(|(p, _)| same(p, state));
-                if let Some((_, then)) = found {
-                    s.trails[device][other].add(at.saturating_sub(*then));
-                }
+    s.made[device] += 1;
+    if active(state) {
+        let s = &mut *s;
+        for other in (0..PAD_DEVICES).filter(|&o| o != device) {
+            let found = s.recent[other]
+                .iter()
+                .rev()
+                .take_while(|(_, then)| at.saturating_sub(*then) <= TRAIL_WINDOW_US)
+                .find(|(p, _)| same(p, state));
+            if let Some((_, then)) = found {
+                s.trails[device][other].add(at.saturating_sub(*then));
             }
-            let recent = &mut s.recent[device];
-            if recent.len() == KEPT {
-                recent.pop_front();
-            }
-            recent.push_back((*state, at));
         }
+        let recent = &mut s.recent[device];
+        if recent.len() == KEPT {
+            recent.pop_front();
+        }
+        recent.push_back((*state, at));
     }
     let mut unread = s.followed.iter().filter(|c| c.device == device && c.picked.is_none());
     if unread.clone().count() >= UNREAD

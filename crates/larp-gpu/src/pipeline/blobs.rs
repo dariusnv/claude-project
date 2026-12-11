@@ -206,7 +206,6 @@ impl Pack {
             }
         };
         let mut buf = vec![0u8; loc.len as usize];
-        #[cfg(windows)]
         let ok = {
             use std::os::windows::fs::FileExt;
             let mut done = 0usize;
@@ -227,8 +226,6 @@ impl Pack {
             }
             res.is_ok()
         };
-        #[cfg(not(windows))]
-        let ok = false;
         if !ok {
             return Some(Found::Damaged);
         }
@@ -627,21 +624,16 @@ fn label_now() -> String {
 }
 
 /// A creation of this thread, listed in [`CALLS`] until dropped.
-struct Call(u32, u64, #[allow(dead_code)] larp_tracy::Zone);
+struct Call(u32, u64);
 
 fn call(what: &'static str, name: &str) -> Call {
     let (thread, since) = (crate::host::thread_id(), crate::host::now_us());
     let label = LABEL.with(|l| l.borrow().clone());
-    let zone = larp_tracy::Zone::at(match what {
-        "load" => larp_tracy::location!("pipeline: load"),
-        _ => larp_tracy::location!("pipeline: create"),
-    });
-    zone.text(format_args!("{label}"));
     CALLS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((thread, what, format!("{name} {label}"), since));
-    Call(thread, since, zone)
+    Call(thread, since)
 }
 
 impl Drop for Call {
@@ -836,7 +828,6 @@ fn read(store: &Store, name: &str) -> Found {
         return Found::Blob(blob.clone());
     }
     let Some(dir) = &store.entries else { return Found::Absent };
-    let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
     if let Some(pack) = &store.pack
         && let Some(found) = pack.read_blob(name)
@@ -1070,9 +1061,7 @@ fn pipeline_in<T>(
     });
     let Some(store) = store else { return Ok(pso) };
     let asked = Instant::now();
-    let getting = larp_tracy::zone!("pipeline blob: get from the host");
     let blob = cached_blob(&pso);
-    drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
         Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
@@ -1215,7 +1204,6 @@ fn send(job: Job) -> bool {
 /// Writes the entry named `name` (the writer's thread): to a temporary
 /// name beside it, renamed over it when whole.
 fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
-    let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
     if !replace && path.is_file() {
         return;
@@ -1333,8 +1321,3 @@ fn say(at: &str) {
     );
 }
 
-/// The diagnostics report's line (`copystat`).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report() {
-    say("the diagnostics report");
-}

@@ -46,17 +46,13 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 /// The most verbose level this build can log.
-const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
-    LevelFilter::TRACE
-} else {
+const CAP: LevelFilter = {
     LevelFilter::INFO
 };
 
 /// The filter without `LARP_LOG`: info, and in a diagnostics build the
 /// debug lines of the layer's own crates (every target starting `larp`).
-const DEFAULT: &str = if cfg!(feature = "diagnostics") {
-    "info,larp=debug"
-} else {
+const DEFAULT: &str = {
     "info"
 };
 

@@ -238,7 +238,6 @@ const EXPECTED_CALL: [u8; 5] = {
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
-#[cfg(windows)]
 pub unsafe fn install(base: usize, size: usize, log: bool, active: bool) {
     if CALL_SITE + 5 > size {
         return;

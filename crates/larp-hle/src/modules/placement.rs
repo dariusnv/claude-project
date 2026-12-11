@@ -285,8 +285,6 @@ pub fn start() {
         if apart().is_some() {
             larp_gpu::on_recording_thread(recording_thread);
         }
-        #[cfg(feature = "diagnostics")]
-        larp_gpu::on_report(report);
     }
 }
 
@@ -450,25 +448,6 @@ fn frame_thread() {
 /// ([`apart`]).
 fn recording_thread() {
     bind(current_thread(), Side::Layer);
-}
-
-/// The report's line, when threads were bound since the last one.
-#[cfg(feature = "diagnostics")]
-fn report() {
-    static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
-    let now: [u64; 3] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if *said == now {
-        return;
-    }
-    *said = now;
-    tracing::debug!(
-        "thread placement: bound to the better cores so far: {} title threads, {} of the layer's frame threads; \
-         {} binds refused",
-        now[0],
-        now[1],
-        now[2]
-    );
 }
 
 /// `CREATE_SUSPENDED`.

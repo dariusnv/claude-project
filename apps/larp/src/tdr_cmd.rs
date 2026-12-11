@@ -40,7 +40,6 @@ pub fn check_delay(delay: u32) -> anyhow::Result<u32> {
     }
 }
 
-#[cfg(windows)]
 mod reg {
     use std::ffi::c_void;
 
@@ -150,7 +149,6 @@ mod reg {
     }
 }
 
-#[cfg(windows)]
 fn shown(value: Option<u32>) -> String {
     value.map_or_else(
         || "not set (Windows' default)".to_owned(),
@@ -159,7 +157,6 @@ fn shown(value: Option<u32>) -> String {
 }
 
 /// The `larp tdr` command.
-#[cfg(windows)]
 pub fn command(delay: Option<u32>, reset: bool) -> anyhow::Result<()> {
     let names = ["TdrDelay", "TdrDdiDelay"];
     if !reset && delay.is_none() {
@@ -208,7 +205,6 @@ pub fn command(delay: Option<u32>, reset: bool) -> anyhow::Result<()> {
 /// At the start of `larp run`: if the last run left the mark, take it and,
 /// when [`should_offer`], ask Windows to run `larp tdr --delay 10` as
 /// Administrator. `exe` is the real `larp.exe`.
-#[cfg(windows)]
 pub fn offer(exe: Option<&std::path::Path>) {
     let Some(exe) = exe else { return };
     let Some(mark) = exe.parent().map(|d| d.join(larp_gpu::TDR_REMOVAL_MARK)) else {
@@ -263,7 +259,6 @@ mod tests {
         assert!(check_delay(61).is_err());
     }
 
-    #[cfg(windows)]
     #[test]
     fn reading_the_values_needs_no_rights() {
         // Whatever this PC has; it must not fail or need Administrator.

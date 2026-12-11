@@ -28,7 +28,7 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 /// What describes a table bound by address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -324,18 +324,6 @@ pub(crate) enum N {
     Carries,
     Carried,
     CarriesInPlace,
-    /// Diagnostics builds' check: carried entries
-    /// whose word was found again as a build finds it, and those found
-    /// another.
-    #[cfg(feature = "diagnostics")]
-    CarryCompared,
-    #[cfg(feature = "diagnostics")]
-    CarryDifferent,
-    /// Of the carried words a build finds another for, not counted
-    /// different: a slot of a set of views of per-frame memory that ended
-    /// (the list's word shows the same view until the list ends).
-    #[cfg(feature = "diagnostics")]
-    CarrySetEnded,
     /// Root arguments at a bind (`crate::draw`'s `Sent`): tables, views and
     /// blocks of constants sent to the host list, and those not sent as the
     /// list had them.
@@ -355,19 +343,6 @@ const COUNTS: usize = N::OddLayouts as usize + 1;
 
 static TOTAL: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
-/// A thread's counts not yet in [`TOTAL`], and how many were added since
-/// they last went there.
-struct Local {
-    counts: [Cell<u64>; COUNTS],
-    adds: Cell<u32>,
-}
-
-thread_local! {
-    static LOCAL: Local = const { Local { counts: [const { Cell::new(0) }; COUNTS], adds: Cell::new(0) } };
-}
-
-/// A thread's counts go to the total after this many additions.
-const TOGETHER: u32 = 256;
 
 /// Counts `by` of `n`. The recording threads count at every bind of every
 /// table, so each counts for itself and adds to the total [`TOGETHER`] at a
@@ -380,109 +355,5 @@ pub(crate) fn add(n: N, by: u64) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
         return;
     }
-    if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
-        return;
-    }
-    LOCAL.with(|l| {
-        let c = &l.counts[n as usize];
-        c.set(c.get() + by);
-        l.adds.set(l.adds.get() + 1);
-        if l.adds.get() == TOGETHER {
-            l.adds.set(0);
-            for (total, mine) in TOTAL.iter().zip(&l.counts) {
-                match mine.replace(0) {
-                    0 => {}
-                    v => {
-                        total.fetch_add(v, Relaxed);
-                    }
-                }
-            }
-        }
-    });
 }
 
-/// The counts since the last call with `seen`, per frame.
-fn since(seen: &Mutex<[u64; COUNTS]>, frames: f64) -> [f64; COUNTS] {
-    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-    std::array::from_fn(|i| {
-        let now = TOTAL[i].load(Relaxed);
-        let n = now.wrapping_sub(seen[i]);
-        seen[i] = now;
-        n as f64 / frames
-    })
-}
-
-/// The counts as a report's text.
-fn text(v: &[f64; COUNTS]) -> String {
-    let at = |n: N| v[n as usize];
-    format!(
-        "{:.0} fills noted; lists built {:.0} of transient tables, {:.0} of persistent ones ({:.0} entries, {:.0} of \
-         them views named by their bytes' place in the heap view; {:.1} views made of such bytes for a stage whose program \
-         takes the entry as a slot alone, {:.1} of them for a program that takes every entry of the table so); binds of a standing list: {:.0} with nothing owed by the entries their stage reads ({:.0} of them with no entry of the \
-         list owed: none read), {:.0} that made {:.0} entries readable; {:.0} standing lists taken again (a staged slot \
-         may have moved), {:.0} with their entries' work owed again (bits emptied), {:.0} with their buffer objects' \
-         entries' work owed again (a write lock on an object opened); {:.1} lists copied forward into a bind's scratch \
-         chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
-         set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
-         from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
-        at(N::Fills),
-        at(N::BuiltTransient),
-        at(N::BuiltPersistent),
-        at(N::Entries),
-        at(N::Bytes),
-        at(N::ByteViews),
-        at(N::ByteViewsEvery),
-        at(N::Found),
-        at(N::Skipped),
-        at(N::Worked),
-        at(N::WorkedEntries),
-        at(N::Retaken),
-        at(N::Emptied),
-        at(N::Opened),
-        at(N::Copied),
-        at(N::Dropped),
-        at(N::OddLayouts),
-        at(N::Carries),
-        at(N::Carried),
-        at(N::CarriesInPlace),
-        at(N::RootTables),
-        at(N::RootTablesSame),
-        at(N::RootViews),
-        at(N::RootViewsSame),
-        at(N::RootConstants),
-        at(N::RootConstantsSame),
-        carry_check_text(v),
-    )
-}
-
-/// The check's counts, for [`text`].
-fn carry_check_text(_v: &[f64; COUNTS]) -> String {
-    #[cfg(feature = "diagnostics")]
-    return format!(
-        "; check: {:.0} carried words compared with the word a build finds, {:.3} different, {:.3} more a slot of \
-         an ended set of views of per-frame memory",
-        _v[N::CarryCompared as usize],
-        _v[N::CarryDifferent as usize],
-        _v[N::CarrySetEnded as usize],
-    );
-    #[cfg(not(feature = "diagnostics"))]
-    String::new()
-}
-
-/// The diagnostics report's line (`crate::descriptor::host::drawstat`).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn line(frames: f64) {
-    static SEEN: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
-    tracing::debug!("  descriptor tables from the title's fills per frame: {}", text(&since(&SEEN, frames)));
-}
-
-/// Behind the report of the card's time (`LARP_CARD_TIMES`): the counts
-/// since the last report, `frames` being the frames of that time.
-pub(crate) fn report(frames: f64) {
-    static SEEN: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
-    tracing::info!(
-        "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
-        text(&since(&SEEN, frames))
-    );
-}

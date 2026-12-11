@@ -49,7 +49,6 @@ impl Sony {
 
     /// The calibration feature report: asking for it switches a pad on
     /// Bluetooth from its short reports to the full ones.
-    #[cfg(windows)]
     fn full_reports_feature(self) -> u8 {
         match self {
             Sony::DualShock4 => 0x02,
@@ -59,7 +58,6 @@ impl Sony {
 
     /// The feature report with the pad's Bluetooth address at 1..7: the
     /// DualSense's on both transports, the DualShock 4's over USB only.
-    #[cfg(windows)]
     fn pairing_feature(self) -> u8 {
         match self {
             Sony::DualShock4 => 0x12,
@@ -67,7 +65,6 @@ impl Sony {
         }
     }
 
-    #[cfg(windows)]
     fn name(self) -> &'static str {
         match self {
             Sony::DualShock4 => "DualShock 4",
@@ -184,14 +181,7 @@ pub(super) fn hooks_enabled() -> bool {
         TriggerSetting::Off => false,
         TriggerSetting::ForceOn | TriggerSetting::Test | TriggerSetting::Demo => true,
         TriggerSetting::Auto => {
-            #[cfg(windows)]
-            {
-                mode() != Mode::Off
-            }
-            #[cfg(not(windows))]
-            {
-                false
-            }
+            mode() != Mode::Off
         }
     }
 }
@@ -206,19 +196,11 @@ pub(super) fn enabled() -> bool {
         TriggerSetting::Off => false,
         TriggerSetting::ForceOn | TriggerSetting::Test | TriggerSetting::Demo => true,
         TriggerSetting::Auto => {
-            #[cfg(windows)]
-            {
-                mode() != Mode::Off && CONNECTED_NOW.load(Ordering::Acquire)
-            }
-            #[cfg(not(windows))]
-            {
-                false
-            }
+            mode() != Mode::Off && CONNECTED_NOW.load(Ordering::Acquire)
         }
     }
 }
 
-#[cfg(windows)]
 fn sync_active_hooks() {
     let active = enabled();
     larp_loader::vehicle_notch::set_active(active);
@@ -500,12 +482,9 @@ fn vibration_for_mode(level: f32, wall: bool) -> Trigger {
 
 /// Where the title's `pad` class apply lives in the 1.0.2.1 image, and the
 /// vtable slot that holds it (also the base vtable's slot 22).
-#[cfg(windows)]
 const APPLY_RVA: usize = 0xc16250;
-#[cfg(windows)]
 const APPLY_SLOT_RVA: usize = 0x65f1cf0;
 /// Upper bound on the mapped image, for validating pointers the title passes.
-#[cfg(windows)]
 const IMAGE_MAX: usize = 0xb06c200;
 
 /// The light bar colour the title's own effects asked for last (target 4 of
@@ -573,7 +552,6 @@ const LIGHTBAR_DEFAULT: [u8; 3] = [0, 0, 0x40];
 /// in auto mode), and only when the slot still holds the expected function.
 /// Hooks activate automatically when a PlayStation pad is present at startup or
 /// connects later, leaving Xbox controllers untouched while none is connected.
-#[cfg(windows)]
 pub(super) fn install_hook() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
@@ -644,10 +622,8 @@ pub(super) fn install_hook() {
     }
 }
 
-#[cfg(windows)]
 static ORIGINAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(windows)]
 unsafe extern "system" fn apply_hook(
     pad: *mut std::ffi::c_void,
     list: *const std::ffi::c_void,
@@ -674,7 +650,6 @@ unsafe extern "system" fn apply_hook(
 }
 
 /// Logs each effect kind and target the first time the title sends it.
-#[cfg(windows)]
 fn note_target(ty: i32, target: u32) {
     static SEEN: std::sync::Mutex<Vec<(i32, u32)>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -686,7 +661,6 @@ fn note_target(ty: i32, target: u32) {
 
 /// Reads the effect objects the title built and keeps the last one of each
 /// trigger. The list is `{ pointer, count }` at `list`.
-#[cfg(windows)]
 unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
     // The title sends an effect when it changes, not every frame: a trigger
     // keeps its effect until the title sends another or releases it.
@@ -809,7 +783,6 @@ fn report_offsets(pad: Sony, report_id: u8, bluetooth: bool) -> Option<(usize, u
 }
 
 /// Raw `(create_or_share_held, touchpad_click_held)` bits for a Sony HID report.
-#[cfg(any(windows, test))]
 fn raw_clicks(pad: Sony, report: &[u8], bluetooth: bool) -> (bool, bool) {
     let Some(&report_id) = report.first() else {
         return (false, false);
@@ -826,7 +799,6 @@ fn raw_clicks(pad: Sony, report: &[u8], bluetooth: bool) -> (bool, bool) {
 
 /// Applies a split-click right-half override (`VIEW` -> `MENU`) while keeping
 /// `VIEW` set if Create/Share is held simultaneously.
-#[cfg(any(windows, test))]
 fn apply_split_click(state: &mut PadState, create_held: bool) {
     if !create_held {
         state.buttons &= !VIEW;
@@ -1050,7 +1022,6 @@ pub(super) fn release_report(
     )
 }
 
-#[cfg(windows)]
 pub(super) use host::{hid_paths, pads_into, rumble, stop_rumble};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1080,7 +1051,6 @@ fn parse_dualsense_mode(raw: Option<&str>) -> Mode {
 /// `LARP_DUALSENSE`, named before the DualShock 4 was read and kept for
 /// both: 0 reads no PlayStation pad, 1 reads them beside XInput's pads, and
 /// anything else only while XInput lists none.
-#[cfg(windows)]
 pub(super) fn mode() -> Mode {
     static MODE: std::sync::LazyLock<Mode> = std::sync::LazyLock::new(|| {
         parse_dualsense_mode(std::env::var("LARP_DUALSENSE").ok().as_deref())
@@ -1091,14 +1061,7 @@ pub(super) fn mode() -> Mode {
 /// Whether PlayStation capacitive touchpad world-map navigation should keep
 /// the `mapmouse` map camera hooks installed even under `LARP_CONTROLS=pad`.
 pub(crate) fn touchpad_map_enabled() -> bool {
-    #[cfg(windows)]
-    {
-        mode() != Mode::Off && super::touchpad::mode().map_enabled()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    mode() != Mode::Off && super::touchpad::mode().map_enabled()
 }
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge or DualShock 4) is
@@ -1106,7 +1069,6 @@ pub(crate) fn touchpad_map_enabled() -> bool {
 /// the runner draws PlayStation prompts at the start when it is (unless
 /// `LARP_PROMPTS=xbox`).
 /// None with `LARP_DUALSENSE=0`, which reads no PlayStation pad.
-#[cfg(windows)]
 pub(super) fn present() -> bool {
     mode() != Mode::Off && hid_paths().iter().any(|path| in_path(&String::from_utf16_lossy(path)).is_some())
 }
@@ -1161,7 +1123,6 @@ pub(super) fn slots(
     xinput
 }
 
-#[cfg(windows)]
 mod host {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
@@ -2553,7 +2514,6 @@ mod tests {
         assert_eq!(&ds4[..6], &[0x05, 0x01, 0x00, 0x00, 0x00, 0x00]);
     }
 
-    #[cfg(windows)]
     fn pads() -> Vec<(u64, PadState)> {
         let mut out = Vec::new();
         pads_into(&mut out);
@@ -2563,7 +2523,6 @@ mod tests {
     /// With a pad connected: sends the fixed test effect (feedback on the
     /// right trigger, a weapon stop on the left) for a few seconds. A pad that
     /// takes it is easy to tell from one that does not.
-    #[cfg(windows)]
     #[test]
     #[ignore = "needs a pad: cargo test -p larp-hle connected_playstation_triggers -- --ignored --nocapture"]
     fn connected_playstation_triggers() {
@@ -2645,7 +2604,6 @@ mod tests {
         assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED));
     }
 
-    #[cfg(windows)]
     #[test]
     fn live_trigger_intensity_scales_and_releases_active_effects() {
         use std::sync::atomic::Ordering;
@@ -2696,7 +2654,6 @@ mod tests {
         assert_eq!(triggers().right, weapon);
     }
 
-    #[cfg(windows)]
     #[test]
     fn shutdown_is_idempotent_uninitialized_and_through_disconnect_with_active_trigger() {
         use std::sync::atomic::Ordering;
@@ -2798,7 +2755,6 @@ mod tests {
 
     /// With a pad connected: rumbles each PlayStation pad for a second, then
     /// prints every change of state for `LARP_PAD_SECONDS` (default 20).
-    #[cfg(windows)]
     #[test]
     #[ignore = "needs a pad: cargo test -p larp-hle connected_playstation_pads -- --ignored --nocapture"]
     fn connected_playstation_pads() {

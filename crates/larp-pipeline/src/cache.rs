@@ -48,11 +48,9 @@ impl Cache {
 
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
-        let looking = larp_tracy::zone!("cache: look up");
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
         let found = path.is_file();
-        drop(looking);
         if found {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
             return Ok(path);
@@ -66,7 +64,6 @@ impl Cache {
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
-        let _zone = larp_tracy::zone!("cache: write");
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
         // Write-then-rename so readers never see partial output. A stale
@@ -273,7 +270,6 @@ mod tests {
         // still holds the file open without sharing, so our rename cannot
         // replace it and fails even though the destination exists.
         let holder: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
-        #[cfg(windows)]
         let holder_for_closure = Arc::clone(&holder);
         let converter = TestConverter(move |input: &[u8]| {
             let key = CacheKey::new(&KeyHelper, input);
@@ -282,7 +278,6 @@ mod tests {
             std::fs::write(&dest, &published_for_closure).unwrap();
             // Compile-time gate: `std::os::windows` does not exist on other
             // targets, so a runtime `cfg!(windows)` would not compile there.
-            #[cfg(windows)]
             {
                 use std::os::windows::fs::OpenOptionsExt;
                 let file = std::fs::OpenOptions::new()

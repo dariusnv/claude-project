@@ -264,11 +264,6 @@ impl Memory {
                 make(dwords, "directory")?
             }
         };
-        #[cfg(feature = "diagnostics")]
-        DIRECTORY_ON_CARD.store(
-            if crate::host::heap_kind(&directory.0).contains("PC memory") { 1 } else { 2 },
-            std::sync::atomic::Ordering::Relaxed,
-        );
         // The faults: in the PC's memory. Shaders store to them only for a
         // page that has no copy, and the host reads them once a frame (16
         // KiB; from the card's write-combined memory that is a read over the
@@ -590,102 +585,6 @@ pub(crate) fn forget_heap(host: &HostHeap) {
         .as_mut()
         .and_then(|m| m.heaps.remove(&(std::ptr::from_ref(host) as usize)));
     drop(gone);
-}
-
-/// Where the directory is (diagnostics): 0 not made yet, 1 the PC's
-/// memory, 2 the card's.
-#[cfg(feature = "diagnostics")]
-static DIRECTORY_ON_CARD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// Whether the directory of title memory by address is in the PC's memory
-/// (diagnostics; `None` before it is made).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn directory_in_pc() -> Option<bool> {
-    match DIRECTORY_ON_CARD.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => Some(true),
-        2 => Some(false),
-        _ => None,
-    }
-}
-
-/// What a program that reads title memory by address may reach, for the
-/// timing run's report on the slowest programs (diagnostics): the heaps of
-/// the directory and the fault notes, and the numbered copies by
-/// placement (how many, MB), with those named this frame apart.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn where_text() -> String {
-    let guard = memory();
-    let Some(m) = guard.as_ref() else {
-        return "directory not made yet".into();
-    };
-    let mut by: Vec<(&'static str, u64, u64, u64, u64)> = Vec::new();
-    for c in m.copies.iter().flatten() {
-        let (_, len) = c.span();
-        let now = c.used.get() == m.now;
-        let place = c.shadow.placement();
-        match by.iter_mut().find(|b| b.0 == place) {
-            Some(b) => {
-                b.1 += 1;
-                b.2 += len;
-                b.3 += u64::from(now);
-                b.4 += if now { len } else { 0 };
-            }
-            None => by.push((place, 1, len, u64::from(now), if now { len } else { 0 })),
-        }
-    }
-    let copies: Vec<String> = by
-        .iter()
-        .map(|(p, n, len, n_now, len_now)| {
-            format!("{p} {n} ({:.1} MB; named this frame {n_now}, {:.1} MB)", *len as f64 / 1e6, *len_now as f64 / 1e6)
-        })
-        .collect();
-    format!(
-        "directory {}, fault notes {}, numbered copies by placement: {}",
-        crate::host::heap_kind(&m.directory.0),
-        crate::host::heap_kind(&m.faults.0),
-        copies.join(", ")
-    )
-}
-
-/// Copies numbered now, of them named in the last [`IDLE_FRAMES`] frames,
-/// how many can be, and since the last call: numbers given back, pages
-/// left without a copy for want of a number (diagnostics).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn numbered() -> (usize, usize, u32, u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let (now, recent) = memory().as_ref().map_or((0, 0), |m| {
-        let now = crate::frame::current();
-        let live = m.copies.iter().flatten();
-        (live.clone().count(), live.filter(|c| c.used.get() + IDLE_FRAMES > now).count())
-    });
-    (now, recent, COPIES, GIVEN_BACK.swap(0, Relaxed), NO_NUMBER.swap(0, Relaxed))
-}
-
-/// The report's line of title memory by address (diagnostics): the numbered copies and what
-/// the lists of shaders that read it asked of the refreshes ([`WHOLE`]) since the last call.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if memory().is_none() {
-        return;
-    }
-    let (copies, recent, cap, given_back, no_number) = numbered();
-    let w: [u64; 5] = std::array::from_fn(|i| WHOLE[i].swap(0, Relaxed));
-    let per = |v: u64| v as f64 / frames;
-    let mb = |v: u64| v as f64 / frames / (1 << 20) as f64;
-    tracing::debug!(
-        "  title memory by address: numbered copies {copies} of {cap}, {recent} of them named in the last \
-         {IDLE_FRAMES} frames; per frame {:.1} numbers given back, {:.1} pages left without a copy for want of a \
-         number, {:.1} lists looked over the numbered copies and brought {:.0} copies up to date ({:.1} MB), left \
-         out {:.0} named by none in the last {IDLE_FRAMES} frames ({:.1} MB)",
-        per(given_back),
-        per(no_number),
-        per(w[W_LISTS]),
-        per(w[W_REFRESHED]),
-        mb(w[W_REFRESHED + 1]),
-        per(w[W_IDLE]),
-        mb(w[W_IDLE + 1]),
-    );
 }
 
 /// Before a draw whose shader reads title memory by address: what its

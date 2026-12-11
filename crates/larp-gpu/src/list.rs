@@ -176,8 +176,6 @@ fn with_state_raw(
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
     let Some(list) = host_list(this) else { return };
-    #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -185,8 +183,6 @@ fn with_state_raw(
         guard.mark_used();
     }
     f(list, &mut guard);
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::recorded(started);
 }
 
 /// Runs `f` with the host list and draw state of a title list, if there
@@ -209,22 +205,6 @@ pub(crate) fn tables_done(lists: &[This]) {
             list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
         }
     }
-}
-
-/// The host lists a title list was recorded into, as the addresses the
-/// host knows them by: its earlier parts, then the one it records in.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn host_parts(this: This) -> Vec<usize> {
-    use windows::core::Interface;
-    if this.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: the title passes one of our lists, closed: nothing records
-    // into it.
-    let list = unsafe { &*this.cast::<List>() };
-    (list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()))
-        .map(|h| h.list.as_raw() as usize)
-        .collect()
 }
 
 /// The host list behind a title list, if there is a host GPU.
@@ -399,8 +379,6 @@ fn keep_spare_states(states: impl IntoIterator<Item = crate::draw::State>) {
         }
     }
     if !rejected.is_empty() {
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::SpareStatesOver, rejected.len() as u64);
     }
     drop(rejected);
 }
@@ -465,13 +443,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
             drop(_uploads);
             if !ran.contains(&i) {
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
                 continue;
             }
             if projected >= IDLE_MOST.0 {
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 continue;
             }
             host.release();
@@ -489,8 +463,6 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                     idle.0.push(Idle(host, bytes));
                     idle.1 += bytes;
                 } else {
-                    #[cfg(feature = "diagnostics")]
-                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 }
             }
         }
@@ -505,13 +477,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             keep_spare_state(state);
         }
         if !ran.contains(&i) {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
         if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -523,8 +491,6 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         } else {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
         }
     }
 }
@@ -1042,7 +1008,6 @@ extern "system" fn list_type(this: This) -> u32 {
     unsafe { (*this.cast::<List>()).kind }
 }
 extern "system" fn close(this: This) -> HRESULT {
-    let _zone = larp_tracy::zone!("list: close");
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
@@ -1053,10 +1018,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     if allocator.is_null() {
         return E_INVALIDARG;
     }
-    larp_tracy::title_thread_name("title: records lists");
     crate::host::recording_thread();
     recording_priority();
-    let _zone = larp_tracy::zone!("list: reset");
     crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
@@ -1081,7 +1044,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     with_state_raw(this, false, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
-        crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });
     S_OK
@@ -1118,57 +1080,52 @@ fn recording_priority() {
         return;
     }
     let want = record_priority_wanted(mode);
-    #[cfg(not(windows))]
-    let _ = want;
-    #[cfg(windows)]
-    {
-        use std::cell::Cell;
-        use windows::Win32::System::Threading::{
-            GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY,
-            THREAD_PRIORITY_HIGHEST,
-        };
-        /// Not looked at yet.
-        const UNSEEN: i32 = i32::MIN;
-        /// At `HIGHEST` or above already, or its priority unreadable: left
-        /// as it is for the run.
-        const LEFT: i32 = i32::MAX;
-        thread_local! {
-            /// `UNSEEN`, `LEFT`, or the priority the thread had when it was
-            /// raised.
-            static RAISED_FROM: Cell<i32> = const { Cell::new(UNSEEN) };
-            /// Whether this thread was named in the log yet.
-            static NAMED: Cell<bool> = const { Cell::new(false) };
-        }
-        RAISED_FROM.with(|from| {
-            let was = from.get();
-            if was == LEFT || (!want && was == UNSEEN) {
-                return;
-            }
-            // SAFETY: the pseudo-handle of this thread.
-            unsafe {
-                let thread = GetCurrentThread();
-                if want && was == UNSEEN {
-                    // `THREAD_PRIORITY_ERROR_RETURN` is i32::MAX: left alone.
-                    let now = GetThreadPriority(thread);
-                    let raised = now < THREAD_PRIORITY_HIGHEST.0
-                        && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok();
-                    from.set(if raised { now } else { LEFT });
-                    // Once a thread (eight at most): which threads these
-                    // are, for a trace of the scheduler beside the log.
-                    if !NAMED.with(|n| n.replace(true)) {
-                        tracing::info!(
-                            thread = GetCurrentThreadId(),
-                            priority = now,
-                            "recording threads: a thread that records the title's lists {}",
-                            if raised { "raised to HIGHEST" } else { "left as it is" },
-                        );
-                    }
-                } else if !want && was != UNSEEN && SetThreadPriority(thread, THREAD_PRIORITY(was)).is_ok() {
-                    from.set(UNSEEN);
-                }
-            }
-        });
+    use std::cell::Cell;
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY,
+        THREAD_PRIORITY_HIGHEST,
+    };
+    /// Not looked at yet.
+    const UNSEEN: i32 = i32::MIN;
+    /// At `HIGHEST` or above already, or its priority unreadable: left
+    /// as it is for the run.
+    const LEFT: i32 = i32::MAX;
+    thread_local! {
+        /// `UNSEEN`, `LEFT`, or the priority the thread had when it was
+        /// raised.
+        static RAISED_FROM: Cell<i32> = const { Cell::new(UNSEEN) };
+        /// Whether this thread was named in the log yet.
+        static NAMED: Cell<bool> = const { Cell::new(false) };
     }
+    RAISED_FROM.with(|from| {
+        let was = from.get();
+        if was == LEFT || (!want && was == UNSEEN) {
+            return;
+        }
+        // SAFETY: the pseudo-handle of this thread.
+        unsafe {
+            let thread = GetCurrentThread();
+            if want && was == UNSEEN {
+                // `THREAD_PRIORITY_ERROR_RETURN` is i32::MAX: left alone.
+                let now = GetThreadPriority(thread);
+                let raised = now < THREAD_PRIORITY_HIGHEST.0
+                    && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok();
+                from.set(if raised { now } else { LEFT });
+                // Once a thread (eight at most): which threads these
+                // are, for a trace of the scheduler beside the log.
+                if !NAMED.with(|n| n.replace(true)) {
+                    tracing::info!(
+                        thread = GetCurrentThreadId(),
+                        priority = now,
+                        "recording threads: a thread that records the title's lists {}",
+                        if raised { "raised to HIGHEST" } else { "left as it is" },
+                    );
+                }
+            } else if !want && was != UNSEEN && SetThreadPriority(thread, THREAD_PRIORITY(was)).is_ok() {
+                from.set(UNSEEN);
+            }
+        }
+    });
 }
 
 /// `LARP_OPT_RECORD_PRIORITY=ab`: whether the recording threads run raised
@@ -1324,7 +1281,6 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
-    let _zone = larp_tracy::zone_fine!("list: barrier");
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
@@ -1349,13 +1305,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
             host.push(UAV_BARRIER);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         if !host.is_empty() {
             list.noted_barrier();
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::other_barrier(list);
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
             // SAFETY: the same layout; borrowed resource pointers, never
@@ -1377,7 +1329,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// title texture `resource` in a way that needs legacy state `state`
 /// (`crate::host::HostList::uses`): nothing for a resource with no host
 /// texture.
-#[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
     if let Some((copy, _)) = crate::resource::host_side(resource) {
         list.uses(resource, &copy, state);
@@ -1457,13 +1408,6 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     to.refresh(list, dst, len, crate::askwhy::Ask::sized(crate::askwhy::Who::CopyDest, len));
     to.gpu_writes(list, dst, len);
     let (at, into) = (from.offset(src), to.offset(dst));
-    #[cfg(feature = "diagnostics")]
-    if owned_side {
-        crate::regions::on_card(dst as usize, src as usize, n);
-        list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, memory the GPU owns"));
-    } else {
-        list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
-    }
     crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyBefore, &[&from.buffer, &to.buffer]);
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
@@ -1501,7 +1445,6 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
-    let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
@@ -1527,7 +1470,6 @@ fn unlike(dst: This, src: This) -> bool {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
-    let _zone = larp_tracy::zone_fine!("list: copy resource");
     use windows::core::Interface;
     let Some(list) = host_list(this) else {
         return;
@@ -1539,17 +1481,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         if to.as_raw() == from.as_raw() || unlike(dst, src) {
             return;
         }
-        // A source the title fills holds what its statements put there
-        // (diagnostics: a use before any, counted).
-        #[cfg(feature = "diagnostics")]
-        if crate::texture::title_written(from) {
-            crate::texture::used(src);
-        }
         uses(list, dst, COPY_DEST);
         uses(list, src, COPY_SOURCE);
         crate::texture::host_written(dst);
-        #[cfg(feature = "diagnostics")]
-        list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         // SAFETY: an open list and live textures.
         unsafe { list.list.CopyResource(to, from) };
     } else if let (Some((to, a)), Some((from, b))) = (
@@ -1587,7 +1521,6 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
-    let _zone = larp_tracy::zone_fine!("list: copy texture region");
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
@@ -1635,8 +1568,6 @@ extern "system" fn copy_texture_region(
     }
     let mut from = src;
     let _upload; // keeps the source alive while this call records it
-    #[cfg(feature = "diagnostics")]
-    let mut read = None;
     if src.kind == FOOTPRINT {
         let (Some(host), Some(bytes)) = (crate::host::host(), src.footprint.bytes()) else {
             return;
@@ -1661,11 +1592,6 @@ extern "system" fn copy_texture_region(
         };
         from.resource = buffer.as_raw().cast_const().cast();
         from.footprint.offset = offset;
-        #[cfg(feature = "diagnostics")]
-        {
-            // SAFETY: a live buffer.
-            read = Some((unsafe { buffer.GetGPUVirtualAddress() } + offset, bytes));
-        }
         _upload = buffer;
     } else {
         let Some(texture) = crate::resource::host_resource(src.resource) else {
@@ -1678,10 +1604,6 @@ extern "system" fn copy_texture_region(
         {
             return;
         }
-        #[cfg(feature = "diagnostics")]
-        if crate::texture::title_written(texture) {
-            crate::texture::used(src.resource);
-        }
         uses(list, src.resource, COPY_SOURCE);
         from.resource = texture.as_raw().cast_const().cast();
     }
@@ -1690,28 +1612,6 @@ extern "system" fn copy_texture_region(
     let mut to_location = dst;
     to_location.resource = to.as_raw().cast_const().cast();
     let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
-    #[cfg(feature = "diagnostics")]
-    {
-        let text = || {
-            // SAFETY: a live texture; the box is the title's or null.
-            let (d, b) = unsafe { (to.GetDesc(), host_box.map(|b| *b)) };
-            format!(
-                "copy to {:?} {}x{} f{} sub/kind {} at {x},{y},{z} from {:?} kind {} footprint {:?} box {b:?}",
-                dst.resource,
-                d.Width,
-                d.Height,
-                d.Format.0,
-                dst.kind,
-                src.resource,
-                src.kind,
-                (src.kind == FOOTPRINT).then_some(src.footprint)
-            )
-        };
-        match read {
-            Some(range) => list.note_read(text, range),
-            None => list.note_op(text),
-        }
-    }
     const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
@@ -1746,8 +1646,6 @@ fn owned_footprint_source(
         return None;
     };
     shadow.refresh(list, data, bytes, crate::askwhy::Ask::sized(crate::askwhy::Who::CopySource, bytes));
-    #[cfg(feature = "diagnostics")]
-    crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
     crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyBefore, &[&shadow.buffer]);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
@@ -1817,18 +1715,12 @@ fn read_back(
         };
         copy.refresh(list, data as u64, bytes, crate::askwhy::Ask::sized(crate::askwhy::Who::CopyDest, bytes as u64));
         copy.gpu_writes(list, data as u64, bytes);
-        #[cfg(feature = "diagnostics")]
-        crate::regions::on_card(data as usize, 0, bytes as usize);
         title.offset = copy.offset(data as u64);
         Some((copy.buffer.clone(), title))
     } else {
         None
     };
     if let Some((buffer, placed)) = owned {
-        #[cfg(feature = "diagnostics")]
-        if crate::texture::title_written(texture) {
-            crate::texture::used(src.resource);
-        }
         uses(list, src.resource, COPY_SOURCE);
         let mut from = src;
         from.resource = texture.as_raw().cast_const().cast();
@@ -1849,10 +1741,6 @@ fn read_back(
         return Ok(());
     }
     let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, size).ok_or("no read-back buffer")?;
-    #[cfg(feature = "diagnostics")]
-    if crate::texture::title_written(texture) {
-        crate::texture::used(src.resource);
-    }
     uses(list, src.resource, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
@@ -1860,13 +1748,6 @@ fn read_back(
     to.resource = buffer.as_raw().cast_const().cast();
     to.footprint = footprint;
     let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
-    #[cfg(feature = "diagnostics")]
-    list.note_op(|| {
-        format!(
-            "read back of {:?} sub {} into buffer {:?}+{:#x}: {rows} rows of {row} bytes",
-            src.resource, src.footprint.offset as u32, dst.resource, dst.footprint.offset
-        )
-    });
     // SAFETY: an open list; both locations in the host's layout (asserted
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
@@ -1895,13 +1776,7 @@ pub(crate) fn copy_into_block(
     let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
         return false;
     };
-    #[cfg(feature = "diagnostics")]
-    if crate::texture::title_written(texture) {
-        crate::texture::used(resource);
-    }
     uses(list, resource, COPY_SOURCE);
-    #[cfg(feature = "diagnostics")]
-    list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
     unsafe {
@@ -1943,7 +1818,6 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
-    let _zone = larp_tracy::zone_fine!("list: resolve");
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -1961,8 +1835,6 @@ extern "system" fn resolve(
         uses(list, dst, RESOLVE_DEST);
         uses(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
-        #[cfg(feature = "diagnostics")]
-        list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
@@ -2009,7 +1881,6 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
-    let _zone = larp_tracy::zone_fine!("list: clear");
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
         return;
@@ -2028,17 +1899,6 @@ extern "system" fn clear_rtv(
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
     });
-    #[cfg(feature = "diagnostics")]
-    crate::capture::op(std::ptr::from_ref(list) as usize, || {
-        // SAFETY: a live resource.
-        let d = unsafe { texture.GetDesc() };
-        format!(
-            "clear colour of {:#x} {}x{} f{} to {color:?}, {count} rectangles",
-            record.resource as usize, d.Width, d.Height, d.Format.0
-        )
-    });
-    #[cfg(feature = "diagnostics")]
-    crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
     const RENDER_TARGET: u32 = 0x4;
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
@@ -2059,7 +1919,6 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
-    let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
@@ -2074,19 +1933,6 @@ extern "system" fn clear_dsv(
     let rects = (count > 0 && !rects.is_null()).then(|| {
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
-    });
-    #[cfg(feature = "diagnostics")]
-    crate::capture::op(std::ptr::from_ref(list) as usize, || {
-        // SAFETY: a live resource.
-        let d = unsafe { texture.GetDesc() };
-        format!(
-            "clear depth of {:#x} {}x{} f{} flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles",
-            record.resource as usize, d.Width, d.Height, d.Format.0
-        )
-    });
-    #[cfg(feature = "diagnostics")]
-    crate::passrec::clear(list, record.resource as usize, || {
-        format!("depth flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles")
     });
     const DEPTH_WRITE: u32 = 0x10;
     uses(list, record.resource, DEPTH_WRITE);
@@ -2236,7 +2082,6 @@ extern "system" fn clear_uav_uint(
     count: u32,
     rects: *const Rect,
 ) {
-    let _zone = larp_tracy::zone_fine!("list: clear uav uint");
     clear_uav_with(this, gpu, cpu, resource, values, count, rects, |list, host_gpu, host_cpu, host_res, values, rects| {
         // SAFETY: an open list; matching shader-visible and non-shader-visible UAV handles for `host_res`.
         unsafe {
@@ -2254,7 +2099,6 @@ extern "system" fn clear_uav_float(
     count: u32,
     rects: *const Rect,
 ) {
-    let _zone = larp_tracy::zone_fine!("list: clear uav float");
     clear_uav_with(this, gpu, cpu, resource, values, count, rects, |list, host_gpu, host_cpu, host_res, values, rects| {
         // SAFETY: an open list; matching shader-visible and non-shader-visible UAV handles for `host_res`.
         unsafe {
@@ -2388,7 +2232,6 @@ extern "system" fn discard_resource(
         D3D12_DISCARD_REGION, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     };
-    let _zone = larp_tracy::zone_fine!("list: discard resource");
     let (Some(list), Some(copy)) =
         (host_list(this), (!resource.is_null()).then(|| crate::resource::host_copy(resource)).flatten())
     else {
@@ -2452,7 +2295,6 @@ extern "system" fn discard_resource(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
-    let _zone = larp_tracy::zone_fine!("list: copy memory");
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
@@ -2475,41 +2317,6 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
 }
 
-/// `DispatchX` calls since the last report line, by the value of their
-/// flags.
-#[cfg(feature = "diagnostics")]
-static DISPATCH_X: std::sync::Mutex<std::collections::BTreeMap<u32, u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-/// Of the `DispatchX` calls with [`USE_THREAD_DIMENSIONS`] that reached the
-/// host since the last report line: the threads they asked for and the
-/// groups dispatched for them.
-#[cfg(feature = "diagnostics")]
-static DISPATCH_X_RUN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// A `DispatchX` call with [`USE_THREAD_DIMENSIONS`] goes to the host: the
-/// threads it asked for and the groups dispatched for it.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn note_dispatch_x(threads: u64, groups: u64) {
-    DISPATCH_X_RUN[0].fetch_add(threads, std::sync::atomic::Ordering::Relaxed);
-    DISPATCH_X_RUN[1].fetch_add(groups, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// The report's line of `DispatchX` calls by flags.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn dispatch_x_line(frames: f64) {
-    let by = std::mem::take(&mut *DISPATCH_X.lock().unwrap_or_else(|e| e.into_inner()));
-    let by: Vec<String> = by.iter().map(|(flags, n)| format!("{flags:#x}: {:.1}", *n as f64 / frames)).collect();
-    let [threads, groups] =
-        [0, 1].map(|k| DISPATCH_X_RUN[k].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
-    tracing::debug!(
-        "  DispatchX calls per frame by their flags: [{}]; those with bit 5 (x y z count threads) that ran asked for \
-         {threads:.1} threads and {groups:.1} groups were dispatched (each count divided by the program's group size, \
-         rounded up)",
-        by.join(", ")
-    );
-}
-
 /// `COMPUTE_DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS` in `DispatchX`'s
 /// flags: x, y and z count threads, not thread groups; such a dispatch
 /// runs the groups that hold the threads it counts.
@@ -2520,11 +2327,6 @@ const USE_THREAD_DIMENSIONS: u32 = 1 << 5;
 /// dispatches this way). Of them [`USE_THREAD_DIMENSIONS`] is followed;
 /// bit 15, waves of 32 lanes, is the program's own.
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
-    let _zone = larp_tracy::zone_fine!("list: dispatch");
-    #[cfg(feature = "diagnostics")]
-    {
-        *DISPATCH_X.lock().unwrap_or_else(|e| e.into_inner()).entry(flags).or_default() += 1;
-    }
     state::dispatch_x(this, x, y, z, flags & USE_THREAD_DIMENSIONS != 0);
 }
 
@@ -2564,7 +2366,6 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
-    let _zone = larp_tracy::zone_fine!("list: resolve queries");
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
@@ -2616,7 +2417,6 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
-    let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
     with_state(this, |_, state| state.set_pipeline(pipeline));
 }
@@ -2629,10 +2429,6 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// uses barriers). The cache action records nothing (the host's barriers
 /// make memory visible).
 extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
-    #[cfg(feature = "diagnostics")]
-    if let Some(list) = host_list(this) {
-        crate::barriers::sync_seen(list, true, flags, control, "nothing recorded");
-    }
     let _ = (this, flags, control);
 }
 
@@ -2644,11 +2440,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     if let Some(list) = host_list(this) {
-        #[cfg(feature = "diagnostics")]
-        crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
         crate::barriers::sync_wait(list);
-        #[cfg(feature = "diagnostics")]
-        crate::barriers::title_ordered_indirect(list);
     }
     let _ = (this, flags, control);
 }
@@ -2668,7 +2460,6 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// its range, and a root view bound inside it takes the block's bytes
 /// (`crate::draw::State::upload_block`).
 extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
-    let _zone = larp_tracy::zone_fine!("list: allocate upload");
     // (both 32 bits wide: the upper halves of their registers are not the title's)
     let (size, align) = (u64::from(size), (alignment as usize).max(16));
     let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
@@ -2745,11 +2536,9 @@ mod state {
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
-        let _zone = larp_tracy::zone_fine!("list: table");
         with_state(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
-        let _zone = larp_tracy::zone_fine!("list: table");
         with_state(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
@@ -2770,7 +2559,6 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        let _zone = larp_tracy::zone_fine!("list: constants");
         with_state(this, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
@@ -2782,22 +2570,15 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        let _zone = larp_tracy::zone_fine!("list: constants");
         with_state(this, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
-        let _zone = larp_tracy::zone_fine!("list: root view");
-        #[cfg(feature = "diagnostics")]
-        crate::writers::view(true, slot, address, false);
         with_state(this, |_, s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
-        let _zone = larp_tracy::zone_fine!("list: root view");
-        #[cfg(feature = "diagnostics")]
-        crate::writers::view(false, slot, address, false);
         with_state(this, |_, s| s.set_view(false, slot, address, 0));
     }
     /// The size the engine's setter stored for a root view bound now on
@@ -2808,38 +2589,28 @@ mod state {
     /// gave no size.
     fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
         let size = crate::rootsize::bound(compute, uav, slot, address);
-        #[cfg(feature = "diagnostics")]
-        {
-            let sizeless = crate::rootsize::is_hooked() && address != 0 && size.is_none();
-            crate::writers::view(compute, slot, address, sizeless);
-        }
         size.unwrap_or(0)
     }
     /// Root shader resource and unordered access views have entries of
     /// their own: bound as the views above, with the size the engine has
     /// for a shader resource view (`crate::rootsize`).
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
-        let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, false, slot, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
-        let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, false, slot, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
-        let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, true, slot, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
-        let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, true, slot, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
-        let _zone = larp_tracy::zone_fine!("list: index buffer");
         // SAFETY: the title passes a view or null.
         with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
@@ -2849,7 +2620,6 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
-        let _zone = larp_tracy::zone_fine!("list: vertex buffers");
         with_state(this, |_, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
@@ -2867,7 +2637,6 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let _zone = larp_tracy::zone_fine!("list: targets");
         // A copy of the handles, on the stack up to the eight targets a
         // list sets at most.
         let mut fixed = [0u64; 8];
@@ -2911,27 +2680,20 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
-        let _zone = larp_tracy::zone_fine!("list: draw");
-        super::count_draw();
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
-        let _zone = larp_tracy::zone_fine!("list: dispatch");
-        super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
-        super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
-        let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
-        super::count_draw();
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
@@ -2948,8 +2710,6 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
-        let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
-        super::count_draw();
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
@@ -2965,19 +2725,10 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
-        let _zone = larp_tracy::zone_fine!("list: draw");
-        super::count_draw();
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
-}
-
-fn count_draw() {
-    // Only the debug report of attempted commands reads these counters.
-    // Leave the native-frame and optional card timing measurements alone.
-    if cfg!(feature = "diagnostics") { DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
-    crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
 /// Checked alignment and bounds test for `ResolveQueryData`:
@@ -3039,8 +2790,6 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
-    let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
-    count_draw();
     if max == 0 {
         return;
     }
@@ -3067,12 +2816,6 @@ extern "system" fn execute_indirect(
             }
         });
     } else {
-        #[cfg(feature = "diagnostics")]
-        crate::pipeline::note_why(format!(
-            "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
-            address.is_some(),
-            count.is_null() || counter.is_some()
-        ));
     }
     if ran {
         return;
@@ -3098,18 +2841,6 @@ pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-fn count_dispatch() {
-    if cfg!(feature = "diagnostics") { DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
-}
-static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Draws (any kind, mesh and indirect included) and compute dispatches
-/// recorded since the last call.
-pub(crate) fn take_counts() -> (u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
-}
 
 /// A GPU wait for a memory value: the list's commands after it run when
 /// the value at `address` compares as asked with `reference`. Only
@@ -3140,15 +2871,7 @@ impl ValueWait {
     /// runs: "between its submissions ... kernel"; 47 of 110 looks at
     /// that thread in one run found it in this question).
     pub(crate) fn met(&self) -> bool {
-        #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
         let met = self.holds();
-        #[cfg(feature = "diagnostics")]
-        {
-            use crate::copystat::{C, add};
-            add(C::WaitChecks, 1);
-            add(C::WaitCheckNs, started.elapsed().as_nanos() as u64);
-        }
         met
     }
 
@@ -3197,7 +2920,6 @@ impl ValueWait {
 }
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Option<u32>) {
-    let _zone = larp_tracy::zone_fine!("list: wait for a memory value");
     let wait = ValueWait {
         address,
         comparison,
@@ -3214,15 +2936,6 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Opt
             met = wait.met(),
             "command lists: a list waits for a memory value"
         );
-    }
-    #[cfg(feature = "diagnostics")]
-    if let Some(host) = host_list(this) {
-        crate::capture::op(std::ptr::from_ref(host) as usize, || {
-            format!(
-                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} mask {mask:#x?} met {}",
-                wait.met()
-            )
-        });
     }
     // The list is cut here, and the wait stands before what follows.
     cut(this, wait);
@@ -3253,20 +2966,10 @@ extern "system" fn wait_value64(
 /// syncs and accesses, the texture barriers on the textures' host copies,
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    let _zone = larp_tracy::zone_fine!("list: barrier groups");
-    // Diagnostics: counted.
-    #[cfg(feature = "diagnostics")]
-    if count > 0 {
-        crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
-    }
     if count > 0
         && let Some(list) = host_list(this)
     {
         let _orders = crate::barriers::title_groups(list, count, groups);
-        #[cfg(feature = "diagnostics")]
-        if _orders {
-            crate::barriers::title_ordered_indirect(list);
-        }
     }
 }
 
@@ -3324,18 +3027,10 @@ fn write_value(this: This, address: u64, what: Written, bytes: usize) {
 /// The title wrote a value at the bottom of the pipe (not a timestamp, not
 /// a query result): listed (diagnostics).
 fn value_written(this: This, address: u64, value: u64) {
-    let _zone = larp_tracy::zone_fine!("list: write a value");
     if address == 0 || this.is_null() {
         return;
     }
-    #[cfg(not(feature = "diagnostics"))]
     let _ = value;
-    #[cfg(feature = "diagnostics")]
-    if let Some(host) = host_list(this) {
-        crate::capture::op(std::ptr::from_ref(host) as usize, || {
-            format!("WRITE VALUE at {address:#x} value {value:#x}")
-        });
-    }
 }
 
 fn defer_write(this: This, address: u64, what: Written, bytes: usize) {

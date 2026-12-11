@@ -90,7 +90,6 @@ pub fn set_language(tag: Option<&str>) {
     SELECTED.store(idx, Ordering::Release);
 }
 
-#[cfg(windows)]
 fn system_languages() -> Vec<String> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -112,15 +111,6 @@ fn system_languages() -> Vec<String> {
         .split(|&unit| unit == 0)
         .take_while(|tag| !tag.is_empty())
         .map(String::from_utf16_lossy)
-        .collect()
-}
-
-#[cfg(not(windows))]
-fn system_languages() -> Vec<String> {
-    ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .into_iter()
-        .find_map(|key| std::env::var(key).ok().filter(|tag| !tag.is_empty()))
-        .into_iter()
         .collect()
 }
 

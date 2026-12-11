@@ -588,44 +588,6 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     }
 }
 
-/// A class's counts for the ray-tracing report.
-#[cfg(feature = "diagnostics")]
-pub(crate) struct Counts {
-    /// The device's tiled resources tier (0: none, or not asked yet).
-    pub(crate) tier: i32,
-    /// Reserved buffers alive, their bytes, bytes with memory (chunks taken or mapped), chunks
-    /// mapped.
-    pub(crate) buffers: u64,
-    pub(crate) reserved: u64,
-    pub(crate) held: u64,
-    pub(crate) mapped: u64,
-    /// Since the start: buffers made whole in place of reserved ones, spans refused for want
-    /// of heap memory.
-    pub(crate) whole: u64,
-    pub(crate) refused: u64,
-    /// Since the last report: chunks mapped, unmapped.
-    pub(crate) maps: u64,
-    pub(crate) unmaps: u64,
-}
-
-/// [`Counts`] of `class` (the report takes those since the last).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn counts(class: Class) -> Counts {
-    let i = class as usize;
-    let get = |a: &[AtomicU64; CLASSES]| a[i].load(Ordering::Relaxed);
-    Counts {
-        tier: TIER.load(Ordering::Relaxed).max(0),
-        buffers: get(&BUFFERS),
-        reserved: get(&RESERVED),
-        held: get(&HELD),
-        mapped: get(&MAPPED),
-        whole: get(&WHOLE),
-        refused: get(&REFUSED),
-        maps: MAPS[i].swap(0, Ordering::Relaxed),
-        unmaps: UNMAPS[i].swap(0, Ordering::Relaxed),
-    }
-}
-
 #[cfg(test)]
 mod span_tests {
     use super::{round_up_to_chunk, span_chunks};

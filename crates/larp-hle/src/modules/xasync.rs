@@ -183,7 +183,6 @@ impl QueueAccounting {
 
     fn spawn_termination_callbacks(callbacks: Vec<TermCallback>, guard: RunningCallbackGuard) {
         std::thread::spawn(move || {
-            larp_tracy::thread_name("xasync: terminated callback");
             super::placement::title_thread();
             let _guard = guard;
             for callback in callbacks {
@@ -290,7 +289,6 @@ impl Port {
             // using the port is closed) and nothing is left to run.
             let worker = port.clone();
             std::thread::spawn(move || {
-                larp_tracy::thread_name("xasync: serialized port");
                 super::placement::title_thread();
                 loop {
                     match worker.take(1000, || false) {
@@ -387,7 +385,6 @@ impl Pool {
         state.0.push_back(task);
         if state.0.len() > state.1 {
             std::thread::spawn(move || {
-                larp_tracy::thread_name("xasync: worker");
                 super::placement::title_thread();
                 self.work()
             });
@@ -674,7 +671,6 @@ pub fn XTaskQueueTerminate(
     if !wait {
         if !pending.is_empty() {
             std::thread::spawn(move || {
-                larp_tracy::thread_name("xasync: cancel pending");
                 super::placement::title_thread();
                 for task in pending {
                     task.run(true);
@@ -1157,7 +1153,6 @@ pub fn pending_with(
                 let work = worker_state.inner.lock().unwrap_or_else(|e| e.into_inner()).0.take();
                 let (block, context) = (data.block as usize, Arc::as_ptr(&worker_state) as usize);
                 std::thread::spawn(move || {
-                    larp_tracy::thread_name("xasync: asynchronous work");
                     // (Its completion can run the title's callback on this thread.)
                     super::placement::title_thread();
                     let result = work.map_or(Err(E_ABORT), |work| work());

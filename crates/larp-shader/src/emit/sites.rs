@@ -67,7 +67,7 @@ use crate::ShaderError;
 /// Whether the sites with a candidate body count their lanes, candidates, commits and hits
 /// and keep samples of the hits ([`SLOT_RT_COUNTS`]; diagnostics builds).
 pub fn counted() -> bool {
-    cfg!(feature = "diagnostics")
+    false
 }
 
 /// D3D12 ray flags.
@@ -435,9 +435,6 @@ pub(super) fn feed(hash: u64, f: &mut super::by_hash::Feed) -> bool {
     };
     f.u64(7);
     f.list(sites, feed_site);
-    if counted() {
-        f.u32(first_ordinal(hash));
-    }
     true
 }
 
@@ -3058,7 +3055,6 @@ fn drop_unreachable(blocks: &mut Vec<Block>) {
 /// `p`, the program in `c`, with its sites substituted when it is listed and every check
 /// passes; the outcome is logged by program.
 pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Program) -> Option<Program> {
-    let _zone = larp_tracy::zone!("shader: ray-query sites");
     let hash = super::by_hash::hash(c);
     match plan(hash, native, p)? {
         Err(why) => {
