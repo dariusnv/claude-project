@@ -6,10 +6,12 @@
 //! copied into the swap chain's buffer.
 //!
 //! A panel is opaque. It is drawn into pixels on the processor once per
-//! change of its content, into an upload buffer of its own, and each
-//! present while it shows copies that buffer into the back buffer
-//! (`CopyTextureRegion`). With none shown, the present reads one flag and
-//! nothing else is done; nothing runs on the recording threads.
+//! change of its content, into an upload buffer of its own, by a drawing
+//! thread of its own, and each present while it shows copies the last
+//! buffer drawn into the back buffer (`CopyTextureRegion`): a changed panel
+//! shows from the present after its drawing is done. With none shown, the
+//! present reads one flag and nothing else is done; nothing runs on the
+//! recording threads.
 
 mod font;
 
@@ -337,12 +339,12 @@ pub(crate) use copy::record;
 
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock, mpsc};
 
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{PLACES, Place, SLOTS, Texel, encode, raster, size};
+    use super::{PLACES, Panel, Place, SLOTS, Texel, encode, raster, size};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -354,6 +356,84 @@ mod copy {
         number: u64,
         /// How far the picture stands in from the output's edges.
         inset: u32,
+        /// The number of the panel the drawing thread was sent last, 0 for none.
+        drawing: u64,
+    }
+
+    /// A changed panel for the drawing thread: `place`'s, at `scale`, for
+    /// `output`.
+    struct Job {
+        place: Place,
+        number: u64,
+        panel: Panel,
+        scale: f32,
+        texel: Texel,
+        output: (u32, u32, i32),
+    }
+
+    /// A panel the drawing thread drew, until a present takes it: as
+    /// [`Drawn`]'s, `None` where no upload buffer was had.
+    struct Ready {
+        output: (u32, u32, i32),
+        buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        number: u64,
+        inset: u32,
+    }
+
+    static READY: [Mutex<Option<Ready>>; 2] = [const { Mutex::new(None) }; 2];
+
+    /// Draws `job`'s panel into a new upload buffer.
+    fn draw(host: &crate::host::Host, job: Job) -> Ready {
+        let picture = raster(&job.panel, job.scale);
+        let inset = (INSET as f32 * job.scale).round() as u32;
+        let pitch = (picture.width as u64 * job.texel.bytes() as u64)
+            .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        let buffer = host.upload_buffer(pitch * u64::from(picture.height)).map(|(resource, data)| {
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT(job.output.2),
+                    Width: picture.width,
+                    Height: picture.height,
+                    Depth: 1,
+                    RowPitch: pitch as u32,
+                },
+            };
+            // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
+            // picture's rows, and nothing reads it yet.
+            unsafe { encode(&picture, job.texel, data, pitch as usize) };
+            (resource, footprint)
+        });
+        Ready { output: job.output, buffer, number: job.number, inset }
+    }
+
+    /// Hands `job` to the drawing thread, started at the first; drawn here
+    /// where there is none.
+    fn send(host: &crate::host::Host, job: Job) {
+        static DRAWING: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
+        let drawing = DRAWING.get_or_init(|| {
+            let (send, jobs) = mpsc::channel::<Job>();
+            let work = move || {
+                for job in jobs {
+                    let Some(host) = crate::host::host() else { continue };
+                    let place = job.place as usize;
+                    let ready = draw(host, job);
+                    // One drawn before and not taken is let go after the lock.
+                    let _before = READY[place].lock().unwrap_or_else(|e| e.into_inner()).replace(ready);
+                }
+            };
+            std::thread::Builder::new().name("larp-overlay".into()).spawn(work).ok().map(|_| send)
+        });
+        let job = match drawing {
+            Some(send) => match send.send(job) {
+                Ok(()) => return,
+                Err(e) => e.0,
+            },
+            None => job,
+        };
+        let place = job.place as usize;
+        let ready = draw(host, job);
+        let _before = READY[place].lock().unwrap_or_else(|e| e.into_inner()).replace(ready);
     }
 
     /// Between a panel and the output's edges, before scaling.
@@ -381,8 +461,8 @@ mod copy {
     }
 
     /// Records into `list` the copies of the panels shown into `back` (in
-    /// the copy-destination state, `width` x `height` of `format`), drawing
-    /// a panel first if it changed. Returns the buffers copied from, which
+    /// the copy-destination state, `width` x `height` of `format`), sending
+    /// a changed panel to be drawn and taking one drawn. Returns the buffers copied from, which
     /// the caller keeps until the list has run; `None` if nothing was
     /// recorded.
     pub(crate) fn record(
@@ -419,11 +499,12 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0 });
+        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, drawing: 0 });
         // Drawn outside the place's lock, which a show takes.
-        let changed = {
+        let (current, changed) = {
             let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
-            panel.clone().filter(|(number, _)| *number != d.number)
+            let current = panel.as_ref().map(|(number, _)| *number);
+            (current, panel.clone().filter(|(number, _)| *number != d.number && *number != d.drawing))
         };
         if let Some((number, panel)) = changed {
             // The menu's text at the font's own size, the progress a little smaller.
@@ -433,27 +514,24 @@ mod copy {
             if px(w + 2 * INSET) > width || px(h + 2 * INSET) > height {
                 return None;
             }
-            let picture = raster(&panel, scale);
-            let inset = px(INSET);
-            let pitch = (picture.width as u64 * texel.bytes() as u64)
-                .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let (resource, data) = host.upload_buffer(pitch * u64::from(picture.height))?;
-            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                Offset: 0,
-                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                    Format: format,
-                    Width: picture.width,
-                    Height: picture.height,
-                    Depth: 1,
-                    RowPitch: pitch as u32,
-                },
-            };
-            // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
-            // picture's rows, and nothing reads it yet.
-            unsafe { encode(&picture, texel, data, pitch as usize) };
-            d.buffer = Some((resource, footprint));
-            d.number = number;
-            d.inset = inset;
+            d.drawing = number;
+            send(host, Job { place, number, panel, scale, texel, output });
+        }
+        // A drawn panel is shown if it is still the one to show.
+        let ready = READY[place as usize].lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(ready) = ready
+            && ready.output == output
+            && Some(ready.number) == current
+        {
+            match ready.buffer {
+                Some(buffer) => {
+                    d.buffer = Some(buffer);
+                    d.number = ready.number;
+                    d.inset = ready.inset;
+                }
+                // No upload buffer: drawn again at the next present.
+                None => d.drawing = 0,
+            }
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
