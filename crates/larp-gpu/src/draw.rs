@@ -1789,16 +1789,19 @@ fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
 /// view of the same bytes under the same refresh key reads the earlier
 /// fill. With the key unchanged no step that writes title memory lies
 /// between the two fills, so at submission both would read the same bytes.
+///
+/// With the address, whether an ask again under the same refresh key gives
+/// the same one: not for a copy on the card, which each ask makes anew.
 fn root_view(
     list: &HostList,
     memo: &mut Memo,
     fills: &mut crate::host::FastMap<(u64, u64), (u64, (u64, u64))>,
     address: u64,
-) -> Option<u64> {
+) -> Option<(u64, bool)> {
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
     if crate::shadow::in_null_page(address) {
-        return crate::shadow::zeros();
+        return crate::shadow::zeros().map(|gpu| (gpu, true));
     }
     let shadow = memo.find(address, 1)?;
     let len = shadow.left(address).min(1 << 16);
@@ -1806,26 +1809,62 @@ fn root_view(
     // Who asks: with the engine's size, it is what the reader may read.
     if gpu % 256 == 0 {
         shadow.refresh(list, address, len);
-        return Some(gpu);
+        return Some((gpu, true));
     }
     // Memory the GPU owns: from its host copy, on the card where the list
     // stands.
     if shadow.owned() {
         shadow.refresh(list, address, len);
         if let Some(gpu) = list.card_constants(shadow, address, len) {
-            return Some(gpu);
+            return Some((gpu, false));
         }
     }
     let key = list.refresh_key();
     if let Some(&(gpu, made)) = fills.get(&(address, len))
         && made == key
     {
-        return Some(gpu);
+        return Some((gpu, true));
     }
     let (gpu, to) = list.scratch(len)?;
     list.defer_fill(to, address as *const u8, len as usize, false);
     fills.insert((address, len), (gpu, key));
-    Some(gpu)
+    Some((gpu, true))
+}
+
+/// The title root views the stages of one bind looked at so far
+/// ([`State::bind`]): by kind (constants, a raw view, a raw view the shader
+/// biases) and slot, the address bound or none, all under refresh key
+/// `key` (`HostList::refresh_key`). Under the same key no step that writes
+/// title memory lies between two looks, so a second look would ask for
+/// refreshes the list already has and find the same address.
+#[derive(Default)]
+struct StageViews {
+    key: (u64, u64),
+    len: usize,
+    views: [(u8, u8, Option<u64>); 16],
+}
+
+impl StageViews {
+    /// What a look at `(kind, slot)` under refresh key `key` found, if an
+    /// earlier one under it did.
+    fn find(&mut self, key: (u64, u64), kind: u8, slot: u8) -> Option<Option<u64>> {
+        if self.key != key {
+            (self.key, self.len) = (key, 0);
+            return None;
+        }
+        self.views[..self.len].iter().find(|v| (v.0, v.1) == (kind, slot)).map(|v| v.2)
+    }
+
+    /// A look at `(kind, slot)` under refresh key `key` found `gpu`.
+    fn note(&mut self, key: (u64, u64), kind: u8, slot: u8, gpu: Option<u64>) {
+        if self.key != key {
+            (self.key, self.len) = (key, 0);
+        }
+        if self.len < self.views.len() {
+            self.views[self.len] = (kind, slot, gpu);
+            self.len += 1;
+        }
+    }
 }
 
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
@@ -3201,6 +3240,9 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
+        // Title root views a later stage reads too, looked at once a draw.
+        let shares = p.stages.len() > 1;
+        let mut looked = StageViews::default();
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -3355,9 +3397,27 @@ impl State {
                         }
                         continue;
                     };
+                    // A view an earlier stage of the draw looked at (the vertex and the pixel
+                    // shader read one slot): bound at what that look found.
+                    let kind = if srv { 1 + u8::from(plan.biased(slot)) } else { 0 };
+                    let seen = if shares { looked.find(list.refresh_key(), kind, slot) } else { None };
+                    if let Some(gpu) = seen {
+                        if srv {
+                            if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                                return false;
+                            }
+                        } else if let Some(gpu) = gpu {
+                            // SAFETY: an open list; the address is in live memory.
+                            unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                        }
+                        continue;
+                    }
                     if srv {
                         // The shader adds the bytes a raw view begins early by.
                         let gpu = self.root_srv(list, address, size, plan.biased(slot));
+                        if shares {
+                            looked.note(list.refresh_key(), kind, slot, gpu);
+                        }
                         if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
                             return false;
                         }
@@ -3369,9 +3429,13 @@ impl State {
                         .upload_blocks
                         .index(address)
                         .and_then(|i| self.upload_view(list, i, address))
-                        .map(|(_, gpu)| gpu)
-                        .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, &mut self.root_fills, address)) else {
+                        .map(|(_, gpu)| (gpu, true))
+                        .filter(|&(gpu, _)| gpu % 256 == 0);
+                    let found = block.or_else(|| root_view(list, &mut self.memo, &mut self.root_fills, address));
+                    if shares && found.is_none_or(|(_, again)| again) {
+                        looked.note(list.refresh_key(), kind, slot, found.map(|(gpu, _)| gpu));
+                    }
+                    let Some((gpu, _)) = found else {
                         continue;
                     };
                     // SAFETY: an open list; the address is in live memory.
