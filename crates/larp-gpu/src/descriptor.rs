@@ -848,8 +848,8 @@ impl Views {
 
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
-fn words_for(view: View) -> [u32; 2] {
-    match &view {
+fn words_for(view: &View) -> [u32; 2] {
+    match view {
         View::Constant(address, size) => {
             if let Some(words) = constant_words(*address, *size) {
                 return words;
@@ -870,7 +870,7 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
 }
 
 impl View {
@@ -1024,7 +1024,7 @@ fn write_record(handle: u64, view: View) -> bool {
     // A sampler's slot is 16 bytes; a view's 32, whose words past the
     // record carry nothing.
     let carried = (!matches!(view, View::Sampler(_) | View::ConsoleSampler(_))).then_some([0; 5]);
-    let [i, generation] = words_for(view);
+    let [i, generation] = words_for(&view);
     write_words(handle, i, generation, carried);
     true
 }
@@ -1378,7 +1378,6 @@ pub(crate) extern "system" fn create_placed_srv(
             }
             return;
         }
-        crate::texevents::left(&view);
         placed_record(handle, view);
     }
 }
@@ -1404,9 +1403,8 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// under that lock ([`apart_from_makings`]), so a making reads both before
 /// the write or both after it.
 fn event_record(handle: u64, view: View) {
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = words_for(&view);
+    let carried = stage::carry(&view, i, generation);
     apart_from_makings(handle, || {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
         write_words(handle, i, generation, Some(carried));
@@ -1461,9 +1459,8 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = words_for(&view);
+    let carried = stage::carry(&view, i, generation);
     write_words(handle, i, generation, Some(carried));
     // With the padding normalized ([`normalize_placed_desc`]) a view of a
     // texture placed where one of the same shape was gets the record that

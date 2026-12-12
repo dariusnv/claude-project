@@ -1548,20 +1548,6 @@ pub(crate) fn slot_written(handle: u64) {
     with_queue(|q| q.mirrors.push(handle));
 }
 
-/// A placed texture view the registry leaves at its 0x230 call, because a
-/// texture object lies at its address.
-pub(crate) fn left(view: &View) {
-    if let View::Placed(false, resource, desc) = view
-        && resource[0] != BUFFER
-    {
-        match crate::resource::object_at(address(desc)) {
-            Some(crate::resource::ObjectAt::HostWritten) => {},
-            Some(crate::resource::ObjectAt::Created) => {},
-            None => {}
-        }
-    }
-}
-
 /// The entry at `address` is another's, or none, from now on: a staged view
 /// of it (`crate::descriptor::stage`) is made again at its next use.
 fn told(address: u64) {
