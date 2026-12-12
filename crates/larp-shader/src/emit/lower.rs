@@ -8791,7 +8791,7 @@ impl<'a> Lower<'a> {
                         n
                     }
                 };
-                Ok(self.s.sampler_handle(self.cur, n as u32))
+                Ok(self.s.sampler_handle(n as u32))
             }
             Source::Constant(_) => Err("a constant resource descriptor"),
             Source::Built { address, .. } => {

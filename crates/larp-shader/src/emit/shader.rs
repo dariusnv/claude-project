@@ -268,6 +268,8 @@ pub(crate) struct Shader {
     pub samplers: u32,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
+    /// The handles made for immediate samplers, by sampler.
+    sampler_handles: Vec<(u32, V)>,
     /// Root CBVs read, by root parameter index, with their handles.
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
@@ -359,6 +361,7 @@ impl Shader {
             user_data: 0,
             samplers: 0,
             cmp_samplers: 0,
+            sampler_handles: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             flags: 0,
@@ -574,8 +577,14 @@ impl Shader {
     }
 
     /// The handle of immediate sampler `n` (a comparison sampler when its
-    /// bit in `cmp_samplers` is set).
-    pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
+    /// bit in `cmp_samplers` is set, which it is from the sampler's first
+    /// use on): made once, in the entry block, for every sample that reads
+    /// through it.
+    pub fn sampler_handle(&mut self, n: u32) -> V {
+        if let Some(&(_, h)) = self.sampler_handles.iter().find(|&&(made, _)| made == n) {
+            return h;
+        }
+        let block = self.entry;
         let bind = [
             self.m.i32(n),
             self.m.i32(n),
@@ -597,7 +606,9 @@ impl Shader {
         } else {
             0
         };
-        self.annotate(block, h, 14 | cmp, 0)
+        let h = self.annotate(block, h, 14 | cmp, 0);
+        self.sampler_handles.push((n, h));
+        h
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
