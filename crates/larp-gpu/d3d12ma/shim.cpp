@@ -23,6 +23,10 @@
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
+#include <cstring>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
 #include <vector>
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
@@ -77,13 +81,68 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
 }
 
 // DirectX-Headers exposes the COM return buffer explicitly on Windows GNU.
-static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
+static D3D12_RESOURCE_ALLOCATION_INFO ask_device(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
 #if defined(_MSC_VER) || !defined(_WIN32)
     return device->GetResourceAllocationInfo(0, 1, desc);
 #else
     D3D12_RESOURCE_ALLOCATION_INFO info;
     return *device->GetResourceAllocationInfo(&info, 0, 1, desc);
 #endif
+}
+
+// A device and a description as a key: every field, no padding.
+struct InfoKey {
+    UINT64 words[7];
+    bool operator==(const InfoKey& other) const { return std::memcmp(words, other.words, sizeof words) == 0; }
+};
+
+struct InfoKeyHash {
+    size_t operator()(const InfoKey& key) const {
+        UINT64 h = 0xcbf29ce484222325ull;
+        for (UINT64 w : key.words) {
+            h ^= w;
+            h *= 0x100000001b3ull;
+            h ^= h >> 29;
+        }
+        return static_cast<size_t>(h);
+    }
+};
+
+static InfoKey key_of(ID3D12Device* device, const D3D12_RESOURCE_DESC* d) {
+    InfoKey k;
+    k.words[0] = reinterpret_cast<UINT64>(device);
+    k.words[1] = static_cast<UINT64>(d->Dimension) | static_cast<UINT64>(d->Layout) << 32;
+    k.words[2] = d->Alignment;
+    k.words[3] = d->Width;
+    k.words[4] = static_cast<UINT64>(d->Height) | static_cast<UINT64>(d->DepthOrArraySize) << 32 |
+                 static_cast<UINT64>(d->MipLevels) << 48;
+    k.words[5] = static_cast<UINT64>(d->Format) | static_cast<UINT64>(d->Flags) << 32;
+    k.words[6] = static_cast<UINT64>(d->SampleDesc.Count) | static_cast<UINT64>(d->SampleDesc.Quality) << 32;
+    return k;
+}
+
+// The most answers kept; past it they start again.
+static const size_t INFO_KEPT = 16384;
+
+static std::shared_mutex INFO_LOCK;
+static std::unordered_map<InfoKey, D3D12_RESOURCE_ALLOCATION_INFO, InfoKeyHash> INFOS;
+
+// What the device answers for `desc` (`GetResourceAllocationInfo`, a call into the driver): the
+// same for the run, so asked once per description and kept (the title streams the same
+// descriptions again and again). An answer the device refused (no size) is not kept.
+static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
+    const InfoKey key = key_of(device, desc);
+    {
+        std::shared_lock<std::shared_mutex> read(INFO_LOCK);
+        auto found = INFOS.find(key);
+        if (found != INFOS.end()) return found->second;
+    }
+    const D3D12_RESOURCE_ALLOCATION_INFO info = ask_device(device, desc);
+    if (info.SizeInBytes == UINT64_MAX) return info;
+    std::unique_lock<std::shared_mutex> write(INFO_LOCK);
+    if (INFOS.size() >= INFO_KEPT) INFOS.clear();
+    INFOS.emplace(key, info);
+    return info;
 }
 
 // What `desc` takes placed on 4 KiB, where that is allowed and is less than `whole` (what it takes
