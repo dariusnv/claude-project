@@ -361,13 +361,17 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
     });
     // The page kept at the keep-enqueue before, left since and not released
     // with this batch (its mark is still that cursor). Its mark moves to the
-    // page's start, so that its release sends none of it again.
+    // page's start, so that its release sends none of it again: after the
+    // bytes are up, so that a release that finds the mark there, on any
+    // thread, finds the bytes there too (one that comes before sends them
+    // itself, and the mark stays as that release left it).
     if let Some((memory, cursor)) = held.left
         && cursor > memory
         && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
-        && mark.compare_exchange(cursor, memory, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        && mark.load(Ordering::Acquire) == cursor
     {
         heapfeed::written(memory, cursor - memory);
+        let _ = mark.compare_exchange(cursor, memory, Ordering::AcqRel, Ordering::Acquire);
     }
 }
 
