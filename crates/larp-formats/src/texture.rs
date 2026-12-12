@@ -31,6 +31,7 @@
 //! EXPRESS OR IMPLIED.
 
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -979,24 +980,29 @@ impl Layout {
             }
         };
 
-        // A large detile (a 2K/4K mip 0, or a 3D mip of many slices; 8 MiB
-        // or more) is split into up to 4 bands of macro-tile rows across all
-        // its slices, one thread each: each band writes its own rows of the
-        // linear copy. Smaller ones, and tiling (which writes the tiled
-        // copy, where bands interleave), run inline: at 1-4 MiB (2K R8, 1K
-        // BC7 4KB_S) starting the threads cost more than the copy.
-        const PARALLEL_MIN_BYTES: usize = 8 << 20;
+        // A large detile (a 4K mip 0 of 4 bytes a texel or a block of 16, or
+        // a 3D mip of many slices; 16 MiB or more) is split into up to 4
+        // bands of macro-tile rows across all its slices: each band writes
+        // its own rows of the linear copy. The caller runs one band and
+        // helper threads the others, as many as the process-wide budget has
+        // free ([`Helpers`]). Smaller ones, and tiling (which writes the
+        // tiled copy, where bands interleave), run inline: at 8 MiB (4K BC1)
+        // a large-cache desktop CPU detiles in about 0.2 ms, less than
+        // starting and joining the threads costs.
+        const PARALLEL_MIN_BYTES: usize = 16 << 20;
         let units = depth as usize * tile_rows;
         let unit_at = |u: usize| (u / tile_rows) * depth_pitch + (u % tile_rows) * bh * row_pitch;
         let total = depth as usize * m.height as usize * bytes;
         // Bands split the linear rows in order: they must not overlap, which
         // a depth pitch shorter than a slice's rows would make them.
         let ordered = depth == 1 || depth_pitch >= (m.height as usize - 1) * row_pitch + bytes;
-        let workers = if DETILE && ordered && units >= 8 && total >= PARALLEL_MIN_BYTES {
+        let wanted = if DETILE && ordered && units >= 8 && total >= PARALLEL_MIN_BYTES {
             4
         } else {
             1
         };
+        let helpers = Helpers::take(&DETILE_HELPERS_BUSY, wanted - 1);
+        let workers = 1 + helpers.0;
         if workers <= 1 {
             for u in 0..units {
                 tile_row(src, dst, 0, (u / tile_rows) as u32, u % tile_rows);
@@ -1017,15 +1023,63 @@ impl Layout {
                 rest = tail;
                 let band_start = at;
                 at = band_end;
-                scope.spawn(move || {
+                let mut run = move || {
                     for u in u0..u1 {
                         tile_row(src, band, band_start, (u / tile_rows) as u32, u % tile_rows);
                     }
-                });
+                };
+                if u1 < units {
+                    scope.spawn(run);
+                } else {
+                    // The last band: the caller's own.
+                    run();
+                }
                 u0 = u1;
             }
         });
+        drop(helpers);
         Ok(())
+    }
+}
+
+/// Helper threads that all detiles in the process may run at once. The
+/// texture workers, the placing thread, the drains and the XG copy-out can
+/// each be in a large detile at the same time: between them they start no
+/// more than this many threads, beside their own.
+const DETILE_HELPERS: usize = 3;
+
+/// How many of [`DETILE_HELPERS`] are running now.
+static DETILE_HELPERS_BUSY: AtomicUsize = AtomicUsize::new(0);
+
+/// Helper threads one detile holds from a budget, given back on drop.
+struct Helpers<'a>(usize, &'a AtomicUsize);
+
+impl<'a> Helpers<'a> {
+    /// Up to `want` helpers, as many as are free now (none if none are):
+    /// a detile that finds the budget spent runs its bands inline.
+    fn take(busy: &'a AtomicUsize, want: usize) -> Self {
+        if want == 0 {
+            return Helpers(0, busy);
+        }
+        let mut now = busy.load(Ordering::Relaxed);
+        loop {
+            let n = want.min(DETILE_HELPERS.saturating_sub(now));
+            if n == 0 {
+                return Helpers(0, busy);
+            }
+            match busy.compare_exchange_weak(now, now + n, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Helpers(n, busy),
+                Err(seen) => now = seen,
+            }
+        }
+    }
+}
+
+impl Drop for Helpers<'_> {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            self.1.fetch_sub(self.0, Ordering::AcqRel);
+        }
     }
 }
 
