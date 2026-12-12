@@ -508,19 +508,16 @@ fn merge_interval(parts: &mut Vec<(usize, usize)>, a: usize, b: usize) {
         }
         return;
     }
-    parts.push((a, b));
-    parts.sort_unstable();
-    let mut write = 0usize;
-    for read in 1..parts.len() {
-        let (x, y) = parts[read];
-        if x <= parts[write].1 {
-            parts[write].1 = parts[write].1.max(y);
-        } else {
-            write += 1;
-            parts[write] = (x, y);
-        }
+    // The parts `[a, b)` meets or touches are a run, from the first that
+    // ends at or past `a`: they become one.
+    let at = parts.partition_point(|p| p.1 < a);
+    let (mut lo, mut hi) = (a, b);
+    let mut end = at;
+    while end < parts.len() && parts[end].0 <= hi {
+        (lo, hi) = (lo.min(parts[end].0), hi.max(parts[end].1));
+        end += 1;
     }
-    parts.truncate(write + 1);
+    parts.splice(at..end, [(lo, hi)]);
 }
 
 /// `[a, b)` without `parts` (in order, apart), given to `out` in order.
