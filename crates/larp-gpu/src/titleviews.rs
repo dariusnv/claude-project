@@ -141,6 +141,9 @@ impl SectionIndex {
 /// coalesce into a handful of contiguous spans. Readers verify an even
 /// sequence number with zero locks and zero atomic RMWs, falling back to
 /// [`VIEWS`]'s read lock while a writer updates or if `spans.len() > SHOWN_INLINE`.
+/// A change of the spans only marks it out of date (an odd number,
+/// [`ShownCache::stale`]); the first reader that finds it so publishes it
+/// again under the write lock, so a run of mappings publishes it once.
 struct ShownCache {
     seq: AtomicUsize,
     count: AtomicUsize,
@@ -159,10 +162,12 @@ impl ShownCache {
     /// Publishes `spans` into the lock-free snapshot (caller holds `VIEWS` write lock).
     fn publish(&self, spans: &BTreeMap<usize, usize>) {
         let n = spans.len();
-        if n > SHOWN_INLINE && self.count.load(Relaxed) == usize::MAX {
+        let s = self.seq.load(Relaxed);
+        if n > SHOWN_INLINE && self.count.load(Relaxed) == usize::MAX && s & 1 == 0 {
             return;
         }
-        let s = self.seq.load(Relaxed);
+        // Odd while it is written (it may be already: [`ShownCache::stale`]).
+        let s = s & !1;
         self.seq.store(s.wrapping_add(1), Relaxed);
         std::sync::atomic::fence(Release);
         if n <= SHOWN_INLINE {
@@ -175,6 +180,20 @@ impl ShownCache {
             self.count.store(usize::MAX, Relaxed);
         }
         self.seq.store(s.wrapping_add(2), Release);
+    }
+
+    /// Marks the snapshot out of date (caller holds `VIEWS` write lock):
+    /// readers answer from `VIEWS` until it is published again ([`shown`]).
+    fn stale(&self) {
+        let s = self.seq.load(Relaxed);
+        if s & 1 == 0 {
+            self.seq.store(s.wrapping_add(1), Relaxed);
+        }
+    }
+
+    /// Whether it is out of date or being written.
+    fn odd(&self) -> bool {
+        self.seq.load(Acquire) & 1 != 0
     }
 
     #[inline]
@@ -437,7 +456,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
         let mut v = views_write();
         let (spans_changed, notify) = v.insert_view(at, len, section, offset);
         if spans_changed {
-            SHOWN.publish(&v.spans);
+            SHOWN.stale();
         }
         HAS_VIEWS.store(!v.views.is_empty(), Release);
         notify
@@ -460,7 +479,7 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     let mut v = views_write();
     let (views_changed, spans_changed) = v.remove_views(at, len);
     if spans_changed {
-        SHOWN.publish(&v.spans);
+        SHOWN.stale();
     }
     if views_changed {
         HAS_VIEWS.store(!v.views.is_empty(), Release);
@@ -475,6 +494,18 @@ pub(crate) fn shown(at: usize, len: usize) -> bool {
     let Some(end) = at.checked_add(len.max(1)) else {
         return false;
     };
-    SHOWN.try_contains(at, end).unwrap_or_else(|| views_read().contains_span(at, end))
+    SHOWN.try_contains(at, end).unwrap_or_else(|| {
+        if SHOWN.odd() {
+            // Out of date since a change of the views (a publish is under
+            // the write lock, so under it odd is only that): published
+            // again here.
+            let v = views_write();
+            if SHOWN.odd() {
+                SHOWN.publish(&v.spans);
+            }
+            return v.contains_span(at, end);
+        }
+        views_read().contains_span(at, end)
+    })
 }
 
