@@ -4024,8 +4024,13 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     }
     let note = |shadow: &Shadow| {
         crate::host::note_used(&shadow.used);
-        shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+        // (Read first: most asks move neither bound.)
+        if address < shadow.asked[0].load(Ordering::Relaxed) {
+            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+        }
+        if end > shadow.asked[1].load(Ordering::Relaxed) {
+            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+        }
     };
     let check_existing = |shadow: &Arc<Shadow>| {
         note(shadow);
