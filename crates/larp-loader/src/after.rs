@@ -12,6 +12,7 @@
 //! no function's.
 
 use std::cell::RefCell;
+use std::sync::Mutex;
 
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
@@ -29,6 +30,9 @@ struct Site {
     after: fn(usize, usize),
     cookie: usize,
 }
+
+/// The page the stubs are written to, and how much of it is used.
+static STUBS: Mutex<(usize, usize)> = Mutex::new((0, 0));
 
 thread_local! {
     /// The calls under way on this thread: site, return address, rcx.
@@ -107,26 +111,38 @@ larp_after_thunk:
 /// it, no exception through it); no title code runs yet.
 pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), cookie: usize) -> Result<(), DetourError> {
     const STUB: usize = 24;
+    const STEP: usize = 32;
+    const PAGE: usize = 0x1000;
     let callee = (target + 5).wrapping_add_signed(i32::from_le_bytes([old[1], old[2], old[3], old[4]]) as isize);
     let site: &'static Site = Box::leak(Box::new(Site { callee, after, cookie }));
-    // `mov r11, site; mov rax, thunk; jmp rax`, in a page of its own.
+    // `mov r11, site; mov rax, thunk; jmp rax`, in the stubs' page.
     let mut code = [0xCCu8; STUB];
     code[..2].copy_from_slice(&[0x49, 0xBB]);
     code[2..10].copy_from_slice(&(std::ptr::from_ref(site) as u64).to_le_bytes());
     code[10..12].copy_from_slice(&[0x48, 0xB8]);
     code[12..20].copy_from_slice(&(larp_after_thunk as *const () as u64).to_le_bytes());
     code[20..22].copy_from_slice(&[0xFF, 0xE0]);
-    // SAFETY: a fresh allocation of ours, written and then made executable;
+    // SAFETY: a page of ours, made writable for the write and executable
+    // again (no stub in it can run yet: no title code runs, by contract);
     // the call is replaced as `call_site` requires, by contract.
     unsafe {
-        let stub = VirtualAlloc(std::ptr::null(), STUB, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
-        if stub == 0 {
-            return Err(DetourError::NoRoom(target));
-        }
-        std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, STUB);
+        let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
         let mut was = 0u32;
-        VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was);
+        if stubs.0 == 0 || stubs.1 + STEP > PAGE {
+            let page = VirtualAlloc(std::ptr::null(), PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+            if page == 0 {
+                return Err(DetourError::NoRoom(target));
+            }
+            *stubs = (page, 0);
+        } else {
+            VirtualProtect(stubs.0 as *const _, PAGE, PAGE_READWRITE, &mut was);
+        }
+        let stub = stubs.0 + stubs.1;
+        stubs.1 += STEP;
+        std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, STUB);
+        VirtualProtect(stubs.0 as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
         FlushInstructionCache(GetCurrentProcess(), stub as *const _, STUB);
+        drop(stubs);
         call_site(target, old, stub)
     }
 }
