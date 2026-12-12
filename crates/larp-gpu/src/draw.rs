@@ -362,8 +362,8 @@ impl std::ops::Deref for Held {
 }
 
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
-/// length), one per slot by a hash of the two (a later answer takes the
-/// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change was told
+/// length), in pairs of slots by a hash of the two (a later answer takes the
+/// pair's first slot and moves the one there to the second); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change was told
 /// (`crate::descriptor::stage::seq`: every change of what `find` answers
 /// for an address is told, `crate::shadow`), in the frame it was given in.
 /// Emptied when the count moves or the frame changes (at the next ask), and
@@ -428,18 +428,31 @@ impl Memo {
             self.slots.resize_with(MEMO_SLOTS, || None);
         }
         let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let i = (h >> 58) as usize % MEMO_SLOTS;
-        match &self.slots[i] {
-            Some((a, l, shadow)) if *a == address && *l == len => shadow.used_again(),
-            kept => {
-                let found = crate::shadow::find(address, len)?;
-                if kept.is_none() {
-                    self.filled += 1;
+        let i = (h >> 59) as usize * 2;
+        let holds = |s: &Option<(u64, u64, std::sync::Arc<crate::shadow::Shadow>)>| {
+            matches!(s, Some((a, l, _)) if *a == address && *l == len)
+        };
+        let at = if holds(&self.slots[i]) {
+            i
+        } else if holds(&self.slots[i + 1]) {
+            i + 1
+        } else {
+            let found = crate::shadow::find(address, len)?;
+            match self.slots[i].replace((address, len, found)) {
+                Some(older) => {
+                    if self.slots[i + 1].replace(older).is_none() {
+                        self.filled += 1;
+                    }
                 }
-                self.slots[i] = Some((address, len, found));
+                None => self.filled += 1,
             }
+            return self.slots[i].as_ref().map(|(_, _, shadow)| shadow);
+        };
+        let shadow = self.slots[at].as_ref().map(|(_, _, shadow)| shadow);
+        if let Some(shadow) = shadow {
+            shadow.used_again();
         }
-        self.slots[i].as_ref().map(|(_, _, shadow)| shadow)
+        shadow
     }
 }
 
