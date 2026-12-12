@@ -2116,7 +2116,8 @@ impl Shadow {
             return true;
         }
         let base = start / PAGE;
-        let mut title = vec![0u8; PAGE];
+        // Made at the first stale page (most calls find none).
+        let mut title: Vec<u8> = Vec::new();
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
@@ -2140,6 +2141,9 @@ impl Shadow {
                     continue;
                 }
                 let n = hi - lo;
+                if title.len() < n {
+                    title.resize(n, 0);
+                }
                 let title = &mut title[..n];
                 // The lock of the copy's reference (the snapshot, or the
                 // CPU's side of a copy in the card's memory), from before
