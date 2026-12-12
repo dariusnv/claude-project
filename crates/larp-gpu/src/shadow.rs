@@ -2899,7 +2899,8 @@ enum KeptCopy {
 }
 
 /// A copy [`found`] gives. One a thread's kept answer for the fed heap
-/// gives ([`Kept`]) is counted on that thread alone: taking it and letting
+/// gives ([`Kept`]), or the thread's copy of a slot of pieces
+/// (`crate::pieces::answer`), is counted on that thread alone: taking it and letting
 /// it go write nothing the other recording threads read, where a count on
 /// the copy itself is
 /// one line of memory all of them write at every view made and every
@@ -3439,7 +3440,7 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     let end = address.checked_add(len.max(1))?;
     // A piece's address (`crate::pieces`): its buffer's host copy object.
     if crate::pieces::holds(address) {
-        return crate::pieces::answer(address).map(Found::Shared);
+        return crate::pieces::answer(address);
     }
     // A buffer asked about by the thread before, the table as it was then:
     // the same copy, with no lock taken. (A weakly held copy is held by the

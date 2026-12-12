@@ -105,12 +105,13 @@
 //! `copy_owned`).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::shadow::Shadow;
+use crate::shadow::{Found, Shadow};
 
 /// A large buffer's bytes, and a slot of the address range.
 pub(crate) const LARGE: u64 = 256 << 20;
@@ -380,13 +381,15 @@ struct ShadowSlot {
 /// - Within an epoch, `large` (256 MiB) slots are write-once and remain installed
 ///   for the full lifetime of that epoch (`Rest::Own` buffers have `large == false`
 ///   and are never stored in [`LOCAL_SHADOWS`]).
-/// - [`LOCAL_SHADOWS`] holds only `Weak<Shadow>` references, so an idle worker
-///   thread never pins an old 256 MiB buffer after [`open`] drops the previous
-///   epoch's strong `Arc<Shadow>` entries.
+/// - [`LOCAL_SHADOWS`] holds its copies counted on the thread alone
+///   (`Rc<Arc<Shadow>>`, [`Found::Kept`]): a bind takes and lets go of one
+///   with no write to the line every recording thread shares. A thread lets
+///   go of an epoch's copies at its first ask in the next one ([`open`] runs
+///   once, before the title runs, so no buffer is kept past its epoch).
 /// - Readers load `epoch = SHADOWS_EPOCH.load(Ordering::Acquire)` before consulting
 ///   [`LOCAL_SHADOWS`]: a mismatch clears all cached slots before lookup, and on
 ///   a TLS miss the reader re-checks `SHADOWS_EPOCH` (`Acquire`) before storing a
-///   downgraded `Weak<Shadow>` so a slot fetched before a concurrent [`open`] can
+///   copy so a slot fetched before a concurrent [`open`] can
 ///   never be cached under the new epoch.
 static SHADOWS_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -396,7 +399,7 @@ static SHADOWS: RwLock<Vec<Option<ShadowSlot>>> = RwLock::new(Vec::new());
 
 struct LocalShadows<T = Shadow> {
     epoch: u64,
-    slots: Vec<Option<Weak<T>>>,
+    slots: Vec<Option<Rc<Arc<T>>>>,
 }
 
 impl<T> LocalShadows<T> {
@@ -407,13 +410,13 @@ impl<T> LocalShadows<T> {
         }
     }
 
-    fn get_or_reset(&mut self, epoch: u64, slot: usize) -> Option<Arc<T>> {
+    fn get_or_reset(&mut self, epoch: u64, slot: usize) -> Option<Rc<Arc<T>>> {
         if self.epoch != epoch {
             self.slots.clear();
             self.epoch = epoch;
             return None;
         }
-        self.slots.get(slot).and_then(|s| s.as_ref()).and_then(Weak::upgrade)
+        self.slots.get(slot).and_then(|s| s.clone())
     }
 
     fn store(&mut self, epoch: u64, slot: usize, shadow: &Arc<T>) {
@@ -424,7 +427,7 @@ impl<T> LocalShadows<T> {
         if self.slots.len() <= slot {
             self.slots.resize(slot + 1, None);
         }
-        self.slots[slot] = Some(Arc::downgrade(shadow));
+        self.slots[slot] = Some(Rc::new(shadow.clone()));
     }
 }
 
@@ -990,7 +993,7 @@ pub(crate) fn released(system: usize, len: usize) {
 /// The host copy object of the buffer that holds `address`, a piece's
 /// address (`crate::shadow` `found`, before anything else); None outside the
 /// range or in a slot with no buffer.
-pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
+pub(crate) fn answer(address: u64) -> Option<Found> {
     if !holds(address) {
         return None;
     }
@@ -1000,26 +1003,23 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
         .try_with(|cell| cell.try_borrow_mut().ok()?.get_or_reset(epoch, slot))
         .ok()
         .flatten();
-    let shadow = match cached {
-        Some(shadow) => shadow,
-        None => {
-            let entry = SHADOWS
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(slot)
-                .and_then(|s| s.as_ref())
-                .cloned()?;
-            if entry.large && SHADOWS_EPOCH.load(Ordering::Acquire) == epoch {
-                let _ = LOCAL_SHADOWS.try_with(|cell| {
-                    if let Ok(mut local) = cell.try_borrow_mut() {
-                        local.store(epoch, slot, &entry.shadow);
-                    }
-                });
+    if let Some(copy) = cached {
+        return Some(Found::Kept(copy));
+    }
+    let entry = SHADOWS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(slot)
+        .and_then(|s| s.as_ref())
+        .cloned()?;
+    if entry.large && SHADOWS_EPOCH.load(Ordering::Acquire) == epoch {
+        let _ = LOCAL_SHADOWS.try_with(|cell| {
+            if let Ok(mut local) = cell.try_borrow_mut() {
+                local.store(epoch, slot, &entry.shadow);
             }
-            entry.shadow
-        }
-    };
-    Some(shadow)
+        });
+    }
+    Some(Found::Shared(entry.shadow))
 }
 
 /// The system copy of piece address `address`: where the CPU finds the
