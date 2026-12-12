@@ -64,7 +64,7 @@
 //! [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -150,8 +150,10 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
-static PENDING: AtomicBool = AtomicBool::new(false);
+/// When [`send`] has work, in [`crate::host::now_us`]'s microseconds: 0 while a chunk is taken
+/// or a buffer ended (work now), else when the oldest idle chunk has stood [`IDLE_US`], `u64::MAX`
+/// with none. Stored under [`SPARSE`]'s lock, read without it.
+static NEXT_SEND_US: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Round a non-empty byte width up to whole chunks without overflowing.
 fn round_up_to_chunk(size: u64, chunk: u64) -> Option<u64> {
@@ -252,7 +254,7 @@ impl Sparse {
             }
         }
         if !r.to_map.is_empty() {
-            PENDING.store(true, Ordering::Release);
+            NEXT_SEND_US.store(0, Ordering::Release);
         }
         Some(Span { sparse: self.clone(), first, last })
     }
@@ -272,7 +274,7 @@ impl Drop for Sparse {
             } else {
                 entry.dead = true;
                 r.dead.push(self.id);
-                PENDING.store(true, Ordering::Release);
+                NEXT_SEND_US.store(0, Ordering::Release);
                 None
             }
         };
@@ -312,7 +314,10 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         if k.mapped {
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
-            PENDING.store(true, Ordering::Release);
+            // The queue is in time order: only its first chunk sets the time.
+            if idle.len() == 1 {
+                NEXT_SEND_US.fetch_min(now.saturating_add(IDLE_US), Ordering::Release);
+            }
         } else {
             entry.chunks.remove(&c);
             to_map.remove(&(id, c));
@@ -334,10 +339,14 @@ struct Op {
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
-    if !PENDING.load(Ordering::Acquire) {
+    let due = NEXT_SEND_US.load(Ordering::Acquire);
+    if due == u64::MAX {
         return;
     }
     let now = crate::host::now_us();
+    if now < due {
+        return;
+    }
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -385,7 +394,12 @@ pub(crate) fn send(host: &crate::host::Host) {
             }
             ended.push(e.resource);
         }
-        PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
+        let next = if !to_map.is_empty() || !dead.is_empty() {
+            0
+        } else {
+            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US))
+        };
+        NEXT_SEND_US.store(next, Ordering::Release);
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
