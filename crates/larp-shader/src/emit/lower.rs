@@ -623,6 +623,10 @@ struct Lower<'a> {
     /// earlier one of their block, by IR block and machine offset ([`Self::lane_reads`]).
     batch_slots: Option<(u32, u32)>,
     lane_batch: HashMap<(usize, usize), V>,
+    /// The f64 wave sums made in a DXIL block, by the low and high dwords and the mask
+    /// summed: both result dwords ([`Self::active_f64_sum`]), as each dword of the
+    /// instruction asks for the sum on its own.
+    f64_sums: HashMap<(Value, Value, Value, usize), (V, V)>,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
@@ -3009,6 +3013,7 @@ impl<'a> Lower<'a> {
             alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
             lane_batch: HashMap::new(),
+            f64_sums: HashMap::new(),
             own_bits,
             exchange,
             clane: None,
@@ -3471,6 +3476,10 @@ impl<'a> Lower<'a> {
             return Err("a wave reduction in a mesh shader");
         }
         let c = self.cur;
+        let key = (lo, hi, mask, c);
+        if let Some(&(r_lo, r_hi)) = self.f64_sums.get(&key) {
+            return Ok(if high { r_hi } else { r_lo });
+        }
         let &m = self
             .x
             .st
@@ -3522,6 +3531,7 @@ impl<'a> Lower<'a> {
             r_lo = self.s.m.extract(c, split, 0);
             r_hi = self.s.m.extract(c, split, 1);
         }
+        self.f64_sums.insert(key, (r_lo, r_hi));
         Ok(if high { r_hi } else { r_lo })
     }
 
