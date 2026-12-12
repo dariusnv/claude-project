@@ -750,52 +750,82 @@ impl HostHeap {
     /// by its own look every slot the title wrote was looked at in two
     /// passes, the second finding what the first left.
     fn note_buffer(&self, index: u32, view: Option<&View>, tell: bool) -> bool {
+        self.note_planned(index, self.stride_plan(index, view), tell)
+    }
+
+    /// What [`note_buffer`](Self::note_buffer) records for `view` at title
+    /// slot `index`: the view's stride, the slot's dword of the `t255`
+    /// (`strides`) table, and whether that dword is a new one to write.
+    /// Asked under the slot's making lock, which the recording that follows
+    /// is under too, so it is what that recording finds.
+    fn stride_plan(&self, index: u32, view: Option<&View>) -> (Option<u32>, u32, bool) {
         if self.sampler {
-            return false;
+            return (None, 0, false);
         }
         let stride = view.and_then(view_stride);
         // The stride, and in the bits above `VIEW_STRIDE_BITS` whether the
         // view is a typed one of an integer format (its d16 accesses move
         // bits); readers of the stride mask them off.
         let stride_val = stride_table_word(view, stride);
-        let mut wrote_wc = false;
-        if let Some((_, _, data)) = &self.strides
+        let write_wc = self.strides.is_some()
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
-        {
-            let write_wc = if let Some(held) = self.strides_held.get(index as usize) {
-                held.swap(stride_val, std::sync::atomic::Ordering::Relaxed) != stride_val
-            } else {
-                true
-            };
-            if write_wc {
-                // SAFETY: inside the mapping; shaders read it while we write (a
-                // dword, either value is one the slot had).
-                unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
-                wrote_wc = true;
+            && self
+                .strides_held
+                .get(index as usize)
+                .is_none_or(|held| held.load(std::sync::atomic::Ordering::Relaxed) != stride_val);
+        (stride, stride_val, write_wc)
+    }
+
+    /// [`note_buffer`](Self::note_buffer) with its [`stride_plan`](Self::stride_plan).
+    fn note_planned(&self, index: u32, (stride, stride_val, write_wc): (Option<u32>, u32, bool), tell: bool) -> bool {
+        if self.sampler {
+            return false;
+        }
+        let mut wrote_wc = false;
+        if write_wc && let Some((_, _, data)) = &self.strides {
+            // (The slot's making lock is held: no other writer of its word.)
+            if let Some(held) = self.strides_held.get(index as usize) {
+                held.store(stride_val, std::sync::atomic::Ordering::Relaxed);
             }
+            // SAFETY: inside the mapping; shaders read it while we write (a
+            // dword, either value is one the slot had).
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
+            wrote_wc = true;
         }
         let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
-        if stride.is_none()
-            && self
-                .is_buffer
-                .get(word)
-                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0)
-        {
+        let is_buffer = self
+            .is_buffer
+            .get(word)
+            .map(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0);
+        if stride.is_none() && is_buffer == Some(false) {
             return wrote_wc;
         }
-        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        let was = if stride.is_some() {
-            if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        // Already one of `buffers`: the bit and the set change together,
+        // under the set's lock, and for one slot only by its maker.
+        if stride.is_some() && is_buffer == Some(true) {
+            if tell {
+                self.changed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(index);
             }
-            buffers.insert(index);
-            true
-        } else {
-            if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+            return wrote_wc;
+        }
+        let was = {
+            let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            if stride.is_some() {
+                if let Some(w) = self.is_buffer.get(word) {
+                    w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+                }
+                buffers.insert(index);
+                true
+            } else {
+                if let Some(w) = self.is_buffer.get(word) {
+                    w.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+                }
+                buffers.remove(&index)
             }
-            buffers.remove(&index)
         };
         if was && tell {
             self.changed
@@ -1215,10 +1245,17 @@ impl HostHeap {
             // writes the descriptor and shift, flushes WC buffers, then writes
             // the non-zero stride or `SLOT_STRIDE_CBV` sentinel.
             let publishes_stride = view_stride(&view).is_some() || matches!(view, View::Constant(..));
+            // (With no new stride to write, the fence orders nothing: the
+            // unlock of the making lock drains the buffers.)
+            let plan = self.stride_plan(index, Some(&view));
             publish_slot_transition(
                 publishes_stride,
-                || self.note_buffer(index, Some(&view), tell),
-                wc_store_fence,
+                || self.note_planned(index, plan, tell),
+                || {
+                    if plan.2 {
+                        wc_store_fence();
+                    }
+                },
                 || {
                     self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
                     // With the bytes a raw buffer view begins early by.
