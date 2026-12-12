@@ -5014,8 +5014,11 @@ impl State {
                     // vertices are zeros: every vertex the same, triangles
                     // of no area, nothing drawn (but by a vertex shader
                     // that places vertices by `SV_VertexID`).
-                    let mut src = vec![0u8; n * 3 * stride];
-                    if crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), src.len()) {
+                    let len = n * 3 * stride;
+                    let mut src: Vec<u8> = Vec::with_capacity(len);
+                    if crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), len) {
+                        // SAFETY: the copy wrote all `len` bytes.
+                        unsafe { src.set_len(len) };
                         crate::primitive::expand_rects(&src, dst, stride, &elements);
                     } else {
                         dst.fill(0);
