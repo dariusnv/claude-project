@@ -1391,7 +1391,7 @@ pub(crate) struct HostList {
     scratch: Mutex<Scratch>,
     /// The title textures the list names, by host copy: by a use of a
     /// command of the title's ([`HostList::uses`]) or by a barrier of the
-    /// title's ([`HostList::stated`]). The list moves none of them itself
+    /// title's ([`HostList::stated_all`]). The list moves none of them itself
     /// (`crate::barriers`): what it reads and writes is for the order
     /// between the host queues ([`Touch`]). Holding the copies keeps every
     /// texture the list names alive until it is reset, even if the title
@@ -7758,19 +7758,25 @@ impl HostList {
         (self.id(), self.uses_changed.load(Ordering::Relaxed))
     }
 
-    /// A barrier of the title's just read for this list leaves the
-    /// subresources `sub` of host texture `copy` in host layout `layout`
-    /// (`crate::barriers` `title_groups`); `written`: the title writes
-    /// the texture in the layout the entry goes to. Kept for the list's
-    /// submission ([`HostList::layouts_submitted`]); the list names the
-    /// texture for the order between the host queues ([`Touch`]), as
-    /// written where the entry says so.
-    pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
+    /// A barrier call of the title's just read for this list leaves, for
+    /// each of `stated`, the subresources `sub` of host texture `copy` in
+    /// host layout `layout` (`crate::barriers` `title_groups`); `written`:
+    /// the title writes the texture in the layout the entry goes to. Kept
+    /// for the list's submission ([`HostList::layouts_submitted`]); the
+    /// list names the textures for the order between the host queues
+    /// ([`Touch`]), as written where the entry says so.
+    pub(crate) fn stated_all<'a>(
+        &self,
+        stated: impl Iterator<Item = (&'a std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, bool)> + Clone,
+    ) {
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            for (copy, _, _, written) in stated.clone() {
+                named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            }
         }
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.extend(stated.map(|(copy, sub, layout, _)| (copy.clone(), sub, layout)));
     }
 
     /// The list is submitted, in the title's order: its textures are in

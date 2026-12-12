@@ -209,7 +209,7 @@ pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 /// unordered access, depth write, copy and resolve destination, the direct
 /// queue's of these): a list whose entry takes a texture to one names it
 /// as written for the order between the host queues
-/// (`crate::host::HostList::stated`).
+/// (`crate::host::HostList::stated_all`).
 fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
@@ -485,7 +485,7 @@ pub(crate) struct Read {
     textures: Vec<Texture>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     /// What each of `textures` says of its texture to the list
-    /// (`crate::host::HostList::stated`): its place in `copies`, and
+    /// (`crate::host::HostList::stated_all`): its place in `copies`, and
     /// whether the entry goes to a layout the title writes it in.
     says: Vec<(usize, bool)>,
     /// The entries that take a depth texture with a colour twin into
@@ -791,7 +791,7 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 /// [`Read::widen`]) and its texture entries as texture barriers (nothing
 /// when no entry is left), with the copies of depth textures' twins ahead
 /// of and behind it ([`Read::twins`]). The list is told what the entries
-/// say of each texture (`HostList::stated`).
+/// say of each texture (`HostList::stated_all`).
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) {
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
@@ -801,8 +801,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) {
         read.widen();
         read.host_access();
         read.dedup_kept();
-        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+        if !read.textures.is_empty() {
+            let copies = &read.copies;
+            list.stated_all(
+                read.textures.iter().zip(&read.says).map(|(texture, &(at, says))| (&copies[at], texture.sub, texture.layout[1], says)),
+            );
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
@@ -816,7 +819,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) {
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
-        // (The list holds the textures from here: `HostList::stated`.)
+        // (The list holds the textures from here: `HostList::stated_all`.)
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
