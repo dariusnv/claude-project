@@ -165,11 +165,13 @@ mod device_type {
             return false;
         }
         // SAFETY: the title passes a NUL-terminated string.
-        let text = unsafe {
+        let units = unsafe {
             let len = (0..).take_while(|&i| *text.add(i) != 0).count();
-            String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
+            std::slice::from_raw_parts(text, len)
         };
-        text.eq_ignore_ascii_case(expected)
+        // `expected` is ASCII, so only ASCII units can match it, one each.
+        units.len() == expected.len()
+            && units.iter().zip(expected.bytes()).all(|(&u, b)| u < 128 && (u as u8).eq_ignore_ascii_case(&b))
     }
 
     /// Opens our key for its path; the key has no subkeys. `None`: not
