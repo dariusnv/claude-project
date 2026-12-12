@@ -443,6 +443,19 @@ impl<T> Early<T> {
             _ => None,
         }
     }
+
+    /// The one made early, if any (waiting for one being made), as
+    /// [`Early::close`]; where there is none, one may still be made early.
+    pub(crate) fn take_made(&self) -> Option<T> {
+        let mut state = lock(&self.0);
+        match std::mem::replace(&mut *state, EarlyState::Closed) {
+            EarlyState::Made(made) => Some(made),
+            other => {
+                *state = other;
+                None
+            }
+        }
+    }
 }
 
 /// What [`Hosted::make_early`] did.
@@ -700,21 +713,29 @@ impl Hosted {
     /// discarded. If allocation fails transiently (e.g. VRAM pressure before a
     /// trim), `self.made` stays uninitialized,
     /// so the authoritative [`Hosted::texture`] call on the submit/drain path
-    /// can still retry once memory frees up.
+    /// can still retry once memory frees up. One made early is taken in
+    /// place of a new one.
     pub(crate) fn try_precreate(&self) {
-        try_init_non_caching(&self.made, &self.make_lock, || self.make_texture());
+        try_init_non_caching(&self.made, &self.make_lock, || self.early.take_made().or_else(|| self.make_texture()));
     }
 
     /// Makes the texture ahead of the drain that needs it (`crate::mips`'s
     /// thread for it), unless it was made or is being made. Unlike
     /// [`Hosted::texture`], a making that fails is not kept: the drain
-    /// asks again, as it would have with none made early.
+    /// asks again, as it would have with none made early. Made under
+    /// `make_lock`, as [`Hosted::try_precreate`] makes it, so the two
+    /// never make one each.
     pub(crate) fn make_early(&self) -> MadeEarly {
+        if self.made.get().is_some() {
+            return MadeEarly::Already;
+        }
+        let making = lock(&self.make_lock);
         if self.made.get().is_some() {
             return MadeEarly::Already;
         }
         let make = || self.make_texture();
         let made = make_early_counted(&self.early, &self.early_state, &UNDRAINED, make, |(_, bytes)| *bytes);
+        drop(making);
         if made == MadeEarly::Made {
             // Into `made`, unless a drain has taken it there already.
             let _ = self.texture();
