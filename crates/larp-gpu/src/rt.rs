@@ -2303,6 +2303,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     // level's instance array. Entries stay in job-index order for the cursor below.
     type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
+    // The bottom levels alive ([`live`]) and their table and offsets in upload memory the
+    // list holds: one copy for the top levels of the call while no bottom level changes.
+    let mut shared: Option<(Arc<Live>, u64, u64)> = None;
+    // The instance arrays the dispatches below write.
+    let mut arrays_written: Vec<Arc<Range>> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -2319,19 +2324,33 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             continue;
         };
         let live = live();
-        let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
-        let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+        if !shared.as_ref().is_some_and(|s| Arc::ptr_eq(&s.0, &live)) {
+            shared = None;
+            let (table, offsets) = (&live.table, &live.offsets);
+            let bytes = (table.len() as u64 * 8).max(16);
+            let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
+            // SAFETY: `bytes` of upload memory the list holds; the table fits.
+            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
+            let bytes = (offsets.len() as u64 * 4).max(16);
+            let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
+            // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
+            unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+            shared = Some((live, table_gpu, offsets_gpu));
+        }
+        let Some((live, table_gpu, offsets_gpu)) = &shared else { continue };
+        let (table, holds, ranges) = (&live.table, live.holds.clone(), live.ranges.clone());
+        let (table_gpu, offsets_gpu) = (*table_gpu, *offsets_gpu);
         ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
         let array_gpu = ready.copies.gpu + array.at;
+        // The array may be written again in place: after any dispatch on this list that read
+        // it. Before the first dispatch here, and before one whose array a dispatch here wrote
+        // already; the others write arrays of their own and read none.
+        let again = arrays_written.iter().any(|a| Arc::ptr_eq(a, &array));
+        let order = arrays_written.is_empty() || again;
+        if !again {
+            arrays_written.push(array.clone());
+        }
         // SAFETY: an open list, live buffers.
         unsafe {
             let constants = [job.count, (table.len() / 2) as u32, bias, 0];
@@ -2341,9 +2360,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
             l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
             l.list.SetComputeRootUnorderedAccessView(5, array_gpu);
-            // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+            if order {
+                l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+            }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         passes = true;
