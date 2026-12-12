@@ -121,15 +121,17 @@ pub fn input(held: u32, buttons: u32) -> bool {
     true
 }
 
-/// Acts on the menu's keys; the settings file's path and text to write
-/// when values were applied.
+/// Acts on each of the menu's keys in `act` (Left and Right on the row the
+/// cursor was on); the settings file's path and text to write when values
+/// were applied.
 fn act_on(s: &mut State, act: u32) -> Option<(PathBuf, String)> {
     let (n, o) = (s.opts.len(), s.menu.cursor);
     if act & (UP | DOWN) != 0 {
         let m = &mut s.menu;
         m.cursor = (o + if act & UP != 0 { n - 1 } else { 1 }) % n;
         m.top = m.top.min(m.cursor).max((m.cursor + 1).saturating_sub(VISIBLE));
-    } else if act & (LEFT | RIGHT) != 0 {
+    }
+    if act & (LEFT | RIGHT) != 0 {
         let opt = &s.opts[o];
         // The default, then the option's choices, around.
         let n = opt.def.choices.len() + 1;
@@ -142,7 +144,8 @@ fn act_on(s: &mut State, act: u32) -> Option<(PathBuf, String)> {
             m.picked.push((o, to));
         }
         m.note.clear();
-    } else if act & APPLY != 0 {
+    }
+    if act & APPLY != 0 {
         return apply(s);
     }
     None
