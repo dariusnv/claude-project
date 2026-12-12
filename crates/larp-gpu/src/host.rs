@@ -2745,6 +2745,10 @@ impl Deferred {
     /// Merges adjacent/overlapping `Step::Refresh` ranges within barrier-free
     /// segments (`Step::Copy`, `Step::Run`, `Step::GpuWrite`) and precomputes
     /// `ask_spans` on parallel recording threads at [`HostList::close`].
+    /// A `Step::GpuWrite` that repeats an earlier one of the same copy and
+    /// range, with no refresh of that copy and no other kind of step between
+    /// them, is dropped: at submission it would flush nothing and declare a
+    /// range the copy holds pending already.
     fn compact_refreshes(&mut self) {
         self.ask_spans.clear();
         self.ask_spans_ready = true;
@@ -2774,7 +2778,7 @@ impl Deferred {
         if !refreshes {
             return;
         }
-        let (mut out, mut seg_idx, mut seg) = COMPACT.take();
+        let (mut out, mut seg_idx, mut seg, mut written, mut opened) = COMPACT.take();
         let mut raw = std::mem::take(&mut self.copies);
         out.reserve(raw.len());
         let emit_one = |shadow: std::sync::Arc<crate::shadow::Shadow>,
@@ -2830,6 +2834,11 @@ impl Deferred {
                             }
                         }
                         None => {
+                            // A refresh of the copy between two of its
+                            // writes: the later one stays.
+                            if let Some(n) = opened.get_mut(&key) {
+                                *n += 1;
+                            }
                             seg_idx.insert(key, seg.len());
                             seg.push(Some((shadow, vec![(address, end)])));
                         }
@@ -2837,19 +2846,25 @@ impl Deferred {
                 }
                 Step::GpuWrite(shadow, address, len) => {
                     let key = std::sync::Arc::as_ptr(&shadow) as usize;
+                    let refreshes = *opened.entry(key).or_insert(0);
+                    let first = written.insert((key, address, len, refreshes));
                     if let Some(at) = seg_idx.remove(&key)
                         && let Some((s, ranges)) = seg[at].take()
                     {
                         emit_one(s, ranges, &mut out);
+                    } else if !first {
+                        continue;
                     }
                     out.push(Step::GpuWrite(shadow, address, len));
                 }
                 step @ (Step::Copy(..) | Step::Run(_)) => {
                     flush_all(&mut seg_idx, &mut seg, &mut out);
+                    written.clear();
                     out.push(step);
                 }
                 other => {
                     flush_all(&mut seg_idx, &mut seg, &mut out);
+                    written.clear();
                     out.push(other);
                 }
             }
@@ -2857,19 +2872,25 @@ impl Deferred {
         flush_all(&mut seg_idx, &mut seg, &mut out);
         self.copies = out;
         raw.reuse();
-        COMPACT.set((raw, seg_idx, seg));
+        written.clear();
+        opened.clear();
+        COMPACT.set((raw, seg_idx, seg, written, opened));
     }
 }
 
 thread_local! {
     /// A thread's containers for [`Deferred::compact_refreshes`], kept
-    /// between lists it closes: the step list it builds and the refreshes
-    /// of the segment it is in.
+    /// between lists it closes: the step list it builds, the refreshes
+    /// of the segment it is in, the shader writes kept since the last step
+    /// of another kind (copy, address, bytes, the copy's refreshes before
+    /// it) and the refreshes of each copy written.
     #[allow(clippy::type_complexity)]
     static COMPACT: std::cell::RefCell<(
         Vec<Step>,
         FastMap<usize, usize>,
         Vec<Option<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>>,
+        FastSet<(usize, usize, usize, u32)>,
+        FastMap<usize, u32>,
     )> = std::cell::RefCell::default();
 }
 
