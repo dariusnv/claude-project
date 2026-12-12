@@ -165,6 +165,11 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
+/// The running title's id; 0 until set.
+pub fn title_id() -> u32 {
+    TITLE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |t| t.id)
+}
+
 /// Gives the process the console's millisecond timers. Titles pace
 /// themselves with short waits (the title's audio mixer sleeps
 /// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;

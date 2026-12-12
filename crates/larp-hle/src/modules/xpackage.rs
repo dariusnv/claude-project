@@ -3,13 +3,13 @@
 //! The package is the folder of the title's executable (`G:` to the title).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
 use std::sync::OnceLock;
 
 use super::xasync::{self, AsyncBlock};
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, text, token,
+    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, token,
 };
 use crate::runtime;
 
@@ -39,11 +39,19 @@ pub const NO_PACKAGE: HRESULT = 0x8924_5208_u32 as i32;
 /// Our installation's identifier: the title id in hex (titles keep it in 33
 /// bytes and hand it back to us).
 pub fn identifier() -> String {
-    format!("{:08X}", runtime::title().id)
+    format!("{:08X}", runtime::title_id())
 }
 
-fn is_ours(id: *const c_char) -> bool {
-    text(id).is_some_and(|id| id == identifier())
+/// Whether the title's string `id` is our installation's identifier.
+pub fn is_ours(id: *const c_char) -> bool {
+    use std::io::Write as _;
+    if id.is_null() {
+        return false;
+    }
+    let mut ours = [0u8; 8];
+    let _ = write!(&mut ours[..], "{:08X}", runtime::title_id());
+    // SAFETY: the title passes a NUL-terminated string.
+    unsafe { CStr::from_ptr(id) }.to_bytes() == ours
 }
 
 /// Bytes in the package folder, counted once (the first call walks the

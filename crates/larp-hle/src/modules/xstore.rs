@@ -139,8 +139,7 @@ extern "system" fn license_for_package_async(
     package: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let ours = text(package).is_some_and(|p| p == xpackage::identifier());
-    license_for(ours, block)
+    license_for(xpackage::is_ours(package), block)
 }
 /// The store ids of add-ons the user owns on their console account
 /// (`LARP_OWNED`: ids separated by commas, as the store names them, such as
