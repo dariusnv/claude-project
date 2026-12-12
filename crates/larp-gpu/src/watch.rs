@@ -471,7 +471,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
 static PENDING_GUARD_PAGES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static HAS_PENDING_GUARD_PAGES: AtomicBool = AtomicBool::new(false);
 
-/// Active `our_write` block ranges `[first, last)` currently executing outside
+/// Active `our_write` and `writing` block ranges `[first, last)` currently executing outside
 /// [`GUARDS`], so `guard`/`protect` only wait when guarding an overlapping
 /// block range while unrelated faults, opens, and guards never stall.
 struct ActiveWrites {
@@ -533,7 +533,8 @@ struct Guards {
     /// Blocks found to be view memory by a guarding,
     /// kept until the runtime maps or unmaps them ([`title_memory_remapped`]).
     views: BTreeSet<usize>,
-    /// Block ranges `[first, last)` currently being written inside `our_write`.
+    /// Block ranges `[first, last)` currently being written inside `our_write`
+    /// or under a [`Writing`].
     active_writes: ActiveWrites,
 }
 
@@ -1095,16 +1096,21 @@ fn set_blocks(from: usize, to: usize, protection: u32) -> bool {
 /// kernel (which does not fault into our handler): opens its guarded blocks
 /// ([`write_begins`]). The consumers are told ([`write_told`]) when what it
 /// returns is dropped, so it is held until the bytes are in, whole or in
-/// part.
+/// part. Until then a guarding of those blocks ([`guard`]) waits, as for
+/// [`our_write`]: the kernel's write into a block guarded again under it
+/// would fail.
 #[must_use]
 pub(crate) fn writing(at: usize, len: usize) -> Writing {
-    write_begins(at, len);
-    Writing(at, len)
+    let mut g = write_begins(at, len);
+    let end = at.saturating_add(len);
+    let active = (at < end).then(|| ActiveWriteGuard(g.active_writes.insert(at / BLOCK, end.div_ceil(BLOCK))));
+    drop(g);
+    Writing(at, len, active)
 }
 
 /// Our write into title memory that [`writing`] opened: dropped once the
 /// bytes are in.
-pub(crate) struct Writing(usize, usize);
+pub(crate) struct Writing(usize, usize, #[allow(dead_code)] Option<ActiveWriteGuard>);
 
 impl Drop for Writing {
     fn drop(&mut self) {
@@ -1114,15 +1120,16 @@ impl Drop for Writing {
 
 /// What has to come before a write of ours into title memory `[at, at +
 /// len)`: what is final there stops being so, and its guarded blocks are
-/// opened. It tells no consumer of the bytes: [`write_told`] does, once they are
-/// in.
-fn write_begins(at: usize, len: usize) {
+/// opened; the guards' lock is still held. It tells no consumer of the
+/// bytes: [`write_told`] does, once they are in.
+fn write_begins(at: usize, len: usize) -> std::sync::MutexGuard<'static, Guards> {
     // Not final any longer (`crate::finals`): the guards see this write.
     crate::finals::written(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let end = at.saturating_add(len);
     let mut g = guards();
     open(&mut g, at, end);
+    g
 }
 
 /// A write of ours into title memory `[at, at + len)` is done (after
@@ -1194,7 +1201,7 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
 /// blocks are opened and nothing is told yet. [`kernel_wrote`] follows when
 /// the bytes are in.
 pub fn kernel_write_begins(at: usize, len: usize) {
-    write_begins(at, len);
+    drop(write_begins(at, len));
 }
 
 /// After [`kernel_write_begins`]: the runtime's write into title memory
