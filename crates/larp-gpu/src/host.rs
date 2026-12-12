@@ -9802,10 +9802,34 @@ impl Host {
     /// ([`Host::uav_buffer_from`]), also one from below the buffer's.
     /// Zeroed, as a committed buffer is: the heap is new and made zeroed.
     pub(crate) fn uav_buffer_in_heap(&self, size: u64, lead: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
+        self.uav_buffer_in_heap_of(D3D12_HEAP_TYPE_DEFAULT, size, lead)
+    }
+
+    /// [`Host::uav_buffer_in_heap`], the heap in the card's memory that the
+    /// CPU maps ([`Host::card_mapped_buffer`]) and the buffer mapped: with
+    /// its first byte for the CPU, write-combined (to be written, not
+    /// read). The buffers placed in the heap from other lines show the same
+    /// bytes, as in the other heap.
+    pub(crate) fn uav_buffer_in_mapped_heap(&self, size: u64, lead: u64) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        let (buffer, heap) = self.uav_buffer_in_heap_of(D3D12_HEAP_TYPE_GPU_UPLOAD, size, lead)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a buffer of a heap the CPU maps, mapped for the run.
+        let mapped = unsafe { buffer.Map(0, None, Some(&mut data)) };
+        match mapped {
+            Ok(()) if !data.is_null() => Some((buffer, heap, data.cast())),
+            _ => {
+                tracing::warn!(size, "host buffers: a buffer in the card's memory that the CPU maps could not be mapped");
+                None
+            }
+        }
+    }
+
+    /// [`Host::uav_buffer_in_heap`], in a heap of type `kind`.
+    fn uav_buffer_in_heap_of(&self, kind: D3D12_HEAP_TYPE, size: u64, lead: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: lead.saturating_add(size).max(1),
             Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
+                Type: kind,
                 ..Default::default()
             },
             Alignment: 0,

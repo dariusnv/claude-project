@@ -144,6 +144,9 @@ struct Lines {
     /// end. Made at the first view that needs it and kept while the copy
     /// stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
+    /// The copy's buffer's first byte as the CPU maps it, where the heap is
+    /// card memory the CPU maps ([`Shadow::fed_mapped`]); 0 where not.
+    mapped: usize,
 }
 
 /// Bytes of a fed heap's host heap below its copy's buffer: two 64 KiB
@@ -1541,8 +1544,13 @@ impl Shadow {
 
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
     /// card's memory of the heap's title buffer's size on 64 KiB, made
-    /// zeroed, that no CPU maps, placed over a host heap of its own
-    /// ([`Shadow::on_element`] places more in it). Shaped as [`Shadow::owned_copy`]'s, so that
+    /// zeroed, placed over a host heap of its own
+    /// ([`Shadow::on_element`] places more in it). The heap is card memory
+    /// the CPU maps (the owner's card has Resizable BAR), which the feed
+    /// alone writes, through [`Shadow::fed_mapped`]; nothing reads the
+    /// mapping, and to everything else the copy is one no CPU maps. (Where
+    /// such a heap cannot be made, it is one in the card's memory proper,
+    /// and the feed sends copies.) Shaped as [`Shadow::owned_copy`]'s, so that
     /// everything that binds, views or keeps a copy works on it unchanged:
     /// nothing refreshes it, guards it, compares it or copies it back
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
@@ -1550,15 +1558,30 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(size, LEAD)?;
+        let host = host()?;
+        let (buffer, heap, mapped) = match host.uav_buffer_in_mapped_heap(size, LEAD) {
+            Some((buffer, heap, data)) => (buffer, heap, data as usize),
+            None => {
+                let (buffer, heap) = host.uav_buffer_in_heap(size, LEAD)?;
+                (buffer, heap, 0)
+            }
+        };
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
+        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped });
         Some(shadow)
+    }
+
+    /// The fed heap's buffer as the CPU maps it: the place of the first
+    /// byte of the copy's title range ([`Shadow::span`]), write-combined,
+    /// for the feed to write and nothing to read. `None` where the copy's
+    /// heap is not card memory the CPU maps ([`Shadow::fed_copy`]).
+    pub(crate) fn fed_mapped(&self) -> Option<*mut u8> {
+        self.lines.as_ref().map(|lines| lines.mapped as *mut u8).filter(|mapped| !mapped.is_null())
     }
 
     /// A host buffer showing the copy's bytes in which title address

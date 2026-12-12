@@ -16,6 +16,16 @@
 //! alone, and the ranges the card alone writes (the title's frame heaps 4
 //! and 5, [`cards_own`]) are never a copy's destination.
 //!
+//! Where the card buffer lies in card memory the CPU maps
+//! (`Shadow::fed_mapped`: a GPU upload heap, which the owner's card has
+//! with Resizable BAR), none of that queue is used: [`written`] copies the
+//! range from title memory straight into the card buffer, on the caller's
+//! thread, behind a store fence, with no lock taken ([`MAPPED`]). The card
+//! sees the bytes from the announcement on, as the console's does from the
+//! title's write-back on; no upload memory is cut, no copy is recorded, no
+//! submission waits for the copy queue on the heap's account, and the
+//! submitting thread, which copied some 25 MB a frame for it, copies none.
+//!
 //! The feed knows nothing of the title's structures: the hooks turn the
 //! title's calls into byte ranges.
 //!
@@ -24,7 +34,7 @@
 //! was made for is worked out again under the lock before it is cut
 //! (`Feed`).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -153,6 +163,63 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// The card buffer's first byte as the CPU maps it (the place of the heap's
+/// first byte), where the fed heap lies in card memory the CPU maps
+/// (`Shadow::fed_mapped`); 0 where it does not. Set once, in [`fill`],
+/// before [`RANGE`]: an announcement that finds the range finds this.
+static MAPPED: AtomicUsize = AtomicUsize::new(0);
+
+/// The card's own ranges ([`cards_own`]) as an announcement reads them with
+/// no lock: [`OWN_LEN`] of them in [`OWN`], from and to. [`OWN_SEQ`] is odd
+/// while [`cards_own`] writes them (under the feed's lock, so one writer)
+/// and moves by two at each change: a reader keeps what it read if the
+/// count was even and is the same after ([`own_now`]).
+const OWN_MOST: usize = 8;
+static OWN_SEQ: AtomicU64 = AtomicU64::new(0);
+static OWN_LEN: AtomicUsize = AtomicUsize::new(0);
+static OWN: [AtomicUsize; OWN_MOST * 2] = [const { AtomicUsize::new(0) }; OWN_MOST * 2];
+
+/// The card's own ranges as they are now, into `own`: how many. `None` if
+/// they are more than `own` holds, or [`cards_own`] is long at writing them
+/// (its thread taken off its processor): the caller asks under the feed's
+/// lock.
+fn own_now(own: &mut [(usize, usize); OWN_MOST]) -> Option<usize> {
+    for _ in 0..64 {
+        let seq = OWN_SEQ.load(Ordering::SeqCst);
+        if seq & 1 == 0 {
+            let n = OWN_LEN.load(Ordering::SeqCst);
+            if n > OWN_MOST {
+                return None;
+            }
+            for (i, range) in own[..n].iter_mut().enumerate() {
+                *range = (OWN[2 * i].load(Ordering::SeqCst), OWN[2 * i + 1].load(Ordering::SeqCst));
+            }
+            if OWN_SEQ.load(Ordering::SeqCst) == seq {
+                return Some(n);
+            }
+        }
+        std::hint::spin_loop();
+    }
+    None
+}
+
+/// Title bytes `pieces` (ranges of the heap, which begins at `start`)
+/// straight into the card buffer mapped at `mapped` ([`MAPPED`]), and the
+/// CPU's write-combined stores drained before the caller goes on: a
+/// submission made after the announcement finds the bytes in the card's
+/// memory (write-combined stores are not ordered by a lock or a call).
+fn write_through(mapped: usize, start: usize, pieces: OutsidePieces) {
+    let mut any = false;
+    for (a, b) in pieces {
+        take(a, (mapped + (a - start)) as *mut u8, b - a);
+        any = true;
+    }
+    if any {
+        // SAFETY: a plain store fence.
+        unsafe { core::arch::x86_64::_mm_sfence() };
+    }
+}
 
 /// Copies `len` bytes of title memory at `src` into `dst` (upload memory
 /// of ours). The source lies in the heap's range, which the runtime's views
@@ -446,7 +513,18 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             drop(made);
             return false;
         }
-        if let Err(want) = feed.queue(start, end, start, end, &mut made) {
+        // In card memory the CPU maps: the whole range straight into it,
+        // and every announcement after it ([`written`]).
+        let mapped = shadow.fed_mapped();
+        if let Some(mapped) = mapped {
+            take(start, mapped, end - start);
+            // SAFETY: a plain store fence.
+            unsafe { core::arch::x86_64::_mm_sfence() };
+            MAPPED.store(mapped as usize, Ordering::Release);
+        }
+        if mapped.is_none()
+            && let Err(want) = feed.queue(start, end, start, end, &mut made)
+        {
             drop(feed);
             drop(made.take());
             match want.make() {
@@ -717,6 +795,22 @@ pub fn written(address: usize, len: usize) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // In card memory the CPU maps: the bytes go there now, from this thread,
+    // with no lock (the heap's range and the card's own ranges are read as
+    // they stand; an announcement at the moment of a flip is as one just
+    // before it: the card writes a range it was given only in lists
+    // recorded after the flip).
+    let mapped = MAPPED.load(Ordering::Acquire);
+    if mapped != 0 && stop != 0 {
+        let (from, to) = (address.max(start), end.min(stop));
+        let mut own = [(0, 0); OWN_MOST];
+        let pieces = match own_now(&mut own) {
+            Some(n) => outside(from, to, &own[..n]),
+            None => outside(from, to, &feed().cards_own),
+        };
+        write_through(mapped, start, pieces);
+        return;
+    }
     // Fast deferred path: record non-`cards_own` dirty ranges under `FEED`
     // without allocating staging or copying per announcement. Ranges are
     // sorted, re-filtered against the latest `cards_own`, coalesced into
@@ -730,12 +824,22 @@ pub fn written(address: usize, len: usize) {
     let (from, to) = (address.max(heap.start), end.min(heap.end));
     if from < to {
         let pieces = outside(from, to, &feed.cards_own);
+        // (The card buffer was made, mapped, while this waited for the lock.)
+        let mapped = MAPPED.load(Ordering::Acquire);
+        if mapped != 0 {
+            let start = heap.start;
+            drop(feed);
+            write_through(mapped, start, pieces);
+            return;
+        }
         let mut kept = 0usize;
         for (a, b) in pieces {
             feed.dirty.push((a, b));
             kept += b - a;
         }
-        if kept > 0 {
+        // (Stored only when it changes: every thread that announces reads
+        // the line of memory it lies in.)
+        if kept > 0 && !QUEUED.load(Ordering::Relaxed) {
             QUEUED.store(true, Ordering::Release);
         }
     }
@@ -767,7 +871,16 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    let mut feed = feed();
+    // For the announcements that read them with no lock ([`own_now`]).
+    OWN_SEQ.fetch_add(1, Ordering::SeqCst);
+    OWN_LEN.store(joined.len(), Ordering::SeqCst);
+    for (i, &(a, b)) in joined.iter().take(OWN_MOST).enumerate() {
+        OWN[2 * i].store(a, Ordering::SeqCst);
+        OWN[2 * i + 1].store(b, Ordering::SeqCst);
+    }
+    OWN_SEQ.fetch_add(1, Ordering::SeqCst);
+    feed.cards_own = joined;
 }
 
 /// Whether copies wait for a submission ([`send`]).
