@@ -410,9 +410,10 @@ unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
 impl Memory {
-    /// `len` zeroed bytes.
-    fn zeroed(len: usize) -> Arc<Memory> {
-        let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
+    /// `len` bytes, not set: a request's destination is written whole (the
+    /// storage side zeroes what a read does not bring) before it is read.
+    fn new(len: usize) -> Arc<Memory> {
+        let at = Box::into_raw(Box::<[u8]>::new_uninit_slice(len)).cast::<u8>();
         Arc::new(Memory { at, len })
     }
 
@@ -422,15 +423,17 @@ impl Memory {
     /// Every byte has landed: no request writes them but one that brings
     /// bytes already landed again.
     unsafe fn bytes(&self) -> &[u8] {
-        // SAFETY: `zeroed`'s allocation, live while `self` is; the caller's.
+        // SAFETY: `new`'s allocation, live while `self` is; the caller's.
         unsafe { std::slice::from_raw_parts(self.at, self.len) }
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `zeroed` made, freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        // SAFETY: the box `new` made, freed only here.
+        drop(unsafe {
+            Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at.cast::<std::mem::MaybeUninit<u8>>(), self.len))
+        });
     }
 }
 
@@ -660,9 +663,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     if len == 0 {
         return std::ptr::NonNull::<u8>::dangling().as_ptr();
     }
-    // Made (and zeroed) before the lock: every way through below keeps it,
-    // and zeroing megabytes under `MIPS` held up the other threads.
-    let memory = Memory::zeroed(len as usize);
+    let memory = Memory::new(len as usize);
     with_mips(move |m| {
         let change = match mip_record(m, handle).and_then(|r| r.changes.back_mut()).filter(|c| !c.issued) {
             // A change answered from the store reads nothing.

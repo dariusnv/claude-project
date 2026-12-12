@@ -1320,7 +1320,8 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 /// `into` is where the destination lies, asked at the request's enqueue
 /// ([`Command::Read`]). One inside a mip handle's transient buffer
 /// (`larp_gpu::mips::read_into`) is the layer's own memory: written
-/// there, with nothing announced. One that is a handle, or that runs past
+/// there, with nothing announced, and the rest of its `destination_size`
+/// bytes past what `fill` produced zeroed. One that is a handle, or that runs past
 /// such a buffer, is no memory to write: the request fails.
 fn into_destination(
     request: &Request,
@@ -1334,8 +1335,14 @@ fn into_destination(
             // SAFETY: the buffer holds the request's `destination_size`
             // bytes, at least `len`, and the request's hold keeps them until
             // it has run.
-            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-            return fill(out).map(drop);
+            let out = unsafe {
+                std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), request.destination_size as usize)
+            };
+            // The buffer starts unset and is read whole once every request
+            // into it has landed: what `fill` does not produce is zeroed.
+            let n = fill(&mut out[..len])?;
+            out[n..].fill(0);
+            return Ok(());
         }
         // (None: a page destination, which `execute` fails before.)
         Some(Destination::Refused) | None => return Err(E_INVALIDARG),
