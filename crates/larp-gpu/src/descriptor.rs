@@ -669,7 +669,7 @@ fn constant_of(i: u32, generation: u32) -> View {
 /// Zeroes struct padding and unused union tail words in a placed view
 /// description so uninitialized stack bytes from the title do not create
 /// distinct [`Shape`] entries for identical views.
-fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
+pub(crate) fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
     let mut out = [0u32; 16];
     let used = if unordered {
         match desc[1] {
@@ -708,15 +708,15 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
     out
 }
 
-/// A placed view's shape and its address.
+/// A placed view's shape and its address. Every placed view is made from
+/// descriptions already normalized (`crate::resource::placed_desc_key`,
+/// [`normalize_placed_desc`]), so the shape is taken from them as they are.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
-    let resource = crate::resource::placed_desc_key(resource);
-    let desc = normalize_placed_desc(unordered, desc);
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
     (
-        (unordered, resource, rest),
+        (unordered, *resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
 }

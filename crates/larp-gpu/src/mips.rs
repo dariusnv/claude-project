@@ -774,6 +774,8 @@ pub unsafe extern "system" fn view(resource: *const [u32; 14], desc: *const [u32
     }
     // SAFETY: the caller's descriptions.
     let (resource, desc) = unsafe { (resource.read_unaligned(), desc.read_unaligned()) };
+    let resource = crate::resource::placed_desc_key(&resource);
+    let desc = crate::descriptor::normalize_placed_desc(false, &desc);
     view_of(&resource, &desc, slot);
 }
 
