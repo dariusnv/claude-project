@@ -2229,11 +2229,9 @@ extern "system" fn resolve_queries(
         if let Some(list) = host_list(this) {
             list.queries().hold(answers);
         }
-        for (i, &from) in at.iter().enumerate() {
-            // SAFETY: inside the buffer, checked above.
-            let to = unsafe { data.add((offset + i as u64 * 8) as usize) };
-            defer_write(this, to as u64, Written::Answer(from), 8);
-        }
+        // SAFETY: inside the buffer, checked above.
+        let to = unsafe { data.add(offset as usize) };
+        defer_writes(this, to as u64, at.len(), at.iter().map(|&from| Written::Answer(from)));
         return;
     }
     let (what, bytes) = match kind {
@@ -2246,15 +2244,12 @@ extern "system" fn resolve_queries(
     if !resolve_range_fits(offset, u64::from(count), bytes, size) {
         return;
     }
-    for i in 0..u64::from(count) {
-        // Wider results are written as 8-byte pieces.
-        for piece in 0..bytes / 8 {
-            // SAFETY: inside the buffer, checked above.
-            let at = unsafe { data.add((offset + i * bytes + piece * 8) as usize) };
-            let what = if piece == 0 { what } else { Written::Value(0) };
-            defer_write(this, at as u64, what, 8);
-        }
-    }
+    // Wider results are written as 8-byte pieces.
+    let pieces = (0..u64::from(count))
+        .flat_map(|_| (0..bytes / 8).map(move |piece| if piece == 0 { what } else { Written::Value(0) }));
+    // SAFETY: inside the buffer, checked above.
+    let at = unsafe { data.add(offset as usize) };
+    defer_writes(this, at as u64, (u64::from(count) * bytes / 8) as usize, pieces);
 }
 
 /// IUnknown 3, object 4, device child 1, allocator 2.
@@ -2851,6 +2846,25 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     }
     // Without a host GPU nothing runs later: write now.
     what.write(address as *mut u8, bytes);
+}
+
+/// [`defer_write`] of `n` 8-byte `writes` that follow each other from
+/// `start`: with none at a piece's address (`crate::pieces`), the buffer
+/// objects are asked once for the span and the list's deferred work taken
+/// once.
+fn defer_writes(this: This, start: u64, n: usize, writes: impl Iterator<Item = Written>) {
+    let at = |i: usize| start + i as u64 * 8;
+    match host_list(this) {
+        Some(list) if (0..n).all(|i| at(i) != 0 && !crate::pieces::holds(at(i))) => {
+            crate::bufobj::destination(start as usize, n * 8);
+            list.defer_writes(writes.enumerate().map(|(i, what)| (at(i) as usize, what, 8)));
+        }
+        _ => {
+            for (i, what) in writes.enumerate() {
+                defer_write(this, at(i), what, 8);
+            }
+        }
+    }
 }
 
 /// [`defer_write`] into host list `list`.

@@ -8338,6 +8338,12 @@ impl HostList {
         self.deferred().writes.push((dst as usize, what, bytes));
     }
 
+    /// [`HostList::defer_write`] of each of `writes` (`(dst, what, bytes)`),
+    /// in order.
+    pub(crate) fn defer_writes(&self, writes: impl Iterator<Item = (usize, crate::queue::Written, usize)>) {
+        self.deferred().writes.extend(writes);
+    }
+
     /// The list ends at a bottom-of-pipe value write a queue may wait for
     /// (`crate::list`'s cut there): its submission signals the host queue's
     /// fence behind it, and the write counts from that signal.
