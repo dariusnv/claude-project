@@ -615,12 +615,11 @@ impl State {
     }
 
     /// The piece at `address` is released: its space rests until the
-    /// submissions started now have finished, and the staged views' entries
-    /// of the views the title made of it end
-    /// (`crate::descriptor::stage::left`).
-    fn release(&mut self, address: u64) {
-        let Some(p) = self.pieces.remove(&address) else { return };
-        crate::descriptor::stage::left(address, address + p.len.max(1));
+    /// submissions started now have finished. Gives the piece's range, where
+    /// the staged views' entries of the views the title made of it end: the
+    /// caller ends them with `STATE` let go ([`views_left`]).
+    fn release(&mut self, address: u64) -> Option<(u64, u64)> {
+        let p = self.pieces.remove(&address)?;
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
                 there.retain(|&a| a != address);
@@ -635,6 +634,7 @@ impl State {
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         self.resting.push_back((started, rest));
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+        Some((address, address + p.len.max(1)))
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -767,6 +767,15 @@ fn give(free: &mut BTreeMap<u32, u32>, max_free: &mut u32, mut first: u32, mut n
     *max_free = (*max_free).max(n);
 }
 
+/// The staged views' entries of the views the title made of a released
+/// piece end (`crate::descriptor::stage::left`), for the range
+/// [`State::release`] gave: called with `STATE` let go.
+fn views_left(range: Option<(u64, u64)>) {
+    if let Some((start, end)) = range {
+        crate::descriptor::stage::left(start, end);
+    }
+}
+
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
 static SAID_BUFFER: std::sync::Once = std::sync::Once::new();
 static SAID_UPLOAD: std::sync::Once = std::sync::Once::new();
@@ -789,27 +798,29 @@ pub fn make(object: usize, system: usize, len: usize) -> Option<u64> {
     if !crate::pager::in_arena(system, len.max(1)) {
         // The object was made before, over memory in the arena, and not
         // ended since: that piece is not its any more.
-        if OBJECT_FILTER.may_contain(object)
-            && let Some(s) = state().as_mut()
-            && let Some(old) = s.by_object.get(&object).copied()
-        {
-            s.release(old);
+        if OBJECT_FILTER.may_contain(object) {
+            let gone = state().as_mut().and_then(|s| {
+                let old = s.by_object.get(&object).copied()?;
+                s.release(old)
+            });
+            views_left(gone);
         }
         return None;
     }
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
     let settled_drop;
-    let (address, id) = {
+    let mut gone = None;
+    let made = 'made: {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
         settled_drop = s.settle();
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
-            s.release(old);
+            gone = s.release(old);
         }
         let Some((slot, offset, span)) = s.room(plen) else {
-            return None;
+            break 'made None;
         };
         let address = slot_address(slot) + offset;
         s.next_id += 1;
@@ -832,11 +843,13 @@ pub fn make(object: usize, system: usize, len: usize) -> Option<u64> {
             s.by_system.entry(part).or_default().push(address);
         }
         by_object_publish(&mut s.by_object, &OBJECT_FILTER, object, address);
-        (address, id)
+        Some((address, id))
     };
+    views_left(gone);
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
     }
+    let (address, id) = made?;
     go_up(address, id, system, len, 0);
     Some(address)
 }
@@ -844,10 +857,8 @@ pub fn make(object: usize, system: usize, len: usize) -> Option<u64> {
 /// The piece made at `address` was not used after all (the title's
 /// creation failed after it): released at once.
 pub fn unmade(address: u64) {
-    let mut g = state();
-    if let Some(s) = g.as_mut() {
-        s.release(address);
-    }
+    let gone = state().as_mut().and_then(|s| s.release(address));
+    views_left(gone);
 }
 
 /// The title ends buffer object `object`, whose memory is at `system`
@@ -859,11 +870,11 @@ pub fn ended(object: usize) {
     if !OBJECT_FILTER.may_contain(object) {
         return;
     }
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return };
-    if let Some(address) = s.by_object.get(&object).copied() {
-        s.release(address);
-    }
+    let gone = state().as_mut().and_then(|s| {
+        let address = s.by_object.get(&object).copied()?;
+        s.release(address)
+    });
+    views_left(gone);
 }
 
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
@@ -983,10 +994,13 @@ pub(crate) fn released(system: usize, len: usize) {
     if RANGE[1].load(Relaxed) == 0 {
         return;
     }
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return };
-    for address in s.meeting(system, system + len.max(1)) {
-        s.release(address);
+    let gone: Vec<(u64, u64)> = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        s.meeting(system, system + len.max(1)).into_iter().filter_map(|address| s.release(address)).collect()
+    };
+    for range in gone {
+        views_left(Some(range));
     }
 }
 
