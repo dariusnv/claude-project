@@ -2847,14 +2847,16 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 
 /// An answer of [`lookup`] a thread keeps: while the table is as it was
 /// (`opened`), every ask `[address, end)` with `from <= address < until` and
-/// `end <= self.end` finds the same buffer, whose copy is `copy`, the fed
-/// heap's.
+/// `end <= self.end` finds the same buffer, whose copy is `copy`.
 ///
-/// The answer holds the copy (`copy`, counted on this thread alone): an ask
-/// it answers takes a count of the thread's and writes nothing another
+/// The fed heap's answer holds the copy (counted on this thread alone): an
+/// ask it answers takes a count of the thread's and writes nothing another
 /// thread reads ([`Found`]). A copy the table has let go stays with the
 /// thread until its next ask no answer meets ([`found`]): at most [`KEPT`]
-/// copies, with a thread that asks no more.
+/// copies, with a thread that asks no more. Any other buffer's answer holds
+/// its copy weakly ([`KeptCopy`]), for a copy with no uploads
+/// ([`Shadow::uploaded`] none): what the table gives for such a buffer is
+/// its copy, whatever the class of its object.
 ///
 /// Why the span answers alike ([`holding_span`]): the buffer that holds an
 /// ask is the first, going down from the ask's address among the buffers
@@ -2867,12 +2869,22 @@ struct Kept {
     from: u64,
     until: u64,
     end: u64,
-    copy: std::rc::Rc<Arc<Shadow>>,
+    copy: KeptCopy,
 }
 
-/// A copy [`found`] gives. One a thread's kept answer gives ([`Kept`]) is
-/// counted on that thread alone: taking it and letting it go write nothing
-/// the other recording threads read, where a count on the copy itself is
+/// How a kept answer ([`Kept`]) holds its copy.
+enum KeptCopy {
+    /// The fed heap's, counted on the thread alone ([`Found::Kept`]).
+    Fed(std::rc::Rc<Arc<Shadow>>),
+    /// Any other buffer's, weakly: the answer never keeps a copy the table
+    /// let go, and gives it with a count on the copy itself.
+    Regular(std::sync::Weak<Shadow>),
+}
+
+/// A copy [`found`] gives. One a thread's kept answer for the fed heap
+/// gives ([`Kept`]) is counted on that thread alone: taking it and letting
+/// it go write nothing the other recording threads read, where a count on
+/// the copy itself is
 /// one line of memory all of them write at every view made and every
 /// address looked up. [`Found::shared`] takes the copy's own count, for
 /// what outlives the ask or leaves the thread.
@@ -2903,7 +2915,7 @@ impl Found {
 }
 
 /// Answers a thread keeps at a time.
-const KEPT: usize = 4;
+const KEPT: usize = 16;
 
 thread_local! {
     /// The thread's kept answers and the place of the next one.
@@ -2912,7 +2924,7 @@ thread_local! {
 
 /// `f` of the copy a kept answer of the calling thread gives for `[address,
 /// end)`, if one does.
-fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
+fn kept<R>(address: u64, end: u64, f: impl FnOnce(&KeptCopy) -> R) -> Option<R> {
     let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow(|(kept, _)| {
         kept.iter()
@@ -3405,10 +3417,15 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     if crate::pieces::holds(address) {
         return crate::pieces::answer(address).map(Found::Shared);
     }
-    // The fed heap, asked about by the thread before, the table as it was
-    // then: the same copy, with no lock taken.
-    if let Some(copy) = kept(address, end, std::rc::Rc::clone) {
-        return Some(Found::Kept(copy));
+    // A buffer asked about by the thread before, the table as it was then:
+    // the same copy, with no lock taken. (A weakly held copy is held by the
+    // table while it is as it was; if it is gone, the table is asked.)
+    let copy = kept(address, end, |copy| match copy {
+        KeptCopy::Fed(copy) => Some(Found::Kept(std::rc::Rc::clone(copy))),
+        KeptCopy::Regular(copy) => copy.upgrade().map(Found::Shared),
+    });
+    if let Some(copy) = copy.flatten() {
+        return Some(copy);
     }
     // Not answered: the answers the table's change has ended go, with
     // their copies, whatever this ask finds.
@@ -3611,14 +3628,17 @@ fn lookup(address: u64, end: u64) -> Option<Arc<Shadow>> {
                 // The fed heap, which is no buffer object's: its copy stands
                 // until the table is opened, and the thread keeps the answer
                 // (under the read lock: the count is the table's as read).
-                if entry.object.is_none() && shadow.fed {
-                    keep(Kept {
-                        opened: OPENED.load(Ordering::Acquire),
-                        from,
-                        until,
-                        end: entry.end,
-                        copy: std::rc::Rc::new(shadow.clone()),
-                    });
+                // A copy with no uploads is the answer whatever its object's
+                // class ([`Kept`]): kept weakly.
+                let copy = if entry.object.is_none() && shadow.fed {
+                    Some(KeptCopy::Fed(std::rc::Rc::new(shadow.clone())))
+                } else if shadow.uploaded.is_none() {
+                    Some(KeptCopy::Regular(Arc::downgrade(shadow)))
+                } else {
+                    None
+                };
+                if let Some(copy) = copy {
+                    keep(Kept { opened: OPENED.load(Ordering::Acquire), from, until, end: entry.end, copy });
                 }
                 match &entry.object {
                     // A buffer object in its class: its copy as made.
