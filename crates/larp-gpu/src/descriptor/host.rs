@@ -717,7 +717,7 @@ impl HostHeap {
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
         let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *changed).into_iter().collect()
+        changed.drain().collect()
     }
 
     /// The title gave title slot `index` back to its view pool
