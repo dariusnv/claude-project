@@ -454,9 +454,19 @@ impl Stream {
                 }
             }
         } else {
-            for (i, sample) in converter.output.drain(..give * channels).enumerate() {
-                write(i, sample);
+            // The kept samples' bytes in order: on this little-endian
+            // machine `to_le_bytes` of an `f32` is its bytes in memory.
+            let n = give * channels;
+            let (a, b) = converter.output.as_slices();
+            let n0 = n.min(a.len());
+            // SAFETY: `n` samples are kept (`give` is at most `ready`), the
+            // first `n0` in `a` and the rest in `b`; the title's output has
+            // room for them (checked against `room` above), as bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(a.as_ptr().cast::<u8>(), output, n0 * 4);
+                std::ptr::copy_nonoverlapping(b.as_ptr().cast::<u8>(), output.add(n0 * 4), (n - n0) * 4);
             }
+            converter.output.drain(..n);
         }
         let left = converter.output.len() / channels;
         result.frames = give as u32;
