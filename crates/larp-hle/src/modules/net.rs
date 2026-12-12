@@ -134,7 +134,11 @@ pub extern "system" fn sendto(
     to: *const u8,
     to_len: i32,
 ) -> i32 {
-    if !to.is_null() && !stream(s) && !reachable(to, to_len) {
+    // The address first: the socket's type is asked (a syscall) only for a
+    // send off the machine.
+    let off = !to.is_null() && !socket_addr(to, to_len).is_some_and(|a| loopback(a.ip()));
+    if off && !stream(s) {
+        wsa_error(WSAENETUNREACH);
         return SOCKET_ERROR;
     }
     host!("ws2_32.dll", "sendto": extern "system" fn(Socket, *const u8, i32, i32, *const u8, i32) -> i32)(
