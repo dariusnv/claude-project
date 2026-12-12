@@ -1596,12 +1596,18 @@ impl Found {
 fn find(r: &Registry, view: &View) -> Found {
     let View::Placed(false, resource, desc) = view else { return Found::none(Miss::Other) };
     let address = address(desc);
+    let key = crate::resource::placed_desc_key(resource);
+    find_with(desc, address, &key, r.entries.get(&address))
+}
+
+/// [`find`] for a placed view of description `desc` at `address` whose
+/// resource's key is `key`, given the registry's entry at `address`.
+fn find_with(desc: &[u32; 16], address: u64, key: &[u32; 14], entry: Option<&Entry>) -> Found {
     if address == 0 {
         return Found::none(Miss::NoMemory);
     }
-    let key = crate::resource::placed_desc_key(resource);
-    let e = match r.entries.get(&address) {
-        Some(e) if e.key == key => e,
+    let e = match entry {
+        Some(e) if e.key == *key => e,
         Some(_) => return Found::none(Miss::Other),
         None if crate::mips::is_handle(address) => return Found::none(Miss::Creation),
         None => return Found::none(Miss::NoEntry),
@@ -1835,7 +1841,8 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View) -> Hold {
     let (texture, found) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
-        let texture = find(r, view);
+        let entry = r.entries.get(&address);
+        let texture = find_with(desc, address, &new_key, entry);
         // What the slot shows: a texture of the registry, or one whose
         // memory the title released since (`released`), which the slot
         // shows until it is made again or its lists have finished.
@@ -1843,7 +1850,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View) -> Hold {
             Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
             None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
         };
-        let Some(new) = r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
+        let Some(new) = entry.filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
             if !released {
