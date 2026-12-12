@@ -424,9 +424,16 @@ struct Scratch {
     constants: Vec<u32>,
     /// [`State::set_targets`]: the host's render target views.
     rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
-    /// [`State::table_lists`]: the words of the stage's own lists, where
-    /// the stage reads each table's list, and the entries one table
-    /// selects.
+    /// [`State::table_lists`]'s, made at the first bind with tables: a bind
+    /// moves the box out and back, not its five vectors.
+    tables: Option<Box<TableScratch>>,
+}
+
+/// The temporaries of [`State::table_lists`]: the words of the stage's own
+/// lists, where the stage reads each table's list, and the entries one
+/// table selects.
+#[derive(Default)]
+struct TableScratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
@@ -437,16 +444,19 @@ struct Scratch {
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, addresses, constants, rtvs, words, starts, selected, viewed, kinds } = self;
+        let Scratch { values, addresses, constants, rtvs, tables } = self;
         values.reuse();
         addresses.reuse();
         constants.reuse();
         rtvs.reuse();
-        words.reuse();
-        starts.reuse();
-        selected.reuse();
-        viewed.reuse();
-        kinds.reuse();
+        if let Some(tables) = tables {
+            let TableScratch { words, starts, selected, viewed, kinds } = &mut **tables;
+            words.reuse();
+            starts.reuse();
+            selected.reuse();
+            viewed.reuse();
+            kinds.reuse();
+        }
     }
 }
 
@@ -2165,9 +2175,12 @@ impl State {
             + retained_vec_payload_bytes(&scratch.addresses)
             + retained_vec_payload_bytes(&scratch.constants)
             + retained_vec_payload_bytes(&scratch.rtvs)
-            + retained_vec_payload_bytes(&scratch.words)
-            + retained_vec_payload_bytes(&scratch.starts)
-            + retained_vec_payload_bytes(&scratch.selected)
+            + scratch.tables.as_deref().map_or(0, |t| {
+                std::mem::size_of::<TableScratch>()
+                    + retained_vec_payload_bytes(&t.words)
+                    + retained_vec_payload_bytes(&t.starts)
+                    + retained_vec_payload_bytes(&t.selected)
+            })
             + retained_vec_payload_bytes(&memo.slots)
             + retained_vec_payload_bytes(input_copies);
         for bits in [
@@ -3076,7 +3089,7 @@ impl State {
                     // A table read through a list: the list's byte offset in
                     // the chunk times 8, from where the bind placed it.
                     let listed = if list_view.is_some() && u.root == RootType::Table {
-                        self.scratch.starts.iter().find(|p| p.slot == u.slot)
+                        self.scratch.tables.as_deref().and_then(|t| t.starts.iter().find(|p| p.slot == u.slot))
                     } else {
                         None
                     };
@@ -3739,7 +3752,7 @@ impl State {
     /// The view tables the stage of `t` reads, as lists of host view slots
     /// in the host list's scratch memory ([`Built`]). Returns the handle of
     /// the raw view of the scratch chunk that holds them (`t<SLOT_TABLES>`)
-    /// and leaves in `Scratch::starts`, by root parameter, where each
+    /// and leaves in `TableScratch::starts`, by root parameter, where each
     /// table's list lies: its user-data dword is the list's byte offset in
     /// the chunk times 8. None if the stage cannot run (no view heap, a
     /// table nothing described, no scratch memory, no single slot). `plan`:
@@ -3750,20 +3763,12 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
-        let mut words = std::mem::take(&mut self.scratch.words);
-        let mut starts = std::mem::take(&mut self.scratch.starts);
-        let mut selected = std::mem::take(&mut self.scratch.selected);
-        let mut viewed = std::mem::take(&mut self.scratch.viewed);
-        let mut kinds = std::mem::take(&mut self.scratch.kinds);
-        words.clear();
-        starts.clear();
-        let lists = (&mut words, &mut starts, &mut selected, &mut viewed, &mut kinds);
-        let handle = self.stage_lists(list, plan, compute, lists);
-        self.scratch.words = words;
-        self.scratch.starts = starts;
-        self.scratch.selected = selected;
-        self.scratch.viewed = viewed;
-        self.scratch.kinds = kinds;
+        let mut t = self.scratch.tables.take().unwrap_or_default();
+        t.words.clear();
+        t.starts.clear();
+        let TableScratch { words, starts, selected, viewed, kinds } = &mut *t;
+        let handle = self.stage_lists(list, plan, compute, (words, starts, selected, viewed, kinds));
+        self.scratch.tables = Some(t);
         handle
     }
 
