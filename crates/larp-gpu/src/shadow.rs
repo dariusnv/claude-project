@@ -609,13 +609,13 @@ impl Flights {
 /// that write. Each caller sets the reference itself. (The merge of a
 /// waited-for submission stores the merged stretch back into the copy.)
 fn merge_piece(now: &[u8], was: &[u8], title: &mut [u8], at: usize, runs: &mut Vec<(usize, usize)>) {
-    for (a, n) in changed_runs(now, was) {
+    changed_runs(now, was, |a, n| {
         let (card, title) = (&now[a..a + n], &mut title[a..a + n]);
         if title != card {
             title.copy_from_slice(card);
             runs.push((at + a, n));
         }
-    }
+    });
 }
 
 /// Stores the runs of a merge ([`merge_piece`]) into title memory: `runs`
@@ -1122,13 +1122,12 @@ fn back_piece(
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8], mut run: impl FnMut(usize, usize)) {
     use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
 
     let n = now.len().min(was.len());
     let now_ptr = now.as_ptr();
     let was_ptr = was.as_ptr();
-    let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
         // Skip equal bytes 32 at a time using AVX2 unaligned loads.
@@ -1175,17 +1174,16 @@ unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         while i < n && now[i] != was[i] {
             i += 1;
         }
-        runs.push((first, i - first));
+        run(first, i - first);
     }
-    runs
 }
 
 /// The runs of bytes where `now` differs from `was` (of one length), as
-/// (offset, bytes) in order: every differing byte is in a run and no equal
-/// byte is.
-fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+/// (offset, bytes) in order, each given to `run`: every differing byte is
+/// in a run and no equal byte is.
+fn changed_runs(now: &[u8], was: &[u8], run: impl FnMut(usize, usize)) {
     // SAFETY: the one machine's CPU (a Ryzen 7 7800X3D) has AVX2.
-    unsafe { changed_runs_avx2(now, was) }
+    unsafe { changed_runs_avx2(now, was, run) }
 }
 
 
@@ -2118,6 +2116,7 @@ impl Shadow {
         let base = start / PAGE;
         // Made at the first stale page (most calls find none).
         let mut title: Vec<u8> = Vec::new();
+        let mut runs: Vec<(usize, usize)> = Vec::new();
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
@@ -2164,12 +2163,13 @@ impl Shadow {
                     // SAFETY: inside the mapping of the copy's CPU side,
                     // which only the submitting thread writes.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                    let runs = changed_runs(title, held);
+                    runs.clear();
+                    changed_runs(title, held, |r, m| runs.push((r, m)));
                     if runs.len() > *runs_left {
                         return true;
                     }
                     *runs_left -= runs.len();
-                    for (r, m) in runs {
+                    for &(r, m) in &runs {
                         held[r..r + m].copy_from_slice(&title[r..r + m]);
                         self.card_changed(at + r, at + r + m);
                     }
@@ -2181,7 +2181,9 @@ impl Shadow {
                     // bytes at the copy's offsets (`writing`), and these
                     // are in a declared range.
                     let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
-                    for (r, m) in changed_runs(title, held) {
+                    runs.clear();
+                    changed_runs(title, held, |r, m| runs.push((r, m)));
+                    for &(r, m) in &runs {
                         // SAFETY: inside the copy's mapping. The card may be
                         // writing the copy beside these bytes; they are
                         // written here and nothing around them.
