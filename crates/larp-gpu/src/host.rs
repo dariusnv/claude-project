@@ -1909,21 +1909,19 @@ fn record_plane_pass(
 ///
 /// A range's count may be `u32::MAX` (all that remain), so its end is clamped
 /// to the shape, not added past it, as in `HostTexture::stated`; an index or
-/// range outside the shape names none.
-fn twin_copy_indices(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
-    let Some(count) = mips.checked_mul(slices) else {
-        return Vec::new();
+/// range outside the shape names none. Slice by slice, mip by mip in each;
+/// an index or every one as the indices of one slice 0.
+fn twin_copy_indices(sub: [u32; 6], mips: u32, slices: u32) -> impl Iterator<Item = u32> {
+    let (indices, slice_range) = match mips.checked_mul(slices) {
+        None => (0..0, 0..0),
+        Some(count) if sub[1] == 0 => match sub[0] {
+            u32::MAX => (0..count, 0..1),
+            index if index < count => (index..index + 1, 0..1),
+            _ => (0..0, 0..0),
+        },
+        Some(_) => (sub[0]..sub[0].saturating_add(sub[1]).min(mips), sub[2]..sub[2].saturating_add(sub[3]).min(slices)),
     };
-    if sub[1] == 0 {
-        return match sub[0] {
-            u32::MAX => (0..count).collect(),
-            index if index < count => vec![index],
-            _ => Vec::new(),
-        };
-    }
-    let mip_end = sub[0].saturating_add(sub[1]).min(mips);
-    let slice_end = sub[2].saturating_add(sub[3]).min(slices);
-    (sub[2]..slice_end).flat_map(|slice| (sub[0]..mip_end).map(move |mip| mip + slice * mips)).collect()
+    slice_range.flat_map(move |slice| indices.clone().map(move |mip| mip + slice * mips))
 }
 
 /// Records into `list` the copy of the subresources `sub` (a barrier's
