@@ -41,6 +41,10 @@
 //! to a tick, an origin event or a present, so NVAPI is first called where
 //! the host device is sure to be there, and is not loaded at all while the
 //! mode stays off.
+//!
+//! Off is what the settings ask for unless told otherwise: while the card
+//! is the limit, the driver's sleep cost 3 to 6 fps in the downtown
+//! benchmark on the owner's PC (44.9 to 48.4 fps on against 50.8 off).
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -119,7 +123,7 @@ pub enum Mode {
 static API: OnceLock<Option<Api>> = OnceLock::new();
 /// The mode asked for, the one last given to the driver (`NONE` before the
 /// first), and whether the driver has the mode on.
-static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
+static WANTED: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
