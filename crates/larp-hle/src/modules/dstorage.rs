@@ -732,7 +732,8 @@ impl Lane {
 }
 
 /// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Plain file reads have a bounce buffer too;
+/// the file and the destination. Plain file reads count their source too
+/// (into title memory it is a bounce buffer);
 /// zlib before BCPack also holds the inflated source alongside the input.
 fn staging_bytes(request: &Request) -> u64 {
     let file = request.options & MEMORY_SOURCE == 0;
@@ -1088,7 +1089,10 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<(), HRESULT>
         // faults into the guard like the title's own writes.
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
-        let bytes = if options & MEMORY_SOURCE == 0 {
+        // A mip transient buffer is the layer's own memory, with no guard:
+        // the file is read straight into it.
+        let bounce = options & MEMORY_SOURCE == 0 && !matches!(into, Some(Destination::Buffer(_)));
+        let bytes = if bounce {
             Some(read_file_bytes(request).map_err(|hr| fail(hr))?)
         } else { None };
         return into_destination(request, into, size, |out| {
