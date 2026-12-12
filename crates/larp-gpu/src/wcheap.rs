@@ -386,7 +386,6 @@ pub struct Lock {
 
 /// A write lock seen open, by its pointer.
 struct Open {
-    end: usize,
     /// Locks opened on the range and not yet unlocked.
     openers: u32,
 }
@@ -430,8 +429,7 @@ pub fn locked(lock: Lock) {
     }
     crate::finals::end(lock.ptr, end);
     let mut open = open();
-    let entry = open.entry(lock.ptr).or_insert(Open { end, openers: 0 });
-    entry.end = entry.end.max(end);
+    let entry = open.entry(lock.ptr).or_insert(Open { openers: 0 });
     entry.openers += 1;
 }
 
