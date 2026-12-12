@@ -4972,24 +4972,29 @@ impl Host {
             };
             // Each texture moves once to the copy state and once out of it,
             // however many uploads of it the drain has.
-            let mut seen = std::collections::BTreeSet::new();
+            let mut seen = FastSet::with_capacity_and_hasher(drained.uploads.len(), FastHash::default());
             // (Each with its texture, made here if neither the texture
             // thread nor a slot needed it yet; one the host had no memory
-            // for has no copy and no state.)
-            let textures: Vec<(&crate::texevents::Hosted, &ID3D12Resource)> = drained
-                .uploads
-                .iter()
-                .map(|u| &*u.hosted)
-                .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
-                .filter_map(|h| Some((h, h.texture()?)))
-                .collect();
-            let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
-                .iter()
-                .filter(|(h, _)| h.ready())
-                .map(|(_, texture)| transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST))
-                .collect();
-            let to_read: Vec<D3D12_RESOURCE_BARRIER> =
-                textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read)).collect();
+            // for has no copy and no state. In the order of their first
+            // uploads.)
+            let mut textures: Vec<(&crate::texevents::Hosted, &ID3D12Resource)> =
+                Vec::with_capacity(drained.uploads.len());
+            textures.extend(
+                drained
+                    .uploads
+                    .iter()
+                    .map(|u| &*u.hosted)
+                    .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
+                    .filter_map(|h| Some((h, h.texture()?))),
+            );
+            let mut to_copy: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(textures.len());
+            let mut to_read: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(textures.len());
+            for (h, texture) in &textures {
+                if h.ready() {
+                    to_copy.push(transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST));
+                }
+                to_read.push(transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read));
+            }
             // SAFETY: the list's last submission finished; live textures and
             // upload buffers (retired below, held by the drain until then),
             // footprints inside them.
