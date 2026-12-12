@@ -2856,7 +2856,11 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// copies, with a thread that asks no more. Any other buffer's answer holds
 /// its copy weakly ([`KeptCopy`]), for a copy with no uploads
 /// ([`Shadow::uploaded`] none): what the table gives for such a buffer is
-/// its copy, whatever the class of its object.
+/// its copy, whatever the class of its object. An uploaded copy is the
+/// answer only while its object is in its class, which it may leave with
+/// the table as it was (`crate::bufobj::Object::leave`): its answer holds
+/// the object (`class`) and gives nothing once the object has left (it
+/// never comes back).
 ///
 /// Why the span answers alike ([`holding_span`]): the buffer that holds an
 /// ask is the first, going down from the ask's address among the buffers
@@ -2870,6 +2874,7 @@ struct Kept {
     until: u64,
     end: u64,
     copy: KeptCopy,
+    class: Option<Arc<crate::bufobj::Object>>,
 }
 
 /// How a kept answer ([`Kept`]) holds its copy.
@@ -2928,7 +2933,13 @@ fn kept<R>(address: u64, end: u64, f: impl FnOnce(&KeptCopy) -> R) -> Option<R> 
     let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow(|(kept, _)| {
         kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
+            .find(|k| {
+                k.opened == opened
+                    && k.from <= address
+                    && address < k.until
+                    && end <= k.end
+                    && k.class.as_ref().is_none_or(|o| o.in_class())
+            })
             .map(|k| f(&k.copy))
     })
 }
@@ -3629,16 +3640,20 @@ fn lookup(address: u64, end: u64) -> Option<Arc<Shadow>> {
                 // until the table is opened, and the thread keeps the answer
                 // (under the read lock: the count is the table's as read).
                 // A copy with no uploads is the answer whatever its object's
-                // class ([`Kept`]): kept weakly.
-                let copy = if entry.object.is_none() && shadow.fed {
-                    Some(KeptCopy::Fed(std::rc::Rc::new(shadow.clone())))
+                // class ([`Kept`]): kept weakly; an uploaded copy, while its
+                // object is in its class.
+                let (copy, class) = if entry.object.is_none() && shadow.fed {
+                    (Some(KeptCopy::Fed(std::rc::Rc::new(shadow.clone()))), None)
                 } else if shadow.uploaded.is_none() {
-                    Some(KeptCopy::Regular(Arc::downgrade(shadow)))
+                    (Some(KeptCopy::Regular(Arc::downgrade(shadow))), None)
                 } else {
-                    None
+                    match &entry.object {
+                        Some(object) if object.in_class() => (Some(KeptCopy::Regular(Arc::downgrade(shadow))), Some(object.clone())),
+                        _ => (None, None),
+                    }
                 };
                 if let Some(copy) = copy {
-                    keep(Kept { opened: OPENED.load(Ordering::Acquire), from, until, end: entry.end, copy });
+                    keep(Kept { opened: OPENED.load(Ordering::Acquire), from, until, end: entry.end, copy, class });
                 }
                 match &entry.object {
                     // A buffer object in its class: its copy as made.
