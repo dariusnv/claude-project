@@ -166,6 +166,11 @@ pub(crate) struct OnList {
     /// True once any occlusion query segment/open query was recorded on the
     /// list since its last reset (even after `EndQuery` / `close` cleared `open`).
     touched: std::sync::atomic::AtomicBool,
+    /// The title's draws on the list while a title query was open there, and
+    /// those of them that reached the host ([`drawn`]): what an open query
+    /// counts is their growth from its baseline ([`Open::from`]).
+    draws: std::sync::atomic::AtomicU64,
+    recorded: std::sync::atomic::AtomicU64,
 }
 
 impl OnList {
@@ -181,6 +186,10 @@ impl OnList {
     }
     fn state(&self) -> std::sync::MutexGuard<'_, Queries> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// The list's draw counts now ([`OnList::draws`]).
+    fn counts(&self) -> (u64, u64) {
+        (self.draws.load(Ordering::Relaxed), self.recorded.load(Ordering::Relaxed))
     }
 }
 
@@ -214,9 +223,12 @@ pub(crate) struct Open {
     answers: Arc<Answers>,
     index: u32,
     /// The title's draws while it was open, and those that reached the
-    /// host.
+    /// host: counted up to `from` ([`Open::count`]).
     draws: u64,
     recorded: u64,
+    /// The list's draw counts ([`OnList::counts`]) where `draws` and
+    /// `recorded` were last brought up to date.
+    from: (u64, u64),
     /// The host slots of its segments on this list whose steps are not
     /// recorded yet ([`Queries::flush`]).
     slots: Vec<u32>,
@@ -227,6 +239,16 @@ pub(crate) struct Open {
     cut: bool,
     /// A segment could not be had for it (no host slot).
     lost: bool,
+}
+
+impl Open {
+    /// Adds the draws on `list` since `from` to its counts.
+    fn count(&mut self, list: &crate::host::HostList) {
+        let now = list.queries().counts();
+        self.draws += now.0 - self.from.0;
+        self.recorded += now.1 - self.from.1;
+        self.from = now;
+    }
 }
 
 impl Queries {
@@ -375,6 +397,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
         index,
         draws: 0,
         recorded: 0,
+        from: list.queries().counts(),
         slots: Vec::new(),
         fresh: true,
         segments: 0,
@@ -401,6 +424,7 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
         Some(at) => {
             q.end_segment(list);
             let mut o = q.open.remove(at);
+            o.count(list);
             q.flush(list, &mut o);
             finish(list, &o);
             q.begin_segment(list);
@@ -410,20 +434,16 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
 }
 
 /// A title draw on `list` (`ran`: recorded on the host), with title
-/// queries open there: they note it.
+/// queries open there: counted for them on the list ([`OnList::draws`]).
 pub(crate) fn drawn(list: &crate::host::HostList, ran: bool) {
-    if !list.queries().open() {
+    let on = list.queries();
+    if !on.open() {
         return;
     }
-    let mut q = list.queries().state();
-    if q.open.is_empty() {
-        return;
+    on.draws.fetch_add(1, Ordering::Relaxed);
+    if ran {
+        on.recorded.fetch_add(1, Ordering::Relaxed);
     }
-    for o in &mut q.open {
-        o.draws += 1;
-        o.recorded += u64::from(ran);
-    }
-    drop(q);
 }
 
 /// Records `work`, a draw of the layer's own, into `list` outside the
@@ -447,6 +467,7 @@ pub(crate) fn hand_over(list: &crate::host::HostList) -> Vec<Open> {
     list.queries().open.store(false, Ordering::Relaxed);
     let mut open = std::mem::take(&mut q.open);
     for o in &mut open {
+        o.count(list);
         q.flush(list, o);
         o.cut = true;
     }
@@ -454,13 +475,15 @@ pub(crate) fn hand_over(list: &crate::host::HostList) -> Vec<Open> {
 }
 
 /// The queries `open` of the part before `list` go on in it.
-pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
+pub(crate) fn take_over(list: &crate::host::HostList, mut open: Vec<Open>) {
     if open.is_empty() {
         return;
     }
     let mut q = list.queries().state();
-    for o in &open {
+    let now = list.queries().counts();
+    for o in &mut open {
         q.hold(&o.answers);
+        o.from = now;
     }
     q.open = open;
     q.begin_segment(list);
