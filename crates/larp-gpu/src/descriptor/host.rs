@@ -17,9 +17,11 @@ use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
 /// Locks over the slots' records ([`HostHeap::made_locks`]): a slot's is
-/// its index's low six bits, fixed for the heap's lifetime, so every reader,
-/// writer, eviction check and try-lock picks the same one.
-const STRIPES: usize = 64;
+/// its index's low eight bits, fixed for the heap's lifetime, so every reader,
+/// writer, eviction check and try-lock picks the same one. (At 64, makings
+/// of unrelated slots on two recording threads met at one lock often enough
+/// to be seen waiting: 187 waits in 14 s of play.)
+const STRIPES: usize = 256;
 
 fn stripe(index: u32) -> usize {
     index as usize & (STRIPES - 1)
