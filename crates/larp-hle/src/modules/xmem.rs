@@ -480,16 +480,36 @@ struct Slice {
 }
 
 /// A page the title holds: its section, and its place in it once it has
-/// one ([`Physical::slice`]).
+/// one ([`Physical::place`]).
 struct Page {
     section: Arc<Section>,
     place: Option<usize>,
 }
 
+/// Hashes a page number: numbers are a constant plus a multiple of
+/// [`FRAMES`], so the low four bits go and the rest is multiplied by an odd
+/// constant, which keeps consecutive pages apart.
+#[derive(Default)]
+struct PageHasher(u64);
+
+impl std::hash::Hasher for PageHasher {
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("page numbers are hashed as usize")
+    }
+
+    fn write_usize(&mut self, i: usize) {
+        self.0 = ((i >> 4) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 #[derive(Default)]
 struct Physical {
     next_page: usize,
-    pages: HashMap<usize, Page>,
+    pages: HashMap<usize, Page, std::hash::BuildHasherDefault<PageHasher>>,
     /// The title's reservations that take physical pages, by base: their
     /// length ([`Physical::wanted`]).
     reservations: BTreeMap<usize, usize>,
@@ -571,7 +591,7 @@ impl Placeholders {
 }
 
 impl Physical {
-    /// Where `page` lives. A page gets its place in its section the first
+    /// The place of `page`. A page gets its place in its section the first
     /// time it is asked for: `wanted` if that place is free, else the
     /// first free one. The title chooses which of an allocation's pages go
     /// where, and maps one allocation over a whole reservation in an order
@@ -579,7 +599,7 @@ impl Physical {
     /// place taken from the address ([`Physical::wanted`]) the section
     /// follows the addresses, and memory that is consecutive for the
     /// title is consecutive in the section.
-    fn slice(&mut self, page: usize, wanted: Option<usize>) -> Option<Slice> {
+    fn place(&mut self, page: usize, wanted: Option<usize>) -> Option<usize> {
         let p = self.pages.get_mut(&page)?;
         let index = match p.place {
             Some(index) => index,
@@ -589,13 +609,20 @@ impl Physical {
                 index
             }
         };
-        Some(Slice { section: p.section.clone(), index })
+        Some(index)
     }
 
     /// Where `page` lives, if it has a place yet.
     fn placed(&self, page: usize) -> Option<Slice> {
         let p = self.pages.get(&page)?;
         Some(Slice { section: p.section.clone(), index: p.place? })
+    }
+
+    /// [`Physical::placed`] as the section's address and the place, with no
+    /// count taken on the section.
+    fn key(&self, page: usize) -> Option<(*const Section, usize)> {
+        let p = self.pages.get(&page)?;
+        Some((Arc::as_ptr(&p.section), p.place?))
     }
 
     /// The place that keeps a page mapped at `address` in the order of
@@ -743,10 +770,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     // SAFETY: the title passes `n` page numbers.
     let pages = unsafe { std::slice::from_raw_parts(pages, n) };
     // Pages mapped for the first time take their places by their
-    // addresses (`Physical::slice`).
+    // addresses (`Physical::place`).
     let wanted = physical.wanted(base);
     for (k, page) in pages.iter().enumerate() {
-        physical.slice(*page, wanted.map(|w| w + k));
+        physical.place(*page, wanted.map(|w| w + k));
     }
     let mut i = 0;
     while i < n {
@@ -758,11 +785,7 @@ pub extern "system" fn XMemMapPhysicalPages(
         let run = 1 + pages[i + 1..]
             .iter()
             .zip(1..)
-            .take_while(|&(page, k)| {
-                physical.placed(*page).is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
-                })
-            })
+            .take_while(|&(page, k)| physical.key(*page) == Some((Arc::as_ptr(&first.section), first.index + k)))
             .count();
         if !map_joined(&mut physical, base + i * PAGE, run * PAGE, first) {
             return std::ptr::null_mut();
@@ -777,7 +800,7 @@ pub extern "system" fn XMemMapPhysicalPages(
 fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
     pages.iter().enumerate().all(|(k, page)| {
         let at = base + k * PAGE;
-        let Some(want) = physical.placed(*page) else {
+        let Some((section, index)) = physical.key(*page) else {
             return false;
         };
         physical
@@ -786,7 +809,7 @@ fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
             .next_back()
             .filter(|(start, (size, _))| at < *start + size)
             .is_some_and(|(start, (_, slice))| {
-                Arc::ptr_eq(&slice.section, &want.section) && slice.index + (at - start) / PAGE == want.index
+                Arc::as_ptr(&slice.section) == section && slice.index + (at - start) / PAGE == index
             })
     })
 }
