@@ -556,8 +556,7 @@ impl Placeholders {
         {
             self.0.remove(&at);
         }
-        let inside: Vec<usize> = self.0.range(base..end).map(|(&at, _)| at).collect();
-        for at in inside {
+        while let Some((&at, _)) = self.0.range(base..end).next() {
             self.0.remove(&at);
         }
     }
