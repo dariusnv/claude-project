@@ -1300,6 +1300,14 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
+/// Places of a list's `read_lately`.
+const READ_LATELY: usize = 64;
+
+/// The place among 64 of the thing at `address`.
+fn place_of_64(address: usize) -> usize {
+    address.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -1325,6 +1333,14 @@ pub(crate) struct HostList {
     /// texture the list names alive until it is reset, even if the title
     /// releases the resource first.
     named: Mutex<FastMap<usize, Named>>,
+    /// Textures whose last use by the list is a read (`Named::last` is
+    /// [`TEXTURE_READ`]), each at the place its copy's address falls on, 0
+    /// for none: another read of one of them changes nothing, and
+    /// [`HostList::uses`] returns with no lock (a write of any texture has
+    /// every table that reads textures note its reads again, `crate::draw`'s
+    /// `Seen`). Written by the thread that records the list; emptied with
+    /// `named`.
+    read_lately: [std::sync::atomic::AtomicUsize; READ_LATELY],
     /// The layouts the list's title barriers leave their textures in, in
     /// recorded order: host copy, subresource range, host layout. Applied
     /// to the textures when the list is submitted
@@ -4472,6 +4488,7 @@ impl Host {
             held_lately: Default::default(),
             scratch: Mutex::default(),
             named: Mutex::default(),
+            read_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; READ_LATELY],
             entries: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
@@ -7532,6 +7549,9 @@ impl HostList {
         }
         crate::query::reset(self);
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        for read in &self.read_lately {
+            read.store(0, Ordering::Relaxed);
+        }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
@@ -7579,13 +7599,24 @@ impl HostList {
         // which its host copy's flags do not allow, writes its twin.)
         let write = wanted & WRITE_STATES != 0;
         let class = use_class(wanted);
+        // A read of a texture the list read last: the same use again.
+        let key = std::sync::Arc::as_ptr(copy) as usize;
+        let lately = &self.read_lately[place_of_64(key)];
+        if class == TEXTURE_READ && lately.load(Ordering::Relaxed) == key {
+            return false;
+        }
         let before = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            let n = named.entry(key).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
             n.write |= write;
             before
         };
+        if class == TEXTURE_READ {
+            lately.store(key, Ordering::Relaxed);
+        } else if lately.load(Ordering::Relaxed) == key {
+            lately.store(0, Ordering::Relaxed);
+        }
         if before == class {
             return false;
         }
