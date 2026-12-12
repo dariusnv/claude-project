@@ -2537,9 +2537,38 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
     }
 }
 
+/// Whether a placed texture view at `address` names no texture
+/// (lobomfz/VIctory-xmem 0ca99c73). The console's texture descriptors hold
+/// a base address in units of 256 bytes, so no texture starts at an address
+/// with a low byte. The title writes such views all the same, two small
+/// numbers where the address goes (0xe00000003, 0x1000000009): taken as
+/// addresses they land on the first bytes of its card heap, where the card
+/// writes buffers every frame, and a texture made there was uploaded again
+/// at every landing of those writes. The title's views of light (R9G9B9E5
+/// views of the textures its shaders pack light into) carry such numbers
+/// too, with a low word of 0, while their texture has no memory: a bare
+/// 4 GiB boundary from 4 to 128 GiB, where no texture the host writes
+/// starts. (Streamed textures are placed at such boundaries in other
+/// formats: those are textures.)
+fn odd_view(address: u64, desc: &[u32; 14]) -> bool {
+    const R9G9B9E5: u32 = 67;
+    if address & 0xff != 0 {
+        return true;
+    }
+    address & 0xffff_ffff == 0
+        && matches!(address >> 32, 1..=0x20)
+        && desc[8] == R9G9B9E5
+        && !TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&address)
+}
+
 /// The resource for a texture placed at `address` with the resource
-/// description `desc` (as words), made on first use.
+/// description `desc` (as words), made on first use; none for a view that
+/// names no texture ([`odd_view`]): nothing is made or read for it, and its
+/// slot shows the null view.
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    if odd_view(address, desc) {
+        return None;
+    }
     let key = placed_desc_key(desc);
     texture_at_table(address, &key)
 }
