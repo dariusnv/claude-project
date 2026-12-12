@@ -405,7 +405,9 @@ impl HostHeap {
                 .collect(),
             changed: Mutex::default(),
         };
-        if let Err(e) = h.fill_null(kind, size) {
+        // A sampler heap's slots past the title's keep the plain sampler made
+        // above: only the title's are made null.
+        if let Err(e) = h.fill_null(kind, if sampler { count } else { size }) {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
         if !sampler {
@@ -416,16 +418,20 @@ impl HostHeap {
     }
 
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
-    /// doubled by copies to a block, the block copied over the heap.
+    /// doubled by copies to a block (of 65,536 slots, or `total` if that is
+    /// fewer), the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
-        const BLOCK: u32 = 1 << 16;
+        let block_slots = total.min(1 << 16);
+        if block_slots == 0 {
+            return Ok(());
+        }
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: BLOCK,
+                    NumDescriptors: block_slots,
                     ..Default::default()
                 })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -438,14 +444,14 @@ impl HostHeap {
                 null_view(start);
             }
             let mut filled = 1;
-            while filled < BLOCK {
-                let n = filled.min(BLOCK - filled);
+            while filled < block_slots {
+                let n = filled.min(block_slots - filled);
                 host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
                 filled += n;
             }
             let mut done = 0;
             while done < total {
-                let n = BLOCK.min(total - done);
+                let n = block_slots.min(total - done);
                 host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                 done += n;
             }
