@@ -710,20 +710,18 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let uploads = std::mem::take(list.uploads.get_mut().unwrap_or_else(|e| e.into_inner()));
         let spare = states.pop().map(|(state, _)| state).unwrap_or_default();
         let state = std::mem::replace(list.state.0.get_mut(), spare);
-        let single =gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
-            .into_iter()
-            .map(|part| {
-                (
-                    part.waits,
-                    Detached {
-                        host: part.host,
-                        _uploads: Vec::new(),
-                        _state: None,
-                    },
-                )
-            })
-            .collect();
+        let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
+        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = Vec::with_capacity(earlier.len() + 1);
+        pieces.extend(earlier.into_iter().map(|part| {
+            (
+                part.waits,
+                Detached {
+                    host: part.host,
+                    _uploads: Vec::new(),
+                    _state: None,
+                },
+            )
+        }));
         pieces.push((
             gate,
             Detached {
@@ -732,7 +730,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                 _state: Some(state),
             },
         ));
-        let mut places = Vec::new();
+        let mut places = Vec::with_capacity(pieces.len());
         for (waits, detached) in pieces {
             if !waits.is_empty() {
                 parts.push((waits, Vec::new(), Vec::new()));
