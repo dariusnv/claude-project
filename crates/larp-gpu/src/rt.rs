@@ -1852,20 +1852,25 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
+    // Those addresses are 0 until the build sets them ([`geometry`]): `stand_in` for the call,
+    // then 0 again.
+    let set = |job: &mut Job, at: u64| {
+        for g in job.transforms.iter().map(|t| t.0) {
+            job.geometries[g].Anonymous.Triangles.Transform3x4 = at;
+        }
+        for g in job.decodes.iter().map(|d| d.0) {
+            job.geometries[g].Anonymous.Triangles.IndexBuffer = at;
+        }
+        for g in job.positions.iter().map(|p| p.0) {
+            job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = at;
+        }
+    };
     let stand_in = ready.empty_gpu;
-    let mut geometries = job.geometries.clone();
-    for g in job.transforms.iter().map(|t| t.0) {
-        geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
-    }
-    for g in job.decodes.iter().map(|d| d.0) {
-        geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
-    }
-    for g in job.positions.iter().map(|p| p.0) {
-        geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
-    }
+    set(job, stand_in);
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
+    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &job.geometries, instances);
     job.info = prebuild_info(&ready.device, &inputs);
+    set(job, 0);
 }
 
 thread_local! {
