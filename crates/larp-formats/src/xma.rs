@@ -239,31 +239,53 @@ struct Bits<'a> {
     data: &'a [u8],
     pos: usize,
     end: usize,
+    /// The bit `window` starts at, on a byte boundary.
+    window_at: usize,
+    /// The eight bytes of `data` from `window_at` on, big-endian, zeros
+    /// past its end.
+    window: u64,
 }
 
-impl Bits<'_> {
+impl<'a> Bits<'a> {
+    fn new(data: &'a [u8], end: usize) -> Bits<'a> {
+        let mut b = Bits { data, pos: 0, end, window_at: 0, window: 0 };
+        b.window = b.eight(0);
+        b
+    }
+
+    /// The 32 bits from `pos` on (zeros past the data), from the window
+    /// while they lie in it, else from a window moved to `pos`'s byte.
     #[inline(always)]
-    fn peek32(&self) -> u32 {
-        let byte = self.pos >> 3;
-        let shift = self.pos & 7;
-        if let Some(chunk) = self.data.get(byte..byte + 8) {
-            let raw = u64::from_be_bytes(chunk.try_into().unwrap());
-            ((raw << shift) >> 32) as u32
-        } else {
-            self.peek32_tail(byte, shift)
+    fn peek32(&mut self) -> u32 {
+        let mut off = self.pos.wrapping_sub(self.window_at);
+        if off > 32 {
+            let byte = self.pos >> 3;
+            self.window_at = byte << 3;
+            self.window = self.eight(byte);
+            off = self.pos & 7;
+        }
+        ((self.window << off) >> 32) as u32
+    }
+
+    /// The eight bytes of `data` from `byte` on, big-endian, zeros past
+    /// its end.
+    #[inline(always)]
+    fn eight(&self, byte: usize) -> u64 {
+        match self.data.get(byte..byte + 8) {
+            Some(chunk) => u64::from_be_bytes(chunk.try_into().unwrap()),
+            None => self.eight_tail(byte),
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn peek32_tail(&self, byte: usize, shift: usize) -> u32 {
+    fn eight_tail(&self, byte: usize) -> u64 {
         let mut buf = [0u8; 8];
         if let Some(tail) = self.data.get(byte..) {
             let n = tail.len().min(8);
             buf[..n].copy_from_slice(&tail[..n]);
         }
-        let raw = u64::from_be_bytes(buf);
-        ((raw << shift) >> 32) as u32
+        u64::from_be_bytes(buf)
     }
 
     #[inline(always)]
@@ -916,14 +938,10 @@ impl Decoder {
     /// Decodes one frame (`frame.data`, `frame.bits`) and appends
     /// `FRAME_SAMPLES` interleaved samples per channel to `out`.
     pub fn decode(&mut self, data: &[u8], bits: usize, out: &mut Vec<i16>) -> Result<(), Error> {
-        let mut b = Bits {
-            data,
-            pos: 0,
-            // Past the data there are only zeros to read. A count beyond it
-            // would never let a stereo tile header overread, and its loop
-            // takes no subframe on zero bits, so it would spin for good.
-            end: bits.min(data.len().saturating_mul(8)),
-        };
+        // Past the data there are only zeros to read. A count beyond it
+        // would never let a stereo tile header overread, and its loop
+        // takes no subframe on zero bits, so it would spin for good.
+        let mut b = Bits::new(data, bits.min(data.len().saturating_mul(8)));
         let len = b.read(LENGTH_BITS) as usize;
         let result = self.frame(&mut b, len);
         if result.is_err() {
