@@ -1905,18 +1905,19 @@ fn clear_uav_with<T>(
     let Some(host_res) = crate::descriptor::host::make_uav(&view, host_cpu) else {
         return;
     };
-    let rects = if count > 0 && !rects.is_null() {
-        // SAFETY: the title passes `count` rectangles, laid out as `RECT`.
-        unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }.to_vec()
+    let rects: &[windows::Win32::Foundation::RECT] = if count > 0 && !rects.is_null() {
+        // SAFETY: the title passes `count` rectangles, laid out as `RECT`,
+        // valid for the call; the clear is recorded before it returns.
+        unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
     } else {
-        Vec::new()
+        &[]
     };
     with_state_raw(this, true, |list, state| {
         let Some(host_gpu) = state.stage_clear_uav(list, gpu, host_cpu, &host_res) else {
             return;
         };
         note_uav_clear_use(list, &view, track, &host_res);
-        record_clear(list, host_gpu, host_cpu, &host_res, values, &rects);
+        record_clear(list, host_gpu, host_cpu, &host_res, values, rects);
     });
 }
 
