@@ -32,8 +32,6 @@ struct Journal {
     asked: u64,
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
-    /// Room for the kernel's answer.
-    found: Vec<usize>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
     /// and the asking that did: `writes` answers for a range inside one
     /// from the journal, without another kernel call.
@@ -48,11 +46,21 @@ struct Journal {
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
-    found: Vec::new(),
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
 });
+
+/// Held by a kernel asking (which clears the written pages it reports)
+/// from before its call until what it found is in the journal, so that no
+/// other asking finds those pages not written while the journal does not
+/// have them yet. Taken before [`JOURNAL`]; it holds the room for the
+/// kernel's answer.
+static ASK: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+fn ask() -> std::sync::MutexGuard<'static, Vec<usize>> {
+    ASK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Mirrors `Journal::kept` so callers can skip redundant `ask_ahead` /
 /// `ask_ahead_done` work without acquiring `GUARDS` or `JOURNAL`.
@@ -95,6 +103,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         return;
     }
     pieces.sort_unstable();
+    let mut found = ask();
     let mut j = journal_write();
     // The submission's one asking stands ([`ask_once`]): what it does not
     // hold is left to `writes`.
@@ -117,7 +126,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
             last = last.max(pieces[k].1);
             k += 1;
         }
-        ask_run(j, &pieces[i..k]);
+        ask_run(j, &mut found, &pieces[i..k]);
         i = k;
     }
     normalize_ahead(&mut j.ahead);
@@ -240,6 +249,7 @@ pub(crate) fn ask_ahead_done() {
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     ask_once_end();
     ask_ahead(ranges);
+    let mut found = ask();
     let mut j = journal_write();
     let j = &mut *j;
     if j.ahead.is_empty() {
@@ -257,7 +267,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         &mut ahead,
         ranges,
         |first| known_view(&guards(), first),
-        |first, last| ask_kernel(j, first, last),
+        |first, last| ask_kernel(j, &mut found, first, last),
     );
     j.ahead = ahead;
     j.kept = !j.ahead.is_empty();
@@ -310,29 +320,30 @@ pub(crate) fn wrote(at: usize, len: usize) {
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`].
-fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
+fn ask_run(j: &mut Journal, found: &mut Vec<usize>, pieces: &[(usize, usize)]) {
     if pieces.len() < 2 {
         return;
     }
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
-    if ask_kernel(j, first, last) {
+    if ask_kernel(j, found, first, last) {
         j.ahead.push((first, last));
         return;
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
-    ask_run(j, a);
-    ask_run(j, b);
+    ask_run(j, found, a);
+    ask_run(j, found, b);
 }
 
 /// Asks the kernel for the written pages of pages `[first, last)` and notes
 /// them in the journal under the ahead asking; false (and nothing changed)
-/// if the range is not write-watched memory of one reservation.
-fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
+/// if the range is not write-watched memory of one reservation. `found` is
+/// the room [`ASK`] holds, taken by the caller.
+fn ask_kernel(j: &mut Journal, found: &mut Vec<usize>, first: usize, last: usize) -> bool {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
-    j.found.resize(count.max(j.found.len()), 0);
+    found.resize(count.max(found.len()), 0);
     let mut granularity = 0;
     // SAFETY: the answer buffer holds `count` entries.
     let failed = unsafe {
@@ -340,7 +351,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
             WRITE_WATCH_FLAG_RESET,
             (first * PAGE) as *const _,
             (last - first) * PAGE,
-            j.found.as_mut_ptr().cast(),
+            found.as_mut_ptr().cast(),
             &mut count,
             &mut granularity,
         )
@@ -349,13 +360,12 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         return false;
     }
     let now = j.ahead_asked;
-    let Journal { found, written, .. } = j;
     let mut last_page = usize::MAX;
     for &at in &found[..count] {
         let page = at / PAGE;
         if page != last_page {
             last_page = page;
-            written.insert(page, now);
+            j.written.insert(page, now);
         }
     }
     true
@@ -425,22 +435,28 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Written)> {
             return Some((j.ahead_asked, Written::of(&j.written, first, last)));
         }
     }
-    // Check `known_view` safely before acquiring `JOURNAL.write()` so
-    // view-memory refreshes never hold the journal lock across `guard()`.
+    // Check `known_view` safely before acquiring `ASK` so view-memory
+    // refreshes never hold it across `guard()`.
     let view = known_view(&guards(), first);
     if !view {
-        let mut j = journal_write();
-        let j = &mut *j;
-        // Re-check after acquiring the write lock.
-        if ahead_covers(&j.ahead, first, last) {
-            return Some((j.ahead_asked, Written::of(&j.written, first, last)));
+        // The kernel's call outside the journal's lock (readers of the
+        // journal go on meanwhile), under `ASK` until what it found is in
+        // the journal.
+        let mut found = ask();
+        // Re-check once no other asking is under way.
+        {
+            let j = journal_read();
+            if ahead_covers(&j.ahead, first, last) {
+                return Some((j.ahead_asked, Written::of(&j.written, first, last)));
+            }
         }
         let view_locked = known_view(&guards(), first);
         if view_locked {
-            // Drop `JOURNAL.write()` before calling `guard(...)`.
+            // Drop `ASK` before calling `guard(...)`.
         } else {
             let mut count = (last - first) * PAGE / KERNEL_PAGE;
-            j.found.resize(count.max(j.found.len()), 0);
+            let room = count.max(found.len());
+            found.resize(room, 0);
             let mut granularity = 0;
             // SAFETY: the answer buffer holds `count` entries.
             let failed = unsafe {
@@ -448,24 +464,25 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Written)> {
                     WRITE_WATCH_FLAG_RESET,
                     (first * PAGE) as *const _,
                     (last - first) * PAGE,
-                    j.found.as_mut_ptr().cast(),
+                    found.as_mut_ptr().cast(),
                     &mut count,
                     &mut granularity,
                 )
             } != 0;
             if !failed {
+                let mut j = journal_write();
+                let j = &mut *j;
                 j.asked += 1;
                 let now = j.asked;
-                let Journal { found, written, .. } = j;
                 let mut last_page = usize::MAX;
                 for &at in &found[..count] {
                     let page = at / PAGE;
                     if page != last_page {
                         last_page = page;
-                        written.insert(page, now);
+                        j.written.insert(page, now);
                     }
                 }
-                return Some((now, Written::of(written, first, last)));
+                return Some((now, Written::of(&j.written, first, last)));
             }
         }
     }
