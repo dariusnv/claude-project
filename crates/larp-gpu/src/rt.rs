@@ -2460,13 +2460,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                 gone(m, job.dest);
                 continue;
             };
+            // The structure there now: the map does not change before `put` below.
+            let current = m.get(&job.dest);
             // In a reserved block the build writes only bytes its span was taken for at the call
             // ([`built`]): an update the structure there no longer takes is a full build here,
             // larger than the standing structure the span covers, and is refused as a structure
             // larger than its range.
             if let Some((_, spanned)) = &job.span {
                 let full = info.ResultDataMaxSizeInBytes;
-                let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
+                let writes = if updating { current.map_or(full, |s| s.size) } else { full };
                 if writes > *spanned {
                     gone(m, job.dest);
                     continue;
@@ -2489,7 +2491,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             // (a range of a slab keeps its size; an update keeps the structure's)
             let size = match &lease {
                 Some(l) => l.len,
-                None if updating => m.get(&job.dest).map_or(info.ResultDataMaxSizeInBytes, |s| s.size),
+                None if updating => current.map_or(info.ResultDataMaxSizeInBytes, |s| s.size),
                 None => info.ResultDataMaxSizeInBytes,
             };
             l.keep(&resource);
@@ -2517,8 +2519,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                 job.array.clone()
             } else {
                 let (len, triangles) = copy_len(&job.geometries);
-                let own = m
-                    .get(&job.dest)
+                let own = current
                     .filter(|s| s.gpu == gpu)
                     .and_then(|s| s.range.clone())
                     .filter(|r| r.len >= len);
@@ -2546,7 +2547,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             // (an update keeps the full build's qword of the structure it updates, and its own
             // is its newest update's, [`Structure::compacted_size`])
             let (compacted, updated) =
-                if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+                if updating { (current.and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
             put(
                 m,
                 job.dest,
