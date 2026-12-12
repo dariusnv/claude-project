@@ -5406,16 +5406,17 @@ impl Host {
         for s in &seen {
             s.hosted.drained();
         }
-        for (handle, hosted) in &shows {
+        for (_, hosted) in &shows {
             hosted.set_sent(number);
-            // One exchanged with no drain's copies behind it waited behind
-            // the handle's entry: it is the entry from here on, before the
-            // handle's slots are made again below.
-            crate::texevents::handle_sent(*handle, hosted);
-            // A loaded handle's upload is on the queue ahead of anything
-            // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle);
         }
+        // One exchanged with no drain's copies behind it waited behind the
+        // handle's entry: it is the entry from here on, before the handles'
+        // slots are made again below.
+        crate::texevents::handles_sent(&shows);
+        let handles: Vec<u64> = shows.iter().map(|(handle, _)| *handle).collect();
+        // A loaded handle's upload is on the queue ahead of anything sent
+        // from here on (`crate::mips::level_image`).
+        crate::mips::sent(&handles);
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
         for buffer in buffers {
@@ -5423,12 +5424,10 @@ impl Host {
         }
         drop(seen);
         drop(ops);
-        for (handle, _) in shows {
-            let slots = crate::texevents::slots_showing(handle);
-            for slot in slots {
-                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-            }
+        for slot in crate::texevents::slots_showing(&handles) {
+            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
+        drop(shows);
     }
 
     /// Ahead of submission `number`'s lists: the uploads of

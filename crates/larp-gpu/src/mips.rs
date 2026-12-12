@@ -1388,7 +1388,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 /// queue's lock, so a drain takes both or neither (its making of the
 /// handle's slots finds the new entry). A texture no drain has sent waits
 /// behind the handle's entry until the drain that takes these ops has
-/// sent them (`crate::texevents::handle_shows`, `handle_sent`): that drain
+/// sent them (`crate::texevents::handle_shows`, `handles_sent`): that drain
 /// finds it waiting, as the registry has it before the ops are queued.
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
@@ -2204,7 +2204,7 @@ fn publish_detiled(handle: u64, ops: Vec<Op>, unsent: Option<Unsent>) -> bool {
                 }
                 // The Shows is always among the ops (with no upload
                 // too): at the drain it tells the registry
-                // (`texevents::handle_sent`) and remakes the showing
+                // (`texevents::handles_sent`) and remakes the showing
                 // slots — there its `sent` is a second telling of what
                 // the record was already told above.
                 queue(ops);
@@ -2370,17 +2370,22 @@ pub(crate) fn object_gone(handle: u64) {
     });
 }
 
-/// The drain sent the uploads queued ahead of `handle`'s exchange
-/// (`Host::mips_send`, after its list is on the graphics queue): a loaded
-/// handle's levels are read on the card from here on ([`level_image`]),
-/// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
+/// The drain sent the uploads queued ahead of each of `handles`' exchanges
+/// (`Host::mips_send`, after its list is on the graphics queue), in its
+/// order under one lock: a loaded handle's levels are read on the card
+/// from here on ([`level_image`]), and its upload memory goes.
+pub(crate) fn sent(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
     with_mips(|m| {
-        if let Some(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
+        for &handle in handles {
+            if let Some(r) = record(m, handle)
+                && let Some(l) = r.loaded.as_mut()
+            {
+                l.unsent = None;
+                l.sent = true;
+            }
         }
     });
 }
