@@ -89,6 +89,8 @@ struct Heap<H = ID3D12Heap> {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// How many of them are `MOST` bytes or longer.
+    big: u32,
     /// When this heap last became completely empty (`free_bytes == HEAP`), if so.
     empty_since: Option<std::time::Instant>,
 }
@@ -142,8 +144,14 @@ fn try_take_locked<H: Clone>(pool: &mut Pool<H>, len: u64) -> Option<(H, usize, 
     let (_, i, at, n) = fullest?;
     let h = pool.heaps[i].as_mut()?;
     h.free.remove(&at);
+    if n >= MOST {
+        h.big -= 1;
+    }
     if n > len {
         h.free.insert(at + len, n - len);
+        if n - len >= MOST {
+            h.big += 1;
+        }
     }
     h.free_bytes -= len;
     h.empty_since = None;
@@ -249,7 +257,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64, may_make: bool) -> Option<(
     if HEAP > len {
         free.insert(len, HEAP - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, empty_since: None };
+    let made =
+        Heap { heap: heap.clone(), free, free_bytes: HEAP - len, big: (HEAP - len >= MOST) as u32, empty_since: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -279,7 +288,7 @@ const AHEAD_MOST: usize = 16;
 
 /// Whether a heap of `pool` has a free piece of `MOST` bytes (an upload arena's).
 fn has_room(pool: &Pool) -> bool {
-    pool.heaps.iter().flatten().any(|h| h.free.values().any(|&n| n >= MOST))
+    pool.heaps.iter().flatten().any(|h| h.big > 0)
 }
 
 /// Where no heap of upload memory has a piece of `MOST` bytes free, the
@@ -352,7 +361,7 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
             // a waiting arena does.
             Some((heap, has_room(pool)))
         } else {
-            put_in(pool, Heap { heap, free: BTreeMap::from([(0, HEAP)]), free_bytes: HEAP, empty_since: None });
+            put_in(pool, Heap { heap, free: BTreeMap::from([(0, HEAP)]), free_bytes: HEAP, big: 1, empty_since: None });
             None
         }
     };
@@ -516,14 +525,23 @@ fn put_back_locked<H>(
         && before + n == at
     {
         h.free.remove(&before);
+        if n >= MOST {
+            h.big -= 1;
+        }
         at = before;
         len += n;
     }
     if let Some(&n) = h.free.get(&(at + len)) {
         h.free.remove(&(at + len));
+        if n >= MOST {
+            h.big -= 1;
+        }
         len += n;
     }
     h.free.insert(at, len);
+    if len >= MOST {
+        h.big += 1;
+    }
     let became_empty = h.empty();
     let mut now_fn = Some(now);
     let mut cached_now = None;
