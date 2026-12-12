@@ -2079,10 +2079,15 @@ impl Drop for Resource {
             textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
             crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
             if !self.host.placed.load(std::sync::atomic::Ordering::Relaxed) && !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
-                    targets.remove(&at);
+                let removed = {
+                    let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                    targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize))
+                        && targets.remove(&at).is_some()
+                };
+                // After the removal, with the lock let go (here and below):
+                // a placed view resolved meanwhile finds the texture gone.
+                if removed {
                     object_changed(at);
                 }
             }
@@ -2092,14 +2097,19 @@ impl Drop for Resource {
                 && self.desc.dimension != BUFFER
                 && !self.host.placed.load(std::sync::atomic::Ordering::Relaxed)
             {
-                let mut addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(objects) = addressed.get_mut(&(at as u64)) {
-                    let this = std::ptr::from_ref::<Resource>(self) as usize;
-                    objects.retain(|&o| o != this);
-                    if objects.is_empty() {
-                        addressed.remove(&(at as u64));
-                        object_changed(at as u64);
+                let removed = {
+                    let mut addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+                    match addressed.get_mut(&(at as u64)) {
+                        Some(objects) => {
+                            let this = std::ptr::from_ref::<Resource>(self) as usize;
+                            objects.retain(|&o| o != this);
+                            objects.is_empty() && addressed.remove(&(at as u64)).is_some()
+                        }
+                        None => false,
                     }
+                };
+                if removed {
+                    object_changed(at as u64);
                 }
             }
         }
