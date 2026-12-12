@@ -470,7 +470,10 @@ pub fn unlocking(lock: Lock) {
     if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
         return;
     }
-    let seen = {
+    // A read lock was not counted open ([`locked`]).
+    let seen = if lock.mode == 1 {
+        None
+    } else {
         let mut open = open();
         match open.get_mut(&lock.ptr) {
             None => None,
