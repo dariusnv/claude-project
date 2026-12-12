@@ -366,11 +366,46 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 /// pages written since tracking began and the asking that last found each
 /// written, with the number of the asking that stands (as [`writes`] gives
 /// it). `None` if the kernel would have to be asked.
-pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Written)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
     ahead_covers(&j.ahead, first, last)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+        .then(|| (j.ahead_asked, Written::of(&j.written, first, last)))
+}
+
+/// Pages and the askings that last found them written, in page order, as
+/// [`writes`] and [`asked`] answer. The room it holds is the thread's: the
+/// thread's next answer takes it again once this one is dropped.
+pub(crate) struct Written(Vec<(usize, u64)>);
+
+thread_local! {
+    /// The room of the thread's answers ([`Written`]).
+    static WRITTEN_ROOM: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+impl Written {
+    /// The entries of pages `[first, last)`.
+    fn of(written: &BTreeMap<usize, u64>, first: usize, last: usize) -> Self {
+        let mut room = WRITTEN_ROOM.take();
+        room.extend(written.range(first..last).map(|(&p, &w)| (p, w)));
+        Written(room)
+    }
+}
+
+impl std::ops::Deref for Written {
+    type Target = [(usize, u64)];
+
+    fn deref(&self) -> &[(usize, u64)] {
+        &self.0
+    }
+}
+
+impl Drop for Written {
+    fn drop(&mut self) {
+        let mut room = std::mem::take(&mut self.0);
+        room.clear();
+        WRITTEN_ROOM.set(room);
+    }
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -378,7 +413,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// this asking's number, which is higher than any in the list but those the
 /// kernel just reported. `None` if the memory is neither write-watched nor
 /// view memory, which is guarded.
-pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Written)> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
@@ -387,13 +422,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     {
         let j = journal_read();
         if ahead_covers(&j.ahead, first, last) {
-            return Some((
-                j.ahead_asked,
-                j.written
-                    .range(first..last)
-                    .map(|(&p, &w)| (p, w))
-                    .collect(),
-            ));
+            return Some((j.ahead_asked, Written::of(&j.written, first, last)));
         }
     }
     // Check `known_view` safely before acquiring `JOURNAL.write()` so
@@ -404,13 +433,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
         let j = &mut *j;
         // Re-check after acquiring the write lock.
         if ahead_covers(&j.ahead, first, last) {
-            return Some((
-                j.ahead_asked,
-                j.written
-                    .range(first..last)
-                    .map(|(&p, &w)| (p, w))
-                    .collect(),
-            ));
+            return Some((j.ahead_asked, Written::of(&j.written, first, last)));
         }
         let view_locked = known_view(&guards(), first);
         if view_locked {
@@ -442,13 +465,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
                         written.insert(page, now);
                     }
                 }
-                return Some((
-                    now,
-                    written
-                        .range(first..last)
-                        .map(|(&p, &w)| (p, w))
-                        .collect(),
-                ));
+                return Some((now, Written::of(written, first, last)));
             }
         }
     }
@@ -467,13 +484,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     for page in guarded {
         j.written.insert(page, now);
     }
-    Some((
-        now,
-        j.written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-    ))
+    Some((now, Written::of(&j.written, first, last)))
 }
 
 /// Dirty pages detected by `guard(...)` while `JOURNAL.write()` is released,
