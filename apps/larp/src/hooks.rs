@@ -100,6 +100,23 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, (w, h): (u32, u32))
     }
 }
 
+/// Steps over the break of the title's frame-stall watchdog
+/// (`+0x2279DAA`) in the retail build: after three or more slow frames that
+/// none of the jobs it lists explains, the watchdog breaks for a debugger
+/// and then jumps to its normal return (`int3; jmp short`). On a console
+/// with no debugger the break does nothing; here it would end the process
+/// with 0x80000003. The `int3` becomes a `nop`. Call before the title runs.
+pub fn frame_stall_break(blake3_hex: &str, base: usize) {
+    const BREAK: usize = 0x0227_9DAA;
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    // SAFETY: the retail build's image, mapped at `base`, and no title code
+    // runs yet; the helper compares the old bytes (`int3; jmp short -0x6C`)
+    // first, and the jump stays as it is.
+    let _ = unsafe { larp_loader::patch(base + BREAK, &[0xCC, 0xEB, 0x94], &[0x90, 0xEB, 0x94]) };
+}
+
 /// The write-combined heap's size given to the title in place of the
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
