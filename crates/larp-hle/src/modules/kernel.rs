@@ -171,7 +171,7 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
 /// when we override it: a title that looks a function up by name must not
 /// get past our overrides (the network guard, path rewriting).
 fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
-    if module.is_null() || runtime::image_path(module as usize).is_some() {
+    if module.is_null() || runtime::is_image(module as usize) {
         return None;
     }
     let symbol = if (name as usize) < 0x1_0000 {
@@ -179,6 +179,13 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
     } else {
         narrow(name)
     };
+    // A name none of our modules exports is never overridden, whatever the
+    // module.
+    static EXPORTED: LazyLock<std::collections::HashSet<&'static str>> =
+        LazyLock::new(|| registry().iter().flat_map(|m| m.exports.iter().map(|e| e.name)).collect());
+    if !EXPORTED.contains(&*symbol) {
+        return None;
+    }
     let mut path = [0u16; 260];
     let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
     let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
@@ -190,7 +197,7 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
 /// took no reference on them, so the host's count must not drop.
 pub extern "system" fn FreeLibrary(module: *mut c_void) -> i32 {
     if registry().iter().any(|m| handle(m) == module)
-        || runtime::image_path(module as usize).is_some()
+        || runtime::is_image(module as usize)
     {
         return 1;
     }
