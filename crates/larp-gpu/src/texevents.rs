@@ -2994,19 +2994,17 @@ pub(crate) struct Drained {
 /// detiled now. None if nothing waits.
 /// Work-steals waiting items from the tail while background `larp-textures-*`
 /// workers drain FIFO from the head, then awaits any remaining in-flight items
-/// before returning. Items handled consecutively from the tail in pass 1 are
-/// skipped in pass 2; `take()` still emits all copies in exact FIFO event order.
-fn drain_unread_with<T>(unread: &[T], mut is_waiting: impl FnMut(&T) -> bool, mut visit: impl FnMut(&T)) {
-    let mut handled_from_tail = unread.len();
-    for (idx, item) in unread.iter().enumerate().rev() {
+/// before returning. Items pass 1 handled (marked in their `bool`) are
+/// settled and skipped in pass 2; `take()` still emits all copies in exact
+/// FIFO event order.
+fn drain_unread_with<T>(unread: &mut [(T, bool)], mut is_waiting: impl FnMut(&T) -> bool, mut visit: impl FnMut(&T)) {
+    for (item, handled) in unread.iter_mut().rev() {
         if is_waiting(item) {
             visit(item);
-            if idx + 1 == handled_from_tail {
-                handled_from_tail = idx;
-            }
+            *handled = true;
         }
     }
-    for item in &unread[..handled_from_tail] {
+    for (item, _) in unread.iter().filter(|(_, handled)| !handled) {
         visit(item);
     }
 }
@@ -3019,12 +3017,12 @@ pub(crate) fn take() -> Option<Drained> {
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
     let (pending, mirrors, unbind) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
+        let mut unread: Vec<(Arc<Late>, bool)> = with_queue(|q| {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
+            q.uploads.iter().filter(unread).map(|p| (p.late.clone(), false)).collect()
         });
         drain_unread_with(
-            &unread,
+            &mut unread,
             |late| matches!(*late.state(), Bytes::Waiting),
             |late| read_late(late, true),
         );
