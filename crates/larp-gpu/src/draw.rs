@@ -508,9 +508,7 @@ struct UploadBlock {
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic(&self.dynamic);
     }
 }
 
@@ -2058,13 +2056,11 @@ impl State {
             host_input,
             recycled_clean: _,
         } = self;
-        for &(heap, first, n) in dynamic.iter() {
-            // A list cleared without its submission having run (a reset
-            // before `tables_done`) still holds its dynamic slots: give
-            // them back here. `tables_done` drains the vec first, so a
-            // submitted list's slots are already gone and this is a no-op.
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        // A list cleared without its submission having run (a reset
+        // before `tables_done`) still holds its dynamic slots: give
+        // them back here. `tables_done` drains the vec first, so a
+        // submitted list's slots are already gone and this is a no-op.
+        crate::descriptor::release_dynamic(dynamic.as_slice());
         *pipeline = 0;
         *cached_pipeline = None;
         *heaps = [0; 2];
