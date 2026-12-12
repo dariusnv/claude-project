@@ -840,8 +840,11 @@ struct Entry {
 const PAGE: usize = 1 << 12;
 const PAGES: usize = 1 << 10;
 
-/// Entries by index, in pages made at their first use.
-struct Table([OnceLock<Box<[Entry]>>; PAGES]);
+/// Entries by index, in pages made at their first use; and by page,
+/// whether an entry of it may hold a view (set after its [`Entry::used`] is
+/// written, by [`put_kept`]; cleared by the sweep before it looks through
+/// the page, and set again if one is left: [`sweep_table_incremental`]).
+struct Table([OnceLock<Box<[Entry]>>; PAGES], [AtomicBool; PAGES]);
 
 impl Table {
     /// Entry `i`, its page made now if it is not yet; none past the table.
@@ -856,11 +859,11 @@ impl Table {
     }
 }
 
-static TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
+static TABLE: Table = Table([const { OnceLock::new() }; PAGES], [const { AtomicBool::new(false) }; PAGES]);
 /// The entries of the views of placed memory whose end is told (shader
 /// views of placed textures and of mip handles, views of the pieces of
 /// streamed buffers), by the number their records carry ([`named`]).
-static PLACED_TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
+static PLACED_TABLE: Table = Table([const { OnceLock::new() }; PAGES], [const { AtomicBool::new(false) }; PAGES]);
 /// The flag of [`Entry::key`] in the generation's kind bits (0 for a
 /// table entry): the view is of a texture.
 const TEXTURE: u32 = 1 << 31;
@@ -1419,12 +1422,21 @@ fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> O
 
 /// Puts `kept`, made under entry `e`'s lock (`held`), in the entry under
 /// key `new`: its place first, then the key, so a bind that reads the key
-/// finds the place. The view it replaces, if any: it answers no more once
-/// this returns, and the caller retires it ([`retire`]).
-fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
+/// finds the place. `live`: the flag of the entry's page ([`Table`]). The
+/// view it replaces, if any: it answers no more once this returns, and the
+/// caller retires it ([`retire`]).
+fn put_kept(
+    e: &Entry,
+    live: &AtomicBool,
+    held: &mut Option<Arc<Kept>>,
+    kept: &Arc<Kept>,
+    new: u64,
+    now: u64,
+) -> Option<Arc<Kept>> {
     let old = held.replace(kept.clone());
     e.view.store(Arc::as_ptr(kept).cast_mut(), Release);
     e.used.store(now, Relaxed);
+    live.store(true, Release);
     let was = e.key.swap(new, AcqRel);
     if was != 0 && was != new {
         moved_now();
@@ -1438,6 +1450,7 @@ fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64,
 fn make_and_put(
     e: &Entry,
     mut held: std::sync::MutexGuard<'_, Option<Arc<Kept>>>,
+    table: &Table,
     ranged: &Mutex<Option<Ranged<u32, u32>>>,
     (i, generation): (u32, u32),
     view: View,
@@ -1464,7 +1477,7 @@ fn make_and_put(
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(e, &mut held, &kept, new, now)
+        put_kept(e, &table.1[i as usize / PAGE], &mut held, &kept, new, now)
     };
     drop(held);
     if let Some(old) = old {
@@ -1502,7 +1515,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
         return Got::Other(view);
     }
     let key = u64::from(generation) << 32 | u64::from(i);
-    let (new, kept) = match make_and_put(e, held, &RANGED, (i, generation), view, key, now) {
+    let (new, kept) = match make_and_put(e, held, &TABLE, &RANGED, (i, generation), view, key, now) {
         Ok(made) => made,
         Err(got) => return got,
     };
@@ -1551,7 +1564,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
     let Some(view) = view_at(r.i, r.generation) else {
         return Got::Gone;
     };
-    let (new, kept) = match make_and_put(e, held, &RANGED_ENTRIES, (i, generation), view, words, now) {
+    let (new, kept) = match make_and_put(e, held, &PLACED_TABLE, &RANGED_ENTRIES, (i, generation), view, words, now) {
         Ok(made) => made,
         Err(got) => return got,
     };
@@ -2023,11 +2036,22 @@ fn sweep_table_incremental(
         let p = (start + offset) % PAGES;
         next_cursor = (p + 1) % PAGES;
         let Some(page) = table.0[p].get() else { continue };
+        // (A page none of whose entries holds a view is passed over.)
+        if !table.1[p].swap(false, Acquire) {
+            swept += 1;
+            if swept >= budget {
+                break;
+            }
+            continue;
+        }
+        // Entries that may still hold a view.
+        let mut left = 0usize;
         for (n, e) in page.iter().enumerate() {
             let used = e.used.load(Relaxed);
             if used == 0 {
                 continue;
             }
+            left += 1;
             let key = e.key.load(Acquire);
             if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
                 continue;
@@ -2041,6 +2065,7 @@ fn sweep_table_incremental(
                 continue;
             }
             e.used.store(0, Relaxed);
+            left -= 1;
             // Its key cleared, then its place: it answers no more, and
             // ends.
             e.view.store(std::ptr::null_mut(), Release);
@@ -2052,6 +2077,9 @@ fn sweep_table_incremental(
                 }
                 retired.push(Ended::Kept(kept));
             }
+        }
+        if left != 0 {
+            table.1[p].store(true, Release);
         }
         swept += 1;
         if swept >= budget {
