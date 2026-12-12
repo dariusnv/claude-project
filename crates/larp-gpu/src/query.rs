@@ -6,7 +6,8 @@
 //! title queries are still open a new one is begun, so at most one host
 //! occlusion query is active at a time although the title nests them
 //! (Vulkan forbids two active queries of one type). Each segment's count is
-//! added to every title query that was open for it when the list has run;
+//! added to every title query that was open for it when the list has run
+//! (a segment no title draw reached the host in counts nothing, and is not);
 //! the title's `ResolveQueryData` stores the answers into its buffer when
 //! the resolving list has run (`crate::list` `resolve_queries`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -202,8 +203,13 @@ struct Queries {
     used: u32,
     /// The title queries open on the list.
     open: Vec<Open>,
-    /// The host slot of the segment open now.
+    /// The host slot of the segment open now, and the list's count of draws
+    /// that reached the host where it began ([`OnList::counts`]).
     segment: Option<u32>,
+    segment_from: u64,
+    /// The slot lists of queries no longer open, emptied, for the next
+    /// ones begun (at most [`OPEN_MOST`]).
+    spare: Vec<Vec<u32>>,
     /// Answers the list's steps name, each once.
     held: Vec<Arc<Answers>>,
 }
@@ -278,6 +284,9 @@ impl Queries {
     }
 
     /// Ends the open segment, if any: its count goes to every open query.
+    /// A segment no title draw reached the host in counts nothing (the
+    /// layer's own draws are kept out of segments, [`outside`]): its count
+    /// goes to none.
     fn end_segment(&mut self, list: &crate::host::HostList) {
         let Some(slot) = self.segment.take() else { return };
         let chunk = &self.chunks[(slot / CHUNK) as usize];
@@ -286,9 +295,22 @@ impl Queries {
             list.list
                 .EndQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
         };
+        if list.queries().counts().1 == self.segment_from {
+            return;
+        }
         for q in &mut self.open {
             q.segments += 1;
             q.slots.push(slot);
+        }
+    }
+
+    /// Query `o` is no longer open: its slot list, emptied, is kept for the
+    /// next one begun.
+    fn spare(spare: &mut Vec<Vec<u32>>, o: Open) {
+        if spare.len() < OPEN_MOST {
+            let mut slots = o.slots;
+            slots.clear();
+            spare.push(slots);
         }
     }
 
@@ -318,6 +340,7 @@ impl Queries {
                 .BeginQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
         };
         self.segment = Some(slot);
+        self.segment_from = list.queries().counts().1;
     }
 }
 
@@ -385,20 +408,22 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
     q.end_segment(list);
     // Begun again while open: what it counted so far is not its answer.
     if let Some(at) = q.open.iter().position(|o| Arc::ptr_eq(&o.answers, &heap.answers) && o.index == index) {
-        q.open.remove(at);
+        let o = q.open.remove(at);
+        Queries::spare(&mut q.spare, o);
     }
     if q.open.len() >= OPEN_MOST {
         list.defer_write(heap.answers.answer(index) as *mut u8, crate::queue::Written::Own(OLD), 8);
         q.begin_segment(list);
         return;
     }
+    let slots = q.spare.pop().unwrap_or_default();
     q.open.push(Open {
         answers: heap.answers.clone(),
         index,
         draws: 0,
         recorded: 0,
         from: list.queries().counts(),
-        slots: Vec::new(),
+        slots,
         fresh: true,
         segments: 0,
         cut: false,
@@ -427,6 +452,7 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
             o.count(list);
             q.flush(list, &mut o);
             finish(list, &o);
+            Queries::spare(&mut q.spare, o);
             q.begin_segment(list);
         }
     }
@@ -508,12 +534,14 @@ pub(crate) fn close(list: &crate::host::HostList) {
     }
     q.end_segment(list);
     list.queries().open.store(false, Ordering::Relaxed);
-    drain_open(&mut q.open, |o| {
+    let Queries { open, spare, .. } = &mut *q;
+    drain_open(open, |o| {
         list.defer_write(
             o.answers.answer(o.index) as *mut u8,
             crate::queue::Written::Own(OLD),
             8,
         );
+        Queries::spare(spare, o);
     });
     let used = q.used;
     for (i, chunk) in q.chunks.iter().enumerate() {
@@ -535,7 +563,10 @@ pub(crate) fn reset(list: &crate::host::HostList) {
     let mut q = list.queries().state();
     q.used = 0;
     q.segment = None;
-    q.open.clear();
+    let Queries { open, spare, .. } = &mut *q;
+    for o in open.drain(..) {
+        Queries::spare(spare, o);
+    }
     q.held.clear();
     list.queries().touched.store(false, Ordering::Relaxed);
     list.queries().open.store(false, Ordering::Relaxed);
