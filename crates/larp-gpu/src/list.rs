@@ -1408,6 +1408,17 @@ extern "system" fn copy_texture_region(
                 return;
             };
             placed
+        } else if bytes + 256 <= crate::host::SCRATCH_CHUNK
+            && let Some((buffer, at, _, staging)) = list.scratch_view(bytes + 256)
+        {
+            // From the list's scratch memory: its places start on 256
+            // bytes, a footprint on 512.
+            use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+            let offset = at.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
+            // SAFETY: inside the place, 256 bytes longer than `bytes`.
+            let staging = unsafe { staging.add((offset - at) as usize) };
+            list.defer_fill(staging, data, bytes as usize, false);
+            (buffer.to_owned(), offset)
         } else {
             let Some((buffer, staging)) = list.upload(host, bytes) else {
                 return;

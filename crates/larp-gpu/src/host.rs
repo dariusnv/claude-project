@@ -2025,7 +2025,7 @@ impl Drop for Scratch {
     }
 }
 
-const SCRATCH_CHUNK: u64 = 4 << 20;
+pub(crate) const SCRATCH_CHUNK: u64 = 4 << 20;
 /// A list's first chunk: most
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
@@ -8357,9 +8357,8 @@ impl HostList {
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// reset: one buffer per call, for a buffer-to-texture copy larger than
+    /// a scratch chunk (smaller ones are staged in [`Self::scratch_view`]).
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let (buffer, data) = host.upload_buffer(size)?;
         self.deferred().hold_upload(buffer.clone());
