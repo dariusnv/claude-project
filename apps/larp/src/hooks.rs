@@ -1151,26 +1151,38 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 
 /// The two functions that bind a global block's shared table, as they
 /// were; where the title's byte per block is and how many blocks there are;
-/// the lock one thread holds while a block's table is rewritten; first
-/// binds that took the lock, and those of them that found another thread
-/// holding it.
+/// a lock a block, which one thread holds while that block's table is
+/// rewritten. Every recording thread begins its phase by binding its pass's
+/// blocks, so under one lock over every block they stood in line for blocks
+/// none of them shared (the build has 62 blocks; one past the locks shares
+/// a lock).
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GLOBAL_TABLE_LOCKS: [std::sync::Mutex<()>; 64] = [const { std::sync::Mutex::new(()) }; 64];
 thread_local! {
-    /// This thread is inside a bind that holds the lock (a block's setter
-    /// may bind another block).
-    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The locks this thread holds, a bit a lock (a block's setter may bind
+    /// another block).
+    static GLOBAL_TABLE_HELD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+
+/// How long a bind inside a block's setter waits for another block's lock.
+const GLOBAL_TABLE_INNER_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
 /// `desc_global_table_bind_compute_q(context, block)`: the function, with
-/// one thread at a time in it while the block's byte says its table is not
-/// written this frame. The first thread rewrites the table and sets the
-/// byte; the others wait, find the byte set and bind the address alone, so
-/// no thread rewrites a table that another already records draws from
-/// (`larp_game::hooks::GlobalTables`). A bind that finds the byte set
-/// takes no lock: the byte is set after the last entry is written.
+/// one thread at a time in it for a block while the block's byte says its
+/// table is not written this frame. The first thread rewrites the table and
+/// sets the byte; the others that bind the same block wait, find the byte
+/// set and bind the address alone, so no thread rewrites a table that
+/// another already records draws from (`larp_game::hooks::GlobalTables`).
+/// A bind that finds the byte set takes no lock: the byte is set after the
+/// last entry is written. Threads that bind other blocks do not wait.
+///
+/// A block's own setter binding it again runs as the title has it. A bind
+/// inside another block's setter takes the second block's lock too, but
+/// waits for it [`GLOBAL_TABLE_INNER_WAIT`] at most (two threads that each
+/// held a block and waited for the other's would stand for good); past
+/// that it goes on as the title does, with no lock.
 ///
 /// The title takes no lock here: two threads that find the byte clear both
 /// rewrite the table, and a rewrite first writes the entry of the render
@@ -1187,17 +1199,40 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
         // SAFETY: the title's array of a byte per block, in its image.
         && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    let outer = GLOBAL_TABLE_HELD.get();
+    let bit = 1u64 << (index % GLOBAL_TABLE_LOCKS.len());
+    if written || outer & bit != 0 {
         return original(context, block);
     }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
+    let lock = &GLOBAL_TABLE_LOCKS[index % GLOBAL_TABLE_LOCKS.len()];
+    let held = match lock.try_lock() {
+        Ok(held) => Some(held),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) if outer == 0 => Some(lock.lock().unwrap_or_else(|e| e.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let until = std::time::Instant::now() + GLOBAL_TABLE_INNER_WAIT;
+            loop {
+                match lock.try_lock() {
+                    Ok(held) => break Some(held),
+                    Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < until => std::thread::yield_now(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !SAID.swap(true, Ordering::Relaxed) {
+                            tracing::warn!(
+                                "global tables: a bind inside a block's setter waited {GLOBAL_TABLE_INNER_WAIT:?} for block \
+                                 {index}, which another thread rewrites; it goes on without the lock (said once)"
+                            );
+                        }
+                        break None;
+                    }
+                }
+            }
+        }
     };
-    GLOBAL_TABLE_INSIDE.set(true);
+    GLOBAL_TABLE_HELD.set(outer | bit);
     let result = original(context, block);
-    GLOBAL_TABLE_INSIDE.set(false);
+    GLOBAL_TABLE_HELD.set(outer);
     drop(held);
     result
 }
