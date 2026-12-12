@@ -3881,11 +3881,17 @@ impl State {
             // and whose word its program takes as a slot alone
             // (`slot_views`, below): most stages take none so.
             let takes_slots = table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0);
-            // A list that stands under these counts with no entry owed, read
-            // as it lies: what [`State::stand`] and the rest of this turn
-            // come to for it, with one look at the list and nothing moved
-            // (most binds: a draw's second stage reads the tables of its
-            // first, and a persistent table stands from draw to draw).
+            let slot_taken = |k: TableSlot| {
+                table_plan.every_slot || table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
+            };
+            let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
+            // A list that stands under these counts with no entry owed that
+            // the stage reads, and no entry named by its bytes' place that
+            // the stage reads and takes as a slot, read as it lies: what
+            // [`State::stand`] and the rest of this turn come to for it,
+            // with one look at the list and nothing moved (most binds: a
+            // draw's second stage reads the tables of its first, and a
+            // persistent table stands from draw to draw).
             if table_plan.half_dwords.is_empty()
                 && let Some(built) = self.built_made(compute, at)
                 && built.part == self.part
@@ -3893,9 +3899,9 @@ impl State {
                 && built.live == self.live.serial()
                 && built.heap == heap_key
                 && built.counts == now
-                && built.owed == 0
+                && (built.owed == 0 || !built.owes_any(&reads))
                 && reach as usize <= built.words.len()
-                && !(takes_slots && !built.bytes.is_empty())
+                && !(takes_slots && built.bytes.iter().any(|&k| slot_taken(k) && reads.has(u32::from(k))))
                 && built.writes
                     == match described {
                         Described::Persistent(i) => crate::tablefill::writes(i),
@@ -3911,7 +3917,6 @@ impl State {
                 });
                 continue;
             }
-            let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
@@ -3934,10 +3939,7 @@ impl State {
                     built
                         .bytes
                         .iter()
-                        .filter(|&&k| {
-                            let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                            (table_plan.every_slot || slot) && reads.has(u32::from(k))
-                        })
+                        .filter(|&&k| slot_taken(k) && reads.has(u32::from(k)))
                         .filter_map(|&k| {
                             Some((
                                 u32::from(k),
@@ -5254,6 +5256,13 @@ impl Built {
     /// Whether the entry at slot `k` of the table is owed.
     fn owes(&self, k: u32) -> bool {
         self.owing.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
+    }
+
+    /// Whether an entry a stage that `reads` the table reads is owed: the
+    /// work [`State::stand`] does for the stage on a list that stands.
+    fn owes_any(&self, reads: &Reads) -> bool {
+        self.owing.iter().zip(reads.bits).any(|(o, b)| o & b != 0)
+            || reads.picks.iter().any(|&k| !reads.names(k) && self.owes(k))
     }
 }
 
