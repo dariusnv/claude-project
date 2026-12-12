@@ -94,6 +94,11 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> Result<usize> {
     let mut count = 0;
     let mut i = 0;
     while i + LOAD_LEN <= code.len() {
+        // A load starts with the `gs` prefix: only those bytes are tested.
+        match next_gs(code, i, code.len() - LOAD_LEN + 1) {
+            Some(at) => i = at,
+            None => break,
+        }
         let c = &code[i..i + LOAD_LEN];
         let rex = c[1];
         let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
@@ -121,6 +126,24 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> Result<usize> {
         }
     }
     Ok(count)
+}
+
+/// The first index in `[from, end)` whose byte in `code` is 0x65 (`gs`),
+/// read eight bytes at a time. `end <= code.len()`.
+fn next_gs(code: &[u8], from: usize, end: usize) -> Option<usize> {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let mut i = from;
+    while i + 8 <= end {
+        let x = u64::from_le_bytes(code[i..i + 8].try_into().unwrap()) ^ (0x65 * ONES);
+        // A zero byte of `x` sets its top bit here; a set bit can be wrong
+        // only above a zero byte, so the lowest one is the first match.
+        let zero = x.wrapping_sub(ONES) & !x & (0x80 * ONES);
+        if zero != 0 {
+            return Some(i + zero.trailing_zeros() as usize / 8);
+        }
+        i += 8;
+    }
+    (i..end).find(|&k| code[k] == 0x65)
 }
 
 /// Fills `block` with one thunk per register: `mov r, gs:[0x58];
