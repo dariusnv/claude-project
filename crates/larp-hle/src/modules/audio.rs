@@ -19,7 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -146,6 +146,7 @@ fn heap_alloc(size: usize, align: usize) -> Result<(*mut u8, u32), HeapRefusal> 
     heap.blocks
         .insert(ptr as usize, Block { size, apu, layout });
     heap.by_apu.insert(apu, ptr as usize);
+    HEAP_GEN.fetch_add(1, Ordering::Release);
     Ok((ptr, apu))
 }
 
@@ -155,6 +156,7 @@ fn heap_free(ptr: *mut u8) {
         return;
     };
     heap.by_apu.remove(&block.apu);
+    HEAP_GEN.fetch_add(1, Ordering::Release);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
     drop(heap);
     // SAFETY: allocated by `heap_alloc` with this layout.
@@ -210,16 +212,59 @@ fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
     offset.checked_add(len).is_some_and(|end| end <= size)
 }
 
+/// Counts the changes of the heap's blocks, each made under its lock: a
+/// block [`heap_bytes`] found is the one it would find again while this has
+/// not moved.
+static HEAP_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// A heap block [`heap_bytes`] found: the heap's change count then, its
+/// device address, size and host address.
+#[derive(Clone, Copy)]
+struct FoundBlock {
+    changes: u64,
+    apu: u32,
+    size: usize,
+    host: usize,
+}
+
+thread_local! {
+    /// The blocks this thread's [`heap_bytes`] found last (the decoder
+    /// thread asks for each voice's output ring and input buffers in turn),
+    /// replaced in turn.
+    static FOUND_BLOCKS: std::cell::Cell<([Option<FoundBlock>; 4], usize)> =
+        const { std::cell::Cell::new(([None; 4], 0)) };
+}
+
 /// `len` bytes of title memory at a device address, if one heap block holds
 /// them all.
 fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
-    let heap = lock(&HEAP);
-    let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
-    let offset = (apu - start) as usize;
-    heap_range_fits(heap.blocks[&host].size, offset, len)
+    // Device ranges of blocks do not overlap, so a block that holds `apu`
+    // is the one the lookup below finds, as long as no block came or went.
+    let (mut found, next) = FOUND_BLOCKS.get();
+    let changes = HEAP_GEN.load(Ordering::Acquire);
+    let hit = found.iter().flatten().find(|b| b.changes == changes && apu >= b.apu && ((apu - b.apu) as usize) < b.size);
+    let block = match hit {
+        Some(&b) => b,
+        None => {
+            let heap = lock(&HEAP);
+            let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
+            let block = FoundBlock {
+                changes: HEAP_GEN.load(Ordering::Relaxed),
+                apu: start,
+                size: heap.blocks[&host].size,
+                host,
+            };
+            drop(heap);
+            found[next] = Some(block);
+            FOUND_BLOCKS.set((found, (next + 1) % found.len()));
+            block
+        }
+    };
+    let offset = (apu - block.apu) as usize;
+    heap_range_fits(block.size, offset, len)
         // SAFETY: inside a live heap block, which the title and the audio
         // hardware share like on the console.
-        .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
+        .then(|| unsafe { std::slice::from_raw_parts_mut((block.host + offset) as *mut u8, len) })
 }
 
 pub extern "system" fn ApuAlloc(
