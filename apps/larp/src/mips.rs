@@ -890,8 +890,7 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
     if n >= cur {
         // 0x140121D40: the old whole range.
         slot.set_requested(w);
-        slot.pending().fetch_sub(1, Ordering::SeqCst);
-        if slot.pending().load(Ordering::SeqCst) == 0 {
+        if slot.pending().fetch_sub(1, Ordering::SeqCst) == 1 {
             slot.set_resident(entry.wanted());
             let first = slot.shown(class);
             if class.late_view() {
@@ -912,8 +911,7 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
     } else if n >= w {
         // 0x140121CD4: the old in-place memory (in place -> whole).
         slot.set_requested(w);
-        slot.pending().fetch_sub(1, Ordering::SeqCst);
-        if slot.pending().load(Ordering::SeqCst) == 0 {
+        if slot.pending().fetch_sub(1, Ordering::SeqCst) == 1 {
             slot.set_resident(entry.wanted());
             // 0x140121DF5
             t.slot_set_min_mip(texinfo, slot.shown(class));
