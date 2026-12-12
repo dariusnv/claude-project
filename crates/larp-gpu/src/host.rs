@@ -1322,11 +1322,14 @@ const HELD_LATELY: usize = 64;
 /// Places of a list's `read_lately`.
 const READ_LATELY: usize = 64;
 
+/// Places of a list's `kept_lately`.
+const KEPT_LATELY: usize = 64;
+
 /// The place among 64 of the thing at `address`.
 fn place_of_64(address: usize) -> usize {
     address.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58
 }
-const _: () = assert!(HELD_LATELY == 64 && READ_LATELY == 64);
+const _: () = assert!(HELD_LATELY == 64 && READ_LATELY == 64 && KEPT_LATELY == 64);
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -1342,6 +1345,12 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// Objects the list keeps (`Deferred::kept`), each at the place its
+    /// interface pointer falls on, 0 for none: [`HostList::keep`] of one of
+    /// them returns with no lock (a pipeline and its root signature are
+    /// kept at every change of pipeline, the view heap at every change of
+    /// heaps). Written and emptied as `held_lately` is.
+    kept_lately: [std::sync::atomic::AtomicUsize; KEPT_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -4509,6 +4518,7 @@ impl Host {
             list7,
             deferred: Mutex::default(),
             held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
+            kept_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; KEPT_LATELY],
             scratch: Mutex::default(),
             named: Mutex::default(),
             read_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; READ_LATELY],
@@ -7566,8 +7576,8 @@ impl HostList {
         {
             let mut deferred = self.deferred();
             deferred.clear();
-            for held in &self.held_lately {
-                held.store(0, Ordering::Relaxed);
+            for lately in self.held_lately.iter().chain(&self.kept_lately) {
+                lately.store(0, Ordering::Relaxed);
             }
         }
         crate::query::reset(self);
@@ -8491,14 +8501,23 @@ impl HostList {
 
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
+        let raw = object.as_raw();
+        let lately = &self.kept_lately[place_of_64(raw as usize)];
+        if lately.load(Ordering::Relaxed) == raw as usize {
+            return;
+        }
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
-        // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
-            && let Ok(object) = object.cast::<windows::core::IUnknown>()
+        // every change of pipeline, and one hold keeps them. The hold is a
+        // count taken through the interface the caller has (every COM
+        // interface begins with IUnknown's three), not a query for another.
+        // SAFETY: `raw` is `object`'s interface pointer, alive here.
+        if deferred.kept_ids.insert(raw as usize)
+            && let Some(object) = unsafe { windows::core::IUnknown::from_raw_borrowed(&raw) }
         {
-            deferred.kept.push(object);
+            deferred.kept.push(object.clone());
         }
+        lately.store(raw as usize, Ordering::Relaxed);
     }
 
     /// Whether this is the list's first sight of `id` since its reset: the
