@@ -734,11 +734,12 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// a closed host list for its next reset ([`spare_list`]): what was taken,
 /// and which of them run in what order. A list cut at its bottom-of-pipe
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
-/// draw state going with the last.
-pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+/// draw state going with the last. `distinct`: `lists` names no list twice.
+pub(crate) fn detach(lists: &[This], distinct: bool) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<Detached> = Vec::with_capacity(lists.len());
-    // The lists taken, with the places of their host lists in `taken`.
-    let mut seen: Vec<(This, Vec<usize>)> = Vec::with_capacity(lists.len());
+    // The lists taken, with the places of their host lists in `taken`
+    // (only a submission that names a list twice looks them up).
+    let mut seen: Vec<(This, Vec<usize>)> = Vec::with_capacity(if distinct { 0 } else { lists.len() });
     let mut order = Vec::with_capacity(lists.len());
     for &this in lists {
         if this.is_null() {
@@ -762,23 +763,23 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(list.state.0.get_mut(), spare);
-        let mut places = Vec::with_capacity(earlier.len() + 1);
+        let first = taken.len();
         for part in earlier {
-            places.push(taken.len());
             taken.push(Detached {
                 host: part.host,
                 _uploads: Vec::new(),
                 _state: None,
             });
         }
-        places.push(taken.len());
         taken.push(Detached {
             host,
             _uploads: uploads,
             _state: Some(state),
         });
-        order.extend_from_slice(&places);
-        seen.push((this, places));
+        order.extend(first..taken.len());
+        if !distinct {
+            seen.push((this, (first..taken.len()).collect()));
+        }
     }
     (taken, order)
 }

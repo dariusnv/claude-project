@@ -203,7 +203,8 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
 /// through `Host::execute_late` as soon as it is prepared.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     let n = lists.len();
-    let bounds = if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
+    let dup = (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i]));
+    let bounds = if n < 2 || dup {
         vec![0, n]
     } else {
         let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
@@ -219,7 +220,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
         }
     };
     for pair in bounds.windows(2) {
-        let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
+        let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]], !dup);
         host.execute_late(taken, order, queue, [0; 2]);
     }
 }
