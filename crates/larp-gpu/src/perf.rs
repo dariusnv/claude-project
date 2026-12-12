@@ -129,8 +129,11 @@ fn ticks() -> u64 {
 
 /// Counts one `what` and times its work.
 pub(crate) fn timed(work: Work, what: Count) -> Timer {
-    LOCAL.with(|l| add(&l.counts[what as usize], 1));
-    time(work)
+    let outer = LOCAL.with(|l| {
+        add(&l.counts[what as usize], 1);
+        l.nested.replace(0)
+    });
+    Timer { work, start: ticks(), outer }
 }
 
 impl Drop for Timer {
