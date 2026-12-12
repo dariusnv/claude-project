@@ -1212,9 +1212,10 @@ pub fn result<T>(block: *mut AsyncBlock, identity: *const c_void, out: *mut T) -
     )
 }
 
-/// The bytes of a value, for [`finished_with`].
+/// The bytes of a value, for [`finished_with`]. `T` has no padding: its
+/// bytes would be read uninitialised.
 pub fn bytes<T: Copy>(value: T) -> Vec<u8> {
-    // SAFETY: a `Copy` value is plain data; padding bytes are never read.
+    // SAFETY: a `Copy` value without padding is plain, initialised data.
     unsafe { std::slice::from_raw_parts((&raw const value).cast::<u8>(), size_of::<T>()) }.to_vec()
 }
 
