@@ -3237,8 +3237,7 @@ impl State {
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            list.keep_pipeline(&p.pso, &p.root);
         }
         // Title root views a later stage reads too, looked at once a draw.
         let shares = p.stages.len() > 1;

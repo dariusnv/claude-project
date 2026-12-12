@@ -8802,22 +8802,63 @@ impl HostList {
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
         let raw = object.as_raw();
-        let lately = &self.kept_lately[place_of_64(raw as usize)];
-        if lately.load(Ordering::Relaxed) == raw as usize {
+        if self.kept_lately_has(raw) {
+            return;
+        }
+        self.keep_locked(&mut self.deferred(), raw);
+    }
+
+    /// Keeps a pipeline and its root signature alive until the list is
+    /// reset, under one lock when either is new to the list lately.
+    pub(crate) fn keep_pipeline(&self, pipeline: &impl Interface, root: &impl Interface) {
+        let (pipeline, root) = (pipeline.as_raw(), root.as_raw());
+        let (pipeline_new, root_new) = (!self.kept_lately_has(pipeline), !self.kept_lately_has(root));
+        if !pipeline_new && !root_new {
             return;
         }
         let mut deferred = self.deferred();
+        if pipeline_new {
+            self.keep_locked(&mut deferred, pipeline);
+        }
+        if root_new {
+            self.keep_locked(&mut deferred, root);
+        }
+    }
+
+    /// Keeps `resources` alive until the list is reset, under one lock for
+    /// those new to the list lately.
+    pub(crate) fn keep_resources(&self, resources: &[ID3D12Resource]) {
+        let mut new = resources.iter().map(|r| r.as_raw()).filter(|&raw| !self.kept_lately_has(raw)).peekable();
+        if new.peek().is_none() {
+            return;
+        }
+        let mut deferred = self.deferred();
+        for raw in new {
+            self.keep_locked(&mut deferred, raw);
+        }
+    }
+
+    /// Whether `raw` is in its place of `kept_lately`: kept by the list
+    /// since its reset.
+    fn kept_lately_has(&self, raw: *mut std::ffi::c_void) -> bool {
+        self.kept_lately[place_of_64(raw as usize)].load(Ordering::Relaxed) == raw as usize
+    }
+
+    /// [`HostList::keep`]'s hold of the interface pointer `raw` (alive
+    /// with the caller), under the `deferred` lock (which `clear` empties
+    /// `kept_lately` under).
+    fn keep_locked(&self, deferred: &mut Deferred, raw: *mut std::ffi::c_void) {
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them. The hold is a
         // count taken through the interface the caller has (every COM
         // interface begins with IUnknown's three), not a query for another.
-        // SAFETY: `raw` is `object`'s interface pointer, alive here.
+        // SAFETY: `raw` is the caller's object's interface pointer, alive here.
         if deferred.kept_ids.insert(raw as usize)
             && let Some(object) = unsafe { windows::core::IUnknown::from_raw_borrowed(&raw) }
         {
             deferred.kept.push(object.clone());
         }
-        lately.store(raw as usize, Ordering::Relaxed);
+        self.kept_lately[place_of_64(raw as usize)].store(raw as usize, Ordering::Relaxed);
     }
 
     /// Whether this is the list's first sight of `id` since its reset: the
