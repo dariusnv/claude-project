@@ -748,6 +748,7 @@ static IN_WAIT: AtomicU64 = AtomicU64::new(0);
 /// workers. (The budgeted waits leave compute to the workers: a compile
 /// can take many seconds, and those waits can end.)
 fn wait_for(p: &Arc<Pending>) {
+    let _time = crate::perf::timed(crate::perf::Work::Stall, crate::perf::Count::Stalls);
     feeder();
     IN_WAIT.fetch_add(1, Ordering::Relaxed);
     let here = claim(p);

@@ -61,7 +61,7 @@ fn build() -> &'static [u8; 32] {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| timed(c, |c| larp_shader::emit::translate(c).map_err(|e| e.to_string()));
     translation(container, "shader.dxil", translate)
 }
 
@@ -69,7 +69,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| timed(c, |c| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string()));
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
@@ -89,6 +89,12 @@ fn translation(
         ),
         None => translate(container),
     }
+}
+
+/// `translate`, counted and timed for the frame log.
+fn timed(c: &[u8], translate: impl Fn(&[u8]) -> Result<HostShader, String>) -> Result<HostShader, String> {
+    let _time = crate::perf::timed(crate::perf::Work::Translate, crate::perf::Count::Translations);
+    translate(c)
 }
 
 /// The cache entry's converter: the build, rules and

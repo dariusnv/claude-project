@@ -136,6 +136,8 @@ pub(crate) extern "system" fn wait(
         tick -= 1;
         wait = Duration::ZERO;
     }
+    // The flip wait that paces the title is the frame log's headroom.
+    let pace = (!origin).then(|| crate::perf::time(crate::perf::Work::Pace));
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
@@ -144,6 +146,7 @@ pub(crate) extern "system" fn wait(
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
+    drop(pace);
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.

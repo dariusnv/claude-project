@@ -9,7 +9,7 @@ This fork of larp is cut down to one supported setup. Keep it that way unless th
 - Series X profile, DLSS (DLAA = `native`), borderless window, a frame-rate cap. F10 menu: `crates/larp-hle/src/settings/`, options in `crates/larp-game/src/settings.rs`.
 - Mods from `mods\` (`apps/larp/src/mods.rs`); owned DLC from `LARP_OWNED` or `owned.txt` (`crates/larp-hle/src/modules/xstore.rs`).
 - Environment variables the code reads: `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, `LARP_OWNED`, and the internal `LARP_RELAUNCHED_FROM`. Do not add new ones.
-- Do not bring back what was removed: AMD/Intel/Linux/Wine paths, keyboard and mouse play, PlayStation/SDL pads, Series S, frame generation, HDR, FSR and other upscalers, diagnostics builds, statistics and report-only log lines, other CLI commands, test suites.
+- Do not bring back what was removed: AMD/Intel/Linux/Wine paths, keyboard and mouse play, PlayStation/SDL pads, Series S, frame generation, HDR, FSR and other upscalers, diagnostics builds, statistics and report-only log lines, other CLI commands, test suites. The one exception is the frame log (`crates/larp-gpu/src/perf.rs`), which the owner uses to measure each build in play: keep its columns and lines when you change the code it times.
 
 ## Hard rules
 - **Never run `rustfmt` or `cargo fmt`**, and turn off format-on-save. The tree is not rustfmt-formatted; formatting it rewrites most files (about 32,000 extra lines). `rust-toolchain.toml` installs the rustfmt component anyway: do not use it.

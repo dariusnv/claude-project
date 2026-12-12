@@ -76,6 +76,7 @@ More detail: [setup](docs/setup-and-quickstart.md), [the launchers](docs/launche
 | Cache | `Larp\cache` | required: `LARP_CACHE_DIR` | Translated shaders, compiled pipelines, prepared game images. Safe to delete, but the next start compiles everything again. Set with `LARP_CACHE_DIR`. |
 | Data | `Larp\data` | required: `LARP_DATA_DIR` | Holds the saves. Set with `LARP_DATA_DIR`. Each game has a folder named after its title id (`7952987A` for this game), with `saves\`, `storage\`, `temp\` and `settings.ini`. |
 | Log | `Larp\logs\larp-seriesx-xbox-<date>-<time>.log` | the console window | Everything larp prints. The launcher writes it, not larp. |
+| Frame log | `Larp\logs\perf-<date>-<time>.csv` | the cache folder | What each frame cost, one row per frame. See [measuring a build](docs/troubleshooting-and-crashes.md#measuring-a-build-the-frame-log). |
 
 ## The settings menu (F10)
 

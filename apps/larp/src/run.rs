@@ -64,6 +64,10 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // The frame log goes beside the launcher's log, in `logs` next to the
+    // cache folder, or in the cache folder when there is none.
+    let logs = cfg.cache_dir.parent().map(|p| p.join("logs")).filter(|d| d.is_dir());
+    larp_hle::perf::start(&logs.unwrap_or_else(|| cfg.cache_dir.clone()));
 
     larp_hle::modules::gameinput::stop_rumble_on_console_close();
     // Stop pad rumble if `run` returns

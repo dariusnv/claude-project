@@ -35,6 +35,7 @@ pub use larp_gpu::mips;
 pub use larp_gpu::slotfree;
 pub use larp_gpu::rootsize;
 pub use larp_gpu::pager;
+pub use larp_gpu::perf;
 pub use larp_gpu::pieces;
 pub use larp_gpu::streamed;
 pub use larp_gpu::tablefill;

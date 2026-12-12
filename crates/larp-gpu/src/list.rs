@@ -15,6 +15,7 @@ use std::mem::offset_of;
 use crate::object::{
     self, E_INVALIDARG, HRESULT, Iid, Object, S_OK, Table, This, guid,
 };
+use crate::perf::{self, Count, Work};
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
@@ -164,6 +165,13 @@ fn with_state_raw(
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    let _time = perf::time(Work::State);
+    with_state_raw(this, true, f);
+}
+
+/// [`with_state`] for a draw or dispatch, counted as `what`.
+fn with_draw(this: This, what: Count, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    let _time = perf::timed(Work::Draw, what);
     with_state_raw(this, true, f);
 }
 
@@ -877,12 +885,14 @@ extern "system" fn list_type(this: This) -> u32 {
     unsafe { (*this.cast::<List>()).kind }
 }
 extern "system" fn close(this: This) -> HRESULT {
+    let _time = perf::timed(Work::List, Count::Lists);
     if let Some(host) = host_list(this) {
         host.close();
     }
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    let _time = perf::time(Work::List);
     if allocator.is_null() {
         return E_INVALIDARG;
     }
@@ -1037,6 +1047,7 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    let _time = perf::time(Work::Copy);
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
@@ -1195,6 +1206,7 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    let _time = perf::time(Work::Copy);
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
@@ -1220,6 +1232,7 @@ fn unlike(dst: This, src: This) -> bool {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    let _time = perf::time(Work::Copy);
     use windows::core::Interface;
     let Some(list) = host_list(this) else {
         return;
@@ -1271,6 +1284,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    let _time = perf::time(Work::Copy);
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
@@ -1542,6 +1556,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    let _time = perf::time(Work::Copy);
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -1605,6 +1620,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    let _time = perf::time(Work::Copy);
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
         return;
@@ -1643,6 +1659,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    let _time = perf::time(Work::Copy);
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
@@ -1785,7 +1802,7 @@ fn clear_uav_with<T>(
     } else {
         Vec::new()
     };
-    with_state(this, |list, state| {
+    with_state_raw(this, true, |list, state| {
         let Some(host_gpu) = state.stage_clear_uav(list, gpu, host_cpu, &host_res) else {
             return;
         };
@@ -1803,6 +1820,7 @@ extern "system" fn clear_uav_uint(
     count: u32,
     rects: *const Rect,
 ) {
+    let _time = perf::time(Work::Copy);
     clear_uav_with(this, gpu, cpu, resource, values, count, rects, |list, host_gpu, host_cpu, host_res, values, rects| {
         // SAFETY: an open list; matching shader-visible and non-shader-visible UAV handles for `host_res`.
         unsafe {
@@ -1820,6 +1838,7 @@ extern "system" fn clear_uav_float(
     count: u32,
     rects: *const Rect,
 ) {
+    let _time = perf::time(Work::Copy);
     clear_uav_with(this, gpu, cpu, resource, values, count, rects, |list, host_gpu, host_cpu, host_res, values, rects| {
         // SAFETY: an open list; matching shader-visible and non-shader-visible UAV handles for `host_res`.
         unsafe {
@@ -1949,6 +1968,7 @@ extern "system" fn discard_resource(
     resource: This,
     region: *const DiscardRegion,
 ) {
+    let _time = perf::time(Work::Copy);
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_DISCARD_REGION, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -2016,6 +2036,7 @@ extern "system" fn discard_resource(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    let _time = perf::time(Work::Copy);
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
@@ -2087,6 +2108,7 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    let _time = perf::time(Work::Copy);
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
@@ -2206,7 +2228,8 @@ extern "system" fn ignored_state(_: This) {}
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
-    use super::{This, with_state};
+    use super::{This, with_draw, with_state};
+    use crate::perf::Count;
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2396,21 +2419,21 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
-        with_state(this, |list, s| {
+        with_draw(this, Count::Draws, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
-        with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        with_draw(this, Count::Dispatches, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
-        with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        with_draw(this, Count::Dispatches, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, _y: u32, _z: u32) {
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_draw(this, Count::Draws, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2427,7 +2450,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_draw(this, Count::Draws, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2437,7 +2460,7 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
-        with_state(this, |list, s| {
+        with_draw(this, Count::Draws, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -2502,6 +2525,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    let _time = perf::timed(Work::Draw, Count::Indirect);
     if max == 0 {
         return;
     }
@@ -2521,7 +2545,7 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state(this, |list, s| {
+        with_state_raw(this, true, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
                 s.queried(list, ran);
@@ -2648,6 +2672,7 @@ extern "system" fn wait_value64(
 /// syncs and accesses, the texture barriers on the textures' host copies,
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    let _time = perf::time(Work::Copy);
     if count > 0
         && let Some(list) = host_list(this)
     {

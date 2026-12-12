@@ -553,6 +553,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if crate::host::host().is_some() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        let _time = crate::perf::timed(crate::perf::Work::Submit, crate::perf::Count::Submits);
         submit_cut(this, lists);
         return;
     }
@@ -777,6 +778,7 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    let time = crate::perf::time(crate::perf::Work::Present);
     // The present is sent ahead too: what waits for a value a flight will
     // write runs behind that flight, and nothing is settled here; what a
     // queue holds runs in its own order before anything is forced. Both the
@@ -825,6 +827,8 @@ extern "system" fn present(
         host.present(&texture, &over);
         crate::reflex::present_end(reflex);
     }
+    drop(time);
+    crate::perf::frame();
     S_OK
 }
 

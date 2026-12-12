@@ -3,8 +3,32 @@
 ## Where to look
 
 - **The log:** `Larp\logs\larp-seriesx-xbox-<date>-<time>.log`, one per start. It holds everything larp prints. The launcher writes it.
+- **The frame log:** `Larp\logs\perf-<date>-<time>.csv`, one per start, beside the log. See [measuring a build](#measuring-a-build-the-frame-log).
 
 When the game ends with an error, the launcher window stays open (`Press any key`), so you can read the last lines.
+
+## Measuring a build (the frame log)
+
+Every start writes one row per frame to `Larp\logs\perf-<date>-<time>.csv` (the log's `perf           frame log:` line names the file). Every 10 seconds the log gets a `perf           10 s:` line for that stretch, and every minute a `perf           session` line for the whole session: frame rate, 1% low and 0.1% low (the rate of the 99th and 99.9th percentile frame time), frame and busy time percentiles, and how many frames took longer than 33.3 ms. To compare two builds, play the same stretch of the game with each and compare the session lines and the CSVs.
+
+| Column | Meaning |
+|---|---|
+| `frame`, `t_s` | Frame number and seconds since the first frame. |
+| `frame_ms` | Present to present. |
+| `pace_ms` | How long the game slept on its frame clock before presenting: the headroom under the frame-rate cap. Near 0 means the frame was late. |
+| `busy_ms` | `frame_ms` minus `pace_ms`: the time the frame really took. |
+| `cpu_ms` | CPU time of all of larp's and the game's threads together during the frame. |
+| `draw_ms` | larp translating draws and dispatches (with mesh and indirect ones) onto the host's command lists. |
+| `state_ms` | larp recording the other commands, which set what draws use, and DLSS. |
+| `copy_ms` | Copies, barriers, clears, resolves and discards. |
+| `list_ms` | Closing and resetting command lists. |
+| `submit_ms` | Submitting command lists. |
+| `present_ms` | The present: what the queues still held, and the wait in Windows' present when the card is behind. A high value means the GPU is the limit. |
+| `stall_ms` | Game threads waiting for a pipeline to be compiled. |
+| `translate_ms` | Translating shaders that were not in the cache. |
+| `draws` … `translations` | Counts in the frame: draws (mesh dispatches among them), dispatches, indirect executions, lists closed, submissions, pipeline waits, shader translations. |
+
+The `_ms` columns from `draw_ms` on are larp's own time, summed over all the threads that did it (so they can add up to more than `frame_ms`), each without the time of the others inside it. A thread passes on its sums every few milliseconds, so a little of one frame's work can show in the next. GPU time is not measured; `present_ms` stands in for it.
 
 ## The launcher window closes or stops at once
 

@@ -1,0 +1,357 @@
+//! The frame log: what each frame of a session cost, to measure a build in
+//! play. Per frame (present to present): its time; how long the title slept
+//! on its frame clock before presenting (`pace`, the headroom under the
+//! frame-rate cap, so `busy` = frame - pace); the process's CPU time over all
+//! its threads (its cycles, at the rate the time-stamp counter ran over the
+//! frame: the process times Windows keeps move in 15.6 ms steps); and the
+//! layer's own CPU time by kind of work ([`Work`]), summed over the threads
+//! that did it, each timer's time without that of the timers that ran inside
+//! it; with the frame's counts ([`Count`]).
+//!
+//! One CSV row per frame goes to `perf-<date>-<time>.csv` in the folder
+//! [`start`] is given (the launcher's `logs\`). Every 10 seconds a line sums
+//! up that stretch, and every minute another the session so far: frame rate,
+//! 1% low (the rate of the 99th percentile frame time) and 0.1% low.
+//!
+//! Timers read the time-stamp counter, the cheapest clock, whose ticks are
+//! turned into time at the rate it ran over the frame. A thread keeps its
+//! own sums and adds them to the shared ones at most every [`FLUSH`] ticks,
+//! so a little of one frame's work can fall in the next. A thread of ours
+//! writes the file and the summaries.
+
+use std::cell::Cell;
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
+
+/// What the layer spends its time on.
+#[derive(Clone, Copy)]
+pub(crate) enum Work {
+    /// Draws and dispatches (mesh and indirect ones too): their translation
+    /// onto the host list.
+    Draw,
+    /// The other recorded commands, which set what draws use, and DLSS.
+    State,
+    /// Copies, barriers, clears, resolves and discards.
+    Copy,
+    /// Closing and resetting lists.
+    List,
+    /// `ExecuteCommandLists`.
+    Submit,
+    /// The present, with the held submissions it runs and the host's
+    /// `Present` (which waits when the card is behind).
+    Present,
+    /// A title thread waiting for a pipeline to be compiled.
+    Stall,
+    /// Translating a shader that was not in the cache, on any thread.
+    Translate,
+    /// The title sleeping on its frame clock: not the layer's work.
+    Pace,
+}
+const WORKS: usize = 9;
+/// The layer's kinds of work in the order of the file's columns.
+const LAYER: [(Work, &str); 8] = [
+    (Work::Draw, "draw"),
+    (Work::State, "state"),
+    (Work::Copy, "copy"),
+    (Work::List, "list"),
+    (Work::Submit, "submit"),
+    (Work::Present, "present"),
+    (Work::Stall, "stall"),
+    (Work::Translate, "translate"),
+];
+
+/// What is counted per frame.
+#[derive(Clone, Copy)]
+pub(crate) enum Count {
+    /// Draws, mesh dispatches among them.
+    Draws,
+    Dispatches,
+    /// `ExecuteIndirect` calls.
+    Indirect,
+    /// Lists closed.
+    Lists,
+    /// `ExecuteCommandLists` calls.
+    Submits,
+    /// Waits for a pipeline.
+    Stalls,
+    Translations,
+}
+const COUNTED_NAMES: [&str; 7] = ["draws", "dispatches", "indirect", "lists", "submits", "stalls", "translations"];
+
+/// How often a thread adds its sums to the shared ones, at most, in ticks
+/// of the time-stamp counter (1 to 4 ms at its 1 to 4 GHz).
+const FLUSH: u64 = 1 << 22;
+
+struct Local {
+    ticks: [Cell<u64>; WORKS],
+    counts: [Cell<u64>; COUNTED_NAMES.len()],
+    /// Ticks of the timers that ended inside the one running on this thread.
+    nested: Cell<u64>,
+    flushed: Cell<u64>,
+}
+
+thread_local! {
+    static LOCAL: Local = const {
+        Local {
+            ticks: [const { Cell::new(0) }; WORKS],
+            counts: [const { Cell::new(0) }; COUNTED_NAMES.len()],
+            nested: Cell::new(0),
+            flushed: Cell::new(0),
+        }
+    };
+}
+
+static TICKS: [AtomicU64; WORKS] = [const { AtomicU64::new(0) }; WORKS];
+static COUNTED: [AtomicU64; COUNTED_NAMES.len()] = [const { AtomicU64::new(0) }; COUNTED_NAMES.len()];
+
+/// Times one piece of work until it is dropped.
+pub(crate) struct Timer {
+    work: Work,
+    start: u64,
+    /// The nested ticks of the timer this one runs inside.
+    outer: u64,
+}
+
+pub(crate) fn time(work: Work) -> Timer {
+    let outer = LOCAL.with(|l| l.nested.replace(0));
+    Timer { work, start: ticks(), outer }
+}
+
+/// The time-stamp counter.
+fn ticks() -> u64 {
+    // SAFETY: reads the time-stamp counter, which every x86-64 has.
+    unsafe { std::arch::x86_64::_rdtsc() }
+}
+
+/// Counts one `what` and times its work.
+pub(crate) fn timed(work: Work, what: Count) -> Timer {
+    LOCAL.with(|l| add(&l.counts[what as usize], 1));
+    time(work)
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        let now = ticks();
+        let spent = now.saturating_sub(self.start);
+        LOCAL.with(|l| {
+            add(&l.ticks[self.work as usize], spent.saturating_sub(l.nested.get()));
+            l.nested.set(self.outer + spent);
+            if now.saturating_sub(l.flushed.get()) >= FLUSH {
+                flush(l, now);
+            }
+        });
+    }
+}
+
+fn add(cell: &Cell<u64>, n: u64) {
+    cell.set(cell.get() + n);
+}
+
+fn flush(l: &Local, now: u64) {
+    l.flushed.set(now);
+    for (mine, shared) in l.ticks.iter().zip(&TICKS).chain(l.counts.iter().zip(&COUNTED)) {
+        let n = mine.take();
+        if n != 0 {
+            shared.fetch_add(n, Relaxed);
+        }
+    }
+}
+
+struct Row {
+    end: Instant,
+    frame: Duration,
+    /// The process's cycles and the time-stamp counter's ticks over the
+    /// frame.
+    cycles: u64,
+    tsc: u64,
+    ticks: [u64; WORKS],
+    counts: [u64; COUNTED_NAMES.len()],
+}
+
+static LOG: OnceLock<mpsc::Sender<Row>> = OnceLock::new();
+/// The last frame's end, the process's cycles then and the time-stamp
+/// counter.
+static LAST: Mutex<Option<(Instant, u64, u64)>> = Mutex::new(None);
+
+/// Starts the frame log in `dir`.
+pub fn start(dir: &Path) {
+    let path = dir.join(format!("perf-{}.csv", stamp()));
+    let (send, rows) = mpsc::channel();
+    match std::thread::Builder::new().name("larp-perf".into()).spawn(move || write(&path, rows)) {
+        Ok(_) => {
+            let _ = LOG.set(send);
+        }
+        Err(e) => tracing::warn!(error = %e, "frame log: no thread to write it"),
+    }
+}
+
+/// Ends a frame; the present calls it after its own work.
+pub(crate) fn frame() {
+    let (now, tsc) = (Instant::now(), ticks());
+    LOCAL.with(|l| flush(l, tsc));
+    let Some(log) = LOG.get() else { return };
+    let spent = TICKS.each_ref().map(|n| n.swap(0, Relaxed));
+    let counts = COUNTED.each_ref().map(|n| n.swap(0, Relaxed));
+    let cycles = process_cycles();
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((now, cycles, tsc));
+    if let Some((then, cycles_then, tsc_then)) = last {
+        let (cycles, tsc) = (cycles - cycles_then, tsc - tsc_then);
+        let _ = log.send(Row { end: now, frame: now - then, cycles, tsc, ticks: spent, counts });
+    }
+}
+
+/// The cycles the process's threads have run so far.
+fn process_cycles() -> u64 {
+    let mut cycles = 0;
+    // SAFETY: a count to fill, of our own process.
+    unsafe {
+        windows_sys::Win32::System::WindowsProgramming::QueryProcessCycleTime(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            &mut cycles,
+        )
+    };
+    cycles
+}
+
+/// The local time as `yyyyMMdd-HHmmss`, as the launcher names its log.
+fn stamp() -> String {
+    // SAFETY: an all-zero SYSTEMTIME is valid, and the call fills it.
+    let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+    // SAFETY: a SYSTEMTIME to fill.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}
+
+/// Sums over a stretch of frames.
+#[derive(Default)]
+struct Sums {
+    /// Frame times, ms.
+    frames: Vec<f64>,
+    busy: f64,
+    cpu: f64,
+    work: [f64; WORKS],
+    counts: [u64; COUNTED_NAMES.len()],
+}
+
+fn write(path: &Path, rows: mpsc::Receiver<Row>) {
+    let file = match std::fs::File::create(path) {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::warn!(file = %path.display(), error = %e, "frame log: not written");
+            return;
+        }
+    };
+    println!("perf           frame log: {}", path.display());
+    let mut out = std::io::BufWriter::new(file);
+    let layer: Vec<String> = LAYER.iter().map(|(_, name)| format!("{name}_ms")).collect();
+    let _ = writeln!(out, "frame,t_s,frame_ms,pace_ms,busy_ms,cpu_ms,{},{}", layer.join(","), COUNTED_NAMES.join(","));
+    let mut stretch = Sums::default();
+    // Frame and busy times of the session, ms.
+    let mut session: Vec<(f64, f64)> = Vec::new();
+    let mut began = None;
+    let (mut flushed, mut summed, mut minutes) = (Instant::now(), Duration::ZERO, 0);
+    loop {
+        let row = match rows.recv_timeout(Duration::from_secs(1)) {
+            Ok(row) => row,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = out.flush();
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        let began = *began.get_or_insert(row.end - row.frame);
+        let frame = row.frame.as_secs_f64() * 1e3;
+        let per_ms = row.tsc as f64 / frame;
+        let work = row.ticks.map(|t| t as f64 / per_ms);
+        let busy = (frame - work[Work::Pace as usize]).max(0.0);
+        let cpu = row.cycles as f64 / per_ms;
+        let at = row.end - began;
+        let _ = write!(out, "{},{:.3},{frame:.3},{:.3},{busy:.3},{cpu:.3}", session.len() + 1, at.as_secs_f64(), work[Work::Pace as usize]);
+        for (w, _) in LAYER {
+            let _ = write!(out, ",{:.3}", work[w as usize]);
+        }
+        for n in row.counts {
+            let _ = write!(out, ",{n}");
+        }
+        let _ = writeln!(out);
+        session.push((frame, busy));
+        stretch.frames.push(frame);
+        stretch.busy += busy;
+        stretch.cpu += cpu;
+        for (sum, w) in stretch.work.iter_mut().zip(work) {
+            *sum += w;
+        }
+        for (sum, n) in stretch.counts.iter_mut().zip(row.counts) {
+            *sum += n;
+        }
+        if at >= summed + Duration::from_secs(10) {
+            summed = at;
+            println!("perf           {}", stretch_line(&std::mem::take(&mut stretch)));
+            if at >= Duration::from_secs(60 * (minutes + 1)) {
+                minutes = at.as_secs() / 60;
+                println!("perf           {}", session_line(&session, at));
+            }
+        }
+        if flushed.elapsed() >= Duration::from_secs(1) {
+            let _ = out.flush();
+            flushed = Instant::now();
+        }
+    }
+}
+
+/// The value at fraction `p` of `sorted`.
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    sorted[((sorted.len() - 1) as f64 * p).round() as usize]
+}
+
+fn sorted(values: impl Iterator<Item = f64>) -> Vec<f64> {
+    let mut values: Vec<f64> = values.collect();
+    values.sort_by(f64::total_cmp);
+    values
+}
+
+/// A stretch's frame rate, 1% low and worst frame, then per frame its busy
+/// and CPU time, the layer's time by kind of work and the counts.
+fn stretch_line(s: &Sums) -> String {
+    let n = s.frames.len() as f64;
+    let frames = sorted(s.frames.iter().copied());
+    let mut line = format!(
+        "10 s: {:.1} fps, 1% low {:.1}, worst {:.1} ms; per frame: busy {:.1} ms, cpu {:.1} ms; layer ms",
+        n * 1e3 / frames.iter().sum::<f64>(),
+        1e3 / percentile(&frames, 0.99),
+        frames[frames.len() - 1],
+        s.busy / n,
+        s.cpu / n,
+    );
+    for (w, name) in LAYER {
+        line += &format!(" {name} {:.2}", s.work[w as usize] / n);
+    }
+    line += ";";
+    for (count, name) in s.counts.iter().zip(COUNTED_NAMES) {
+        line += &format!(" {:.1} {name}", *count as f64 / n);
+    }
+    line
+}
+
+/// The session's frame rate, lows, frame and busy percentiles, and the
+/// frames longer than two at 60 per second.
+fn session_line(session: &[(f64, f64)], at: Duration) -> String {
+    let frames = sorted(session.iter().map(|f| f.0));
+    let busy = sorted(session.iter().map(|f| f.1));
+    let long = frames.iter().filter(|&&f| f > 1e3 / 30.0).count();
+    format!(
+        "session {:.1} min, {} frames: {:.1} fps, 1% low {:.1}, 0.1% low {:.1}; frame p50 {:.1} p99 {:.1} ms; busy p50 {:.1} p99 {:.1} ms; {long} frames over 33.3 ms",
+        at.as_secs_f64() / 60.0,
+        frames.len(),
+        frames.len() as f64 * 1e3 / frames.iter().sum::<f64>(),
+        1e3 / percentile(&frames, 0.99),
+        1e3 / percentile(&frames, 0.999),
+        percentile(&frames, 0.5),
+        percentile(&frames, 0.99),
+        percentile(&busy, 0.5),
+        percentile(&busy, 0.99),
+    )
+}
