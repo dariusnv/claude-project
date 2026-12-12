@@ -1561,7 +1561,7 @@ fn read_back(
         crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyAfter, &[&buffer]);
         return Ok(());
     }
-    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
+    let buffer = host.kept_read_back(size).ok_or("no read-back buffer")?;
     uses(list, src.resource, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();

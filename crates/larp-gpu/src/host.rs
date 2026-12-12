@@ -2573,7 +2573,7 @@ struct Deferred {
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
-    backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    backs: Vec<(ReadBack, usize, [usize; 3])>,
     /// For `crate::copyback`: the textures the list moved into a write
     /// state, by resource, with their host copies.
     wrote: FastMap<usize, std::sync::Arc<crate::resource::HostTexture>>,
@@ -8258,7 +8258,7 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
-    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
+    pub(crate) fn defer_read_back(&self, buffer: ReadBack, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
 
@@ -9135,7 +9135,56 @@ fn for_pieces(start: usize, len: usize, step: usize, mut f: impl FnMut(usize, us
     }
 }
 
+/// Read-back buffers that lists gave back ([`ReadBack`]), with their sizes:
+/// the title reads two small float targets back every frame. At most
+/// [`READ_BACKS_KEPT`].
+static READ_BACKS: Mutex<Vec<(u64, ID3D12Resource)>> = Mutex::new(Vec::new());
+const READ_BACKS_KEPT: usize = 8;
+
+/// A read-back buffer of [`Host::kept_read_back`], held by the list that
+/// copies into it until the list is reset: then the list has run and its
+/// bytes have been read, and the buffer goes back to [`READ_BACKS`].
+pub(crate) struct ReadBack {
+    size: u64,
+    buffer: std::mem::ManuallyDrop<ID3D12Resource>,
+}
+
+impl std::ops::Deref for ReadBack {
+    type Target = ID3D12Resource;
+    fn deref(&self) -> &ID3D12Resource {
+        &self.buffer
+    }
+}
+
+impl Drop for ReadBack {
+    fn drop(&mut self) {
+        // SAFETY: taken once, here; the field is not used after.
+        let buffer = unsafe { std::mem::ManuallyDrop::take(&mut self.buffer) };
+        let mut kept = READ_BACKS.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.len() < READ_BACKS_KEPT {
+            kept.push((self.size, buffer));
+        } else {
+            drop(kept);
+            drop(buffer);
+        }
+    }
+}
+
 impl Host {
+    /// [`Host::read_back_buffer`] of `size` bytes for a list's read back of
+    /// a texture: one a list gave back with that size, else a new one.
+    pub(crate) fn kept_read_back(&self, size: u64) -> Option<ReadBack> {
+        let kept = {
+            let mut kept = READ_BACKS.lock().unwrap_or_else(|e| e.into_inner());
+            kept.iter().position(|&(s, _)| s == size).map(|i| kept.swap_remove(i).1)
+        };
+        let buffer = match kept {
+            Some(buffer) => buffer,
+            None => self.read_back_buffer(size)?,
+        };
+        Some(ReadBack { size, buffer: std::mem::ManuallyDrop::new(buffer) })
+    }
+
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
