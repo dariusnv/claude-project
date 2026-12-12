@@ -227,8 +227,12 @@ pub(crate) fn writes(i: u32) -> u64 {
 }
 
 /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
-/// persistent table it meets has its count of writes moved.
+/// persistent table it meets has its count of writes moved. A write of no
+/// bytes meets none.
 pub(crate) fn written(dst: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
     let Some(p) = PERSISTENT.get() else {
         return;
     };
