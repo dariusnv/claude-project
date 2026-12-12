@@ -609,19 +609,24 @@ impl ContextWords {
 }
 
 /// Decode from a private snapshot without holding `ring`. Changes to
-/// cursor/error/input state are applied immediately, but only their bit
-/// fields are merged into the live words under the short ring lock.
+/// cursor/error/input state are applied to the snapshot immediately, and
+/// only their bit fields are merged into the live words, in order, under
+/// one short ring lock after each decoded frame ([`DecoderContext::flush`]).
 /// Never write back a whole stale snapshot over the mixer's updates.
 struct DecoderContext<'a> {
     live: Context,
     words: ContextWords,
     ring: &'a Mutex<()>,
+    /// Field writes (word, shift, bits, value) made in `words` and not yet
+    /// in the live words.
+    queued: [(usize, u32, u32, u32); 8],
+    queued_len: usize,
 }
 
 impl<'a> DecoderContext<'a> {
     fn new(live: Context, ring: &'a Mutex<()>) -> Self {
         let words = live.snapshot(&lock(ring));
-        Self { live, words, ring }
+        Self { live, words, ring, queued: [(0, 0, 0, 0); 8], queued_len: 0 }
     }
 
     fn get(&self, word: usize) -> u32 {
@@ -642,10 +647,25 @@ impl<'a> DecoderContext<'a> {
 
     fn set_field(&mut self, word: usize, shift: u32, bits: u32, value: u32) {
         self.words.set_field(word, shift, bits, value);
+        if self.queued_len == self.queued.len() {
+            self.flush();
+        }
+        self.queued[self.queued_len] = (word, shift, bits, value);
+        self.queued_len += 1;
+    }
+
+    /// Makes the queued field writes in the live words, in order.
+    fn flush(&mut self) {
+        if self.queued_len == 0 {
+            return;
+        }
         let _ring = lock(self.ring);
         // Word 0 is shared too: the mixer reads its ring-size field while
         // decoding changes its input-valid bits or loop count.
-        self.live.set_field(word, shift, bits, value);
+        for &(word, shift, bits, value) in &self.queued[..self.queued_len] {
+            self.live.set_field(word, shift, bits, value);
+        }
+        self.queued_len = 0;
     }
 }
 
@@ -815,8 +835,16 @@ fn publish(context: Context, size: u32, write: u32, ring: &Mutex<()>) {
 }
 
 /// Decodes the next frame of the current input into `voice.pcm`; false
-/// when there is nothing left to decode.
+/// when there is nothing left to decode. Its changes of the context are in
+/// the live words when it returns.
 fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
+    let more = decode_frame(context, voice);
+    context.flush();
+    more
+}
+
+/// [`decode`], with the changes of the context still queued.
+fn decode_frame(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     let valid = context.field(0, 20, 2);
     if voice.ended {
         // The title can refill either input while the context stays enabled.
