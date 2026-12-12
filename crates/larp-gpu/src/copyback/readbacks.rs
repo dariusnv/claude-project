@@ -48,6 +48,9 @@ pub(crate) struct Readback {
     pub(crate) len: usize,
     /// False once released. Holds release off while a landing is writing.
     alive: Mutex<bool>,
+    /// True once released: `alive`'s value, set under its lock, for a
+    /// reader that need not hold release off.
+    dead: AtomicBool,
     /// Read-back buffers with the submission that last used each.
     buffers: Mutex<Vec<(ID3D12Resource, u64)>>,
     /// Odd while the layer writes its title memory (a landing); moved by
@@ -61,6 +64,14 @@ pub(crate) struct Readback {
 impl Readback {
     fn lock_alive(&self) -> std::sync::MutexGuard<'_, bool> {
         self.alive.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Marks it released, once a landing that is writing has finished
+    /// (under `alive`'s lock).
+    fn release(&self) {
+        let mut alive = self.lock_alive();
+        *alive = false;
+        self.dead.store(true, Ordering::Release);
     }
 
     /// A read-back buffer of its size that no submission in the air uses,
@@ -178,6 +189,7 @@ pub(crate) fn created(start: usize, len: usize) {
         start,
         len,
         alive: Mutex::new(true),
+        dead: AtomicBool::new(false),
         buffers: Mutex::default(),
         seq: AtomicU64::new(0),
         left: Mutex::new(None),
@@ -192,7 +204,7 @@ pub(crate) fn created(start: usize, len: usize) {
     let over: Vec<usize> = map.range(..end).rev().take_while(|(s, r)| *s + r.len > start).map(|(s, _)| *s).collect();
     for s in over {
         if let Some(old) = map.remove(&s) {
-            *old.lock_alive() = false;
+            old.release();
         }
     }
     map.insert(start, rb);
@@ -222,7 +234,7 @@ pub(crate) fn released(start: usize) -> bool {
     }
     let mut map = objects_mut();
     let Some(rb) = map.remove(&start) else { return false };
-    *rb.lock_alive() = false;
+    rb.release();
     true
 }
 
@@ -294,7 +306,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     }
     let mut out = Vec::with_capacity(writes.len());
     for (rb, shadow, ranges) in writes {
-        if !*rb.lock_alive() {
+        if rb.dead.load(Ordering::Acquire) {
             continue;
         }
         let Some(buffer) = rb.buffer(host, number) else {
