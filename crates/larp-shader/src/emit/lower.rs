@@ -114,35 +114,6 @@ const fn barrier_mode(writes_uavs: bool) -> u32 {
     if writes_uavs { 1 | 2 | 8 } else { 1 | 8 }
 }
 
-/// The `s_barrier`s (block, instruction) a UAV write can come before: one
-/// earlier in its block, or in a block from which its block is reached (round
-/// a loop too). Before the others no thread has a UAV write to make visible.
-fn uav_fenced(p: &Program) -> HashSet<(usize, usize)> {
-    let writes = |b: usize| p.blocks[b].insts.iter().any(|i| writes_uav(&i.fields, i.name()));
-    // Per block: a UAV write in a block it is reached from.
-    let mut after = vec![false; p.blocks.len()];
-    let mut work: Vec<usize> = (0..p.blocks.len()).filter(|&b| writes(b)).collect();
-    while let Some(b) = work.pop() {
-        for s in p.blocks[b].exit.successors() {
-            if !after[s] {
-                after[s] = true;
-                work.push(s);
-            }
-        }
-    }
-    let mut fenced = HashSet::new();
-    for (b, block) in p.blocks.iter().enumerate() {
-        let mut written = after[b];
-        for (i, inst) in block.insts.iter().enumerate() {
-            if written && inst.name() == "s_barrier" {
-                fenced.insert((b, i));
-            }
-            written |= writes_uav(&inst.fields, inst.name());
-        }
-    }
-    fenced
-}
-
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
@@ -335,7 +306,7 @@ struct Fixed<'a> {
     every: Option<Vec<bool>>,
     left: Vec<crate::ir::Left>,
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
-    uav_fenced: HashSet<(usize, usize)>,
+    writes_uavs: bool,
 }
 
 impl<'a> Fixed<'a> {
@@ -398,7 +369,7 @@ impl<'a> Fixed<'a> {
             whole_blocks,
             left: if crate::ir::gone_on() { left } else { Vec::new() },
             half_outputs: half_outputs(&x.native.io, &x.outputs),
-            uav_fenced: uav_fenced(p),
+            writes_uavs: p.blocks.iter().flat_map(|b| &b.insts).any(|i| writes_uav(&i.fields, i.name())),
         }
     }
 
@@ -569,8 +540,8 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
-    /// The barriers a UAV write can come before: they fence UAVs too.
-    uav_fenced: &'a HashSet<(usize, usize)>,
+    /// The program writes UAVs: barriers fence them too.
+    writes_uavs: bool,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -3028,7 +2999,7 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
-            uav_fenced: &fixed.uav_fenced,
+            writes_uavs: fixed.writes_uavs,
             src0: None,
             console_lanes,
             split_lds,
@@ -7401,15 +7372,14 @@ impl<'a> Lower<'a> {
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV
-                // fence where a UAV write can come before it (the waits
-                // before an s_barrier make those writes visible on the
-                // console).
+                // fence when the program writes UAVs (the waits before an
+                // s_barrier make those writes visible on the console).
                 // Every one waits for the group (bit 0). A wait that some
                 // thread of the group never reaches is undefined on the
                 // host, and NVIDIA's waits for every thread; the console's
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
-                let mode = barrier_mode(self.uav_fenced.contains(&(b, i)));
+                let mode = barrier_mode(self.writes_uavs);
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
