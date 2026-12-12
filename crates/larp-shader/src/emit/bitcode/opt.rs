@@ -18,7 +18,10 @@
 //!   a mask of bits it cannot have, a shift there and back that loses no
 //!   bit. Float
 //!   arithmetic is left alone: `x + 0.0` and `x * 1.0` are not `x` for
-//!   every `x`.
+//!   every `x`; but a legacy multiply's zero guard
+//!   (`select(a == 0 || b == 0, +0.0, a * b)`) is the product where the
+//!   factors' signs and bounds make it give the same bits with and
+//!   without denormals flushed.
 //! - [`REUSE`]: an instruction without an effect whose operands are those
 //!   of an earlier one that every path to it has run gives that one's
 //!   result (a descriptor handle made again in each block, an index clamped
@@ -101,6 +104,19 @@ pub(crate) struct Usage {
 }
 
 const EMPTY_SLOT: u32 = u32::MAX;
+
+/// What is known of an `f32` value for [`Module::fold_legacy_mul_select`].
+#[derive(Clone, Copy, Default)]
+struct FloatNonNeg {
+    /// `Some(e)`: the value is finite (never an infinity or a NaN) with
+    /// `|v| <= 2^e`.
+    bound: Option<f32>,
+    /// The sign bit is 0 for every outcome that is not a NaN (never `-0.0`,
+    /// never negative, never a negative denormal that flushes to `-0.0`).
+    nonneg_zero: bool,
+    /// The value is finite in `[+0.0, 1.0]` with the sign bit 0.
+    unit_interval: bool,
+}
 
 /// How many instructions deep [`Module::known_u32_max`] looks for a fold.
 const BOUND_DEPTH: u32 = 12;
@@ -657,6 +673,388 @@ impl Module {
         }
     }
 
+    /// Whether `v` is a positive normal finite `f32` constant: never `±0.0`
+    /// (flushed or not), never negative, an infinity or a NaN.
+    fn is_pos_normal_f32_const(&self, v: V) -> bool {
+        matches!(
+            v,
+            V::Const(c) if matches!(
+                self.consts[c as usize].1,
+                Const::Float(bits) if (0x0080_0000..0x7f80_0000).contains(&bits)
+            )
+        )
+    }
+
+    /// The exponent `e` of the least power of two `2^e >= |x|` for a finite
+    /// `x` (a rounded logarithm can miss the bit just above a power of two);
+    /// every denormal is bounded by `2^-126`.
+    fn magnitude_ceiling(x: f32) -> f32 {
+        let bits = x.abs().to_bits();
+        let biased = bits >> 23;
+        if biased == 0 {
+            return -126.0;
+        }
+        (biased + u32::from(bits & 0x7f_ffff != 0)) as f32 - 127.0
+    }
+
+    /// Whether `v` is the constant `+0.0` (not `-0.0`).
+    fn is_pos_zero_f32_const(&self, v: V) -> bool {
+        matches!(v, V::Const(c) if matches!(self.consts[c as usize].1, Const::Float(0)))
+    }
+
+    /// What holds of the `f32` value `v` whether denormals are flushed or
+    /// not, looking `depth` instructions deep.
+    fn float_nonneg_info(&self, v: V, depth: u32) -> FloatNonNeg {
+        if let V::Const(c) = v {
+            if let Const::Float(bits) = self.consts[c as usize].1 {
+                let f = f32::from_bits(bits);
+                let sign0 = (bits >> 31) == 0;
+                if f.is_finite() {
+                    return FloatNonNeg {
+                        bound: Some(Self::magnitude_ceiling(f)),
+                        nonneg_zero: sign0,
+                        unit_interval: sign0 && f <= 1.0,
+                    };
+                }
+                return FloatNonNeg {
+                    bound: None,
+                    nonneg_zero: !f.is_nan() && sign0,
+                    unit_interval: false,
+                };
+            }
+            return FloatNonNeg::default();
+        }
+        let V::Inst(i) = v else {
+            return FloatNonNeg::default();
+        };
+        if !matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float) {
+            return FloatNonNeg::default();
+        }
+        let Some(depth) = depth.checked_sub(1) else {
+            return FloatNonNeg::default();
+        };
+        let info = |x: V| self.float_nonneg_info(x, depth);
+        // Computed bounds stay below 2^126: no sum or product of them
+        // reaches an infinity.
+        let held = |e: f32| (e < 126.0).then_some(e);
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::UiToFp, x) => match self.int_bits(self.type_of(*x)) {
+                Some(bits) if bits <= 64 => FloatNonNeg {
+                    bound: Some(bits as f32),
+                    nonneg_zero: true,
+                    unit_interval: bits == 1,
+                },
+                _ => FloatNonNeg::default(),
+            },
+            Op::Cast(Cast::SiToFp, x) => match self.int_bits(self.type_of(*x)) {
+                Some(bits) if bits <= 64 => FloatNonNeg {
+                    bound: Some(bits as f32),
+                    nonneg_zero: false,
+                    unit_interval: false,
+                },
+                _ => FloatNonNeg::default(),
+            },
+            Op::Cast(Cast::Bitcast, x) => {
+                if let V::Inst(j) = *x
+                    && let Op::Cast(Cast::Bitcast, y) = self.insts[j as usize].op
+                    && self.type_of(y) == self.insts[i as usize].ty
+                {
+                    return info(y);
+                }
+                FloatNonNeg::default()
+            }
+            Op::Bin(Bin::Add, a, b) => {
+                let (pa, pb) = (info(*a), info(*b));
+                FloatNonNeg {
+                    bound: pa.bound.zip(pb.bound).and_then(|(ea, eb)| held(ea.max(eb) + 1.0)),
+                    nonneg_zero: pa.nonneg_zero && pb.nonneg_zero,
+                    unit_interval: false,
+                }
+            }
+            Op::Bin(Bin::Sub, a, b) => {
+                let (pa, pb) = (info(*a), info(*b));
+                // `k - u` with `k >= 1` and `u` in `[0, 1]`.
+                if pb.unit_interval
+                    && let Some(ka) = self.float_k(*a)
+                    && ka.is_finite()
+                    && ka >= 1.0
+                {
+                    return FloatNonNeg {
+                        bound: pa.bound,
+                        nonneg_zero: true,
+                        unit_interval: ka == 1.0,
+                    };
+                }
+                FloatNonNeg {
+                    bound: pa.bound.zip(pb.bound).and_then(|(ea, eb)| held(ea.max(eb) + 1.0)),
+                    nonneg_zero: false,
+                    unit_interval: false,
+                }
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                let (pa, pb) = (info(*a), info(*b));
+                let same = a == b;
+                FloatNonNeg {
+                    bound: pa.bound.zip(pb.bound).and_then(|(ea, eb)| held(ea + eb)),
+                    nonneg_zero: same || (pa.nonneg_zero && pb.nonneg_zero),
+                    unit_interval: (pa.unit_interval && pb.unit_interval)
+                        || (same && pa.bound.is_some_and(|e| e <= 0.0)),
+                }
+            }
+            // A float division (`SDiv` of floats).
+            Op::Bin(Bin::SDiv, a, b) => {
+                let Some(k) = self.float_k(*b).filter(|k| k.is_normal()) else {
+                    return FloatNonNeg::default();
+                };
+                // The exponent field: the power of two at or below `|k|`.
+                let lower = (k.abs().to_bits() >> 23) as f32 - 127.0;
+                let bound = info(*a).bound.and_then(|e| held(e - lower));
+                // A whole number (an unsigned conversion, `+0.0` or at least
+                // 1) over `k < 2^125`: a quotient that is not zero is normal,
+                // so no flush makes it `-0.0` or `+0.0`.
+                let whole = match *a {
+                    V::Inst(i) => matches!(self.insts[i as usize].op, Op::Cast(Cast::UiToFp, _)),
+                    _ => self.float_k(*a).is_some_and(|x| x.to_bits() == 0 || x >= 1.0),
+                };
+                FloatNonNeg {
+                    bound,
+                    nonneg_zero: bound.is_some() && whole && k > 0.0 && lower < 125.0,
+                    unit_interval: false,
+                }
+            }
+            Op::Select(_, a, b) => {
+                let (pa, pb) = (info(*a), info(*b));
+                FloatNonNeg {
+                    bound: pa.bound.zip(pb.bound).map(|(ea, eb)| ea.max(eb)),
+                    nonneg_zero: pa.nonneg_zero && pb.nonneg_zero,
+                    unit_interval: pa.unit_interval && pb.unit_interval,
+                }
+            }
+            Op::Phi(incoming) => {
+                if incoming.is_empty() || incoming.len() > 8 {
+                    return FloatNonNeg::default();
+                }
+                let mut acc = info(incoming[0].0);
+                for &(val, _) in &incoming[1..] {
+                    let p = info(val);
+                    acc.bound = acc.bound.zip(p.bound).map(|(ea, eb)| ea.max(eb));
+                    acc.nonneg_zero &= p.nonneg_zero;
+                    acc.unit_interval &= p.unit_interval;
+                    if acc.bound.is_none() && !acc.nonneg_zero {
+                        return FloatNonNeg::default();
+                    }
+                }
+                acc
+            }
+            Op::Call(f, args) => {
+                let Some((_, code)) = args.first().and_then(|&a| self.int_k(a)) else {
+                    return FloatNonNeg::default();
+                };
+                match (self.funcs[*f as usize].name.as_str(), code, &args[1..]) {
+                    // Saturate: `[+0.0, 1.0]`, a NaN and `-0.0` give `+0.0`.
+                    ("dx.op.unary.f32", 7, [_]) => FloatNonNeg {
+                        bound: Some(0.0),
+                        nonneg_zero: true,
+                        unit_interval: true,
+                    },
+                    // FAbs clears the sign bit.
+                    ("dx.op.unary.f32", 6, [x]) => {
+                        let px = info(*x);
+                        FloatNonNeg {
+                            bound: px.bound,
+                            nonneg_zero: true,
+                            unit_interval: px.unit_interval,
+                        }
+                    }
+                    // Exp (`2^x`): never negative; `|x| <= 2^e <= 64` bounds it
+                    // by `2^(2^e)`.
+                    ("dx.op.unary.f32", 21, [x]) => {
+                        let px = info(*x);
+                        FloatNonNeg {
+                            bound: px.bound.and_then(|e| (e <= 6.0).then(|| 2f32.powf(e).ceil())),
+                            nonneg_zero: true,
+                            unit_interval: false,
+                        }
+                    }
+                    // Rsqrt: of `-0.0` it is `-inf`, so only of a value
+                    // already known not negative.
+                    ("dx.op.unary.f32", 25, [x]) => FloatNonNeg {
+                        bound: None,
+                        nonneg_zero: info(*x).nonneg_zero,
+                        unit_interval: false,
+                    },
+                    // Sqrt: of `-0.0` it is `-0.0`, likewise.
+                    ("dx.op.unary.f32", 24, [x]) => {
+                        let px = info(*x);
+                        if px.nonneg_zero {
+                            FloatNonNeg {
+                                bound: px.bound.map(|e| (e * 0.5).ceil()),
+                                nonneg_zero: true,
+                                unit_interval: px.unit_interval,
+                            }
+                        } else {
+                            FloatNonNeg::default()
+                        }
+                    }
+                    // Frc of a finite value: `[+0.0, 1.0)`.
+                    ("dx.op.unary.f32", 22, [x]) => {
+                        let px = info(*x);
+                        if px.bound.is_some() {
+                            FloatNonNeg {
+                                bound: Some(0.0),
+                                nonneg_zero: px.nonneg_zero,
+                                unit_interval: px.nonneg_zero,
+                            }
+                        } else {
+                            FloatNonNeg::default()
+                        }
+                    }
+                    // Cos, Sin of a finite value: `[-1.0, 1.0]`.
+                    ("dx.op.unary.f32", 12 | 13, [x]) => FloatNonNeg {
+                        bound: info(*x).bound.map(|_| 0.0),
+                        nonneg_zero: false,
+                        unit_interval: false,
+                    },
+                    // Round_ne, Round_ni, Round_pi, Round_z.
+                    ("dx.op.unary.f32", 26..=29, [x]) => {
+                        let px = info(*x);
+                        FloatNonNeg {
+                            bound: px.bound.map(|e| e.ceil().max(0.0)),
+                            nonneg_zero: px.nonneg_zero,
+                            unit_interval: px.unit_interval,
+                        }
+                    }
+                    // FMax, FMin. FMax with a positive normal constant is at
+                    // least that constant (of `-0.0`, `-inf` or a NaN too);
+                    // FMax with `+0.0` is not taken as not negative.
+                    ("dx.op.binary.f32", 35 | 36, [a, b]) => {
+                        let (pa, pb) = (info(*a), info(*b));
+                        let mut bound = pa.bound.zip(pb.bound).map(|(ea, eb)| ea.max(eb));
+                        let mut clamp_unit = false;
+                        if bound.is_none() {
+                            // A clamp between two finite constants.
+                            let other = if code == 35 { 36 } else { 35 };
+                            let (inner, outer_k) =
+                                if self.float_k(*b).is_some() { (*a, *b) } else { (*b, *a) };
+                            if let Some(ko) = self.float_k(outer_k).filter(|k| k.is_finite())
+                                && let V::Inst(j) = inner
+                                && let Op::Call(ifn, iargs) = &self.insts[j as usize].op
+                                && self.funcs[*ifn as usize].name == "dx.op.binary.f32"
+                                && iargs.first().and_then(|&x| self.int_k(x)).map(|x| x.1)
+                                    == Some(other)
+                                && let Some(&inner_k) =
+                                    iargs[1..].iter().find(|&&x| self.float_k(x).is_some())
+                                && let Some(ki) = self.float_k(inner_k).filter(|k| k.is_finite())
+                            {
+                                let eo = Self::magnitude_ceiling(ko);
+                                let ei = Self::magnitude_ceiling(ki);
+                                bound = Some(eo.max(ei));
+                                clamp_unit = self.is_pos_normal_f32_const(outer_k)
+                                    && self.is_pos_normal_f32_const(inner_k)
+                                    && ko <= 1.0
+                                    && ki <= 1.0;
+                            }
+                        }
+                        let nonneg_zero = if code == 35 {
+                            (pa.nonneg_zero && pb.nonneg_zero)
+                                || self.is_pos_normal_f32_const(*a)
+                                || self.is_pos_normal_f32_const(*b)
+                        } else {
+                            pa.nonneg_zero && pb.nonneg_zero
+                        };
+                        FloatNonNeg {
+                            bound,
+                            nonneg_zero,
+                            unit_interval: (pa.unit_interval && pb.unit_interval) || clamp_unit,
+                        }
+                    }
+                    // FMad: `a * b + c`.
+                    ("dx.op.tertiary.f32", 46, [a, b, c]) => {
+                        let (pa, pb, pc) = (info(*a), info(*b), info(*c));
+                        let ab_nonneg = (a == b) || (pa.nonneg_zero && pb.nonneg_zero);
+                        FloatNonNeg {
+                            bound: pa
+                                .bound
+                                .zip(pb.bound)
+                                .zip(pc.bound)
+                                .and_then(|((ea, eb), ec)| held((ea + eb).max(ec) + 1.0)),
+                            nonneg_zero: ab_nonneg && pc.nonneg_zero,
+                            unit_interval: false,
+                        }
+                    }
+                    _ => FloatNonNeg::default(),
+                }
+            }
+            _ => FloatNonNeg::default(),
+        }
+    }
+
+    /// A legacy multiply's zero guard `select(z, +0.0, fmul(a, b))`:
+    /// `(x, other, true)` for one factor's guard `fcmp oeq x, +0.0`, and
+    /// `(a, b, false)` for both factors' `(a == +0.0) || (b == +0.0)`.
+    fn match_legacy_mul_select(&self, cond: V, t: V, f: V) -> Option<(V, V, bool)> {
+        if !self.is_pos_zero_f32_const(t) {
+            return None;
+        }
+        let V::Inst(mul_id) = f else { return None };
+        if self.types[self.insts[mul_id as usize].ty.0 as usize] != TypeDef::Float {
+            return None;
+        }
+        let Op::Bin(Bin::Mul, a, b) = self.insts[mul_id as usize].op else {
+            return None;
+        };
+        let is_oeq_zero = |v: V| -> Option<V> {
+            let V::Inst(id) = v else { return None };
+            let Op::Cmp(pred::OEQ, x, y) = self.insts[id as usize].op else {
+                return None;
+            };
+            if self.is_pos_zero_f32_const(y) {
+                Some(x)
+            } else if self.is_pos_zero_f32_const(x) {
+                Some(y)
+            } else {
+                None
+            }
+        };
+        if let Some(asked) = is_oeq_zero(cond) {
+            if asked == a || asked == b {
+                let (x, other) = if asked == a { (a, b) } else { (b, a) };
+                return Some((x, other, true));
+            }
+            return None;
+        }
+        if let V::Inst(cid) = cond
+            && let Op::Bin(Bin::Or, c1, c2) = self.insts[cid as usize].op
+            && let (Some(x1), Some(x2)) = (is_oeq_zero(c1), is_oeq_zero(c2))
+            && ((x1 == a && x2 == b) || (x1 == b && x2 == a))
+        {
+            return Some((a, b, false));
+        }
+        None
+    }
+
+    /// A legacy multiply's zero guard `select(z, +0.0, fmul(a, b))` is
+    /// `fmul(a, b)` where every input gives the same bits both ways, with
+    /// denormals flushed and without (the sign of a zero, denormals,
+    /// infinities and NaNs included).
+    fn fold_legacy_mul_select(&self, cond: V, t: V, f: V) -> Option<V> {
+        let (a, b, single) = self.match_legacy_mul_select(cond, t, f)?;
+        if a == b {
+            return Some(f);
+        }
+        const DEPTH: u32 = 8;
+        let pa = self.float_nonneg_info(a, DEPTH);
+        let pb = self.float_nonneg_info(b, DEPTH);
+        let safe = if single {
+            pa.nonneg_zero && pb.nonneg_zero && pb.bound.is_some()
+        } else {
+            (pa.nonneg_zero && pa.bound.is_some() && pb.nonneg_zero && pb.bound.is_some())
+                || (self.is_pos_normal_f32_const(a) && pb.nonneg_zero)
+                || (self.is_pos_normal_f32_const(b) && pa.nonneg_zero)
+        };
+        safe.then_some(f)
+    }
+
     fn int_bits(&self, ty: Ty) -> Option<u32> {
         match self.types[ty.0 as usize] {
             TypeDef::Int(bits) => Some(bits),
@@ -859,6 +1257,11 @@ impl Module {
                     && self.int_k(f).is_some_and(|k| k.1 == 0)
                 {
                     return Some(c);
+                }
+                if matches!(self.types[ty.0 as usize], TypeDef::Float)
+                    && let Some(prod) = self.fold_legacy_mul_select(c, t, f)
+                {
+                    return Some(prod);
                 }
                 if inner {
                     self.insts[i as usize].op = Op::Select(c, t, f);
