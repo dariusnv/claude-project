@@ -696,6 +696,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
+    physical.pages.reserve(n);
     for index in 0..n {
         let number = first + index * FRAMES;
         physical.pages.insert(number, Page { section: section.clone(), place: None });
