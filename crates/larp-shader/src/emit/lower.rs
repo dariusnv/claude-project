@@ -10543,6 +10543,7 @@ impl<'a> Lower<'a> {
             Ok((lo, hi))
         };
         let (lo, mut hi) = match op {
+            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), Reg::V(reg + 1))?,
             Operand::Scalar { code, .. } if code != NULL => {
                 pair(self, Reg::S(code), Reg::S(code + 1))?
             }
