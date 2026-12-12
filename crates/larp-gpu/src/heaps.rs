@@ -42,7 +42,8 @@
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
 //! submission may use it.
 //!
-//! **The lock.** `POOLS` protects the table of heaps and their free pieces.
+//! **The lock.** `POOLS` has one lock per kind, which protects the kind's
+//! table of heaps and their free pieces; nothing holds two of them.
 //! The driver call that makes a heap is made with no lock held; the heap is
 //! installed under the lock afterwards, its number looked for again there
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
@@ -116,12 +117,7 @@ impl<H> Default for Pool<H> {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool<ID3D12Heap> {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+static POOLS: [Mutex<Pool>; 4] = [const { Mutex::new(Pool { heaps: Vec::new(), refused: false }) }; 4];
 
 /// Serializes slow-path `CreateHeap(128 MiB)` per heap kind so concurrent
 /// callers that miss the fast path wait and re-check the newly installed
@@ -158,8 +154,8 @@ fn try_take_locked<H: Clone>(pool: &mut Pool<H>, len: u64) -> Option<(H, usize, 
     Some((h.heap.clone(), i, at))
 }
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
-    POOLS.lock().unwrap_or_else(|e| e.into_inner())
+fn pool(kind: usize) -> std::sync::MutexGuard<'static, Pool> {
+    POOLS[kind].lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A heap of `kind` made; `None` where the host refuses. With
@@ -196,7 +192,7 @@ fn create(device: &ID3D12Device, kind: Kind, latch: bool) -> Option<ID3D12Heap> 
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.ok().and(heap) else {
-        refuse(&mut pools()[kind as usize], latch);
+        refuse(&mut pool(kind as usize), latch);
         return None;
     };
     crate::residency::set_heap(
@@ -230,10 +226,9 @@ fn refuse(pool: &mut Pool, latch: bool) {
 /// that empties goes by the rule for empty heaps, as any other.
 fn take(device: &ID3D12Device, kind: Kind, len: u64, may_make: bool) -> Option<(ID3D12Heap, usize, u64)> {
     {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if let Some(hit) = try_take_locked(pool, len) {
-            reserve_ahead(kind, pool);
+        let mut pool = pool(kind as usize);
+        if let Some(hit) = try_take_locked(&mut pool, len) {
+            reserve_ahead(kind, &pool);
             return Some(hit);
         }
         if pool.refused || !may_make {
@@ -242,10 +237,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64, may_make: bool) -> Option<(
     }
     let _making = MAKE_LOCK[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
     {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if let Some(hit) = try_take_locked(pool, len) {
-            reserve_ahead(kind, pool);
+        let mut pool = pool(kind as usize);
+        if let Some(hit) = try_take_locked(&mut pool, len) {
+            reserve_ahead(kind, &pool);
             return Some(hit);
         }
         if pool.refused || !may_make {
@@ -259,8 +253,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64, may_make: bool) -> Option<(
     }
     let made =
         Heap { heap: heap.clone(), free, free_bytes: HEAP - len, big: (HEAP - len >= MOST) as u32, empty_since: None };
-    let mut pools = pools();
-    let pool = &mut pools[kind as usize];
+    let mut pool = pool(kind as usize);
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -271,7 +264,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64, may_make: bool) -> Option<(
             pool.heaps.len() - 1
         }
     };
-    reserve_ahead(kind, pool);
+    reserve_ahead(kind, &pool);
     Some((heap, number, 0))
 }
 
@@ -321,9 +314,8 @@ enum UploadNeed {
 pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
     use crate::ahead::Step;
     let need = {
-        let pools = pools();
-        let pool = &pools[Kind::Upload as usize];
-        if has_room(pool) {
+        let pool = pool(Kind::Upload as usize);
+        if has_room(&pool) {
             UploadNeed::Room
         } else if pool.refused || pool.heaps.iter().flatten().count() >= AHEAD_MOST {
             UploadNeed::None
@@ -354,14 +346,13 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
         return Step::Failed;
     };
     let surplus = {
-        let mut pools = pools();
-        let pool = &mut pools[Kind::Upload as usize];
+        let mut pool = pool(Kind::Upload as usize);
         if pool.heaps.iter().flatten().count() >= AHEAD_MOST {
             // The takes reached the cap meanwhile: whether one left an arena's room decides what
             // a waiting arena does.
-            Some((heap, has_room(pool)))
+            Some((heap, has_room(&pool)))
         } else {
-            put_in(pool, Heap { heap, free: BTreeMap::from([(0, HEAP)]), free_bytes: HEAP, big: 1, empty_since: None });
+            put_in(&mut pool, Heap { heap, free: BTreeMap::from([(0, HEAP)]), free_bytes: HEAP, big: 1, empty_since: None });
             None
         }
     };
@@ -451,8 +442,7 @@ pub(crate) fn release_one() -> crate::ahead::Step {
 /// released (handed over); `true` if one was, so the caller goes on next pass.
 pub(crate) fn trim_one() -> bool {
     let taken = {
-        let mut pools = pools();
-        let pool = &mut pools[Kind::Upload as usize];
+        let mut pool = pool(Kind::Upload as usize);
         let empty: Vec<usize> =
             pool.heaps.iter().enumerate().filter(|(_, h)| h.as_ref().is_some_and(Heap::empty)).map(|(i, _)| i).collect();
         if empty.len() > 1 { pool.heaps[empty[0]].take() } else { None }
@@ -571,30 +561,24 @@ fn put_back_locked<H>(
 /// Releases any extra empty system-memory heaps whose [`PC_EMPTY_HOLD`] grace
 /// period has expired, called periodically from `host::sweep` so idle systems
 /// reclaim extra 128 MiB heaps even when no further buffers are returned.
-/// Skips immediately if `POOLS` is contended.
+/// Skips a kind whose lock is contended.
 pub(crate) fn trim_idle() {
-    let released = {
-        let Ok(mut pools) = POOLS.try_lock() else { return };
-        let has_extra = pools[1..]
-            .iter()
-            .any(|p| p.heaps.iter().filter(|h| h.as_ref().is_some_and(Heap::empty)).count() > 1);
-        if !has_extra {
-            return;
-        }
-        let now = std::time::Instant::now();
-        let mut out = Vec::new();
-        for (kind, pool) in pools.iter_mut().enumerate().skip(1) {
-            for heap in take_expired_extra_empty(pool, now, PC_EMPTY_HOLD) {
-                out.push((kind, heap));
+    let mut now = None;
+    for kind in 1..POOLS.len() {
+        let released = {
+            let Ok(mut pool) = POOLS[kind].try_lock() else { continue };
+            if pool.heaps.iter().filter(|h| h.as_ref().is_some_and(Heap::empty)).count() <= 1 {
+                continue;
             }
-        }
-        out
-    };
-    for (kind, h) in released {
-        if kind == Kind::Upload as usize {
-            hand_or_release(h.heap);
-        } else {
-            drop(h);
+            let now = *now.get_or_insert_with(std::time::Instant::now);
+            take_expired_extra_empty(&mut pool, now, PC_EMPTY_HOLD)
+        };
+        for h in released {
+            if kind == Kind::Upload as usize {
+                hand_or_release(h.heap);
+            } else {
+                drop(h);
+            }
         }
     }
 }
@@ -606,8 +590,7 @@ pub(crate) fn trim_idle() {
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let is_card = kind == Kind::Card as usize;
     let released = {
-        let mut pools = pools();
-        put_back_locked(&mut pools[kind], is_card, heap, at, len, std::time::Instant::now)
+        put_back_locked(&mut pool(kind), is_card, heap, at, len, std::time::Instant::now)
     };
     // Released outside the lock (the host's release of the heap waits in the
     // driver): an upload heap by the thread of memory made ahead where it runs.
