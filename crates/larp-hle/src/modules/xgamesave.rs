@@ -17,14 +17,18 @@
 //! shortened) plus a hash of the exact name, so names differing only in
 //! case get different folders. Offline there is no cloud copy, so nothing
 //! ever needs a sync.
+//!
+//! The asynchronous calls (submit, read, quota, delete) do their work on a
+//! thread of ours, one after another in the order they were made, and
+//! complete when it is done.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex, mpsc};
 
-use super::xasync::{self, AsyncBlock, E_INVALIDARG};
+use super::xasync::{self, AsyncBlock, E_ABORT, E_INVALIDARG};
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text,
 };
@@ -73,6 +77,31 @@ static SAVES: Mutex<()> = Mutex::new(());
 
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Starts an asynchronous call on `block` whose result is `work`'s, run on
+/// the save thread after the work of every call started before it.
+fn queued(
+    block: *mut AsyncBlock,
+    identity: *const c_void,
+    work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
+) -> HRESULT {
+    type Job = Box<dyn FnOnce() + Send>;
+    static QUEUE: LazyLock<mpsc::Sender<Job>> = LazyLock::new(|| {
+        let (send, jobs) = mpsc::channel::<Job>();
+        std::thread::spawn(move || jobs.into_iter().for_each(|job| job()));
+        send
+    });
+    let (done, result) = mpsc::sync_channel(1);
+    let _ = QUEUE.send(Box::new(move || {
+        let _ = done.send(work());
+    }));
+    xasync::pending_with(block, identity, move || result.recv().unwrap_or(Err(E_ABORT)))
+}
+
+/// `hr` as a call's result with no data.
+fn outcome(hr: HRESULT) -> Result<Vec<u8>, HRESULT> {
+    if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -298,16 +327,19 @@ fn used_bytes(root: &Path) -> u64 {
 struct Provider {
     root: PathBuf,
 }
+#[derive(Clone)]
 struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
     display: Option<String>,
-    /// Blob writes (`Some`) and deletions (`None`), in order.
-    changes: Vec<(String, Option<Vec<u8>>)>,
+    /// Blob writes (`Some`) and deletions (`None`), in order; shared with
+    /// submissions under way.
+    changes: Arc<Vec<(String, Option<Vec<u8>>)>>,
 }
 
 /// A handle we gave out.
@@ -337,11 +369,6 @@ impl Provider {
             .join(file_name(config));
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
         Ok(Provider { root })
-    }
-
-    fn remaining(&self) -> u64 {
-        let _saves = saves_lock();
-        remaining(&self.root)
     }
 
     fn container(&self, name: &str) -> Container {
@@ -404,7 +431,7 @@ impl Update {
                 kept.map(|(i, n)| (n.as_str(), Source::Kept(v.blob(i))))
             })
             .collect();
-        for (name, data) in &self.changes {
+        for (name, data) in self.changes.iter() {
             blobs.retain(|(n, _)| n != name);
             if let Some(data) = data {
                 blobs.push((name, Source::Data(data)));
@@ -608,10 +635,14 @@ extern "system" fn quota_async(
     provider: *const Provider,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let result = get(provider)
-        .ok_or(E_INVALIDARG)
-        .map(|p| xasync::bytes(p.remaining() as i64));
-    xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result)
+    let Some(p) = get(provider) else {
+        return xasync::finished(block, (&raw const QUOTA_CALL).cast(), E_INVALIDARG);
+    };
+    let root = p.root.clone();
+    queued(block, (&raw const QUOTA_CALL).cast(), move || {
+        let _saves = saves_lock();
+        Ok(xasync::bytes(remaining(&root) as i64))
+    })
 }
 extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) -> HRESULT {
     xasync::result(block, (&raw const QUOTA_CALL).cast(), out)
@@ -624,7 +655,10 @@ extern "system" fn delete_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let hr = match (get(provider), text(name)) {
-        (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
+        (Some(p), Some(name)) if valid_container(&name) => {
+            let root = p.root.clone();
+            return queued(block, (&raw const DELETE).cast(), move || outcome(delete(&root, &name)));
+        }
         (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
         _ => E_INVALIDARG,
     };
@@ -741,8 +775,8 @@ extern "system" fn read_blobs(
     put(count, blobs.len() as u32)
 }
 
-/// Read at once; the result holds the layout with pointers relative to the
-/// title's buffer, fixed up when the title takes it.
+/// Read on the save thread; the result holds the layout with pointers
+/// relative to the title's buffer, fixed up when the title takes it.
 extern "system" fn read_async(
     _: This,
     container: *const Container,
@@ -750,11 +784,11 @@ extern "system" fn read_async(
     count: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let result = match get(container) {
-        Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
-        None => Err(E_INVALIDARG),
+    let Some(c) = get(container) else {
+        return xasync::finished(block, (&raw const READ).cast(), E_INVALIDARG);
     };
-    xasync::finished_with(block, (&raw const READ).cast(), result)
+    let (c, names) = (c.clone(), names(blob_names, count));
+    queued(block, (&raw const READ).cast(), move || read(&c, names).map(|blobs| layout(&blobs, 0)))
 }
 extern "system" fn read_result(
     _: This,
@@ -807,7 +841,7 @@ extern "system" fn create_update(
             name: c.name.clone(),
             dir: c.dir.clone(),
             display: text(display),
-            changes: Vec::new(),
+            changes: Arc::new(Vec::new()),
         }),
     )
 }
@@ -838,7 +872,7 @@ extern "system" fn write_blob(
         // SAFETY: the title passes `size` bytes.
         unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
     };
-    update.changes.push((name, Some(data)));
+    Arc::make_mut(&mut update.changes).push((name, Some(data)));
     S_OK
 }
 
@@ -846,7 +880,7 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     // SAFETY: as in `write_blob`.
     match (unsafe { update.as_mut() }, text(name)) {
         (Some(update), Some(name)) if !name.is_empty() => {
-            update.changes.push((name, None));
+            Arc::make_mut(&mut update.changes).push((name, None));
             S_OK
         }
         _ => E_INVALIDARG,
@@ -854,8 +888,11 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let Some(update) = get(update) else {
+        return xasync::finished(block, (&raw const SUBMIT).cast(), E_INVALIDARG);
+    };
+    let update = update.clone();
+    queued(block, (&raw const SUBMIT).cast(), move || outcome(update.submit()))
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
