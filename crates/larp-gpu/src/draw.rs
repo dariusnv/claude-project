@@ -3252,8 +3252,9 @@ impl State {
                 return false;
             }
             // A program that reads title memory by address and traces no host structure walks
-            // the console's structures, which nothing builds.
-            if plan.memory && !plan.structures {
+            // the console's structures, which nothing builds (said at its first bind).
+            if plan.memory && !plan.structures && !plan.walks_said.load(Ordering::Relaxed) {
+                plan.walks_said.store(true, Ordering::Relaxed);
                 crate::rt::walks_unbuilt(&stage.shader.hash);
             }
             STORES.set(t.stores);

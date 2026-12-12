@@ -391,6 +391,9 @@ pub(crate) struct Plan {
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
     pub(crate) structures: bool,
+    /// A bind has said that it walks structures nothing builds
+    /// (`crate::rt::walks_unbuilt`, for `memory` without `structures`).
+    pub(crate) walks_said: std::sync::atomic::AtomicBool,
     /// The root SRV slots whose raw view's early bytes the shader adds
     /// (`USER_VIEW_BIAS`), one bit per slot.
     pub(crate) biased: [u64; 4],
@@ -504,6 +507,7 @@ impl Plan {
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
+            walks_said: std::sync::atomic::AtomicBool::new(false),
             biased,
             structure_user,
             table_used,
