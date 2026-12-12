@@ -914,6 +914,12 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 
+thread_local! {
+    /// A thread's two lists for [`Shadow::writing`]'s parts of a range no
+    /// declared range holds yet, kept between calls.
+    static PARTS: std::cell::RefCell<(Vec<(usize, usize)>, Vec<(usize, usize)>)> = std::cell::RefCell::default();
+}
+
 /// The snapshots noted while a submission is prepared
 /// (from, to, bytes), taken by [`take_snapshots`].
 static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
@@ -1835,7 +1841,9 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
+        // (In the thread's two kept lists, one cut into the other.)
+        let (mut parts, mut rest) = PARTS.take();
+        parts.push(self.inside(address, len));
         for &(a, e) in pending.iter() {
             // (Most declared ranges lie elsewhere in the copy. A closed
             // range has no bytes in the snapshot.)
@@ -1843,8 +1851,8 @@ impl Shadow {
                 continue;
             }
             let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
+            rest.clear();
+            for &(from, to) in &parts {
                 if e <= from || a >= to {
                     rest.push((from, to));
                     continue;
@@ -1856,7 +1864,7 @@ impl Shadow {
                     rest.push((e, to));
                 }
             }
-            parts = rest;
+            std::mem::swap(&mut parts, &mut rest);
         }
         pending.push(range);
         let total = self.len as usize;
@@ -1867,7 +1875,9 @@ impl Shadow {
         let at = snapshot.as_mut_ptr() as usize;
         let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
         let data = self.data as usize;
-        snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, at + from, to - from)));
+        snaps.extend(parts.drain(..).filter(|&(from, to)| from < to).map(|(from, to)| (data + from, at + from, to - from)));
+        rest.clear();
+        PARTS.set((parts, rest));
     }
 
     /// After the submission ran: copies the bytes its shaders wrote back
