@@ -2052,6 +2052,9 @@ struct LdsLeft {
     /// LDS reads in blocks every lane runs whose per-access barrier is proven unnecessary (no
     /// write since the last meeting kept), by (IR block, instruction).
     reads: HashSet<(usize, usize)>,
+    /// LDS writes in such blocks whose barrier is proven unnecessary: no LDS access of any
+    /// kind since the last meeting kept, which already ordered everything before them.
+    writes: HashSet<(usize, usize)>,
     /// Per IR block: the meetings of [`lds_meetings`] at its start and before its exit.
     start: Vec<bool>,
     exit: Vec<bool>,
@@ -2088,6 +2091,10 @@ fn lds_use(inst: &Inst) -> LdsUse {
 /// one before a region that writes, always stay), so leaving it out joins two stretches between
 /// meetings that hold only reads, which need no order between the halves.
 ///
+/// The meeting before a write is left out where no LDS access at all lies after the last
+/// meeting kept on any way from the entry: both halves passed that meeting and touched nothing
+/// since, so the meeting would order nothing.
+///
 /// `all`: the blocks every lane runs, where each LDS access gets its meeting (with `meet` `None`,
 /// every block, which then holds all the accesses). `meet`: [`lds_meetings`]. The program's
 /// `s_barrier` in such a block counts as a meeting kept; the barriers the lowering adds for its
@@ -2117,51 +2124,73 @@ fn lds_left_out(
             LaneExit::End | LaneExit::Indirect => Vec::new(),
         }
     };
-    // Through block `b` entered with `dirty` (a write may lie after the last meeting kept): the
-    // state at its exit; with `left`, the meetings left out on the way are noted.
-    let walk = |b: usize, mut dirty: bool, mut left: Option<&mut LdsLeft>| -> bool {
+    // Through block `b` entered with `dirty` (a write may lie after the last meeting kept) and
+    // `touched` (any LDS access may): the state at its exit; with `left`, the meetings left out
+    // on the way are noted.
+    let walk = |b: usize, (mut dirty, mut touched): (bool, bool), mut left: Option<&mut LdsLeft>| {
         let m = meet_at(b);
         if m.start {
-            if !dirty && let Some(l) = left.as_deref_mut() {
-                l.start[b] = true;
+            if !dirty {
+                if let Some(l) = left.as_deref_mut() {
+                    l.start[b] = true;
+                }
+            } else {
+                touched = false;
             }
             dirty = false;
         }
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             let lowered = !inside[b].contains(&i);
             match lds_use(inst) {
-                // Always dirty: a later read keeps its barrier.
-                LdsUse::Write => dirty = true,
+                LdsUse::Write => {
+                    if lowered && own(b) && !touched && let Some(l) = left.as_deref_mut() {
+                        l.writes.insert((b, i));
+                    }
+                    // Always dirty: a later read keeps its barrier.
+                    dirty = true;
+                    touched = true;
+                }
                 LdsUse::Read if lowered && own(b) => {
                     if !dirty && let Some(l) = left.as_deref_mut() {
                         l.reads.insert((b, i));
                     }
                     dirty = false;
+                    touched = true;
                 }
-                LdsUse::Barrier if lowered && all[b] => dirty = false,
-                LdsUse::Read | LdsUse::Barrier | LdsUse::None => {}
+                LdsUse::Read => touched = true,
+                LdsUse::Barrier if lowered && all[b] => (dirty, touched) = (false, false),
+                LdsUse::Barrier | LdsUse::None => {}
             }
         }
         if m.exit {
-            if !dirty && !m.exit_writes && let Some(l) = left.as_deref_mut() {
-                l.exit[b] = true;
+            if !dirty && !m.exit_writes {
+                if let Some(l) = left.as_deref_mut() {
+                    l.exit[b] = true;
+                }
+            } else {
+                touched = false;
             }
             dirty = false;
         }
-        dirty
+        (dirty, touched)
     };
-    // to the fixpoint: a block's entry is dirty if the exit of a block before it is
-    let mut dirty_in = vec![false; n];
+    // to the fixpoint: a block's entry is dirty (touched) if the exit of a block before it is
+    let mut state_in = vec![(false, false); n];
     loop {
         let mut changed = false;
         for b in 0..n {
-            if !walk(b, dirty_in[b], None) {
+            let (dirty, touched) = walk(b, state_in[b], None);
+            if !dirty && !touched {
                 continue;
             }
             for t in succ(b) {
-                if t < n && !dirty_in[t] {
-                    dirty_in[t] = true;
-                    changed = true;
+                if t < n {
+                    let (d, u) = state_in[t];
+                    let joined = (d || dirty, u || touched);
+                    if joined != (d, u) {
+                        state_in[t] = joined;
+                        changed = true;
+                    }
                 }
             }
         }
@@ -2169,9 +2198,14 @@ fn lds_left_out(
             break;
         }
     }
-    let mut left = LdsLeft { reads: HashSet::new(), start: vec![false; n], exit: vec![false; n] };
+    let mut left = LdsLeft {
+        reads: HashSet::new(),
+        writes: HashSet::new(),
+        start: vec![false; n],
+        exit: vec![false; n],
+    };
     for b in 0..n {
-        walk(b, dirty_in[b], Some(&mut left));
+        walk(b, state_in[b], Some(&mut left));
     }
     left
 }
@@ -7317,8 +7351,9 @@ impl<'a> Lower<'a> {
             && is_ds_mem
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
         if lds_barrier {
-            // (not before a read where no write lies since they met, `lds_left_out`)
-            let left = self.lds_left.reads.contains(&(b, i));
+            // (not before a read where no write lies since they met, nor before a write where
+            // no access does, `lds_left_out`)
+            let left = self.lds_left.reads.contains(&(b, i)) || self.lds_left.writes.contains(&(b, i));
             lds_barrier = !left;
         }
         if live.is_none() || lds_barrier {
