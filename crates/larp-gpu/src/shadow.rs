@@ -3055,8 +3055,8 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         // other change is: no find sees the new map with the old count.
         crate::descriptor::stage::changed(start, told);
     }
-    for shadow in stale {
-        crate::host::retire(shadow);
+    if !stale.is_empty() {
+        crate::host::retire(stale);
     }
 }
 
@@ -3081,8 +3081,8 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             })
             .collect()
     };
-    for shadow in gone {
-        crate::host::retire(shadow);
+    if !gone.is_empty() {
+        crate::host::retire(gone);
     }
 }
 
@@ -3178,8 +3178,9 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
             .collect()
     };
     let any = !gone.is_empty();
-    for shadow in gone.into_iter().flatten() {
-        crate::host::retire(shadow);
+    let gone: Vec<Arc<Shadow>> = gone.into_iter().flatten().collect();
+    if !gone.is_empty() {
+        crate::host::retire(gone);
     }
     any
 }

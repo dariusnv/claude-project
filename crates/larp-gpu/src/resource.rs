@@ -2091,11 +2091,8 @@ impl Drop for Resource {
         let made = self.host.made.take();
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
-        if let Some((host, twin)) = made {
-            crate::host::retire(host);
-            if let Some(twin) = twin {
-                crate::host::retire(twin);
-            }
+        if let Some(made) = made {
+            crate::host::retire(made);
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);

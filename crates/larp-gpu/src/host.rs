@@ -5373,10 +5373,7 @@ impl Host {
         }
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
-        for u in uploads {
-            retire(u.buffer);
-            retire(u.host);
-        }
+        retire(uploads.into_iter().map(|u| (u.buffer, u.host)).collect::<Vec<_>>());
     }
 
     /// Whether the host has what copies in the card's memory need (three
