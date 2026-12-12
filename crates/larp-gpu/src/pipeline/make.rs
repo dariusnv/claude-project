@@ -87,11 +87,11 @@ static LRU_ENTRIES: Mutex<Vec<LruEntry>> = Mutex::new(Vec::new());
 const LRU_MAX_GRAPHICS_PSOS: usize = 4096;
 
 fn lru_record(p: &Arc<Pending>, frame: u64) {
-    if p.computes() || p.lasting() {
-        return;
-    }
     let prev = p.last_lru_frame.load(Ordering::Relaxed);
     if prev != u64::MAX && frame.saturating_sub(prev) < 16 {
+        return;
+    }
+    if p.computes || p.lasting {
         return;
     }
     if p.last_lru_frame
@@ -142,6 +142,10 @@ fn lru_evict_cold(target_keep: usize, current_frame: u64) {
 
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
+    /// [`Pending::computes`] and [`Pending::lasting`], which follow from
+    /// `shaders` alone.
+    computes: bool,
+    lasting: bool,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     /// The worker making it now, as its index plus one; 0 while no worker
@@ -191,8 +195,13 @@ impl Pending {
         described: &str,
     ) -> Pending {
         let key = key_of_described(shaders.iter().map(|s| (s.stage, s.hash.as_str())), described);
+        let computes = matches!(shaders.as_slice(), [only] if only.stage == "compute");
+        let lasting = computes
+            || shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()));
         Pending {
             shaders,
+            computes,
+            lasting,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
@@ -213,6 +222,8 @@ impl Pending {
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
         Pending {
             shaders: base.shaders.clone(),
+            computes: base.computes,
+            lasting: base.lasting,
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
@@ -342,7 +353,7 @@ impl Pending {
 
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
-        matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+        self.computes
     }
 
     fn is_done(&self) -> bool {
@@ -365,8 +376,7 @@ impl Pending {
     /// results are read by later passes and frames, and the title's
     /// decoration bake draws its characters' skin once, while it loads.
     fn lasting(&self) -> bool {
-        self.computes()
-            || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+        self.lasting
     }
 }
 
