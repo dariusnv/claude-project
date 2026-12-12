@@ -2825,9 +2825,15 @@ fn feed_made(
             continue;
         }
         let key = t.resource as usize;
+        // Its layout, and where it is known the footprints kept for the two
+        // first levels it is fed from (`from`, or 0: below), in one look.
         let known = with_objects(|o| {
-            o.fed.get(&key).filter(|f| std::ptr::eq(f.host.as_ptr(), Arc::as_ptr(&host))).map(|f| f.layout.clone())
+            o.fed.get(&key).filter(|f| std::ptr::eq(f.host.as_ptr(), Arc::as_ptr(&host))).map(|f| {
+                let kept = |first: u32| f.footprints.iter().find(|(at, _)| *at == first).map(|(_, f)| f.clone());
+                (f.layout.clone(), [kept(from), kept(0)])
+            })
         });
+        let (known, kept) = known.map_or((None, None), |(layout, kept)| (Some(layout), Some(kept)));
         let layout = known.or_else(|| {
             let layout = crate::resource::texture_layout(&t.desc)?.planes.first()?.layout.clone();
             if layout.desc.swizzle.xor() {
@@ -2850,9 +2856,14 @@ fn feed_made(
             Some(r) => (from, r),
             None => (0, vec![(0, layout.size)]),
         };
-        let cached = with_objects(|o| {
-            o.fed.get(&key).and_then(|f| f.footprints.iter().find(|(at, _)| *at == first).map(|(_, f)| f.clone()))
-        });
+        let cached = match kept {
+            Some([at_from, at_0]) => {
+                if first == from { at_from } else { at_0 }
+            }
+            None => with_objects(|o| {
+                o.fed.get(&key).and_then(|f| f.footprints.iter().find(|(at, _)| *at == first).map(|(_, f)| f.clone()))
+            }),
+        };
         let footprints = cached.or_else(|| {
             // SAFETY: a live resource.
             let f = Arc::new(footprints(&unsafe { host.texture.GetDesc() }, first, 0)?);
