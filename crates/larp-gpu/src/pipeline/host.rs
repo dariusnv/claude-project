@@ -1243,7 +1243,76 @@ fn root_descriptor_flags(
     }
 }
 
+/// The serialized root signature of `params`, `samplers` and the flags of a
+/// compute or graphics root, serialized once per layout: the title's
+/// pipelines have far fewer layouts than pipelines. Keyed by every field
+/// the serialization reads; a failure is not kept.
 fn serialize_root_signature(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+) -> windows::core::Result<Vec<u8>> {
+    static SERIALIZED: LazyLock<RwLock<HashMap<Vec<u32>, Vec<u8>>>> = LazyLock::new(Default::default);
+    let mut key = vec![u32::from(compute), params.len() as u32];
+    for p in params {
+        key.extend([p.ParameterType.0 as u32, p.ShaderVisibility.0 as u32]);
+        // SAFETY: the union member the parameter's type names; a table's
+        // ranges are live until the root signature is made.
+        unsafe {
+            match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                    let c = p.Anonymous.Constants;
+                    key.extend([c.ShaderRegister, c.RegisterSpace, c.Num32BitValues]);
+                }
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let t = p.Anonymous.DescriptorTable;
+                    key.push(t.NumDescriptorRanges);
+                    for r in std::slice::from_raw_parts(t.pDescriptorRanges, t.NumDescriptorRanges as usize) {
+                        key.extend([
+                            r.RangeType.0 as u32,
+                            r.NumDescriptors,
+                            r.BaseShaderRegister,
+                            r.RegisterSpace,
+                            r.Flags.0 as u32,
+                            r.OffsetInDescriptorsFromTableStart,
+                        ]);
+                    }
+                }
+                // A root constant, shader resource or unordered access view.
+                _ => {
+                    let d = p.Anonymous.Descriptor;
+                    key.extend([d.ShaderRegister, d.RegisterSpace, d.Flags.0 as u32]);
+                }
+            }
+        }
+    }
+    for s in samplers {
+        key.extend([
+            s.Filter.0 as u32,
+            s.AddressU.0 as u32,
+            s.AddressV.0 as u32,
+            s.AddressW.0 as u32,
+            s.MipLODBias.to_bits(),
+            s.MaxAnisotropy,
+            s.ComparisonFunc.0 as u32,
+            s.BorderColor.0 as u32,
+            s.MinLOD.to_bits(),
+            s.MaxLOD.to_bits(),
+            s.ShaderRegister,
+            s.RegisterSpace,
+            s.ShaderVisibility.0 as u32,
+        ]);
+    }
+    if let Some(bytes) = SERIALIZED.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(bytes.clone());
+    }
+    let bytes = serialized(params, samplers, compute)?;
+    SERIALIZED.write().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert_with(|| bytes.clone());
+    Ok(bytes)
+}
+
+/// [`serialize_root_signature`], serialized now.
+fn serialized(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
