@@ -313,6 +313,10 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
             ((c + 0.055) / 1.055).powf(2.4)
         }
     };
+    // Every byte's half for the float format, made once; opaque alpha.
+    let halves: [u16; 256] =
+        if texel == Texel::Rgba16f { std::array::from_fn(|v| half(linear(v as u8))) } else { [0; 256] };
+    let opaque = half(1.0);
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
@@ -326,7 +330,7 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         .cast::<[u8; 4]>()
                         .write_unaligned([r, g, b, 255]),
                     Texel::Rgba16f => {
-                        let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
+                        let v = [halves[usize::from(r)], halves[usize::from(g)], halves[usize::from(b)], opaque];
                         out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
                     }
                 }
