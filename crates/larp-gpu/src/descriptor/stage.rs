@@ -312,6 +312,8 @@ struct SetInner {
     resources: Vec<ID3D12Resource>,
     /// Its views, by their place in the set (what a record carries).
     framed: Vec<Arc<Framed>>,
+    /// The place in `resources` of the one a view showed last.
+    last: usize,
 }
 
 static SERIALS: AtomicU64 = AtomicU64::new(1);
@@ -333,6 +335,7 @@ impl FrameSet {
                 slots: Vec::with_capacity(like.slots.len()),
                 resources: Vec::with_capacity(like.resources.len()),
                 framed: Vec::with_capacity(like.framed.len()),
+                last: 0,
             }
         });
         let set = Arc::new(FrameSet {
@@ -377,10 +380,17 @@ impl FrameSet {
         heap.owner[slot as usize].store(self.serial, Release);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.slots.push(slot);
+        // (A thread's views in a row mostly show the same resource.)
         if let Some(resource) = resource
-            && !inner.resources.iter().any(|r| r.as_raw() == resource.as_raw())
+            && inner.resources.get(inner.last).is_none_or(|r| r.as_raw() != resource.as_raw())
         {
-            inner.resources.push(resource);
+            match inner.resources.iter().position(|r| r.as_raw() == resource.as_raw()) {
+                Some(at) => inner.last = at,
+                None => {
+                    inner.last = inner.resources.len();
+                    inner.resources.push(resource);
+                }
+            }
         }
         inner.framed.push(framed.clone());
         (framed, inner.framed.len() as u32 - 1)
@@ -477,7 +487,7 @@ unsafe impl Send for Ended {}
 impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
-        let SetInner { slots, resources, framed } = std::mem::take(inner);
+        let SetInner { slots, resources, framed, .. } = std::mem::take(inner);
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
