@@ -1392,6 +1392,11 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
 /// [`make`] finds the host copy by. [`buffer_range`] is the part of it the
 /// view reads.
 pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
+    extent_of(view, || buffer_range(view))
+}
+
+/// [`buffer_extent`] of `view`, whose [`buffer_range`] `range` gives.
+fn extent_of(view: &View, range: impl FnOnce() -> Option<(u64, u64)>) -> Option<(u64, u64)> {
     match view {
         View::Shader(r, Some(_)) | View::Unordered(r, _, Some(_)) => {
             let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
@@ -1402,7 +1407,7 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
         View::Placed(_, resource, desc) if resource[0] == 1 => {
             let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
-            let read_end = buffer_range(view).map_or(base.saturating_add(width), |(at, len)| at.saturating_add(len));
+            let read_end = range().map_or(base.saturating_add(width), |(at, len)| at.saturating_add(len));
             Some((base, crate::shadow::view_extent(base, width, read_end)))
         }
         _ => None,
@@ -1444,7 +1449,7 @@ pub(crate) fn buffer_copy_watched(
     if len == 0 {
         return None;
     }
-    let extent = buffer_extent(view);
+    let extent = extent_of(view, || Some((address, len)));
     let end = address.saturating_add(len);
     let watch = extent.map_or((address, end), |(base, width)| {
         (base.min(address), base.saturating_add(width.max(1)).max(end))
