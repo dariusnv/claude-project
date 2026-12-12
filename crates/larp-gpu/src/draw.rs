@@ -238,6 +238,11 @@ pub(crate) struct State {
     /// and the count of changes (`crate::descriptor::stage::seq`) the slot
     /// was made under.
     shown_slots: crate::host::FastMap<(usize, View, u64), u32>,
+    /// Root constant buffer views filled into the list's scratch memory
+    /// ([`root_view`]), by (address, bytes): the host address of the fill
+    /// and the list's refresh key (`HostList::refresh_key`) it was made
+    /// under.
+    root_fills: crate::host::FastMap<(u64, u64), (u64, (u64, u64))>,
     /// The blocks the list handed out to the title (`list.rs`,
     /// `allocate_upload`) since its reset.
     upload_blocks: Vec<UploadBlock>,
@@ -1689,7 +1694,17 @@ fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
 /// (cut at their buffer's end).
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
-fn root_view(list: &HostList, memo: &mut Memo, address: u64) -> Option<u64> {
+///
+/// `fills`: the list's fills of such copies ([`State`]'s `root_fills`): a
+/// view of the same bytes under the same refresh key reads the earlier
+/// fill. With the key unchanged no step that writes title memory lies
+/// between the two fills, so at submission both would read the same bytes.
+fn root_view(
+    list: &HostList,
+    memo: &mut Memo,
+    fills: &mut crate::host::FastMap<(u64, u64), (u64, (u64, u64))>,
+    address: u64,
+) -> Option<u64> {
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
     if crate::shadow::in_null_page(address) {
@@ -1711,8 +1726,15 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64) -> Option<u64> {
             return Some(gpu);
         }
     }
+    let key = list.refresh_key();
+    if let Some(&(gpu, made)) = fills.get(&(address, len))
+        && made == key
+    {
+        return Some(gpu);
+    }
     let (gpu, to) = list.scratch(len)?;
     list.defer_fill(to, address as *const u8, len as usize, false);
+    fills.insert((address, len), (gpu, key));
     Some(gpu)
 }
 
@@ -2074,6 +2096,7 @@ impl State {
             list_views,
             const_at_cache,
             shown_slots,
+            root_fills,
             upload_blocks,
             part,
             scratch,
@@ -2140,6 +2163,7 @@ impl State {
         list_views.reuse();
         const_at_cache.reuse();
         shown_slots.reuse();
+        root_fills.reuse();
         upload_blocks.reuse();
         *part = 0;
         scratch.clear();
@@ -2209,6 +2233,7 @@ impl State {
             recycled_clean: _,
             const_at_cache: _,
             shown_slots: _,
+            root_fills: _,
             table_slab: _,
         } = self;
         let mut bytes = std::mem::size_of::<Self>()
@@ -3255,7 +3280,7 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address)) else {
+                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, &mut self.root_fills, address)) else {
                         continue;
                     };
                     // SAFETY: an open list; the address is in live memory.
