@@ -5,7 +5,7 @@
 //! for the build is `larp_game::hooks::HeapEvents`. What the feed does
 //! with a range is its own.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
@@ -311,6 +311,12 @@ struct Held {
 /// page's mark until the page is released.
 static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
 
+thread_local! {
+    /// The pages [`enqueue_pages`] found freed on this thread, its buffer
+    /// kept from one enqueue to the next.
+    static FREED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
 /// The pages a batch of the graphics queue names, at its enqueue. Its freed
 /// pages are final ([`release_freed`]). So are the pages its context
 /// retired and still holds: a context changes page when the current one is
@@ -338,19 +344,21 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 /// As [`walk_freed`].
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
     let tp = &t.transient;
-    let mut freed = Vec::new();
-    // SAFETY: by the contract.
-    unsafe {
-        walk_freed(t, image, batch, |pool, memory, page| {
-            freed.push(memory);
-            release_page(pool, memory, page);
-        });
-        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
-            if memory != 0 && memory != held.kept && !freed.contains(&memory) {
-                heapfeed::written(memory, page);
-            }
-        });
-    }
+    FREED.with_borrow_mut(|freed| {
+        freed.clear();
+        // SAFETY: by the contract.
+        unsafe {
+            walk_freed(t, image, batch, |pool, memory, page| {
+                freed.push(memory);
+                release_page(pool, memory, page);
+            });
+            walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
+                if memory != 0 && memory != held.kept && !freed.contains(&memory) {
+                    heapfeed::written(memory, page);
+                }
+            });
+        }
+    });
     // The page kept at the keep-enqueue before, left since and not released
     // with this batch (its mark is still that cursor). Its mark moves to the
     // page's start, so that its release sends none of it again.
