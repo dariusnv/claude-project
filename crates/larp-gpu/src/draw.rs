@@ -2880,7 +2880,7 @@ impl State {
             USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
             USER_ZERO,
         };
-        // Set between the parts of a large dispatch (`group_base`).
+        // Set between the parts of a large dispatch (`HostPipeline::group`).
         if kind == USER_GROUP_BASE {
             return 0;
         }
@@ -3780,7 +3780,7 @@ impl State {
             return;
         }
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
-        match group_base(p) {
+        match p.group.map(|(base, _)| base) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
@@ -5167,14 +5167,10 @@ impl State {
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
         // (`crate::indirect::bounded` says no), else as the title made it.
-        let based = if kind == DISPATCH && max == 1 && count.is_none() {
-            group_base(p)
-        } else {
-            None
+        let (based, exempt) = match p.group {
+            Some((base, bound)) if kind == DISPATCH && max == 1 && count.is_none() => (Some(base), bound),
+            _ => (None, None),
         };
-        let exempt = based
-            .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
         let parts = based
             .filter(|_| exempt.is_none())
             .and_then(|base| Some((base, host_signature(DISPATCH, crate::indirect::PART_BYTES as u32)?)));
@@ -5255,17 +5251,6 @@ fn groups_of(p: &HostPipeline, threads: [u32; 3]) -> [u32; 3] {
     std::array::from_fn(|d| threads[d].div_ceil(group[d]))
 }
 
-
-/// Where a compute pipeline's program takes the number of its first thread
-/// group (`larp_shader::emit::USER_GROUP_BASE`): the root parameter of
-/// its user data and the dword in it.
-fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
-    let stage = p.stages.first().filter(|_| p.compute)?;
-    let (param, _) = stage.user_data?;
-    let base = RootType::Other(larp_shader::emit::USER_GROUP_BASE);
-    let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
-    Some((param, word.index))
-}
 
 /// The host command signatures made, by kind and stride.
 type Signatures = Vec<((u32, u32), &'static ID3D12CommandSignature)>;

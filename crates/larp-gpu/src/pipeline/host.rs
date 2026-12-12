@@ -545,6 +545,12 @@ pub(crate) struct HostPipeline {
     /// (`crate::draw::State::quad_class`).
     pub(crate) samples: u32,
     pub(crate) sample_mask: u32,
+    /// Where a compute pipeline's program takes the number of its first
+    /// thread group (`larp_shader::emit::USER_GROUP_BASE`): the root
+    /// parameter of its user data and the dword in it; with whether an
+    /// indirect dispatch of it is executed as the title made it, and why
+    /// (`crate::indirect::bounded`).
+    pub(crate) group: Option<((u32, u32), Option<crate::indirect::Bound>)>,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -831,6 +837,12 @@ impl HostPipeline {
                     return None;
                 }
             };
+            let group = bound.first().and_then(|stage| {
+                let (param, _) = stage.user_data?;
+                let base = larp_shader::RootType::Other(larp_shader::emit::USER_GROUP_BASE);
+                let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
+                Some(((param, word.index), crate::indirect::bounded(stage.shader.hash.as_str())))
+            });
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -842,6 +854,8 @@ impl HostPipeline {
                 rects: false,
                 samples: 1,
                 sample_mask: u32::MAX,
+
+                group,
             });
         }
         let Some(g) = g else {
@@ -880,6 +894,7 @@ impl HostPipeline {
                 rects: false,
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
+                group: None,
             });
         }
 
@@ -999,6 +1014,7 @@ impl HostPipeline {
             rects: rect_gs.is_some(),
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
+            group: None,
         })
     }
 }
