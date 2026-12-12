@@ -84,8 +84,10 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     }
     let len = len.max(1);
     let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
-    let mut live = live();
-    live.insert(at, len);
+    // Live before its pages are committed, and committed outside the lock:
+    // a neighbour's free from now on gives back none of its pages, and
+    // one before has given its own back already (under the lock).
+    live().insert(at, len);
     // SAFETY: pages of the heap's reservation; committing a committed page
     // leaves it as it is.
     let done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
