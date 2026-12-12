@@ -291,8 +291,9 @@ fn slabs() -> std::sync::MutexGuard<'static, Slabs<ID3D12Heap>> {
 pub(crate) fn place(size: u64, kind: CopyKind) -> Option<(ID3D12Heap, u64, Placed)> {
     let ahead = crate::ahead::running();
     let p = slabs().place(size, kind, make, ahead);
-    // After the lock: asking takes no lock, and the heap let go may be
-    // released here.
+    // After the lock: asking takes no lock, and the heap let go goes to the
+    // reaper, which releases it after the running submissions, off this
+    // thread, where this was its last reference.
     match p.ask {
         Ask::Now => {
             crate::ahead::want_now(crate::ahead::Job::CopiesHeap);
@@ -302,7 +303,9 @@ pub(crate) fn place(size: u64, kind: CopyKind) -> Option<(ID3D12Heap, u64, Place
         }
         Ask::No => {}
     }
-    drop(p.gone);
+    if let Some(heap) = p.gone {
+        crate::host::retire_release(HEAP as usize, heap);
+    }
     p.placed
 }
 
