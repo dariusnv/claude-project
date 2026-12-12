@@ -237,6 +237,7 @@ extern "system" fn modes(
         return S_OK;
     }
     if *count < 1 {
+        *count = 1;
         return MORE_DATA;
     }
     *count = 1;
