@@ -2,7 +2,9 @@
 //! five pixels wide and nine high (seven above the baseline, two below
 //! it), drawn here by hand. `#` is a pixel set; rows top to bottom, split
 //! by `/`. [`glyph`] smooths them to ten by eighteen (Scale2x), which
-//! rounds the diagonals.
+//! rounds the diagonals, once for each glyph.
+
+use std::sync::OnceLock;
 
 /// Glyphs from 0x20 (space) to 0x7E (tilde).
 const GLYPHS: [&str; 95] = [
@@ -127,9 +129,21 @@ fn rows(c: char) -> [u8; HEIGHT] {
     out
 }
 
-/// The glyph of `c` smoothed to twice its size: `2 * HEIGHT` rows of
-/// `2 * WIDTH` pixels, true where set.
-pub(crate) fn glyph(c: char) -> [[bool; 2 * WIDTH]; 2 * HEIGHT] {
+/// A glyph smoothed to twice its size: `2 * HEIGHT` rows of `2 * WIDTH`
+/// pixels, true where set.
+type Smoothed = [[bool; 2 * WIDTH]; 2 * HEIGHT];
+
+/// The glyph of `c` smoothed ([`smooth`]), from a table of every glyph
+/// made at the first call: the font's 95 and the box.
+pub(crate) fn glyph(c: char) -> &'static Smoothed {
+    static TABLE: OnceLock<Vec<Smoothed>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| (0x20u8..0x7F).map(char::from).chain(['\u{7F}']).map(smooth).collect());
+    let code = c as u32;
+    &table[if (0x20..0x7F).contains(&code) { (code - 0x20) as usize } else { 95 }]
+}
+
+/// The glyph of `c` smoothed to twice its size.
+fn smooth(c: char) -> Smoothed {
     let rows = rows(c);
     let at = |x: isize, y: isize| {
         (0..WIDTH as isize).contains(&x)
