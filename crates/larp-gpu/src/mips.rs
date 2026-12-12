@@ -2097,7 +2097,7 @@ struct Job {
 /// failed after all, or none at all; no job of a living thread is ever
 /// stranded, and with it no landing is never told.)
 fn send_detile(job: Job) -> Result<(), Job> {
-    static THREAD: OnceLock<Option<Mutex<mpsc::Sender<Job>>>> = OnceLock::new();
+    static THREAD: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
         let (send, receive) = mpsc::channel::<Job>();
         let work = move || {
@@ -2119,7 +2119,7 @@ fn send_detile(job: Job) -> Result<(), Job> {
             }
         };
         match std::thread::Builder::new().name("larp-detile".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
+            Ok(_) => Some(send),
             Err(_) => None,
         }
     });
@@ -2130,8 +2130,7 @@ fn send_detile(job: Job) -> Result<(), Job> {
 }
 
 /// Sends `value`, or gives it back (`Err`) where the receiver is gone.
-fn send_or_take<T>(send: &Mutex<mpsc::Sender<T>>, value: T) -> Result<(), T> {
-    let send = send.lock().unwrap_or_else(|e| e.into_inner());
+fn send_or_take<T>(send: &mpsc::Sender<T>, value: T) -> Result<(), T> {
     send.send(value).map_err(|e| e.0)
 }
 
