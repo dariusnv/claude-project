@@ -1078,6 +1078,22 @@ impl HostHeap {
         self.mirror_by(index, handle, if for_draw { By::Draw } else { By::Write })
     }
 
+    /// Whether slot `index` was last made from the record the title has at
+    /// `handle`, an entry of the views table, read without the lock over
+    /// `made`. In a sampler heap that is a slot [`HostHeap::mirror`] would
+    /// leave as it is: a sampler's entry names no resource and is never
+    /// freed, so its generation does not change.
+    pub(crate) fn sampler_made(&self, index: u32, handle: u64) -> bool {
+        if index >= self.count {
+            return false;
+        }
+        let [tag, i, generation] = super::read_record::<3>(handle);
+        tag == VIEW_TAG
+            && generation >> super::KIND_SHIFT == 0
+            && self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed)
+                == u64::from(generation) << 32 | u64::from(i)
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws ([`By::Draw`]), which also copy their

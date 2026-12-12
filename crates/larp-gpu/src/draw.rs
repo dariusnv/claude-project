@@ -3765,6 +3765,11 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
+        // A sampler slot made from the record there already: a sampler
+        // view has no memory to make readable.
+        if heap.samplers() && host.sampler_made(index, handle) {
+            return;
+        }
         if let Some(view) = host.mirror(index, handle, true) {
             readable(list, u.kind, &view, None);
         }
