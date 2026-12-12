@@ -145,7 +145,21 @@ const SWEEP_FRAMES: u64 = 4;
 const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
 /// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 4096;
+///
+/// The pass over the buffer views shaders pick by index (`crate::draw`'s
+/// `heap_buffers`) asks once a frame for the changes since its last pass,
+/// and looks at every buffer slot of the heap (83,000 to 95,000 slots)
+/// when the log no longer has them all. A streaming burst (aiming:
+/// thousands of placed textures a frame, each told here, beside the
+/// buffers registered and let go) can tell more than 4,096 changes a
+/// frame; 262,144 holds such a frame several times over. At 24 bytes an
+/// entry the log holds 6 MiB once full.
+const LOG: usize = 1 << 18;
+/// The changes [`met_since`] reads at most: past them it answers true, as
+/// it did when the log kept no more. It is asked under the log's lock at
+/// every staged view a recording thread checks, so a stale stamp must not
+/// read the whole log.
+const MET_LOOK: u64 = 4096;
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -669,10 +683,15 @@ pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
         return Some(Vec::new());
     }
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|c| c.0 > after + 1) {
+    let first = log.front()?.0;
+    if first > after + 1 {
         return None;
     }
-    Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
+    // The counts run on by one from the front's, so the window is found by
+    // place, not by reading past the changes newer than `upto`.
+    let start = usize::try_from(after + 1 - first).unwrap_or(log.len()).min(log.len());
+    let end = usize::try_from(upto.saturating_sub(first).saturating_add(1)).unwrap_or(log.len()).min(log.len());
+    Some(log.range(start..end).rev().map(|c| (c.1, c.2)).collect())
 }
 
 /// A buffer view's host copy as `super::host::buffer_copy` resolved it: the
@@ -686,10 +705,12 @@ pub(crate) type Resolved = (Arc<crate::shadow::Shadow>, u64, u64);
 pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (u64, u64));
 
 /// Whether a change told after `stamp` met `[start, end)`; true too if the
-/// log no longer has them all.
+/// log no longer has them all, or if more than [`MET_LOOK`] were told.
 pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+    log.back().is_some_and(|c| c.0.saturating_sub(stamp) > MET_LOOK)
+        || log.front().is_some_and(|c| c.0 > stamp + 1)
+        || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps
