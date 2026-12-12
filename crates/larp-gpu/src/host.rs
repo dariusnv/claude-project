@@ -5434,7 +5434,7 @@ impl Host {
     /// `crate::texevents` into title texture objects' host copies (the
     /// video planes). One list takes each texture from the layouts the
     /// lists submitted so far left it in to the copy destination layout
-    /// where those do not hold a copy's write (`crate::barriers::bracket`),
+    /// where those do not hold a copy's write (`crate::barriers::bracket_into`),
     /// copies every upload in event order, and takes it back.
     fn object_send(&self, number: u64) {
         let uploads = crate::texevents::take_objects();
@@ -5450,9 +5450,7 @@ impl Host {
             if !seen.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
                 continue;
             }
-            let (there, from) = crate::barriers::bracket(&u.host, crate::barriers::ACCESS_COPY_DEST);
-            to_copy.extend(there);
-            back.extend(from);
+            crate::barriers::bracket_into(&u.host, crate::barriers::ACCESS_COPY_DEST, &mut to_copy, &mut back);
         }
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
@@ -9667,11 +9665,11 @@ impl Host {
             copy.reset();
             let list = &copy.list;
             let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
-            let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
+            let mut read = Vec::new();
+            let mut unread = Vec::new();
+            crate::barriers::bracket_into(shown, reads, &mut read, &mut unread);
             for plane in &over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
-                read.extend(there);
-                unread.extend(from);
+                crate::barriers::bracket_into(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE, &mut read, &mut unread);
             }
             crate::barriers::record_textures(list, &read);
             // The picture: the first plane, then the others over it.

@@ -1125,7 +1125,7 @@ pub(crate) struct HostTexture {
     /// has it (`crate::barriers`; applied as each list is submitted,
     /// `HostList::layouts_submitted`, under the submission lock). What the
     /// layer records of its own on the texture at a submission brackets
-    /// from it (`crate::barriers::bracket`).
+    /// from it (`crate::barriers::bracket_into`).
     layouts: std::sync::Mutex<Layouts>,
     /// Its mips, array slices (one for a volume) and planes.
     shape: [u32; 3],
@@ -1657,15 +1657,18 @@ impl HostTexture {
         self.rest
     }
 
-    /// The layout each of its subresources has after the lists submitted
-    /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
-    /// texture, or each subresource by its index.
-    pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
+    /// Calls `f` with the layout each of its subresources has after the
+    /// lists submitted so far ([`HostTexture::layouts`]), as barrier
+    /// ranges: the whole texture, or each subresource by its index. Its
+    /// layouts stay locked meanwhile.
+    pub(crate) fn each_layout(&self, mut f: impl FnMut([u32; 6], u32)) {
         let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
         if layouts.each.is_empty() {
-            vec![(crate::barriers::WHOLE, layouts.all)]
+            f(crate::barriers::WHOLE, layouts.all);
         } else {
-            layouts.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
+            for (i, &layout) in layouts.each.iter().enumerate() {
+                f([i as u32, 0, 0, 0, 0, 0], layout);
+            }
         }
     }
 

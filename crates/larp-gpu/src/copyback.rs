@@ -201,12 +201,9 @@ pub(crate) fn behind(
         if !first_pointer(&kept, i, |(_, copy)| Arc::as_ptr(copy) as usize) {
             continue;
         }
-        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
-        if !there.is_empty() {
+        if crate::barriers::bracket_into(copy, crate::barriers::ACCESS_COPY_SOURCE, &mut to, &mut from) {
             moved.push(Arc::as_ptr(copy) as usize);
         }
-        to.extend(there);
-        from.extend(back);
     }
     let list = last.record_behind(|list| {
         // The textures are live (the runs and the work hold them).

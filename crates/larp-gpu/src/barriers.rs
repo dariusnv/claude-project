@@ -64,7 +64,7 @@
 //! What the layer records of its own on a title texture outside these: at
 //! a submission, ahead of or behind its lists (uploads, the copy back of
 //! written textures, the present), bracketed from and to the
-//! layout each subresource has there ([`bracket`]), which each list's
+//! layout each subresource has there ([`bracket_into`]), which each list's
 //! entries are applied to when the list is submitted
 //! (`crate::host::HostList::layouts_submitted`).
 //!
@@ -326,19 +326,26 @@ pub(crate) fn holds(layout: u32, access: u32) -> bool {
 /// layer's that reads it, [`ACCESS_SHADER_RESOURCE`]), and those that take
 /// it back: none for a subresource whose layout holds the access. One in
 /// no layout (the title's last barrier left it UNDEFINED) is taken from
-/// and back to UNDEFINED with no access, as the specification asks.
-pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>) {
-    let mut there = Vec::new();
-    let mut back = Vec::new();
-    for (sub, layout) in texture.layouts() {
+/// and back to UNDEFINED with no access, as the specification asks. The
+/// first are pushed onto `there`, the second onto `back`; whether any were.
+pub(crate) fn bracket_into(
+    texture: &crate::resource::HostTexture,
+    access: u32,
+    there: &mut Vec<Texture>,
+    back: &mut Vec<Texture>,
+) -> bool {
+    let mut pushed = false;
+    // (`around` takes no lock: the layouts stay locked over it.)
+    texture.each_layout(|sub, layout| {
         if holds(layout, access) {
-            continue;
+            return;
         }
         let [to, from] = around(&texture.texture, sub, layout, access);
         there.push(to);
         back.push(from);
-    }
-    (there, back)
+        pushed = true;
+    });
+    pushed
 }
 
 /// The two barriers that take the subresources `sub` of `texture` from
