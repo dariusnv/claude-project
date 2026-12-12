@@ -2238,6 +2238,25 @@ impl State {
         self.quad_classed = None;
     }
 
+    /// The bound pipeline's host pipeline, taken out of the state for the
+    /// draw or dispatch that asks: the one found since the title set the
+    /// pipeline, else looked up (`crate::pipeline::host_pipeline`; `None`
+    /// while it has none). The caller puts it back when it is done
+    /// ([`State::pipeline_back`]), so a draw or dispatch after the first
+    /// costs no lookup and no count on the pipeline, a line of memory every
+    /// thread that records with it would write.
+    fn pipeline_taken(&mut self) -> Option<Arc<HostPipeline>> {
+        match self.cached_pipeline.take() {
+            Some((id, p)) if id == self.pipeline && id != 0 => Some(p),
+            _ => crate::pipeline::host_pipeline(self.pipeline as This),
+        }
+    }
+
+    /// [`State::pipeline_taken`]'s pipeline, back for the next draw.
+    fn pipeline_back(&mut self, p: Arc<HostPipeline>) {
+        self.cached_pipeline = Some((self.pipeline, p));
+    }
+
     /// The title's quad sample mask (slot 142, vt+0x470): sixteen bits of
     /// sample enables for each pixel of a 2 x 2 quad, from the low bits up the
     /// pixels at (x even, y even), (x odd, y even), (x even, y odd) and (x odd,
@@ -2278,47 +2297,29 @@ impl State {
         Quad::Pixels(pixels, fields.iter().any(|&f| f != 0 && f != all))
     }
 
-    /// A draw with the bound pipeline whose quad sample mask enables no pixel
-    /// and whose first stage stores nothing: it is not recorded (no pixel of
-    /// it exists, and its vertices leave nothing behind).
-    fn masked_out(&mut self) -> bool {
-        if self.quad_mask.is_none() {
-            return false;
-        }
-        let p = match &self.cached_pipeline {
-            Some((id, cached)) if *id == self.pipeline && self.pipeline != 0 => cached.clone(),
-            _ => {
-                let Some(made) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-                    return false;
-                };
-                self.cached_pipeline = Some((self.pipeline, made.clone()));
-                made
-            }
-        };
-        let out = matches!(self.quad_class(&p), Quad::Pixels(0, _))
-            && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
-        out
+    /// A draw with `p`, the bound pipeline's, whose quad sample mask enables
+    /// no pixel and whose first stage stores nothing: it is not recorded (no
+    /// pixel of it exists, and its vertices leave nothing behind).
+    fn masked_out(&mut self, p: &HostPipeline) -> bool {
+        self.quad_mask.is_some()
+            && matches!(self.quad_class(p), Quad::Pixels(0, _))
+            && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images)
     }
 
-    /// The host pipeline a draw with `p`, the bound pipeline's, runs with:
-    /// its quad mask variant (`crate::pipeline::quad_pipeline`) when the quad
-    /// sample mask leaves out pixels of the quad, with their bits for its
-    /// pixel stage; `p` itself otherwise, and while the variant is being made
-    /// or when it cannot be (drawn whole, as without the mask).
-    fn quad_pipeline(&mut self, p: Arc<HostPipeline>) -> Arc<HostPipeline> {
-        let Quad::Pixels(pixels, _partial) = self.quad_class(&p) else {
-            return p;
+    /// The quad mask variant (`crate::pipeline::quad_pipeline`) a draw with
+    /// `p`, the bound pipeline's, runs with when the quad sample mask leaves
+    /// out pixels of the quad, with their bits for its pixel stage; `None`
+    /// where `p` itself runs it: otherwise, and while the variant is being
+    /// made or when it cannot be (drawn whole, as without the mask).
+    fn quad_variant(&mut self, p: &HostPipeline) -> Option<Arc<HostPipeline>> {
+        let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
+            return None;
         };
-        match crate::pipeline::quad_pipeline(self.pipeline as This) {
+        let variant = crate::pipeline::quad_pipeline(self.pipeline as This)
             // (the same geometry stage, or none, as the draw was checked for)
-            Some(v) if v.rects == p.rects && v.mesh == p.mesh => {
-                self.quad_bits = pixels;
-                v
-            }
-            _ => {
-                p
-            }
-        }
+            .filter(|v| v.rects == p.rects && v.mesh == p.mesh)?;
+        self.quad_bits = pixels;
+        Some(variant)
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -2821,32 +2822,11 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
-    /// Brings the host list up to date for a draw; false if the draw cannot
-    /// run on the host.
-    fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
-        self.prepare_for(list, indexed, false)
-    }
-
-    /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
-        let p = match &self.cached_pipeline {
-            Some((id, cached)) if *id == self.pipeline && self.pipeline != 0 => cached.clone(),
-            _ => {
-                let Some(made) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-                    return false;
-                };
-                self.cached_pipeline = Some((self.pipeline, made.clone()));
-                made
-            }
-        };
-        self.prepare_inner(list, &p, indexed, mesh)
-    }
-
-    /// What follows the skip test and the pipeline lookup in
-    /// [`State::prepare_for`], for a caller that has both already
-    /// ([`State::prepare_with`] on the indirect path): the pipeline's kind and
-    /// the rectangles check, then the bind and the buffers.
-    fn prepare_inner(&mut self, list: &HostList, p: &std::sync::Arc<HostPipeline>, indexed: bool, mesh: bool) -> bool {
+    /// Brings the host list up to date for a draw (`mesh` false) or a mesh
+    /// dispatch with `p`, the bound pipeline's ([`State::pipeline_taken`]);
+    /// false if it cannot run on the host: the pipeline's kind and the
+    /// rectangles check, then the bind and the buffers.
+    fn prepare(&mut self, list: &HostList, p: &HostPipeline, indexed: bool, mesh: bool) -> bool {
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return false;
@@ -2856,8 +2836,9 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
             return false;
         }
-        let p = self.quad_pipeline(p.clone());
-        if !self.bind(list, &p, false) {
+        let variant = self.quad_variant(p);
+        let p = variant.as_deref().unwrap_or(p);
+        if !self.bind(list, p, false) {
             return false;
         }
         if !self.input_buffers(list, p.slots, indexed) {
@@ -3626,23 +3607,28 @@ impl State {
         if crate::pipeline::is_builder(self.pipeline as This) {
             return;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.pipeline_taken() else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
             );
             return;
         };
+        self.dispatch_with(list, &p, [x, y, z], threads);
+        self.pipeline_back(p);
+    }
+
+    /// [`State::dispatch`] with `p`, the bound pipeline's.
+    fn dispatch_with(&mut self, list: &HostList, p: &HostPipeline, asked: [u32; 3], threads: bool) {
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        if !self.bind(list, &p, true) {
+        if !self.bind(list, p, true) {
             return;
         }
-        let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(&p, asked) } else { asked };
-        match group_base(&p) {
+        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
@@ -3666,13 +3652,20 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
-        if self.masked_out() {
+        let Some(p) = self.pipeline_taken() else {
+            self.queried(list, false);
+            return;
+        };
+        if self.masked_out(&p) {
+            self.pipeline_back(p);
             return;
         }
         // More than 65,535 groups in a dimension is undefined on the host
         // (D3D12's limit); cut to that.
         let x = x.min(65_535);
-        let ran = self.prepare_for(list, false, true)
+        let ready = self.prepare(list, &p, false, true);
+        self.pipeline_back(p);
+        let ran = ready
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     // SAFETY: an open list with everything set.
@@ -4685,14 +4678,21 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
-        if self.masked_out() {
+        let Some(p) = self.pipeline_taken() else {
+            self.queried(list, false);
+            return;
+        };
+        if self.masked_out(&p) {
+            self.pipeline_back(p);
             return;
         }
-        let ready = self.prepare(list, false);
-        // A pipeline with the rectangle geometry stage draws the title's
-        // vertices as they are; any other gets its rectangles expanded.
-        let rects = self.topology == RECTANGLES && !self.completes_rects();
-        let ran = ready && (!rects || self.rectangles(list, vertices, first));
+        let ready = self.prepare(list, &p, false, false);
+        // A pipeline with the rectangle geometry stage (`HostPipeline::rects`)
+        // draws the title's vertices as they are; any other gets its
+        // rectangles expanded.
+        let rects = self.topology == RECTANGLES && !p.rects;
+        let ran = ready && (!rects || self.rectangles(list, &p, vertices, first));
+        self.pipeline_back(p);
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
@@ -4723,24 +4723,10 @@ impl State {
         crate::query::drawn(list,ran,);
     }
 
-    /// Whether the bound pipeline completes rectangles itself, in the
-    /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
-    fn completes_rects(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
-    }
-
     /// Binds vertex buffers holding the rectangles of vertices `first..first
-    /// + count` as triangles, made when the list is submitted.
-    fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
-        let p = match &self.cached_pipeline {
-            Some((id, cached)) if *id == self.pipeline && self.pipeline != 0 => cached.clone(),
-            _ => {
-                let Some(made) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-                    return false;
-                };
-                made
-            }
-        };
+    /// + count` as triangles, made when the list is submitted, for a draw
+    /// with `p`, the bound pipeline's.
+    fn rectangles(&self, list: &HostList, p: &HostPipeline, count: u32, first: u32) -> bool {
         let rects = u64::from(count / 3);
         for slot in 0..32 {
             let elements: Vec<(u32, u32)> = p
@@ -4850,16 +4836,22 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
-        if self.masked_out() {
+        let Some(p) = self.pipeline_taken() else {
+            self.queried(list, false);
+            return;
+        };
+        if self.masked_out(&p) {
+            self.pipeline_back(p);
             return;
         }
         // Indexed rectangles are drawn by the rectangle geometry stage
-        // alone (nothing expands them on the CPU).
-        let lost = self.topology == RECTANGLES && !self.completes_rects();
+        // (`HostPipeline::rects`) alone (nothing expands them on the CPU).
+        let lost = self.topology == RECTANGLES && !p.rects;
         if lost {
             once!("rectangles: indexed ones not drawn");
         }
-        let ran = !lost && self.prepare(list, true);
+        let ran = !lost && self.prepare(list, &p, true, false);
+        self.pipeline_back(p);
         if ran {
             // SAFETY: an open list with everything set.
             unsafe {
@@ -4881,6 +4873,26 @@ impl State {
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
+        signature: (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
+        if crate::pipeline::is_builder(self.pipeline as This) {
+            return false;
+        }
+        let Some(p) = self.pipeline_taken() else {
+            return false;
+        };
+        let ran = self.execute_indirect_with(list, &p, signature, arguments, count);
+        self.pipeline_back(p);
+        ran
+    }
+
+    /// [`State::execute_indirect`] with `p`, the bound pipeline's.
+    fn execute_indirect_with(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
         (kind, stride, max): (u32, u32, u32),
         arguments: u64,
         count: Option<u64>,
@@ -4889,16 +4901,10 @@ impl State {
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
-        if crate::pipeline::is_builder(self.pipeline as This) {
-            return false;
-        }
         // (done: nothing of it exists)
-        if kind != DISPATCH && self.masked_out() {
+        if kind != DISPATCH && self.masked_out(p) {
             return true;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the
@@ -4947,7 +4953,7 @@ impl State {
         // in parts if its program's record can pass that
         // (`crate::indirect::bounded` says no), else as the title made it.
         let based = if kind == DISPATCH && max == 1 && count.is_none() {
-            group_base(&p)
+            group_base(p)
         } else {
             None
         };
@@ -4956,8 +4962,8 @@ impl State {
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
         let parts = based
             .filter(|_| exempt.is_none())
-            .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
-        let (bounded, at) = {
+            .and_then(|base| Some((base, host_signature(DISPATCH, crate::indirect::PART_BYTES as u32)?)));
+        let (split, at) = {
             args.refresh(list, arguments, len);
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4);
@@ -4973,28 +4979,25 @@ impl State {
             // record changed the counts of none. A record executed in parts
             // is split: the split binds a compute pipeline of its own and
             // writes the parts into a place of a scratch buffer.
-            let unclamped = parts.is_none();
-            let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
-            } else {
-                Some((args.buffer.clone(), offset))
-            };
-            let Some((bounded, at)) = bounded else {
-                return false;
-            };
-            // (The split bound its own compute pipeline and root.)
-            if !unclamped {
+            if parts.is_some() {
+                let Some((scratch, at)) = crate::indirect::bound_split(list, (&args.buffer, offset)) else {
+                    return false;
+                };
+                // (The split bound its own compute pipeline and root.)
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                (Some(scratch), at)
+            } else {
+                (None, offset)
             }
-            // Where the record is in what the execution reads: in the
-            // scratch buffer, or in the host copy itself.
-            (bounded, at)
         };
+        // Where the record is in what the execution reads: in the scratch
+        // buffer, or in the host copy itself.
+        let bounded = split.as_ref().unwrap_or(&args.buffer);
         let ran = match kind {
-            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
-            DISPATCH => self.bind(list, &p, true),
+            DRAW | INDEXED => self.prepare(list, p, kind == INDEXED, false),
+            MESH => self.prepare(list, p, false, true),
+            DISPATCH => self.bind(list, p, true),
             _ => false,
         };
         if !ran {
@@ -5003,19 +5006,19 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
-            if let Some(((param, dword), signature)) = &parts {
+            if let Some(((param, dword), signature)) = parts {
                 for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
+                    list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
                 }
-                list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
-                self.sent.forget(true, *param);
+                list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                self.sent.forget(true, param);
             } else {
                 list.list.ExecuteIndirect(
-                    &signature,
+                    signature,
                     max,
-                    &bounded,
+                    bounded,
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
@@ -5049,32 +5052,35 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     Some((param, word.index))
 }
 
+/// The host command signatures made, by kind and stride.
+type Signatures = Vec<((u32, u32), &'static ID3D12CommandSignature)>;
+
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
-/// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
+/// once and kept for the process's life: an execution borrows it, with no
+/// count taken on it (two calls into the host for each indirect execution,
+/// most of a frame's draws).
+fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
     // Each thread keeps the ones it asked for: the lock is taken at a
     // thread's first ask of a kind only.
     thread_local! {
-        static MINE: std::cell::RefCell<Made> = const { std::cell::RefCell::new(Vec::new()) };
+        static MINE: std::cell::RefCell<Signatures> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| s.clone()));
+    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|&(_, s)| s));
     if mine.is_some() {
         return mine;
     }
     let signature = host_signature_made(kind, stride)?;
-    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature.clone())));
+    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature)));
     Some(signature)
 }
 
 /// [`host_signature`], from the signatures every thread shares.
-fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
-        std::sync::Mutex::new(Vec::new());
+fn host_signature_made(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    static MADE: std::sync::Mutex<Signatures> = std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
+    if let Some(&(_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
+        return Some(s);
     }
     let argument = D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
@@ -5099,8 +5105,9 @@ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
         once!(error = %e, kind, stride, "host command signature: refused");
         return None;
     }
-    let signature = signature?;
-    made.push(((kind, stride), signature.clone()));
+    // (A few kinds and strides in a run.)
+    let signature: &'static ID3D12CommandSignature = Box::leak(Box::new(signature?));
+    made.push(((kind, stride), signature));
     Some(signature)
 }
 
