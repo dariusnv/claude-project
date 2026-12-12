@@ -1519,7 +1519,12 @@ fn read_back(
 /// `item_copy`): subresource `subresource` of title texture `resource` into
 /// the item's block `buffer` at `footprint`, recorded in title list `this`
 /// where it stands, as a read back of [`copy_texture_region`]'s.
-/// False if there is no list or host copy.
+/// The console read the texture where it lay, with no barrier of the
+/// title's ahead of the read; the host's copy needs the writes before it
+/// done and the subresource in a layout a copy may read, so the copy is
+/// recorded between the barriers that give it both and take the
+/// subresource back to the layout the title left it in.
+/// False if there is no list or host copy, or no such subresource.
 pub(crate) fn copy_into_block(
     this: This,
     resource: This,
@@ -1527,11 +1532,27 @@ pub(crate) fn copy_into_block(
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
+    use crate::barriers::{ACCESS_COPY_SOURCE, Wait};
     use windows::Win32::Graphics::Direct3D12::*;
-    let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
+    let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
         return false;
     };
     uses(list, resource, COPY_SOURCE);
+    // (A texture of the layer's own is taken to the state by `uses`.)
+    let around = if copy.rest().is_some() {
+        None
+    } else {
+        let Some(layout) = list.layouts_now(&copy).layout_of(subresource) else {
+            return false;
+        };
+        (!crate::barriers::holds(layout, ACCESS_COPY_SOURCE))
+            .then(|| crate::barriers::around(&copy.texture, [subresource, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
+    };
+    match &around {
+        Some([to, _]) => crate::barriers::record_textures(&list.list, std::slice::from_ref(to)),
+        None if copy.rest().is_none() => crate::barriers::wait(list, Wait::CopyBefore),
+        None => {}
+    }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
     unsafe {
@@ -1541,11 +1562,16 @@ pub(crate) fn copy_into_block(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(texture),
+            pResource: std::mem::transmute_copy(&copy.texture),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+    }
+    match &around {
+        Some([_, back]) => crate::barriers::record_textures(&list.list, std::slice::from_ref(back)),
+        None if copy.rest().is_none() => crate::barriers::wait(list, Wait::CopyAfter),
+        None => {}
     }
     list.keep(buffer);
     true
