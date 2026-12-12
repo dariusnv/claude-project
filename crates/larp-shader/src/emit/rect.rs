@@ -43,8 +43,9 @@ const MAX_SCALARS: u32 = 1024;
 /// The geometry shader (a DXIL container) for rectangle lists drawn with
 /// the translated vertex shader `vs` and, if the pipeline has one, the
 /// translated pixel shader `ps` (both as [`super::HostShader::dxil`]). Its
-/// inputs and outputs are the vertex shader's outputs, register for
-/// register, so it links with both. A pixel shader that declares a
+/// inputs are the vertex shader's outputs, register for register; its
+/// outputs are the same less the user varyings the pixel shader does not
+/// declare, so it links with both. A pixel shader that declares a
 /// primitive id is refused.
 pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
     let sig = |dxil: &[u8], fourcc| -> Result<Vec<SigElement>, ShaderError> {
@@ -105,14 +106,27 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
             "a rectangle list with more output components than a geometry shader emits",
         ));
     }
-    s.outputs = outputs;
+    // The outputs the pixel shader or the rasterizer takes: every system
+    // value, and the user varyings the pixel shader declares (by semantic
+    // or by register). The others are not read, nor stored.
+    let kept: Vec<bool> = outputs
+        .iter()
+        .map(|e| {
+            e.kind != 0
+                || ps_inputs.iter().any(|p| {
+                    p.row == e.row || (p.index == e.index && p.name.eq_ignore_ascii_case(&e.name))
+                })
+        })
+        .collect();
+    s.outputs = outputs.into_iter().zip(&kept).filter(|(_, k)| **k).map(|(e, _)| e).collect();
     let b = s.entry;
 
-    // Every input of the three vertices: [element][column][vertex].
+    // Every kept input of the three vertices: [element][column][vertex],
+    // no columns for the others.
     let mut corners: Vec<Vec<[V; 3]>> = Vec::new();
     for id in 0..s.inputs.len() {
         let mut columns = Vec::new();
-        for col in 0..s.inputs[id].cols {
+        for col in 0..if kept[id] { s.inputs[id].cols } else { 0 } {
             columns.push([0, 1, 2].map(|vertex| load(&mut s, id, col, vertex)));
         }
         corners.push(columns);
@@ -186,7 +200,8 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
 
     let stream = s.m.i8(0);
     for vertex in 0..VERTICES as usize {
-        for (id, columns) in emitted.iter().enumerate() {
+        let stored = emitted.iter().zip(&kept).filter(|(_, k)| **k);
+        for (id, (columns, _)) in stored.enumerate() {
             let name = if s.outputs[id].comp == 9 {
                 "storeOutput.f32"
             } else {
