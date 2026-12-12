@@ -60,12 +60,13 @@ impl Default for HostPolicy {
 
 impl HostPolicy {
     pub fn allows(&self, dll: &str) -> bool {
-        let dll = dll.to_ascii_lowercase();
         self.allow
             .iter()
             .any(|pattern| match pattern.strip_suffix('*') {
-                Some(prefix) => dll.starts_with(prefix),
-                None => dll == *pattern,
+                Some(prefix) => {
+                    dll.len() >= prefix.len() && dll.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+                }
+                None => dll.eq_ignore_ascii_case(pattern),
             })
     }
 

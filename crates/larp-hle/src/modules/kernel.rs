@@ -7,7 +7,9 @@
 // API would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::borrow::Cow;
 use std::ffi::{CStr, c_void};
+use std::sync::LazyLock;
 
 use crate::modules::files::host;
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
@@ -30,11 +32,10 @@ pub extern "system" fn GetModuleHandleA(name: *const u8) -> *mut c_void {
 }
 
 /// A NUL-terminated string from the title.
-fn narrow(text: *const u8) -> String {
-    // SAFETY: the title passes a NUL-terminated string.
-    unsafe { CStr::from_ptr(text.cast()) }
-        .to_string_lossy()
-        .into_owned()
+fn narrow<'a>(text: *const u8) -> Cow<'a, str> {
+    // SAFETY: the title passes a NUL-terminated string, which outlives the
+    // call that reads it.
+    unsafe { CStr::from_ptr(text.cast()) }.to_string_lossy()
 }
 
 /// See [`narrow`].
@@ -174,7 +175,7 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
         return None;
     }
     let symbol = if (name as usize) < 0x1_0000 {
-        format!("#{}", name as usize)
+        Cow::Owned(format!("#{}", name as usize))
     } else {
         narrow(name)
     };
@@ -270,22 +271,25 @@ fn handle(m: &HleModule) -> *mut c_void {
     m as *const HleModule as *mut c_void
 }
 
+/// The host pass-through the title's imports are bound with.
+static DEFAULT_POLICY: LazyLock<HostPolicy> = LazyLock::new(HostPolicy::default);
+
 /// The title's images and our console modules by name; `None` leaves the
 /// name to the host, which only DLLs `HostPolicy` passes through get (as at
 /// import binding); others fail.
 fn find_module(path: &str) -> Option<*mut c_void> {
     let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
     // As the Windows loader does, a name without extension means a DLL.
-    let file = if file.contains('.') {
-        file.to_owned()
+    let file: Cow<str> = if file.contains('.') {
+        Cow::Borrowed(file)
     } else {
-        format!("{file}.dll")
+        Cow::Owned(format!("{file}.dll"))
     };
     if let Some(base) = runtime::image_named(&file) {
         return Some(base as *mut c_void);
     }
     // DLLs the host has too are real host modules.
-    let host_dll = HostPolicy::default().allows(&file);
+    let host_dll = DEFAULT_POLICY.allows(&file);
     if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
         return Some(handle(m));
     }
