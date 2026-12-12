@@ -119,15 +119,17 @@ fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
 pub(crate) fn flush() -> Option<io::Result<()>> {
     let loaded = MANIFEST.get()?;
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    let entries: Vec<([u8; 16], [u8; 16])> = {
+    // The table copied whole under the lock (a copy of its memory, the
+    // entries being plain bytes), its entries listed after.
+    let entries = {
         let mut state = state(loaded);
         if !state.dirty {
             return None;
         }
         state.dirty = false;
-        state.entries.iter().map(|(k, v)| (*k, *v)).collect()
+        state.entries.clone()
     };
-    let bytes = encode(&loaded.identity, entries);
+    let bytes = encode(&loaded.identity, entries.into_iter().collect());
     let written = write_whole(&loaded.path, &bytes);
     if written.is_err() {
         state(loaded).dirty = true;
