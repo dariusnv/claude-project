@@ -138,6 +138,29 @@ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
     true
 }
 
+/// Whether the weight [`summary`] gives `hosts` reaches [`MIN_WEIGHT`]:
+/// the same sum, stopped as soon as it does.
+fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
+    use super::Step;
+    let mut weight = 0u64;
+    for h in hosts.iter().flatten() {
+        let d = h.deferred();
+        weight += 1 + d.copies.len() as u64;
+        if weight >= MIN_WEIGHT {
+            return true;
+        }
+        for step in &d.copies {
+            if let &Step::Copy(_, _, len) | &Step::Fill(_, _, len) = step {
+                weight += (len >> 16) as u64;
+                if weight >= MIN_WEIGHT {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Computes group boundaries `[0, ..., sums.len()]` for `sums`.
 fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
     let n = sums.len();
@@ -184,12 +207,16 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
         vec![0, n]
     } else {
         let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-        let (written, by_copy) = {
-            let line = super::line();
-            (line.written.clone(), line.by_copy.clone())
-        };
-        let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
-        plan_bounds(&sums)
+        if !reaches_min_weight(&hosts) {
+            vec![0, n]
+        } else {
+            let (written, by_copy) = {
+                let line = super::line();
+                (line.written.clone(), line.by_copy.clone())
+            };
+            let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
+            plan_bounds(&sums)
+        }
     };
     for pair in bounds.windows(2) {
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
