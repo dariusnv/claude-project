@@ -7010,13 +7010,32 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         // shortcut: LDS addresses are taken as dword-aligned and in bounds
-        // (out-of-bounds console accesses read 0 and drop writes).
-        let dword = |l: &mut Self, bytes: u32| -> V {
+        // (out-of-bounds console accesses read 0 and drop writes). An offset of whole
+        // dwords is added to the dword index of `a`, made once per DXIL block.
+        let mut a_index: Option<(usize, V)> = None;
+        let mut dword = |l: &mut Self, bytes: u32| -> V {
             let c = l.cur;
-            let o = l.s.m.i32(bytes);
-            let at = l.s.m.bin(c, Bin::Add, a, o);
             let two = l.s.m.i32(2);
-            let mut index = l.s.m.bin(c, Bin::LShr, at, two);
+            let mut index = if bytes % 4 == 0 {
+                let base = match a_index {
+                    Some((b, v)) if b == c => v,
+                    _ => {
+                        let v = l.s.m.bin(c, Bin::LShr, a, two);
+                        a_index = Some((c, v));
+                        v
+                    }
+                };
+                if bytes == 0 {
+                    base
+                } else {
+                    let o = l.s.m.i32(bytes / 4);
+                    l.s.m.bin(c, Bin::Add, base, o)
+                }
+            } else {
+                let o = l.s.m.i32(bytes);
+                let at = l.s.m.bin(c, Bin::Add, a, o);
+                l.s.m.bin(c, Bin::LShr, at, two)
+            };
             if let Some(g) = idle {
                 let z = l.s.m.i32(0);
                 index = l.s.m.select(c, g, index, z);
