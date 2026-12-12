@@ -155,7 +155,14 @@ pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<F
         } else {
             let src = data.get(at..at + n + 1)?;
             let rshift = 8 - shift;
-            out.extend(src.windows(2).map(|pair| (pair[0] << shift) | (pair[1] >> rshift)));
+            // Each byte out is a byte shifted up with the next one's top bits
+            // under it: eight at a time, then the rest one by one.
+            let whole = n / 8 * 8;
+            for i in (0..whole).step_by(8) {
+                let eight = u64::from_be_bytes(src[i..i + 8].try_into().unwrap());
+                out.extend_from_slice(&((eight << shift) | (src[i + 8] >> rshift) as u64).to_be_bytes());
+            }
+            out.extend(src[whole..].windows(2).map(|pair| (pair[0] << shift) | (pair[1] >> rshift)));
         }
         cursor.pos += n * 8;
         rem_bytes -= n;
