@@ -292,8 +292,18 @@ pub(crate) fn wrote(at: usize, len: usize) {
     j.asked += 1;
     let now = j.asked;
     j.ahead_asked = now;
-    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.written.insert(page, now);
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    // Nothing leaves the journal, so most pages have an entry already: one
+    // walk over them, and a second pass only for pages new to it.
+    let mut n = 0;
+    for (_, w) in j.written.range_mut(first..last) {
+        *w = now;
+        n += 1;
+    }
+    if n != last - first {
+        for page in first..last {
+            j.written.entry(page).or_insert(now);
+        }
     }
 }
 
