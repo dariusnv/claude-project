@@ -1669,35 +1669,45 @@ fn unguarded(at: usize, len: usize) {
         }
         return;
     }
-    g.absent.extract_if(range.clone(), |_| true).for_each(drop);
-    g.views.extract_if(range.clone(), |_| true).for_each(drop);
+    let g = &mut *g;
+    // The blocks of each set in the range are listed in one room, reused.
+    let mut blocks = std::mem::take(&mut g.room);
+    if !g.absent.is_empty() {
+        blocks.extend(g.absent.range(range.clone()));
+        for block in blocks.drain(..) {
+            g.absent.remove(&block);
+        }
+    }
+    if !g.views.is_empty() {
+        blocks.extend(g.views.range(range.clone()));
+        for block in blocks.drain(..) {
+            g.views.remove(&block);
+        }
+    }
     if !g.protected.is_empty() {
-        // Taken in order, each off the guards before the next's aliases
-        // are looked at (`release_aliases` asks whether an alias is
-        // guarded).
-        let mut blocks = std::mem::take(&mut g.room);
         blocks.extend(g.protected.range(range.clone()));
-        for &block in &blocks {
+        for block in blocks.drain(..) {
             g.protected.remove(&block);
             g.clean.remove(&block);
             // Its aliases elsewhere still show the old pages, read-only by us.
-            let _opened = release_aliases(&mut g, block);
+            let _opened = release_aliases(g, block);
         }
-        blocks.clear();
-        g.room = blocks;
     }
     // Aliases mapped anew here are read-write and show other bytes now.
-    let g = &mut *g;
-    for (a, shown) in g.alias.extract_if(range, |_, _| true) {
-        for block in shown {
-            if let Some(set) = g.alias_of.get_mut(&block) {
-                set.remove(&a);
-                if set.is_empty() {
-                    g.alias_of.remove(&block);
+    if !g.alias.is_empty() {
+        blocks.extend(g.alias.range(range).map(|(&a, _)| a));
+        for a in blocks.drain(..) {
+            for block in g.alias.remove(&a).unwrap_or_default() {
+                if let Some(set) = g.alias_of.get_mut(&block) {
+                    set.remove(&a);
+                    if set.is_empty() {
+                        g.alias_of.remove(&block);
+                    }
                 }
             }
         }
     }
+    g.room = blocks;
 }
 
 /// Whether [`install`] has registered the write-fault vectored handler.
