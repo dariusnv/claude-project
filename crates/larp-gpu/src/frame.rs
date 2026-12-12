@@ -139,7 +139,9 @@ pub(crate) extern "system" fn wait(
     // The flip wait that paces the title is the frame log's headroom.
     let pace = (!origin).then(|| crate::perf::time(crate::perf::Work::Pace));
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        if !limit.is_zero() {
+            std::thread::sleep(limit);
+        }
         TIMEOUT
     } else {
         std::thread::sleep(wait);
