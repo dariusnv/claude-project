@@ -508,7 +508,7 @@ mod copy {
         let (current, changed) = {
             let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
             let current = panel.as_ref().map(|(number, _)| *number);
-            (current, panel.clone().filter(|(number, _)| *number != d.number && *number != d.drawing))
+            (current, panel.as_ref().filter(|(number, _)| *number != d.number && *number != d.drawing).cloned())
         };
         if let Some((number, panel)) = changed {
             // The menu's text at the font's own size, the progress a little smaller.
@@ -516,6 +516,9 @@ mod copy {
             let px = |v: u32| (v as f32 * scale).round() as u32;
             let (w, h) = size(&panel);
             if px(w + 2 * INSET) > width || px(h + 2 * INSET) > height {
+                // Not shown, and not tried again until it changes.
+                d.buffer = None;
+                d.number = number;
                 return None;
             }
             d.drawing = number;
