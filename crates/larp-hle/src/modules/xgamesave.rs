@@ -107,23 +107,33 @@ fn outcome(hr: HRESULT) -> Result<Vec<u8>, HRESULT> {
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
 /// byte becomes `%XX`. The result never contains a dot.
 fn file_name(name: &str) -> String {
-    name.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => (b as char).to_string(),
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(name.len());
+    for b in name.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => out.push(b as char),
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
 }
 
-/// The container's folder: its name made safe, cut short, then `~` and a
-/// hash of the exact name (64-bit FNV-1a, stable across builds).
-fn container_dir(root: &Path, name: &str) -> PathBuf {
+/// The container's folder name: its name made safe, cut short, then `~`
+/// and a hash of the exact name (64-bit FNV-1a, stable across builds).
+fn container_folder(name: &str) -> String {
     let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
     });
     let mut readable = file_name(name);
     readable.truncate(READABLE); // ASCII only
-    root.join(format!("{readable}~{hash:016x}"))
+    format!("{readable}~{hash:016x}")
+}
+
+/// The container's folder under `root` ([`container_folder`]).
+fn container_dir(root: &Path, name: &str) -> PathBuf {
+    root.join(container_folder(name))
 }
 
 /// Documented: the path part (up to the last `/`) letters, digits, `_` and
@@ -220,8 +230,8 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let Some(mut names) = parse_manifest(&manifest) else { continue };
         let blobs = names.split_off(2);
         let Ok([name, display]) = <[String; 2]>::try_from(names) else { continue };
-        let expected = container_dir(Path::new(""), &name);
-        if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
+        let expected = container_folder(&name);
+        if !dir.file_name().is_some_and(|a| a.eq_ignore_ascii_case(&expected)) {
             continue;
         }
         let mut complete = true;
