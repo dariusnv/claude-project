@@ -241,7 +241,7 @@ pub fn view_slot_freed(handle: u64) {
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && (host.keeps(index) || host.is_made(index) || host.is_buffer_slot(index))
+        && (host.is_made(index) || host.is_buffer_slot(index) || host.keeps(index))
     {
         mirror_now(handle);
     }
