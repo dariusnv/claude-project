@@ -373,13 +373,16 @@ impl Memo {
     }
 
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
-    /// found and kept.
-    fn find(&mut self, address: u64, len: u64) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    /// found and kept. Lent, not counted: the binds ask for every root view
+    /// and table constant of every draw, and a count taken and given back
+    /// for each is a write to the copy's line of memory from every
+    /// recording thread. A caller that keeps the copy counts it.
+    fn find(&mut self, address: u64, len: u64) -> Option<&std::sync::Arc<crate::shadow::Shadow>> {
         // Bytes of the fed heap: its one copy, which every title buffer in
         // the heap answers with and no change replaces
         // (`crate::descriptor::host::fed_bytes`): no lookup, nothing kept.
         if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
-            return Some(fed.clone());
+            return Some(fed);
         }
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
@@ -394,21 +397,17 @@ impl Memo {
         }
         let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let i = (h >> 58) as usize % MEMO_SLOTS;
-        if let Some((a, l, shadow)) = &self.slots[i]
-            && *a == address
-            && *l == len
-        {
-            shadow.used_again();
-            return Some(shadow.clone());
-        }
-        let found = crate::shadow::find(address, len);
-        if let Some(shadow) = &found {
-            if self.slots[i].is_none() {
-                self.filled += 1;
+        match &self.slots[i] {
+            Some((a, l, shadow)) if *a == address && *l == len => shadow.used_again(),
+            kept => {
+                let found = crate::shadow::find(address, len)?;
+                if kept.is_none() {
+                    self.filled += 1;
+                }
+                self.slots[i] = Some((address, len, found));
             }
-            self.slots[i] = Some((address, len, shadow.clone()));
         }
-        found
+        self.slots[i].as_ref().map(|(_, _, shadow)| shadow)
     }
 }
 
@@ -1203,15 +1202,15 @@ fn table_constants(
     if crate::host::flights_write(address as usize, address as usize + size as usize)
         && let Some(shadow) = memo.find(address, u64::from(size))
         && !shadow.writes_stay()
-        && crate::host::flights_write_only(&shadow, address as usize, address as usize + size as usize)
-        && let Some(at) = on_card(&shadow, 0)
+        && crate::host::flights_write_only(shadow, address as usize, address as usize + size as usize)
+        && let Some(at) = on_card(shadow, 0)
     {
         return Some(at);
     }
     if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address))
         && let Some(shadow) = memo.find(address, u64::from(size))
         && shadow.owned()
-        && let Some(at) = on_card(&shadow, 3)
+        && let Some(at) = on_card(shadow, 3)
     {
         return Some(at);
     }
@@ -1626,7 +1625,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64) -> Option<u64> {
     // stands.
     if shadow.owned() {
         shadow.refresh(list, address, len);
-        if let Some(gpu) = list.card_constants(&shadow, address, len) {
+        if let Some(gpu) = list.card_constants(shadow, address, len) {
             return Some(gpu);
         }
     }
@@ -1645,7 +1644,7 @@ fn view_bias(
     roots: &[Root],
     blocks: &[UploadBlock],
     slot: u8,
-    find: impl FnOnce(u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
+    offset: impl FnOnce(u64) -> Option<u64>,
 ) -> u32 {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
@@ -1653,7 +1652,7 @@ fn view_bias(
     if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
         return (address & 15) as u32;
     }
-    find(address).map_or(0, |s| (s.offset(address) & 15) as u32)
+    offset(address).map_or(0, |at| (at & 15) as u32)
 }
 
 /// Brings a root shader resource view at `address` in `shadow` up to date
@@ -2750,7 +2749,7 @@ impl State {
             // ([`view_bias`]; a bind takes it with the list's memo,
             // `State::bind`.)
             return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| {
-                crate::shadow::find(a, 1)
+                crate::shadow::find(a, 1).map(|s| s.offset(a))
             });
         }
         if kind.wrapping_sub(larp_shader::emit::sites::USER_RTAS) < u32::from(larp_shader::emit::sites::RTAS_VIEWS) {
@@ -2895,7 +2894,7 @@ impl State {
                     SizeInBytes: v.size,
                     StrideInBytes: v.stride,
                 };
-                self.input_copies.push((false, shadow));
+                self.input_copies.push((false, shadow.clone()));
             }
             let emit_vb = count > 0
                 && !vertex_views_match(
@@ -2933,7 +2932,7 @@ impl State {
                 unsafe { l.IASetIndexBuffer(Some(&view)) };
                 self.host_input.index = Some(view);
             }
-            self.input_copies.push((true, shadow));
+            self.input_copies.push((true, shadow.clone()));
             self.input_index = Some(index_key);
         }
         true
@@ -3062,7 +3061,7 @@ impl State {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
-                            self.memo.find(a, 1)
+                            self.memo.find(a, 1).map(|s| s.offset(a))
                         });
                         continue;
                     }
@@ -3321,7 +3320,7 @@ impl State {
             let Some(s) = self.memo.find(address, 1) else {
                 return None;
             };
-            refresh_root_srv(list, &s, address, size, s.left(address));
+            refresh_root_srv(list, s, address, size, s.left(address));
             (s.gpu(address), s.offset(address))
         };
         match (biased, offset & 15) {
@@ -4929,11 +4928,12 @@ impl State {
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = self.memo.find(arguments, len) else {
+        // (Counted: held over the bind, which asks the memo again.)
+        let Some(args) = self.memo.find(arguments, len).cloned() else {
             return false;
         };
         let counter = match count {
-            Some(at) => match self.memo.find(at, 4) {
+            Some(at) => match self.memo.find(at, 4).cloned() {
                 Some(s) => Some((s, at)),
                 None => {
                     return false;
