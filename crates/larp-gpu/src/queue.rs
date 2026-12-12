@@ -346,14 +346,25 @@ fn drain_held(all: bool) {
                                         _ => break false,
                                     }
                                 };
-                                if !can_merge {
-                                    break;
-                                }
+                                // The gates read as met are taken off either
+                                // way, as the outer loop would take them.
                                 for _ in 0..peek {
                                     match held.pop_front() {
                                         Some(Held::Wait(..) | Held::Value(_)) => {}
                                         _ => unreachable!(),
                                     }
+                                }
+                                if !can_merge {
+                                    // The next part in the queue goes behind
+                                    // the writes that met them.
+                                    if peek > 0
+                                        && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
+                                    {
+                                        for (b, a) in behind.iter_mut().zip(gate_after) {
+                                            *b = (*b).max(a);
+                                        }
+                                    }
+                                    break;
                                 }
                                 if let Some(Held::Run(more_lists, more_order, more_after)) = held.pop_front() {
                                     after[0] = after[0].max(gate_after[0]).max(more_after[0]);
