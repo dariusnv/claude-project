@@ -918,9 +918,11 @@ fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     f(g.get_or_insert_with(Registry::default))
 }
 
-/// An upload waiting for a drain.
+/// An upload waiting for a drain, with its texture's address (its
+/// `late`'s, kept beside it for a release's scan of the queue).
 struct Pending {
     late: Arc<Late>,
+    address: u64,
 }
 
 /// A queued upload's bytes. The title leaves the memory a view names as it
@@ -1520,7 +1522,7 @@ pub(crate) fn placed(view: &View) {
         // Under the registry's lock: the queue's order is the registry's.
         hosted.queued.fetch_add(1, Relaxed);
         let late = Late::new(hosted, shape, address);
-        with_queue(|q| q.uploads.push(Pending { late: late.clone(), }));
+        with_queue(|q| q.uploads.push(Pending { late: late.clone(), address }));
         send_late(&late);
     });
 }
@@ -2444,7 +2446,7 @@ fn release(start: u64, len: u64) -> u64 {
             // Before the memory goes: a read of it that has not ended is
             // thrown away (`read_late`), and none starts.
             let mut freed = 0;
-            for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
+            for p in q.uploads.iter().filter(|p| (start..end).contains(&p.address)) {
                 let Some(bytes) = drop_for_release(&p.late.state, &p.late.settled) else { continue };
                 freed += bytes;
             }
@@ -2476,6 +2478,7 @@ pub(crate) fn ours(at: usize, len: usize) {
                     // (Read at the drain, after the write.)
                     q.uploads.push(Pending {
                         late: Late::new(e.hosted.clone(), e.shape.clone(), a),
+                        address: a,
                     });
                 }
             });
