@@ -2067,12 +2067,13 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
     } else {
         memory
     };
+    // An image kept is of a handle that was loaded and is not released.
+    if let Some(image) = RAMP_IMAGES.read().unwrap_or_else(|e| e.into_inner()).get(&handle) {
+        return image.as_ptr() as u64;
+    }
     if !layer::is_loaded(handle) {
         // SAFETY: `tex_cpu_address_of_q(memory, resource)`.
         return unsafe { t.call2(t.m.calls.cpu_address_of, memory, resource) };
-    }
-    if let Some(image) = RAMP_IMAGES.read().unwrap_or_else(|e| e.into_inner()).get(&handle) {
-        return image.as_ptr() as u64;
     }
     let Some(image) = layer::level_image(handle, 0) else {
         return 0;
