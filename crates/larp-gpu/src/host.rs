@@ -2557,10 +2557,52 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
 struct CardRange {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
     span: crate::shadow::CardSpan,
-    /// Its first piece's dword in the compare's results.
+    /// Its first piece's dword in the compare's results; unused when
+    /// `compared` is false.
     at: u32,
     /// Whether the card compares it; else every piece is fetched.
     compared: bool,
+}
+
+/// One compare (and in-flight fetch) for consecutive pieces of one copy in
+/// the card's memory: the ranges whose pieces overlap or follow each other
+/// share it, and their pieces' dwords in the compare's results.
+struct PieceRun {
+    /// The first range of the run, in `CardPlan::ranges`.
+    owner: usize,
+    skew: u32,
+    first: u32,
+    pieces: u32,
+    /// Its first piece's dword in the compare's results.
+    at: u32,
+}
+
+/// Places a range's pieces (`first`, `pieces`, at `skew`) in the runs of its
+/// copy (those from `floor` on), from the dword `next` on, at most up to
+/// `capacity` dwords. The range's first piece's dword, or `None` when the
+/// results have no room for it.
+fn plan_pieces(runs: &mut Vec<PieceRun>, floor: usize, owner: usize, skew: u32, first: u32, pieces: u32, next: &mut u32, capacity: u64) -> Option<u32> {
+    let end = first + pieces;
+    if runs.len() > floor
+        && let Some(last) = runs.last_mut()
+        && last.skew == skew
+        && first <= last.first + last.pieces
+    {
+        let extra = end.saturating_sub(last.first + last.pieces);
+        if u64::from(*next) + u64::from(extra) > capacity {
+            return None;
+        }
+        last.pieces += extra;
+        *next += extra;
+        return Some(last.at + (first - last.first));
+    }
+    if u64::from(*next) + u64::from(pieces) > capacity {
+        return None;
+    }
+    let at = *next;
+    runs.push(PieceRun { owner, skew, first, pieces, at });
+    *next += pieces;
+    Some(at)
 }
 
 /// What a submission does for copies in the card's memory.
@@ -3052,10 +3094,11 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
 /// did not run). The pieces to fetch, under whichever range: all of them
-/// flagged under any. Two ranges of a plan may hold parts of the same
-/// 64 KiB piece; the compare hashes the whole piece for each and stores
-/// the hash, so the second of them may find it stored already and not
-/// flag it.
+/// flagged under any. Two ranges of a copy that hold parts of the same
+/// 64 KiB piece share one run of the compare ([`plan_pieces`]), which
+/// hashes the piece once and gives both its one flag; a range the
+/// results had no room for is not compared, and all its pieces are
+/// flagged.
 fn flagged_pieces(flags: &[(usize, u32, bool)]) -> FastSet<(usize, u32)> {
     flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect()
 }
@@ -5773,7 +5816,10 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut at = work.taken;
+        let mut compares: Vec<PieceRun> = Vec::new();
         for (shadow, ranges) in &declared {
+            // Runs never cross copies.
+            let floor = compares.len();
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
             let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -5788,20 +5834,21 @@ impl Host {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                let placed = if twin {
+                    plan_pieces(&mut compares, floor, plan.ranges.len(), span.skew, span.first, span.pieces, &mut at, work.differs.2 / 4)
+                } else {
+                    None
+                };
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     span,
-                    at,
-                    compared,
+                    at: placed.unwrap_or(0),
+                    compared: placed.is_some(),
                 });
-                if compared {
-                    at += span.pieces;
-                }
             }
         }
         work.taken = at;
-        if plan.ranges.iter().any(|r| r.compared) {
+        if !compares.is_empty() {
             let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
@@ -5821,16 +5868,17 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for r in plan.ranges.iter().filter(|r| r.compared) {
+                    for run in &compares {
+                        let r = &plan.ranges[run.owner];
                         let Some((_, Some(before), size)) = r.shadow.card_sides() else {
                             continue;
                         };
                         let store = flown;
-                        let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
+                        let constants = [run.first, run.skew, size as u32, run.pieces, run.at * 4, if store { 2 } else { 1 }];
                         list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.Dispatch(r.span.pieces, 1, 1);
+                        list.Dispatch(run.pieces, 1, 1);
                     }
                     // The fetch inside the flight (`inflight_fetch`): behind
                     // every compare of the list, the pieces they flagged go
@@ -5843,14 +5891,15 @@ impl Host {
                         list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
                         let mut every = true;
-                        for r in plan.ranges.iter().filter(|r| r.compared) {
+                        for run in &compares {
+                            let r = &plan.ranges[run.owner];
                             let Some((_, Some(_), size)) = r.shadow.card_sides() else {
                                 every = false;
                                 continue;
                             };
-                            let groups = r.span.pieces.clamp(1, 65535);
+                            let groups = run.pieces.clamp(1, 65535);
                             let constants =
-                                [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, inflight.landed, inflight.fetched.2, groups];
+                                [run.first, run.skew, size as u32, run.pieces, run.at * 4, inflight.landed, inflight.fetched.2, groups];
                             list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
                             list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                             list.Dispatch(groups, 1, 1);
