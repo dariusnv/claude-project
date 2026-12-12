@@ -449,6 +449,9 @@ pub fn rules_for(container: &[u8], h: u64) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
+    // `h` is of the bytes passed; the tables are looked up by the container's own (`hash`),
+    // which differs where the bytes run past the container's size.
+    let h = if c.raw.len() == container.len() { h } else { hash(&c) };
     let mut f = Feed(blake3::Hasher::new());
     // [`CODE`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`)
