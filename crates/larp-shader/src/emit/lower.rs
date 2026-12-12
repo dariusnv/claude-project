@@ -6660,6 +6660,19 @@ impl<'a> Lower<'a> {
         (self.s.m.select(c, any, at, first), any)
     }
 
+    /// The larger (`max`) or smaller of the 32-bit integers `a` and `b` in DXIL block `c`:
+    /// IMax, IMin, UMax or UMin.
+    fn int_max_min(&mut self, c: usize, max: bool, signed: bool, a: V, b: V) -> V {
+        let code = match (signed, max) {
+            (true, true) => 37,
+            (true, false) => 38,
+            (false, true) => 39,
+            (false, false) => 40,
+        };
+        let i32t = self.s.t.i32;
+        self.s.op(c, "binary.i32", Attr::ReadNone, i32t, code, &[a, b])
+    }
+
     fn read_lane(&mut self, x: V, lane: V) -> V {
         self.s.op(
             self.cur,
@@ -11045,16 +11058,7 @@ impl<'a> Lower<'a> {
                         };
                         self.s.m.bin(c, o, x, sh)
                     }
-                    _ => {
-                        let p = match op {
-                            "max_u16" => pred::IUGT,
-                            "min_u16" => pred::IULT,
-                            "max_i16" => pred::SGT,
-                            _ => pred::SLT,
-                        };
-                        let t = self.s.m.cmp(c, p, xs[0], xs[1]);
-                        self.s.m.select(c, t, xs[0], xs[1])
-                    }
+                    _ => self.int_max_min(c, op.starts_with("max"), op.ends_with("_i16"), xs[0], xs[1]),
                 }
             };
             let m = self.s.m.i32(0xFFFF);
@@ -11320,14 +11324,7 @@ impl<'a> Lower<'a> {
             }
             "v_max_i32" | "v_min_i32" | "v_max_u32" | "v_min_u32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let p = match name {
-                    "v_max_i32" => pred::SGT,
-                    "v_min_i32" => pred::SLT,
-                    "v_max_u32" => pred::IUGT,
-                    _ => pred::IULT,
-                };
-                let t = self.s.m.cmp(c, p, a, b);
-                self.s.m.select(c, t, a, b)
+                self.int_max_min(c, name.starts_with("v_max"), name.ends_with("i32"), a, b)
             }
             "v_mul_hi_u32" | "v_mul_hi_i32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
@@ -11378,29 +11375,20 @@ impl<'a> Lower<'a> {
             | "v_med3_u32" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let signed = name.ends_with("i32");
-                let (lt, gt) = if signed {
-                    (pred::SLT, pred::SGT)
-                } else {
-                    (pred::IULT, pred::IUGT)
-                };
-                let pick = |l: &mut Self, p, x, y| {
-                    let t = l.s.m.cmp(c, p, x, y);
-                    l.s.m.select(c, t, x, y)
-                };
                 match &name[2..6] {
                     "min3" => {
-                        let t = pick(self, lt, a, b);
-                        pick(self, lt, t, d)
+                        let t = self.int_max_min(c, false, signed, a, b);
+                        self.int_max_min(c, false, signed, t, d)
                     }
                     "max3" => {
-                        let t = pick(self, gt, a, b);
-                        pick(self, gt, t, d)
+                        let t = self.int_max_min(c, true, signed, a, b);
+                        self.int_max_min(c, true, signed, t, d)
                     }
                     _ => self.integer_median_bounds(signed, [a, b, d]).unwrap_or_else(|| {
-                        let lo = pick(self, lt, a, b);
-                        let hi = pick(self, gt, a, b);
-                        let t = pick(self, lt, hi, d);
-                        pick(self, gt, lo, t)
+                        let lo = self.int_max_min(c, false, signed, a, b);
+                        let hi = self.int_max_min(c, true, signed, a, b);
+                        let t = self.int_max_min(c, false, signed, hi, d);
+                        self.int_max_min(c, true, signed, lo, t)
                     }),
                 }
             }
