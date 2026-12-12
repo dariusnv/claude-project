@@ -1868,7 +1868,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     // reserve is given back at every end of the job — its thread's, the
     // send's failure, and the refusals below.
     let detile_possible = hosted.is_some() && !bytes.is_empty();
-    let cap = staged_cap();
+    let cap = if detile_possible { staged_cap() } else { 0 };
     let staged = detile_possible.then(|| STAGED.fetch_add(bytes.len(), Relaxed)).unwrap_or(0);
     let defer = detile_possible && staged_fits(staged, bytes.len(), cap);
     if detile_possible && !defer {
@@ -2038,9 +2038,8 @@ const STAGED_BUDGET_SHARE: u64 = 8;
 
 /// The staged budget now: an eighth of the lesser of the host's available
 /// physical RAM and its commit headroom (`crate::host::
-/// available_physical_ram` and `crate::host::available_commit_headroom`;
-/// `GlobalMemoryStatusEx` numbers both — the same probe
-/// `ram_idle_ms` scales its timeouts by), under the ceiling
+/// available_ram_and_commit`, one `GlobalMemoryStatusEx` for both — the
+/// same probe `ram_idle_ms` scales its timeouts by), under the ceiling
 /// [`STAGED_BUDGET_MAX`]. Physical free RAM alone would miss a commit
 /// charge already standing against it, which is what pushes a host into
 /// the pagefile. A probe that failed measures nothing, and nothing is
@@ -2048,10 +2047,8 @@ const STAGED_BUDGET_SHARE: u64 = 8;
 /// the budget is zero — the detile stays on the placing thread, as on
 /// `main`.
 fn staged_cap() -> usize {
-    staged_cap_for(
-        crate::host::available_physical_ram(),
-        crate::host::available_commit_headroom(),
-    )
+    let measured = crate::host::available_ram_and_commit();
+    staged_cap_for(measured.map(|(phys, _)| phys), measured.map(|(_, commit)| commit))
 }
 
 /// [`staged_cap`]'s arithmetic: an
