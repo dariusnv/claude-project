@@ -249,12 +249,39 @@ fn try_enter_idle_retire_gate() -> Option<IdleRetireGateGuard> {
     }
 }
 
+/// Moves the items of `list` that are ready to `done`, both in their order;
+/// the rest stay in `list` (passing through `keep`, kept empty). Touches
+/// nothing when none is ready.
+fn drain_ready_in_place<T>(
+    list: &mut Vec<T>,
+    keep: &mut Vec<T>,
+    done: &mut Vec<T>,
+    mut is_ready: impl FnMut(&T) -> bool,
+) {
+    if list.is_empty() || !list.iter().any(&mut is_ready) {
+        return;
+    }
+    keep.clear();
+    for item in list.drain(..) {
+        if is_ready(&item) {
+            done.push(item);
+        } else {
+            keep.push(item);
+        }
+    }
+    list.extend(keep.drain(..));
+}
+
 struct SubmitWindow {
     active: Vec<u64>,
     retired_contiguous: u64,
     retired_out_of_order: Vec<u64>,
     pending_retired: Vec<(u64, Retired)>,
     pending_release: Vec<ReleaseEntry>,
+    /// [`drain_ready_in_place`]'s room for the pending lists' items that
+    /// stay.
+    keep_retired: Vec<(u64, Retired)>,
+    keep_release: Vec<ReleaseEntry>,
 }
 
 impl SubmitWindow {
@@ -265,6 +292,8 @@ impl SubmitWindow {
             retired_out_of_order: Vec::new(),
             pending_retired: Vec::new(),
             pending_release: Vec::new(),
+            keep_retired: Vec::new(),
+            keep_release: Vec::new(),
         }
     }
 
@@ -292,21 +321,22 @@ impl SubmitWindow {
         let ready_retired = if self.pending_retired.is_empty() {
             Vec::new()
         } else {
-            let (ready, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_retired)
-                .into_iter()
-                .partition(|(need, _)| *need <= settled);
-            self.pending_retired = keep;
+            let mut ready = Vec::new();
+            drain_ready_in_place(
+                &mut self.pending_retired,
+                &mut self.keep_retired,
+                &mut ready,
+                |(need, _)| *need <= settled,
+            );
             ready.into_iter().map(|(_, obj)| obj).collect()
         };
-        let ready_release = if self.pending_release.is_empty() {
-            Vec::new()
-        } else {
-            let (ready, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_release)
-                .into_iter()
-                .partition(|(need, ..)| *need <= settled);
-            self.pending_release = keep;
-            ready
-        };
+        let mut ready_release = Vec::new();
+        drain_ready_in_place(
+            &mut self.pending_release,
+            &mut self.keep_release,
+            &mut ready_release,
+            |(need, ..)| *need <= settled,
+        );
         (ready_retired, ready_release)
     }
 }
