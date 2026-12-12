@@ -352,7 +352,8 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
             // a waiting arena does.
             Some((heap, has_room(&pool)))
         } else {
-            put_in(&mut pool, Heap { heap, free: BTreeMap::from([(0, HEAP)]), free_bytes: HEAP, big: 1, empty_since: None });
+            let since = Some(std::time::Instant::now());
+            put_in(&mut pool, Heap { heap, free: BTreeMap::from([(0, HEAP)]), free_bytes: HEAP, big: 1, empty_since: since });
             None
         }
     };
