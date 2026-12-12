@@ -30,7 +30,7 @@
 use super::super::{Bin, Cast, Func, Module, Op, Term, TypeDef, V, for_each_operand};
 use super::{Effect, dominates, map_operands};
 
-const MAX_SET: usize = 8;
+const MAX_SET: usize = 16;
 
 /// Small sorted set of `i1` instruction ids; an insert into a full set is
 /// dropped (fewer facts: still exact).
