@@ -23,6 +23,11 @@
 //!   factors' signs and bounds make it give the same bits with and
 //!   without denormals flushed, and a float is not equal to zero where it
 //!   cannot be zero or a denormal (at least a positive normal constant).
+//!   A join whose values are all float bits (a float register carried
+//!   round a loop as an integer) joins the floats, and a bitcast of a
+//!   select nothing else reads, of values already in the other type,
+//!   selects those: the bits are the same. An integer constant with a
+//!   signalling NaN's bits is not made a float constant.
 //! - [`REUSE`]: an instruction without an effect whose operands are those
 //!   of an earlier one that every path to it has run gives that one's
 //!   result (a descriptor handle made again in each block, an index clamped
@@ -459,6 +464,16 @@ fn signed(bits: u32, x: u64) -> i64 {
     }
 }
 
+/// Whether `f32` bits are a signalling NaN.
+fn signalling_f32(b: u32) -> bool {
+    b & 0x7fc0_0000 == 0x7f80_0000 && b & 0x003f_ffff != 0
+}
+
+/// Whether `f16` bits are a signalling NaN.
+fn signalling_f16(b: u16) -> bool {
+    b & 0x7e00 == 0x7c00 && b & 0x01ff != 0
+}
+
 /// What `v` stands for after the replacements so far.
 fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
@@ -538,6 +553,8 @@ impl Module {
             for _ in 0..4 {
                 let mut changed = self.merge(passes);
                 if passes & FOLD != 0 {
+                    changed |= self.retype_float_phis();
+                    changed |= self.bitcast_selects();
                     changed |= self.simplify_guarded_uses();
                     changed |= self.prune();
                 }
@@ -1122,6 +1139,72 @@ impl Module {
         safe.then_some(f)
     }
 
+    /// Whether constant `v` of type `from` has a constant of type `to` with
+    /// its bits. An integer with a signalling NaN's bits has none: a float
+    /// constant with them may come out quieted.
+    fn const_bitcasts(&self, v: V, from: Ty, to: Ty) -> bool {
+        let V::Const(c) = v else { return false };
+        let to_def = &self.types[to.0 as usize];
+        match self.consts[c as usize].1 {
+            Const::Int(bits)
+                if matches!(to_def, TypeDef::Float) && self.int_bits(from) == Some(32) =>
+            {
+                !signalling_f32(bits as u32)
+            }
+            Const::Int(bits)
+                if matches!(to_def, TypeDef::Half) && self.int_bits(from) == Some(16) =>
+            {
+                !signalling_f16(bits as u16)
+            }
+            Const::Float(_) => self.int_bits(to) == Some(32),
+            Const::Half(_) => self.int_bits(to) == Some(16),
+            Const::Undef => true,
+            _ => false,
+        }
+    }
+
+    /// Constant `v` of type `from` as the constant of type `to` with its
+    /// bits, where [`Self::const_bitcasts`] holds.
+    fn const_bitcast(&mut self, v: V, from: Ty, to: Ty) -> Option<V> {
+        if !self.const_bitcasts(v, from, to) {
+            return None;
+        }
+        let V::Const(c) = v else { return None };
+        Some(match self.consts[c as usize].1 {
+            Const::Int(bits) if matches!(self.types[to.0 as usize], TypeDef::Float) => {
+                self.f32(bits as u32)
+            }
+            Const::Int(bits) => self.f16(bits as u16),
+            Const::Float(bits) => self.int_const(to, i64::from(bits as i32)),
+            Const::Half(bits) => self.int_const(to, i64::from(bits as i16)),
+            _ => self.undef(to),
+        })
+    }
+
+    /// The value of type `to` that `v` is a bitcast of.
+    fn bitcast_source(&self, v: V, to: Ty) -> Option<V> {
+        let V::Inst(j) = v else { return None };
+        match self.insts[j as usize].op {
+            Op::Cast(Cast::Bitcast, z) if self.type_of(z) == to => Some(z),
+            _ => None,
+        }
+    }
+
+    /// Whether `v` of type `from` is a value of type `to` without an
+    /// instruction: a bitcast of one, or a constant.
+    fn free_bitcasts(&self, v: V, from: Ty, to: Ty) -> bool {
+        self.bitcast_source(v, to).is_some() || self.const_bitcasts(v, from, to)
+    }
+
+    /// `v` of type `from` as that value of type `to`, where
+    /// [`Self::free_bitcasts`] holds.
+    fn free_bitcast(&mut self, v: V, from: Ty, to: Ty) -> Option<V> {
+        match self.bitcast_source(v, to) {
+            Some(z) => Some(z),
+            None => self.const_bitcast(v, from, to),
+        }
+    }
+
     fn int_bits(&self, ty: Ty) -> Option<u32> {
         match self.types[ty.0 as usize] {
             TypeDef::Int(bits) => Some(bits),
@@ -1364,24 +1447,7 @@ impl Module {
                         {
                             return Some(z);
                         }
-                        let V::Const(c) = x else { return None };
-                        let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
-                        let to_half = matches!(self.types[ty.0 as usize], TypeDef::Half);
-                        match self.consts[c as usize].1 {
-                            Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
-                                Some(self.f32(bits as u32))
-                            }
-                            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
-                                Some(self.f16(bits as u16))
-                            }
-                            Const::Float(bits) if self.int_bits(ty) == Some(32) => {
-                                Some(self.int_const(ty, i64::from(bits as i32)))
-                            }
-                            Const::Half(bits) if self.int_bits(ty) == Some(16) => {
-                                Some(self.int_const(ty, i64::from(bits as i16)))
-                            }
-                            _ => None,
-                        }
+                        self.const_bitcast(x, from, ty)
                     }
                     Cast::ZExt | Cast::SExt | Cast::Trunc => {
                         let to = self.int_bits(ty)?;
@@ -2030,6 +2096,218 @@ impl Module {
             }
         }
         true
+    }
+
+    /// [`FOLD`]: an `i32` join whose every value is float bits (a bitcast
+    /// of a float, a constant that is not a signalling NaN, undef, or
+    /// another such join) and whose every reader is a bitcast to `f32` or
+    /// another such join becomes an `f32` join of the floats, and those
+    /// bitcasts read it instead. A join counts only where a bitcast reads
+    /// it or a join it feeds. Returns whether a join changed.
+    fn retype_float_phis(&mut self) -> bool {
+        let (Some(i32t), Some(f32t)) = (self.ty_i32, self.ty_f32) else {
+            return false;
+        };
+        let n = self.insts.len();
+        let mut cand = vec![false; n];
+        let mut first: Vec<u32> = Vec::new();
+        for blk in &self.blocks {
+            for &p in &blk.phis {
+                if self.insts[p as usize].ty == i32t
+                    && matches!(&self.insts[p as usize].op, Op::Phi(inc) if !inc.is_empty())
+                {
+                    cand[p as usize] = true;
+                    first.push(p);
+                }
+            }
+        }
+        if first.is_empty() {
+            return false;
+        }
+
+        // Who reads each candidate: instructions, and joins (both ways).
+        let mut readers: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut consumers: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut inputs: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        for blk in &self.blocks {
+            for &p in &blk.phis {
+                if let Op::Phi(inc) = &self.insts[p as usize].op {
+                    for &(v, _) in inc {
+                        if let V::Inst(src) = v
+                            && cand[src as usize]
+                        {
+                            consumers.entry(src).or_default().push(p);
+                            if cand[p as usize] {
+                                inputs.entry(p).or_default().push(src);
+                            }
+                        }
+                    }
+                }
+            }
+            for &id in &blk.body {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v
+                        && cand[src as usize]
+                    {
+                        readers.entry(src).or_default().push(id);
+                    }
+                });
+            }
+        }
+
+        let to_float = |m: &Self, u: u32, p: u32| {
+            m.insts[u as usize].ty == f32t
+                && matches!(m.insts[u as usize].op, Op::Cast(Cast::Bitcast, V::Inst(x)) if x == p)
+        };
+        for &p in &first {
+            if !readers.get(&p).is_none_or(|us| us.iter().all(|&u| to_float(self, u, p))) {
+                cand[p as usize] = false;
+            }
+        }
+
+        // Drops candidates until every one left has only float bits coming
+        // in and only candidates reading it as a join.
+        let settle = |m: &Self, cand: &mut [bool]| {
+            let mut work: Vec<u32> = first.iter().copied().filter(|&p| cand[p as usize]).collect();
+            while let Some(p) = work.pop() {
+                if !cand[p as usize] {
+                    continue;
+                }
+                let read_ok = consumers
+                    .get(&p)
+                    .is_none_or(|qs| qs.iter().all(|&q| cand[q as usize]));
+                let Op::Phi(inc) = &m.insts[p as usize].op else { continue };
+                let ok = read_ok
+                    && inc.iter().all(|&(v, _)| match v {
+                        V::Inst(src) => cand[src as usize] || m.bitcast_source(v, f32t).is_some(),
+                        V::Const(c) => match m.consts[c as usize].1 {
+                            Const::Int(bits) => !signalling_f32(bits as u32),
+                            Const::Undef => true,
+                            _ => false,
+                        },
+                        _ => false,
+                    });
+                if !ok {
+                    cand[p as usize] = false;
+                    let near = consumers.get(&p).into_iter().chain(inputs.get(&p)).flatten();
+                    work.extend(near.copied().filter(|&q| cand[q as usize]));
+                }
+            }
+        };
+        settle(self, &mut cand);
+
+        // Only joins a bitcast reads, directly or through other joins.
+        let mut read = vec![false; n];
+        let mut work: Vec<u32> = Vec::new();
+        for &p in &first {
+            if cand[p as usize] && readers.get(&p).is_some_and(|us| !us.is_empty()) {
+                read[p as usize] = true;
+                work.push(p);
+            }
+        }
+        while let Some(q) = work.pop() {
+            for &src in inputs.get(&q).into_iter().flatten() {
+                if cand[src as usize] && !read[src as usize] {
+                    read[src as usize] = true;
+                    work.push(src);
+                }
+            }
+        }
+        for &p in &first {
+            cand[p as usize] &= read[p as usize];
+        }
+        settle(self, &mut cand);
+
+        let chosen: Vec<u32> = first.iter().copied().filter(|&p| cand[p as usize]).collect();
+        if chosen.is_empty() {
+            return false;
+        }
+        let mut repl: Vec<Option<V>> = vec![None; n];
+        for &p in &chosen {
+            for &u in readers.get(&p).into_iter().flatten() {
+                repl[u as usize] = Some(V::Inst(p));
+            }
+        }
+        for &p in &chosen {
+            let Op::Phi(inc) = self.insts[p as usize].op.clone() else {
+                continue;
+            };
+            let mut next = Vec::with_capacity(inc.len());
+            for (v, from) in inc {
+                let v = match v {
+                    V::Inst(src) if cand[src as usize] => v,
+                    V::Const(c) => match self.consts[c as usize].1 {
+                        Const::Int(bits) => self.f32(bits as u32),
+                        _ => self.undef(f32t),
+                    },
+                    _ => resolve(&repl, self.bitcast_source(v, f32t).expect("float bits")),
+                };
+                next.push((v, from));
+            }
+            self.insts[p as usize] = Inst { ty: f32t, op: Op::Phi(next) };
+        }
+        for blk in &mut self.blocks {
+            blk.body.retain(|&id| repl[id as usize].is_none());
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        true
+    }
+
+    /// [`FOLD`]: a bitcast between `i32` and `f32` of a select nothing else
+    /// reads, whose values are already in the other type (bitcasts from it,
+    /// or constants [`Self::const_bitcasts`] allows), becomes the select of
+    /// those, and the select it read goes. Returns whether one changed.
+    fn bitcast_selects(&mut self) -> bool {
+        let (Some(i32t), Some(f32t)) = (self.ty_i32, self.ty_f32) else {
+            return false;
+        };
+        let mut reads = vec![0u32; self.insts.len()];
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(j) = v {
+                        reads[j as usize] += 1;
+                    }
+                });
+            }
+        }
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            for k in 0..self.blocks[b].body.len() {
+                let i = self.blocks[b].body[k];
+                let to = self.insts[i as usize].ty;
+                let Op::Cast(Cast::Bitcast, V::Inst(s)) = self.insts[i as usize].op else {
+                    continue;
+                };
+                let Op::Select(c, x, y) = self.insts[s as usize].op else {
+                    continue;
+                };
+                let from = self.insts[s as usize].ty;
+                if reads[s as usize] != 1
+                    || !((from == i32t && to == f32t) || (from == f32t && to == i32t))
+                    || !self.free_bitcasts(x, from, to)
+                    || !self.free_bitcasts(y, from, to)
+                {
+                    continue;
+                }
+                let (Some(x), Some(y)) =
+                    (self.free_bitcast(x, from, to), self.free_bitcast(y, from, to))
+                else {
+                    continue;
+                };
+                self.insts[i as usize].op = Op::Select(c, x, y);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken
