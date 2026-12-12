@@ -469,7 +469,9 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Written)> {
             }
         }
     }
-    let guarded = guard(first * PAGE, last * PAGE)?;
+    // The pages it found written are pending ([`PENDING_GUARD_PAGES`]),
+    // published below or by another thread's drain before it.
+    guard(first * PAGE, last * PAGE)?;
     // Re-acquire `JOURNAL.write()` briefly to publish newly guarded dirty pages.
     let mut j = journal_write();
     j.asked += 1;
@@ -480,9 +482,6 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Written)> {
             j.written.insert(page, now);
         }
         HAS_PENDING_GUARD_PAGES.store(false, Ordering::Release);
-    }
-    for page in guarded {
-        j.written.insert(page, now);
     }
     Some((now, Written::of(&j.written, first, last)))
 }
