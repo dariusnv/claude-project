@@ -613,22 +613,21 @@ fn pager_windows() -> larp_hle::streamed::Windows {
 /// The physical chunks of a resource map as the title lays it out: counts
 /// of virtual and physical chunks at +0 and +1, chunks of 24 bytes
 /// `{source, destination, size}` from +16, the physical ones after the
-/// virtual ones; (destination, size) of each.
+/// virtual ones; (destination, size) of each, read as the iterator goes.
 ///
 /// # Safety
 /// `map` is a resource map the title passed to one of its functions, alive
-/// for the call.
-unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
-    // SAFETY: by the contract, the header and the chunks it counts.
-    unsafe {
-        let (virtuals, physicals) = (usize::from(map.read()), usize::from(map.add(1).read()));
-        (virtuals..virtuals + physicals)
-            .map(|i| {
-                let chunk = map.add(16 + 24 * i).cast::<u64>();
-                (chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize)
-            })
-            .collect()
-    }
+/// while the iterator is used.
+unsafe fn physical_chunks(map: *const u8) -> impl Iterator<Item = (usize, usize)> {
+    // SAFETY: by the contract, the header.
+    let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
+    (virtuals..virtuals + physicals).map(move |i| {
+        // SAFETY: by the contract, a chunk the header counts.
+        unsafe {
+            let chunk = map.add(16 + 24 * i).cast::<u64>();
+            (chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize)
+        }
+    })
 }
 
 /// In place of `xmem_pager_writeback_ranges_if_unaliased_q(map)`, with the
@@ -640,7 +639,7 @@ unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
 /// address or its loop's counter).
 extern "system" fn chunks_placed(map: *const u8) {
     // SAFETY: the map the title passed, alive for this call.
-    let chunks = unsafe { physical_chunks(map) };
+    let chunks: Vec<(usize, usize)> = unsafe { physical_chunks(map) }.collect();
     larp_hle::streamed::placed(pager_windows(), &chunks);
 }
 
@@ -671,7 +670,8 @@ extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
     // SAFETY: as above, two arguments.
     let original: extern "system" fn(usize, *const u8) -> u64 =
         unsafe { std::mem::transmute(RELEASE_MAP.load(Ordering::Acquire)) };
-    // SAFETY: the map the title passed, alive for this call.
+    // SAFETY: the map the title passed, alive for this call, which the
+    // chunks are read through before the function releases it.
     let (whole, chunks) = unsafe { (map.add(2).cast::<u16>().read_unaligned() != 0, physical_chunks(map)) };
     let windows = pager_windows();
     for (address, size) in chunks {
