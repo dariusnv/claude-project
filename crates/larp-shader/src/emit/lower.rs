@@ -7979,6 +7979,53 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// `count` dwords from byte `addr` of raw buffer `h` (through a view
+    /// that begins `shift` bytes early, [`Self::shifted`]), in block `b`:
+    /// one `rawBufferLoad` per 4 dwords. Each dword out of the view's bounds
+    /// reads 0 on its own, as a load of that dword alone does.
+    fn raw_load_dwords(
+        &mut self,
+        b: usize,
+        h: V,
+        addr: V,
+        shift: Option<V>,
+        count: u32,
+    ) -> Vec<V> {
+        let u = self.s.m.undef(self.s.t.i32);
+        let al = self.s.m.i32(4);
+        let mut out = Vec::with_capacity(count as usize);
+        let prev = std::mem::replace(&mut self.cur, b);
+        let mut k = 0;
+        while k < count {
+            let len = (count - k).min(4);
+            let mut a = if k == 0 {
+                addr
+            } else {
+                let off = self.s.m.i32(4 * k);
+                self.s.m.bin(b, Bin::Add, addr, off)
+            };
+            if let Some(shift) = shift {
+                a = self.shifted(a, shift);
+            }
+            let mask = self.s.m.i8((1u8 << len) - 1);
+            let r = self.s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, a, u, mask, al],
+            );
+            for j in 0..len {
+                let x = self.s.m.extract(b, r, j);
+                out.push(self.as_int(x));
+            }
+            k += len;
+        }
+        self.cur = prev;
+        out
+    }
+
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Fields::Smem {
             data,
@@ -8060,29 +8107,11 @@ impl<'a> Lower<'a> {
             let h = self.handle(src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let mut raw = Vec::new();
-            for k in 0..count {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
-            }
+            let raw: Vec<_> = self
+                .raw_load_dwords(self.cur, h, addr, shift, count)
+                .into_iter()
+                .map(|x| (x, zero))
+                .collect();
             let raw = self.end_guarded(at, &raw);
             let is_cbv = self.s.m.cmp(self.cur, pred::EQ, stride, cbv);
             let at = self.begin_guarded(Some(is_cbv));
@@ -8105,25 +8134,8 @@ impl<'a> Lower<'a> {
             let h = self.handle(src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
+            let xs = self.raw_load_dwords(c, h, addr, shift, count);
+            for (k, x) in xs.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -8140,28 +8152,32 @@ impl<'a> Lower<'a> {
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
+            let Some(base) = constant else {
+                // At a byte the code computes, taken down to a dword's start
+                // as a constant buffer's rows are read: `(addr + 4k) & !3` is
+                // `(addr & !3) + 4k` mod 2^32.
+                let whole = self.s.m.i32(!3);
+                let aligned = self.s.m.bin(c, Bin::And, addr, whole);
+                let byte = self.s.m.bin(c, Bin::Add, at, aligned);
+                let xs = self.raw_load_dwords(c, h, byte, None, count);
+                for (k, x) in xs.into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            };
             let mut rows: HashMap<u32, V> = HashMap::new();
             for k in 0..count {
-                let x = match constant {
-                    Some(base) => {
-                        let byte = base + 4 * k;
-                        let row = match rows.get(&(byte >> 4)) {
-                            Some(&r) => r,
-                            None => {
-                                let r = self.constants_row(h, at, byte >> 4);
-                                rows.insert(byte >> 4, r);
-                                r
-                            }
-                        };
-                        let x = self.s.m.extract(c, row, (byte >> 2) & 3);
-                        self.as_int(x)
-                    }
+                let byte = base + 4 * k;
+                let row = match rows.get(&(byte >> 4)) {
+                    Some(&r) => r,
                     None => {
-                        let off = self.s.m.i32(4 * k);
-                        let a = self.s.m.bin(c, Bin::Add, addr, off);
-                        self.constants_dword(h, at, a)
+                        let r = self.constants_row(h, at, byte >> 4);
+                        rows.insert(byte >> 4, r);
+                        r
                     }
                 };
+                let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                let x = self.as_int(x);
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
