@@ -34,7 +34,9 @@
 //!   from. What only one side of a select reads, through instructions read
 //!   once that cannot trap, takes that side of a select on the same
 //!   condition among them. An `i64` equality of two values built from
-//!   `i32` halves compares the halves.
+//!   `i32` halves compares the halves. `waveReadLaneFirst` of a value the
+//!   same in every lane where it is read is the value, and a view taken from
+//!   the heap at such an index is not marked non-uniform.
 //! - [`REUSE`]: an instruction without an effect whose operands are those
 //!   of an earlier one that every path to it has run gives that one's
 //!   result (a descriptor handle made again in each block, an index clamped
@@ -390,6 +392,40 @@ struct Tree {
     idom: Vec<usize>,
 }
 
+/// Which values are the same in every lane of a wave that runs them
+/// ([`Module::wave_uniformity`]). A value the same where it is made stays so
+/// where its block dominates, unless it is read after leaving a loop that
+/// lanes can leave in different rounds.
+struct WaveUniformity {
+    uni: Vec<bool>,
+    def_block: Vec<usize>,
+    /// The blocks of each loop whose lanes can leave it in different rounds
+    /// (or that has more than one way in).
+    div_exit_loops: Vec<Vec<bool>>,
+}
+
+impl WaveUniformity {
+    fn is_uniform_at(&self, v: V, use_block: usize) -> bool {
+        match v {
+            V::Const(_) | V::Global(_) | V::Func(_) => true,
+            V::Inst(id) => {
+                let idx = id as usize;
+                if !self.uni[idx] {
+                    return false;
+                }
+                let def_b = self.def_block[idx];
+                if def_b == use_block || def_b == usize::MAX {
+                    return true;
+                }
+                if use_block == usize::MAX {
+                    return false;
+                }
+                !self.div_exit_loops.iter().any(|in_loop| in_loop[def_b] && !in_loop[use_block])
+            }
+        }
+    }
+}
+
 pub(super) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
     if a == usize::MAX || b == usize::MAX {
         return false;
@@ -579,6 +615,7 @@ impl Module {
                     changed |= self.prune();
                     changed |= self.merge_linear_blocks();
                     changed |= self.narrow_guarded_selects();
+                    changed |= self.fold_uniform_wave_reads();
                 }
                 if !changed {
                     break;
@@ -1981,6 +2018,516 @@ impl Module {
         };
         // Kind 11, a raw buffer, without the UAV bit.
         fields.first().is_some_and(|&k| self.int_k(V::Const(k)) == Some((32, 11)))
+    }
+
+    /// The value `v` reads where it is `waveReadLaneFirst` of it.
+    fn wave_rlf_arg(&self, v: V) -> Option<V> {
+        let V::Inst(id) = v else { return None };
+        let Op::Call(f, args) = &self.insts[id as usize].op else {
+            return None;
+        };
+        if self.funcs[*f as usize].name.starts_with("dx.op.waveReadLaneFirst.")
+            && args.first().is_some_and(|&op| self.int_k(op) == Some((32, 118)))
+        {
+            args.get(1).copied()
+        } else {
+            None
+        }
+    }
+
+    /// Which values are the same in every lane of a wave that runs them,
+    /// where they are read: the group's index, wave results, constant-buffer
+    /// and read-only buffer reads and arithmetic of such values, and a join
+    /// of such values where every branch on the ways into it is such a
+    /// value. A value made in a loop that lanes can leave in different
+    /// rounds (a branch out of it on a value that is not, or a loop with
+    /// more than one way in) is not, read after the loop.
+    fn wave_uniformity(&self) -> WaveUniformity {
+        let mut uni = vec![false; self.insts.len()];
+        let tree = (!self.blocks.is_empty()).then(|| self.dominator_tree());
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &p in &blk.phis {
+                def_block[p as usize] = b;
+            }
+            for &id in &blk.body {
+                def_block[id as usize] = b;
+            }
+        }
+
+        struct LoopInfo {
+            in_loop: Vec<bool>,
+            exit_branches: Vec<(usize, V)>,
+            always_divergent: bool,
+        }
+
+        let mut loops: Vec<LoopInfo> = Vec::new();
+        if let Some(ref tree) = tree {
+            let n = self.blocks.len();
+            let mut latches_by_hdr: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+            for &u in &tree.order {
+                for &h in successors(self.blocks[u].term).iter() {
+                    if dominates(&tree.idom, h, u) {
+                        latches_by_hdr.entry(h).or_default().push(u);
+                    }
+                }
+            }
+            for &h in &tree.order {
+                let Some(latches) = latches_by_hdr.get(&h) else {
+                    continue;
+                };
+                let mut in_loop = vec![false; n];
+                in_loop[h] = true;
+                let mut work = Vec::new();
+                for &l in latches {
+                    if !in_loop[l] {
+                        in_loop[l] = true;
+                        work.push(l);
+                    }
+                }
+                while let Some(x) = work.pop() {
+                    for &p in &tree.preds[x] {
+                        if !in_loop[p] {
+                            in_loop[p] = true;
+                            work.push(p);
+                        }
+                    }
+                }
+                // The blocks of the loop that can leave it in the same round
+                // (not back across its header).
+                let mut can_exit = vec![false; n];
+                let mut exit_work = Vec::new();
+                for &b in &tree.order {
+                    if !in_loop[b] {
+                        continue;
+                    }
+                    if successors(self.blocks[b].term).iter().any(|&s| !in_loop[s]) {
+                        can_exit[b] = true;
+                        if b != h {
+                            exit_work.push(b);
+                        }
+                    }
+                }
+                while let Some(x) = exit_work.pop() {
+                    for &p in &tree.preds[x] {
+                        if in_loop[p] && !can_exit[p] {
+                            can_exit[p] = true;
+                            if p != h {
+                                exit_work.push(p);
+                            }
+                        }
+                    }
+                }
+                // The blocks of the loop that can reach a branch back to its
+                // header in the same round.
+                let mut can_latch = vec![false; n];
+                let mut latch_work = Vec::new();
+                for &l in latches {
+                    if !can_latch[l] {
+                        can_latch[l] = true;
+                        if l != h {
+                            latch_work.push(l);
+                        }
+                    }
+                }
+                while let Some(x) = latch_work.pop() {
+                    for &p in &tree.preds[x] {
+                        if in_loop[p] && !can_latch[p] {
+                            can_latch[p] = true;
+                            if p != h {
+                                latch_work.push(p);
+                            }
+                        }
+                    }
+                }
+                let mut exit_branches = Vec::new();
+                for &x in &tree.order {
+                    if !in_loop[x] {
+                        continue;
+                    }
+                    let Some(Term::CondBr(c, t, f)) = self.blocks[x].term else {
+                        continue;
+                    };
+                    let direct_exit = !in_loop[t] || !in_loop[f];
+                    let split_exit = (in_loop[t] && can_exit[t] && in_loop[f] && can_latch[f])
+                        || (in_loop[f] && can_exit[f] && in_loop[t] && can_latch[t]);
+                    if direct_exit || split_exit {
+                        exit_branches.push((x, c));
+                    }
+                }
+                loops.push(LoopInfo { in_loop, exit_branches, always_divergent: false });
+            }
+
+            // A cycle no block of which dominates the others (more than one
+            // way in; Tarjan's strongly connected components) is left by
+            // lanes in different rounds.
+            let mut disc = vec![0u32; n];
+            let mut low = vec![0u32; n];
+            let mut on_stack = vec![false; n];
+            let mut scc_stack: Vec<usize> = Vec::new();
+            let mut time = 0u32;
+            let mut dfs_stack: Vec<(usize, usize)> = Vec::new();
+            for &start in &tree.order {
+                if disc[start] != 0 {
+                    continue;
+                }
+                time += 1;
+                disc[start] = time;
+                low[start] = time;
+                scc_stack.push(start);
+                on_stack[start] = true;
+                dfs_stack.push((start, 0));
+                while let Some((u, k)) = dfs_stack.last_mut() {
+                    let u = *u;
+                    let succs = successors(self.blocks[u].term);
+                    if *k < succs.len() {
+                        let v = succs[*k];
+                        *k += 1;
+                        if disc[v] == 0 {
+                            time += 1;
+                            disc[v] = time;
+                            low[v] = time;
+                            scc_stack.push(v);
+                            on_stack[v] = true;
+                            dfs_stack.push((v, 0));
+                        } else if on_stack[v] && disc[v] < low[u] {
+                            low[u] = disc[v];
+                        }
+                    } else {
+                        dfs_stack.pop();
+                        if let Some(&(parent, _)) = dfs_stack.last()
+                            && low[u] < low[parent]
+                        {
+                            low[parent] = low[u];
+                        }
+                        if low[u] == disc[u] {
+                            let mut comp = Vec::new();
+                            while let Some(w) = scc_stack.pop() {
+                                on_stack[w] = false;
+                                comp.push(w);
+                                if w == u {
+                                    break;
+                                }
+                            }
+                            if comp.len() > 1 {
+                                let has_dom_header =
+                                    comp.iter().any(|&h| comp.iter().all(|&b| dominates(&tree.idom, h, b)));
+                                if !has_dom_header {
+                                    let mut mask = vec![false; n];
+                                    for b in comp {
+                                        mask[b] = true;
+                                    }
+                                    loops.push(LoopInfo {
+                                        in_loop: mask,
+                                        exit_branches: Vec::new(),
+                                        always_divergent: true,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let is_u_at = |v: V, use_b: usize, uni: &[bool], loop_div_exit: &[bool]| -> bool {
+            match v {
+                V::Const(_) | V::Global(_) | V::Func(_) => true,
+                V::Inst(src) => {
+                    if !uni[src as usize] {
+                        return false;
+                    }
+                    let def_b = def_block[src as usize];
+                    if def_b == use_b || def_b == usize::MAX {
+                        return true;
+                    }
+                    if use_b == usize::MAX {
+                        return false;
+                    }
+                    !loops
+                        .iter()
+                        .enumerate()
+                        .any(|(li, lp)| loop_div_exit[li] && lp.in_loop[def_b] && !lp.in_loop[use_b])
+                }
+            }
+        };
+
+        let op_uniform = |id: u32, use_b: usize, uni: &[bool], loop_div_exit: &[bool]| -> bool {
+            let is_u = |v: V| is_u_at(v, use_b, uni, loop_div_exit);
+            match &self.insts[id as usize].op {
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) => is_u(*a) && is_u(*b),
+                Op::Cast(_, v) | Op::Extract(v, _) => is_u(*v),
+                Op::Select(c, t, f) => {
+                    (is_u(*t) && is_u(*f))
+                        && (is_u(*c) || self.wave_rlf_arg(*t) == Some(*f) || self.wave_rlf_arg(*f) == Some(*t))
+                }
+                Op::Phi(incoming) => {
+                    let Some(ref tree) = tree else {
+                        return false;
+                    };
+                    let b = use_b;
+                    if b == usize::MAX || b == 0 || tree.idom[b] == usize::MAX {
+                        return false;
+                    }
+                    if !incoming.iter().all(|&(v, pred)| is_u_at(v, pred, uni, loop_div_exit) && is_u(v)) {
+                        return false;
+                    }
+                    // Every branch on the ways from the join's dominator (or,
+                    // round a loop, from its header) to each way in is on such
+                    // a value, or its two sides meet again before the join.
+                    let n_blocks = self.blocks.len();
+                    let mut visited = vec![false; n_blocks];
+                    let mut can_escape = vec![false; n_blocks];
+                    let mut region = Vec::new();
+                    let mut stack = Vec::new();
+                    for &(_, pred) in incoming {
+                        if pred >= n_blocks || tree.idom[pred] == usize::MAX {
+                            return false;
+                        }
+                        let stop = if dominates(&tree.idom, b, pred) { b } else { tree.idom[b] };
+                        for &u in &region {
+                            visited[u] = false;
+                            can_escape[u] = false;
+                        }
+                        region.clear();
+                        stack.clear();
+                        stack.push(pred);
+                        visited[pred] = true;
+                        region.push(pred);
+                        while let Some(x) = stack.pop() {
+                            if x == stop {
+                                continue;
+                            }
+                            if x == 0 {
+                                return false;
+                            }
+                            for &p in &tree.preds[x] {
+                                if !visited[p] {
+                                    visited[p] = true;
+                                    region.push(p);
+                                    stack.push(p);
+                                }
+                            }
+                        }
+                        let mut changed_esc = true;
+                        while changed_esc {
+                            changed_esc = false;
+                            for &u in &region {
+                                if u == pred || u == stop || can_escape[u] {
+                                    continue;
+                                }
+                                let escapes = successors(self.blocks[u].term).iter().any(|&s| {
+                                    !visited[s]
+                                        || (stop == b && s == stop)
+                                        || (s != pred && s != stop && can_escape[s])
+                                });
+                                if escapes {
+                                    can_escape[u] = true;
+                                    changed_esc = true;
+                                }
+                            }
+                        }
+                        for &x in &region {
+                            let Some(Term::CondBr(c, t, f)) = self.blocks[x].term else {
+                                continue;
+                            };
+                            if is_u_at(c, x, uni, loop_div_exit) {
+                                continue;
+                            }
+                            if x == pred || x == stop {
+                                return false;
+                            }
+                            if !visited[t]
+                                || !visited[f]
+                                || (stop == b && (t == stop || f == stop))
+                                || can_escape[t]
+                                || can_escape[f]
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                }
+                Op::Call(f, args) => {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                    if short.starts_with("groupId.")
+                        || short.starts_with("waveReadLaneFirst.")
+                        || short.starts_with("waveActiveAllEqual.")
+                        || short.starts_with("waveActiveOp.")
+                        || short.starts_with("waveActiveBit.")
+                        || short == "waveAnyTrue"
+                        || short == "waveAllTrue"
+                        || short == "waveActiveBallot"
+                        || short == "createHandleFromBinding"
+                    {
+                        true
+                    } else if short.starts_with("cbufferLoadLegacy.") {
+                        args.get(1).is_some_and(|&h| is_u(h)) && args.get(2).is_some_and(|&row| is_u(row))
+                    } else if short == "createHandleFromHeap" {
+                        args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0)))
+                            || args.get(1).is_some_and(|&idx| is_u(idx))
+                    } else if short == "annotateHandle" {
+                        args.get(1).is_some_and(|&h| is_u(h))
+                    } else if short.starts_with("waveReadLaneAt.") {
+                        args.get(2).is_some_and(|&lane| is_u(lane))
+                    } else if short.starts_with("rawBufferLoad.") {
+                        self.raw_srv_load(id)
+                            && args.get(1).is_some_and(|&h| is_u(h))
+                            && args.get(2).is_some_and(|&idx| is_u(idx))
+                            && args.get(3).is_none_or(|&off| {
+                                matches!(off, V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef))
+                                    || is_u(off)
+                            })
+                    } else if short.starts_with("unary.")
+                        || short.starts_with("unaryBits.")
+                        || short.starts_with("binary.")
+                        || short.starts_with("tertiary.")
+                        || short.starts_with("isSpecialFloat.")
+                        || short.starts_with("dot")
+                    {
+                        args.iter().skip(1).all(|&a| is_u(a))
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        };
+
+        for id in 0..self.insts.len() as u32 {
+            if matches!(
+                self.insts[id as usize].op,
+                Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Extract(..) | Op::Select(..) | Op::Phi(..) | Op::Call(..)
+            ) {
+                uni[id as usize] = true;
+            }
+        }
+        let mut loop_div_exit: Vec<bool> = loops.iter().map(|lp| lp.always_divergent).collect();
+        loop {
+            let mut changed = false;
+            for (li, lp) in loops.iter().enumerate() {
+                if !loop_div_exit[li]
+                    && lp.exit_branches.iter().any(|&(xb, cond)| !is_u_at(cond, xb, &uni, &loop_div_exit))
+                {
+                    loop_div_exit[li] = true;
+                    changed = true;
+                }
+            }
+            for id in 0..self.insts.len() as u32 {
+                if uni[id as usize] && !op_uniform(id, def_block[id as usize], &uni, &loop_div_exit) {
+                    uni[id as usize] = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let div_exit_loops =
+            loops.into_iter().zip(loop_div_exit).filter_map(|(lp, div)| div.then_some(lp.in_loop)).collect();
+        WaveUniformity { uni, def_block, div_exit_loops }
+    }
+
+    /// [`FOLD`]: `waveReadLaneFirst` of a value the same in every lane where
+    /// it is read ([`Self::wave_uniformity`]) is the value, and a view taken
+    /// from the heap at such an index is marked uniform (`nonUniformIndex`
+    /// false) unless the view is read after leaving a loop that lanes leave
+    /// in different rounds. Returns whether one changed.
+    fn fold_uniform_wave_reads(&mut self) -> bool {
+        if !self.funcs.iter().any(|f| {
+            f.name.starts_with("dx.op.waveReadLaneFirst.") || f.name == "dx.op.createHandleFromHeap"
+        }) {
+            return false;
+        }
+        let uni = self.wave_uniformity();
+        let mut users: Vec<Vec<(usize, u32)>> = vec![Vec::new(); self.insts.len()];
+        if !uni.div_exit_loops.is_empty() {
+            for (b, blk) in self.blocks.iter().enumerate() {
+                for &id in blk.phis.iter().chain(&blk.body) {
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        if let V::Inst(src) = v {
+                            users[src as usize].push((b, id));
+                        }
+                    });
+                }
+            }
+        }
+        let handle_escapes_div_loop = |root_id: u32, def_b: usize| -> bool {
+            if !uni.div_exit_loops.iter().any(|in_loop| in_loop[def_b]) {
+                return false;
+            }
+            let mut work = vec![root_id];
+            let mut seen = vec![root_id];
+            while let Some(cur) = work.pop() {
+                for &(use_b, user_id) in &users[cur as usize] {
+                    if uni.div_exit_loops.iter().any(|in_loop| in_loop[def_b] && !in_loop[use_b]) {
+                        return true;
+                    }
+                    let passes = match &self.insts[user_id as usize].op {
+                        Op::Call(f, _) => self.funcs[*f as usize].name == "dx.op.annotateHandle",
+                        Op::Phi(..) | Op::Select(..) => true,
+                        _ => false,
+                    };
+                    if passes && !seen.contains(&user_id) {
+                        seen.push(user_id);
+                        work.push(user_id);
+                    }
+                }
+            }
+            false
+        };
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut clear_nu: Vec<usize> = Vec::new();
+        let mut any_repl = false;
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &id in &blk.body {
+                if let Op::Call(f, args) = &self.insts[id as usize].op {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    if name.starts_with("dx.op.waveReadLaneFirst.")
+                        && args.first().is_some_and(|&op| self.int_k(op) == Some((32, 118)))
+                        && let Some(&arg) = args.get(1)
+                        && uni.is_uniform_at(arg, b)
+                    {
+                        repl[id as usize] = Some(arg);
+                        any_repl = true;
+                    } else if name == "dx.op.createHandleFromHeap"
+                        && let Some(&idx) = args.get(1)
+                        && let Some(&nu) = args.get(3)
+                        && self.int_k(nu) == Some((1, 1))
+                        && uni.is_uniform_at(idx, b)
+                        && !handle_escapes_div_loop(id, b)
+                    {
+                        clear_nu.push(id as usize);
+                    }
+                }
+            }
+        }
+        if !any_repl && clear_nu.is_empty() {
+            return false;
+        }
+        if !clear_nu.is_empty() {
+            let f_false = self.bool(false);
+            for id in clear_nu {
+                if let Op::Call(_, ref mut args) = self.insts[id].op {
+                    args[3] = f_false;
+                }
+            }
+        }
+        if any_repl {
+            for inst in &mut self.insts {
+                map_operands(&mut inst.op, |v| resolve(&repl, v));
+            }
+            // The replaced reads have no reader left.
+            for blk in &mut self.blocks {
+                blk.body.retain(|&i| repl[i as usize].is_none());
+                if let Some(Term::CondBr(c, t, f)) = blk.term {
+                    blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                }
+            }
+        }
+        true
     }
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
