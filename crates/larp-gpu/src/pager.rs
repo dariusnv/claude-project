@@ -469,18 +469,20 @@ impl State {
         }
     }
 
-    /// The resting blocks whose reads are done go back to the free ones.
+    /// The resting blocks whose reads are done go back to the free ones, as
+    /// a block given back unwritten does ([`State::give`]).
     fn settle(&mut self) {
         let base = self.base;
-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        let mut done = Vec::new();
         settle_resting(
-            resting,
+            &mut self.resting,
             |page, order| Self::written_at(base, page, order),
-            |page, order, committed| {
-                Self::decommit_at(base, page, committed);
-                buddy.give(page, order);
-            },
+            |page, order, committed| done.push((page, order, committed)),
         );
+        for (page, order, committed) in done {
+            self.let_go(page, committed);
+            self.buddy.give(page, order);
+        }
     }
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
