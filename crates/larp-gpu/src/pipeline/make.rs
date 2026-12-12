@@ -173,9 +173,12 @@ pub(crate) struct Pending {
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
     /// Set (`SeqCst`) immediately after [`made`] is populated, paired with
-    /// [`DONE_WAITERS`] so [`notify_done`] skips locking [`DONE`] with zero
+    /// [`Pending::waiters`] so [`notify_done`] skips locking [`DONE`] with zero
     /// missed wakeups.
     done: AtomicBool,
+    /// Title threads sleeping on [`DONE`] until it is made ([`DoneWaiter`]),
+    /// updated with `SeqCst`: its completion wakes them, and only them.
+    waiters: AtomicU32,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -218,6 +221,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             dropped_once: AtomicBool::new(false),
             done: AtomicBool::new(false),
+            waiters: AtomicU32::new(0),
             base: None,
             last_lru_frame: AtomicU64::new(u64::MAX),
         }
@@ -240,6 +244,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             dropped_once: AtomicBool::new(false),
             done: AtomicBool::new(false),
+            waiters: AtomicU32::new(0),
             base: Some(base.clone()),
             last_lru_frame: AtomicU64::new(u64::MAX),
         }
@@ -322,7 +327,7 @@ impl Pending {
             },
         );
         let Some(made) = warmed else {
-            notify_done();
+            notify_done(self);
             return;
         };
         // A worker or the progress thread can pause retention while the driver builds.
@@ -336,7 +341,7 @@ impl Pending {
         } else {
             drop(made);
         }
-        notify_done();
+        notify_done(self);
     }
 
     /// Leaves a disk-warmed pipeline available to be queued by its first
@@ -538,18 +543,19 @@ impl SystemCommit {
     }
 }
 
-/// Signalled whenever a worker has made a pipeline.
+/// Signalled whenever a worker has made a pipeline a title thread waits
+/// for.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
-/// Active waiters sleeping on [`DONE`], updated with `SeqCst` so
-/// [`notify_done`] skips locking [`DONE`] when 0 without losing a wakeup.
-static DONE_WAITERS: AtomicUsize = AtomicUsize::new(0);
 
-struct DoneWaiter<'a>(&'a AtomicUsize);
+/// A title thread sleeping on [`DONE`] until a pipeline is made, counted in
+/// its [`Pending::waiters`] (`SeqCst`, before it looks at `done`) so
+/// [`notify_done`] skips locking [`DONE`] when 0 without losing a wakeup.
+struct DoneWaiter<'a>(&'a AtomicU32);
 
 impl<'a> DoneWaiter<'a> {
-    fn enter(waiters: &'a AtomicUsize) -> Self {
-        waiters.fetch_add(1, Ordering::SeqCst);
-        Self(waiters)
+    fn enter(p: &'a Pending) -> Self {
+        p.waiters.fetch_add(1, Ordering::SeqCst);
+        Self(&p.waiters)
     }
 }
 
@@ -559,16 +565,14 @@ impl Drop for DoneWaiter<'_> {
     }
 }
 
-fn notify_done_in(waiters: &AtomicUsize, done: &(Mutex<()>, Condvar)) {
-    if waiters.load(Ordering::SeqCst) != 0 {
-        let (lock, cond) = done;
+/// `p` was made (or its making ended): the title threads waiting for it
+/// wake. A completion no thread waits for takes no lock and wakes none.
+fn notify_done(p: &Pending) {
+    if p.waiters.load(Ordering::SeqCst) != 0 {
+        let (lock, cond) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         cond.notify_all();
     }
-}
-
-fn notify_done() {
-    notify_done_in(&DONE_WAITERS, &DONE);
 }
 
 /// Pipelines queued and not made yet.
@@ -695,7 +699,7 @@ fn wait_for(p: &Arc<Pending>) {
         boost_maker(p);
         let (lock, done) = &DONE;
         if !p.is_done() {
-            let _waiter = DoneWaiter::enter(&DONE_WAITERS);
+            let _waiter = DoneWaiter::enter(p);
             let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
             while !p.is_done() {
                 held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
@@ -780,22 +784,16 @@ static HERE_NOW: AtomicU64 = AtomicU64::new(0);
 /// worker that takes it raises itself then, the ask being made before
 /// ([`boost_on_pop`]).
 fn until_made(p: &Pending, left: Duration) {
-    until_made_in(p, left, &DONE_WAITERS, &DONE, boost_maker);
+    until_made_in(p, left, &DONE, boost_maker);
 }
 
-fn until_made_in(
-    p: &Pending,
-    left: Duration,
-    waiters: &AtomicUsize,
-    done: &(Mutex<()>, Condvar),
-    mut boost: impl FnMut(&Pending),
-) {
+fn until_made_in(p: &Pending, left: Duration, done: &(Mutex<()>, Condvar), mut boost: impl FnMut(&Pending)) {
     if p.is_done() {
         return;
     }
     let started = Instant::now();
     let (lock, cond) = done;
-    let _waiter = DoneWaiter::enter(waiters);
+    let _waiter = DoneWaiter::enter(p);
     loop {
         boost(p);
         let held = lock.lock().unwrap_or_else(|e| e.into_inner());
