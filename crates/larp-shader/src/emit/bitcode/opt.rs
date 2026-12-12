@@ -16,7 +16,9 @@
 //!   power of two, `dx.op` integer arithmetic on constants; and, from a
 //!   bound on a value ([`Module::known_u32_max`]), a `UMin` it cannot pass,
 //!   a mask of bits it cannot have, a shift there and back that loses no
-//!   bit. Float
+//!   bit, an unsigned compare with a constant it cannot reach, the bits of
+//!   `(1 << s) - 1`. In a module of 32-lane waves a lane's index is below
+//!   32 and a ballot's other words are zero. Float
 //!   arithmetic is left alone: `x + 0.0` and `x * 1.0` are not `x` for
 //!   every `x`; but a legacy multiply's zero guard
 //!   (`select(a == 0 || b == 0, +0.0, a * b)`) is the product where the
@@ -1400,6 +1402,21 @@ impl Module {
                 if a == b {
                     return Some(self.bool(holds(0, 0, 32)));
                 }
+                // A value that cannot reach the constant it is compared with
+                // (a lane's index with a wave's size).
+                if let Some((bits, k)) = self.int_k(b)
+                    && bits <= 32
+                    && matches!(p, pred::EQ | pred::NE | pred::IUGT | pred::IUGE | pred::IULT | pred::IULE)
+                {
+                    let max = u64::from(self.known_u32_max(a, BOUND_DEPTH));
+                    let below = match p {
+                        pred::IUGT | pred::IULE => max <= k,
+                        _ => max < k,
+                    };
+                    if below {
+                        return Some(self.bool(matches!(p, pred::NE | pred::IULT | pred::IULE)));
+                    }
+                }
                 // A bit widened and tested again is the bit.
                 if p == pred::NE
                     && self.int_k(b).is_some_and(|k| k.1 == 0)
@@ -1541,6 +1558,15 @@ impl Module {
                     _ => None,
                 }
             }
+            // A ballot of 32 lanes has no bits in its other words.
+            Op::Extract(x, 1..=3)
+                if self.wave32
+                    && let V::Inst(c) = x
+                    && let Op::Call(f, _) = self.insts[c as usize].op
+                    && self.funcs[f as usize].name == "dx.op.waveActiveBallot" =>
+            {
+                Some(self.k(ty, 32, 0))
+            }
             Op::Call(..) => self.fold_call(i, changed),
             _ => None,
         }
@@ -1677,6 +1703,18 @@ impl Module {
                 (Some(31), Some(x)) => Some(x.count_ones()),
                 (Some(32), Some(0)) => Some(u32::MAX),
                 (Some(32), Some(x)) => Some(x.trailing_zeros()),
+                // The bits of `(1 << s) - 1` with `s` below 32: `s`.
+                (Some(31), None)
+                    if let V::Inst(m) = x
+                        && let Op::Bin(Bin::Sub, sh, one) = self.insts[m as usize].op
+                        && k(one) == Some(1)
+                        && let V::Inst(sh) = sh
+                        && let Op::Bin(Bin::Shl, one, s) = self.insts[sh as usize].op
+                        && k(one) == Some(1)
+                        && self.known_u32_max(s, BOUND_DEPTH) < 32 =>
+                {
+                    return Some(s);
+                }
                 _ => None,
             },
             ("dx.op.unary.i32", &[op, x]) if k(op) == Some(30) => k(x).map(u32::reverse_bits),
