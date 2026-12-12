@@ -193,33 +193,25 @@ pub fn arena_at(global: usize) {
     ARENA.store(global, Ordering::Release);
 }
 
-/// The title's arena object and its vtable entry at `slot`; `None` without one (not known for
-/// this build, none made yet, or after the device's end).
-fn arena_entry(slot: u64) -> Option<(u64, u64)> {
-    let global = ARENA.load(Ordering::Acquire) as u64;
-    let arena = read::<u64>(global).filter(|&a| a != 0)?;
-    let entry = read::<u64>(read::<u64>(arena)? + slot).filter(|&f| f != 0)?;
-    Some((arena, entry))
-}
-
-/// The size of the range the title's structure arena handed out at `at` (on its 256 bytes), 0
-/// for an address it did not hand out or without an arena. By the allocator's own size entry
-/// (its vtable's +0x48, (this, address)), which takes a lock of the title's: call it with no
-/// lock of the layer held.
-pub(crate) fn handed_out(at: u64) -> u64 {
-    let Some((arena, entry)) = arena_entry(0x48) else { return 0 };
-    // SAFETY: the title's allocator's size entry, called as the title calls it.
-    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry as usize) };
-    size(arena, at)
-}
-
 /// Whether `at` lies in the title's structure arena's block (its vtable's +0xC0, (this,
-/// address), what `xmem_free_bvh` asks); false without an arena. A title lock, as
-/// [`handed_out`].
-pub(crate) fn in_arena(at: u64) -> bool {
-    let Some((arena, entry)) = arena_entry(0xC0) else { return false };
+/// address), what `xmem_free_bvh` asks), and if so the size of the range the arena handed out
+/// at `at` (on its 256 bytes), 0 for an address it did not hand out, by the allocator's own
+/// size entry (its vtable's +0x48, (this, address)), asked second. `(false, 0)` without an
+/// arena (not known for this build, none made yet, or after the device's end). Both entries
+/// take a lock of the title's: call it with no lock of the layer held.
+pub(crate) fn arena_range(at: u64) -> (bool, u64) {
+    let global = ARENA.load(Ordering::Acquire) as u64;
+    let Some(arena) = read::<u64>(global).filter(|&a| a != 0) else { return (false, 0) };
+    let Some(vtable) = read::<u64>(arena) else { return (false, 0) };
+    let Some(owns) = read::<u64>(vtable + 0xC0).filter(|&f| f != 0) else { return (false, 0) };
     // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
-    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(entry as usize) };
-    owns(arena, at) != 0
+    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(owns as usize) };
+    if owns(arena, at) == 0 {
+        return (false, 0);
+    }
+    let Some(size) = read::<u64>(vtable + 0x48).filter(|&f| f != 0) else { return (true, 0) };
+    // SAFETY: the title's allocator's size entry, called as the title calls it.
+    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(size as usize) };
+    (true, size(arena, at))
 }
 

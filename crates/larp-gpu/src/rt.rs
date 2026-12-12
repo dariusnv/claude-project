@@ -1115,7 +1115,8 @@ pub(crate) fn freed(at: u64) -> bool {
         return true;
     }
     // The title's arena first: its entries take a lock of the title's.
-    if crate::bvh::in_arena(at) && crate::bvh::handed_out(at) != 0 {
+    let (own, size) = crate::bvh::arena_range(at);
+    if own && size != 0 {
         end_at(at);
         arrays_end(at, 1);
         return true;
@@ -1157,8 +1158,7 @@ pub(crate) fn freed(at: u64) -> bool {
 /// entries, which take a lock of the title's: with no lock of the layer held.
 #[allow(clippy::type_complexity)]
 fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)>)> {
-    let in_arena = crate::bvh::in_arena(dest);
-    let handed = if in_arena { crate::bvh::handed_out(dest) } else { 0 };
+    let (in_arena, handed) = crate::bvh::arena_range(dest);
     let b = blocks();
     let (&base, block) = b.by_gpu.range(..=dest).next_back()?;
     if dest >= base + block.len {
