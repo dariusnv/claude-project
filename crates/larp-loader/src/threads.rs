@@ -155,7 +155,7 @@ fn end_other_threads(keep: &[u32]) {
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_TERMINATE, TerminateThread,
-        THREAD_QUERY_INFORMATION,
+        THREAD_QUERY_INFORMATION, THREAD_SYNCHRONIZE, WaitForMultipleObjects,
     };
     // SAFETY: plain queries of the calling process and thread.
     let (process, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
@@ -189,17 +189,30 @@ fn end_other_threads(keep: &[u32]) {
         if new.is_empty() {
             break;
         }
+        let mut ending = Vec::new();
         for id in new {
             // SAFETY: a thread of this process, which is exiting.
             unsafe {
-                let thread = OpenThread(THREAD_TERMINATE | THREAD_QUERY_INFORMATION, 0, id);
+                let thread = OpenThread(THREAD_TERMINATE | THREAD_QUERY_INFORMATION | THREAD_SYNCHRONIZE, 0, id);
                 if !thread.is_null() {
-                    if !starts_in(thread, c"ntdll.dll") {
-                        TerminateThread(thread, 0);
+                    if !starts_in(thread, c"ntdll.dll") && TerminateThread(thread, 0) != 0 {
+                        ending.push(thread);
+                    } else {
+                        CloseHandle(thread);
                     }
-                    CloseHandle(thread);
                 }
             }
+        }
+        // A terminated thread ends some time after `TerminateThread`
+        // returns: the detach waits until they have (half a second at most
+        // for each 64).
+        for threads in ending.chunks(64) {
+            // SAFETY: open handles of ours, at most 64.
+            unsafe { WaitForMultipleObjects(threads.len() as u32, threads.as_ptr(), 1, 500) };
+        }
+        for thread in ending {
+            // SAFETY: an open handle of ours.
+            unsafe { CloseHandle(thread) };
         }
     }
 }
