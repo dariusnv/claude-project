@@ -1357,7 +1357,10 @@ impl Drop for Span {
 // holds from its scan until it waits.
 
 /// A thread's read in place: `[at, end)` while `seq` is odd. Taken by one
-/// thread at a time (`taken`).
+/// thread at a time (`taken`). A line of memory to itself: each read writes
+/// its slot three times, and two slots on one line would send it back and
+/// forth between the two threads that read at once.
+#[repr(align(64))]
 struct ReadSlot {
     seq: std::sync::atomic::AtomicUsize,
     at: std::sync::atomic::AtomicUsize,
