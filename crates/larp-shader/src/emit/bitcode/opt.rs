@@ -25,8 +25,11 @@
 //!   every `x`; but a legacy multiply's zero guard
 //!   (`select(a == 0 || b == 0, +0.0, a * b)`) is the product where the
 //!   factors' signs and bounds make it give the same bits with and
-//!   without denormals flushed, and a float is not equal to zero where it
-//!   cannot be zero or a denormal (at least a positive normal constant).
+//!   without denormals flushed, and, once the rounds are done, the product
+//!   plus +0.0 where the other factor is a normal constant above 1 in
+//!   magnitude (an `fadd` nothing here folds away); a float is not equal to
+//!   zero where it cannot be zero or a denormal (at least a positive normal
+//!   constant).
 //!   A join whose values are all float bits (a float register carried
 //!   round a loop as an integer) joins the floats, and a bitcast of a
 //!   select nothing else reads, of values already in the other type,
@@ -623,6 +626,9 @@ impl Module {
                     break;
                 }
             }
+            if passes & FOLD != 0 {
+                self.add_zero_to_legacy_muls();
+            }
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -630,6 +636,29 @@ impl Module {
         }
         if passes & LOADS != 0 {
             self.sink();
+        }
+    }
+
+    /// [`FOLD`], once the rounds are done (where [`Self::fold_legacy_mul_select`]
+    /// has had every chance): a legacy multiply by a normal constant above 1
+    /// in magnitude, guarded for the other factor alone, is the product plus
+    /// +0.0 (`fadd`, no fast-math flags). A zero factor, or a denormal one
+    /// that the compare and the multiply both flush, gives `±0 + +0 = +0`;
+    /// any other gives a product that cannot be zero, unchanged by the add.
+    fn add_zero_to_legacy_muls(&mut self) {
+        let reached = self.reached();
+        for b in (0..self.blocks.len()).filter(|&b| reached[b]) {
+            for n in 0..self.blocks[b].body.len() {
+                let i = self.blocks[b].body[n];
+                if let Op::Select(c, t, f) = self.insts[i as usize].op
+                    && matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float)
+                    && let Some((_, k, true)) = self.match_legacy_mul_select(c, t, f)
+                    && self.float_k(k).is_some_and(|k| k.is_normal() && k.abs() > 1.0)
+                    && self.fold_legacy_mul_select(c, t, f).is_none()
+                {
+                    self.insts[i as usize].op = Op::Bin(Bin::Add, f, t);
+                }
+            }
         }
     }
 
