@@ -233,6 +233,11 @@ pub(crate) struct State {
     /// Per-list deduplication of `Constants::At` raw SRVs keyed by
     /// `(heap_key, buffer_raw, offset, aligned_size) -> slot`.
     const_at_cache: crate::host::FastMap<(usize, usize, u64, u64), u32>,
+    /// The single slots made to show a buffer view (a twin, a view taken
+    /// as a slot alone: [`State::shown_slot`]), by the title heap, the view
+    /// and the count of changes (`crate::descriptor::stage::seq`) the slot
+    /// was made under.
+    shown_slots: crate::host::FastMap<(usize, View, u64), u32>,
     /// The blocks the list handed out to the title (`list.rs`,
     /// `allocate_upload`) since its reset.
     upload_blocks: Vec<UploadBlock>,
@@ -2068,6 +2073,7 @@ impl State {
             table_slab,
             list_views,
             const_at_cache,
+            shown_slots,
             upload_blocks,
             part,
             scratch,
@@ -2133,6 +2139,7 @@ impl State {
         table_slab.clear();
         list_views.reuse();
         const_at_cache.reuse();
+        shown_slots.reuse();
         upload_blocks.reuse();
         *part = 0;
         scratch.clear();
@@ -2201,6 +2208,7 @@ impl State {
             host_input: _,
             recycled_clean: _,
             const_at_cache: _,
+            shown_slots: _,
             table_slab: _,
         } = self;
         let mut bytes = std::mem::size_of::<Self>()
@@ -4707,10 +4715,7 @@ impl State {
         let Some(view) = crate::descriptor::view(handle) else {
             return Some(host.title_null());
         };
-        let index = self.single(heap_key, host)?;
-        if let Some(resource) = host.make_held(index, &view) {
-            self.held.push(HeldResource(resource));
-        }
+        let index = self.shown_slot(host, heap_key, &view)?;
         readable(list, kind, &view, None);
         Some(index)
     }
@@ -4729,11 +4734,30 @@ impl State {
         twin: &View,
         kind: ResourceType,
     ) -> Option<u32> {
+        let index = self.shown_slot(host, heap_key, twin)?;
+        readable(list, kind, view, None);
+        Some(index)
+    }
+
+    /// A single slot of the list's made to show `shown`, the host resource
+    /// it shows held by the list. A buffer view's slot is made once while
+    /// the count of changes stands and read by every later bind of the
+    /// list: what it shows is the view's bytes in the host copies `find`
+    /// answers with, which stand while no change is told. None if no single
+    /// slot is free.
+    fn shown_slot(&mut self, host: &crate::descriptor::host::HostHeap, heap_key: usize, shown: &View) -> Option<u32> {
+        // Before the making: a change it does not see moves the count after.
+        let key = shown.is_buffer().then(|| (heap_key, shown.clone(), crate::descriptor::stage::seq()));
+        if let Some(&index) = key.as_ref().and_then(|k| self.shown_slots.get(k)) {
+            return Some(index);
+        }
         let index = self.single(heap_key, host)?;
-        if let Some(resource) = host.make_held(index, twin) {
+        if let Some(resource) = host.make_held(index, shown) {
             self.held.push(HeldResource(resource));
         }
-        readable(list, kind, view, None);
+        if let Some(key) = key {
+            self.shown_slots.insert(key, index);
+        }
         Some(index)
     }
 
