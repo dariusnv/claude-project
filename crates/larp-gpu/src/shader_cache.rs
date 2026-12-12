@@ -147,7 +147,7 @@ fn cached(
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
-        if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
+        if let Some(shader) = std::fs::read(&path).ok().and_then(decode) {
             return Ok(shader);
         }
         let _ = std::fs::remove_file(&path);
@@ -155,7 +155,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -191,14 +191,14 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
-/// Little-endian words and length-prefixed lists.
+/// The DXIL first, so that a read entry's buffer becomes the DXIL where it
+/// is ([`decode`]); then the other fields as little-endian words and
+/// length-prefixed lists; last the DXIL's length and [`MAGIC`].
 fn encode(s: &HostShader) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
+    let mut out = s.dxil.clone();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
     word(&mut out, stage);
-    word(&mut out, s.dxil.len() as u32);
-    out.extend(&s.dxil);
     word(&mut out, s.user_data.len() as u32);
     for u in &s.user_data {
         for v in [u.index, u32::from(u.slot), root_code(u.root), u.dword] {
@@ -250,10 +250,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.dxil.len() as u32);
+    out.extend(MAGIC);
     out
 }
 
-fn decode(bytes: &[u8]) -> Option<HostShader> {
+fn decode(mut bytes: Vec<u8>) -> Option<HostShader> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -269,12 +271,14 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             Some(self.take(n)?.to_vec())
         }
     }
-    let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
+    let (rest, magic) = bytes.split_last_chunk::<4>()?;
+    let (rest, len) = rest.split_last_chunk::<4>()?;
+    let len = u32::from_le_bytes(*len) as usize;
+    if magic != MAGIC || len > rest.len() {
         return None;
     }
+    let mut r = Reader(&rest[len..]);
     let stage = *STAGES.get(r.word()? as usize)?;
-    let dxil = r.list()?;
     let n = r.word()? as usize;
     let mut user_data = Vec::with_capacity(n.min(256));
     for _ in 0..n {
@@ -322,9 +326,13 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
-    r.0.is_empty().then_some(HostShader {
+    if !r.0.is_empty() {
+        return None;
+    }
+    bytes.truncate(len);
+    Some(HostShader {
         stage,
-        dxil,
+        dxil: bytes,
         user_data,
         samplers,
         static_samplers,
