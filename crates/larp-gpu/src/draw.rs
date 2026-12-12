@@ -3664,16 +3664,13 @@ impl State {
         let x = x.min(65_535);
         let ready = self.prepare(list, &p, false, true);
         self.pipeline_back(p);
-        let ran = ready
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
-                    true
-                }
-                Err(_) => false,
-            };
-        self.queried(list, ran);
+        if ready {
+            // (The list's `list7`, cast once when it was made: a cast here
+            // asked the list for its interface at every mesh dispatch.)
+            // SAFETY: an open list with everything set.
+            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+        }
+        self.queried(list, ready);
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
