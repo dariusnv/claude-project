@@ -57,6 +57,9 @@ pub(crate) struct Heap {
     /// 3); slots written before wait in `pending`.
     host: std::sync::OnceLock<Option<host::HostHeap>>,
     pending: std::sync::Mutex<Vec<u32>>,
+    /// Held while the host heap is made ([`Heap::host`]), so it is made
+    /// once.
+    init: std::sync::Mutex<()>,
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -81,19 +84,26 @@ impl Heap {
         {
             return None;
         }
+        let _init = self.init.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = self.host.get() {
+            return h.as_ref();
+        }
+        // Made with no lock over the waiting writes held: a write meanwhile
+        // waits in `pending` too, and is replayed with the rest.
+        let made = increment(self.desc.kind)
+            .and_then(|step| Some((u64::from(step), host::HostHeap::new(self.samplers(), self.desc.count)?)));
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // A recorder can take the fast path as soon as the OnceLock is
         // initialized. Publish only after replaying the queued writes.
-        self.host
-            .get_or_init(|| {
-                let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
-                }
-                Some(h)
-            })
-            .as_ref()
+        let h = made.map(|(step, h)| {
+            for i in pending.drain(..) {
+                h.mirror(i, self.start + u64::from(i) * step, false);
+            }
+            h
+        });
+        let _ = self.host.set(h);
+        drop(pending);
+        self.host.get().and_then(Option::as_ref)
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -1699,6 +1709,7 @@ pub(crate) extern "system" fn create_heap(
         memory,
         host: std::sync::OnceLock::new(),
         pending: Default::default(),
+        init: Default::default(),
     });
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
