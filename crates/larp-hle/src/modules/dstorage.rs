@@ -246,11 +246,23 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// The file's length, asked of the host once ([`File::len`]).
+    len: OnceLock<u64>,
 }
 
 impl File {
     fn new(file: std::fs::File, id: Option<store::FileId>) -> Self {
-        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(false), id }
+        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(false), id, len: OnceLock::new() }
+    }
+
+    /// The file's length: asked of the host at the first read and kept. The
+    /// title's files are read-only archives, the same length while open.
+    fn len(&self) -> std::io::Result<u64> {
+        if let Some(&len) = self.len.get() {
+            return Ok(len);
+        }
+        let len = self.file.metadata()?.len();
+        Ok(*self.len.get_or_init(|| len))
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -1247,10 +1259,8 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     }
     // SAFETY: a file object we created; `QueuedRequest` holds a reference on
     // it until the request finishes.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
-    let file_len = file.metadata().map_err(|error| from_win32(&error))?.len();
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let file_len = state.len().map_err(|error| from_win32(&error))?;
     if request
         .offset
         .checked_add(u64::from(request.source_size))
