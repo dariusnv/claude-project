@@ -5201,7 +5201,7 @@ impl Host {
         // (A texture the host had no memory for has no copy and no state.)
         fn find(
             seen: &mut Vec<Seen>,
-            seen_idx: &mut std::collections::HashMap<usize, usize>,
+            seen_idx: &mut FastMap<usize, usize>,
             hosted: &std::sync::Arc<Hosted>,
         ) -> Option<usize> {
             let key = std::sync::Arc::as_ptr(hosted) as usize;
@@ -5226,7 +5226,7 @@ impl Host {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         let mut seen: Vec<Seen> = Vec::new();
-        let mut seen_idx: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        let mut seen_idx: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
@@ -5237,10 +5237,14 @@ impl Host {
                 let mut barriers = Vec::new();
                 let mut wave_ops: Vec<WaveOp<'_>> = Vec::new();
                 let mut wave_gen: u32 = 1;
-                let flush_wave = |list: &ID3D12GraphicsCommandList,
-                                  seen: &[Seen],
-                                  barriers: &mut Vec<D3D12_RESOURCE_BARRIER>,
-                                  wave_ops: &mut Vec<WaveOp<'_>>| {
+                // Whether the list has anything to run (a list of handles'
+                // shows alone may not).
+                let mut recorded = false;
+                let mut flush_wave = |list: &ID3D12GraphicsCommandList,
+                                      seen: &[Seen],
+                                      barriers: &mut Vec<D3D12_RESOURCE_BARRIER>,
+                                      wave_ops: &mut Vec<WaveOp<'_>>| {
+                    recorded |= !barriers.is_empty() || !wave_ops.is_empty();
                     if !barriers.is_empty() {
                         list.ResourceBarrier(barriers);
                         barriers.clear();
@@ -5325,10 +5329,13 @@ impl Host {
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
+                    recorded = true;
                 }
                 (|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if recorded {
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    }
                     Ok(())
                 })()?;
                 Ok(())
