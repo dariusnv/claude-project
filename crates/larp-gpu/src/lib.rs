@@ -22,6 +22,7 @@ mod ahead;
 mod heaps;
 mod sparse;
 pub mod cardmem;
+mod bgidle;
 mod drivercache;
 mod ownedslab;
 pub mod heapfeed;

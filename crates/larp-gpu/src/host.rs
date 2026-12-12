@@ -1267,6 +1267,7 @@ fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         let device = create_host_device()?;
+        crate::bgidle::start();
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
