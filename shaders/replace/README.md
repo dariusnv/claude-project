@@ -66,6 +66,7 @@ the program reads, the title's root parameter, its type and the dword within it:
 | `Other(259)` | the bytes (0 to 15) the raw view bound for that root view begins before the title's address: add it to every byte offset through that view |
 | `Other(260)` | the first thread group in x of this part of a dispatch: a 1-D dispatch of more than 65,535 groups runs in parts; add it to `SV_GroupID.x` |
 | `Other(261)` + k | not read: names the structure view whose host top level is bound at `t<248+k>` (a substituted walk's, or a declared one: "Ray tracing") |
+| `Other(266)` | 0, which a graphics stage adds to the row of every other user-data read (below, "Per stage") |
 
 A dword not in the list is not filled. Constant numbers: `larp_shader::emit::USER_*`,
 `emit::sites::USER_RTAS`.
@@ -146,6 +147,13 @@ samplers from the console's sampler words. One the translation uses for comparis
   translator's). Pixel outputs are plain 32-bit values. A mesh program keeps the console's lanes per group,
   its vertex and primitive maxima, triangles; the host draws `DispatchMesh(x, 1, 1)`. A mismatch shows as
   "host pipeline refused" after the "shader replaced" line.
+- **User data in a vertex, pixel or mesh program** is read as the translation reads it: every row but the
+  zero dword's own at `row + zero`. The zero dword is the one the interface lists as `Other(266)`, which the
+  host sets to 0: with it at dword 17, `#define UD_ZERO (ud[4].y)` and then `ud[2 + UD_ZERO].x`
+  (`foliage_mesh_common.hlsli`). NVIDIA's drivers return stale values for some reads of root constants at a
+  row the code names, in pixel programs of mesh-shader pipelines (objects drawn black or flashing;
+  `larp_shader::emit::USER_ZERO`); a row the driver cannot know when it compiles the program is always right.
+  Compute programs read their rows plainly.
 
 ## Ray tracing
 
