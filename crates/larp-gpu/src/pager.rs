@@ -376,8 +376,8 @@ fn settle_resting(
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 /// Pages of the arena given back that stay committed, without a decommit
-/// and a fresh commit: 256 MB.
-const KEEP_PAGES: u32 = ((256u64 << 20) / PAGE as u64) as u32;
+/// and a fresh commit: 1 GiB.
+const KEEP_PAGES: u32 = ((1u64 << 30) / PAGE as u64) as u32;
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
