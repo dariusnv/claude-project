@@ -352,8 +352,9 @@ mod copy {
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
-    /// it. A changed panel is drawn into a new buffer; the one before lives
-    /// on with the lists that copy from it.
+    /// it. A changed panel is drawn into a new buffer; the one before is
+    /// retired as it is replaced (`crate::host::retire`), so it lives on
+    /// with the lists that copied from it.
     struct Drawn {
         output: (u32, u32, i32),
         buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
@@ -466,9 +467,7 @@ mod copy {
 
     /// Records into `list` the copies of the panels shown into `back` (in
     /// the copy-destination state, `width` x `height` of `format`), sending
-    /// a changed panel to be drawn and taking one drawn. Returns the buffers copied from, which
-    /// the caller keeps until the list has run; `None` if nothing was
-    /// recorded.
+    /// a changed panel to be drawn and taking one drawn.
     pub(crate) fn record(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -476,14 +475,13 @@ mod copy {
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
-    ) -> Option<Vec<ID3D12Resource>> {
-        let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
-            .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
-            .collect();
-        (!buffers.is_empty()).then_some(buffers)
+    ) {
+        let Some(texel) = texel(format) else { return };
+        for &place in &PLACES {
+            if SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
+                record_one(host, list, back, format, texel, width, height, place);
+            }
+        }
     }
 
     /// [`record`] for the panel at `place`.
@@ -497,11 +495,13 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+    ) {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let output = (width, height, format.0);
-        if drawn.as_ref().is_some_and(|d| d.output != output) {
-            *drawn = None;
+        if drawn.as_ref().is_some_and(|d| d.output != output)
+            && let Some((old, _)) = drawn.take().and_then(|d| d.buffer)
+        {
+            crate::host::retire(old);
         }
         let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, drawing: 0 });
         // Drawn outside the place's lock, which a show takes.
@@ -517,9 +517,11 @@ mod copy {
             let (w, h) = size(&panel);
             if px(w + 2 * INSET) > width || px(h + 2 * INSET) > height {
                 // Not shown, and not tried again until it changes.
-                d.buffer = None;
+                if let Some((old, _)) = d.buffer.take() {
+                    crate::host::retire(old);
+                }
                 d.number = number;
-                return None;
+                return;
             }
             d.drawing = number;
             send(host, Job { place, number, panel, scale, texel, output });
@@ -532,7 +534,9 @@ mod copy {
         {
             match ready.buffer {
                 Some(buffer) => {
-                    d.buffer = Some(buffer);
+                    if let Some((old, _)) = d.buffer.replace(buffer) {
+                        crate::host::retire(old);
+                    }
                     d.number = ready.number;
                     d.inset = ready.inset;
                 }
@@ -540,11 +544,11 @@ mod copy {
                 None => d.drawing = 0,
             }
         }
-        let (buffer, footprint) = d.buffer.as_ref()?;
+        let Some((buffer, footprint)) = d.buffer.as_ref() else { return };
         let f = footprint.Footprint;
         let inset = d.inset;
         if f.Width + inset > width || f.Height + inset > height {
-            return None;
+            return;
         }
         let (x, y) = match place {
             Place::Corner => (inset, inset),
@@ -563,10 +567,9 @@ mod copy {
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
         };
         // SAFETY: an open list; the back buffer is a copy destination and
-        // holds the footprint at (x, y); the caller keeps the buffer until
-        // the list has run.
+        // holds the footprint at (x, y); the buffer is retired only when it
+        // is replaced, after this list is sent.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(buffer.clone())
     }
 }
 

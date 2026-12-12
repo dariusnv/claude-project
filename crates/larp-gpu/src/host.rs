@@ -9727,8 +9727,9 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
             // The layer's panel over the frame, if one shows.
-            let overlay =
-                if overlay_shown { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+            if overlay_shown {
+                crate::overlay::record(self, list, &back, format, width, height);
+            }
             crate::barriers::record_textures(list, &unread);
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
@@ -9741,10 +9742,6 @@ impl Host {
                     p.ahead[i].1 = self.execute_own(copy, textures);
                 }
                 None => self.execute(&[copy]),
-            }
-            if let Some(panel) = overlay {
-                // Until the list that copies from it has run.
-                retire(panel);
             }
             let _ = p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
             let now = std::time::Instant::now();
