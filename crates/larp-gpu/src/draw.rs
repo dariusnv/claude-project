@@ -4353,10 +4353,14 @@ impl State {
             // (a staged view's slot moved) is written with the rest anew, as
             // the draws recorded before read the list where it lies.
             let mut changed = false;
+            // (`bytes` is in the entries' order: the next of it is the only
+            // one an entry can be.)
+            let mut next_bytes = 0;
             for e in &mut built.entries {
                 let k = *e & tablefill::INDEX;
                 // (Bytes named by their place lie there for the run.)
-                if built.bytes.contains(&(k as TableSlot)) {
+                if built.bytes.get(next_bytes) == Some(&(k as TableSlot)) {
+                    next_bytes += 1;
                     continue;
                 }
                 let word = &mut built.words[k as usize];
