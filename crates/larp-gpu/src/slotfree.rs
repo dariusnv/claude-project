@@ -55,7 +55,9 @@
 //!
 //! What the push calls is the title's function as it was, which is a
 //! compare-and-exchange loop on the pool's globals and may run on any
-//! thread.
+//! thread. So [`send`] hands a large batch, holds and pushes, to a thread of
+//! this module's, off the submitting thread: the slots go back a little
+//! later, each still after its holds are ended.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
@@ -68,6 +70,9 @@ const FRAMES: u64 = 3;
 /// Slots waiting at most. The pool holds 327,680; a driven run frees up to
 /// some 2,800 a frame.
 const LIMIT: usize = 65_536;
+
+/// Ready slots from which [`send`] hands the batch to [`returner`]'s thread.
+const AWAY: usize = 64;
 
 struct Waiting {
     slot: u64,
@@ -224,7 +229,9 @@ pub fn defer(slot: u64) {
 /// Pushes the slots whose wait is over (module comment), each after the
 /// layer's hold on its host slot is ended; from [`defer`] and once a
 /// submission (`Host::submit`). The holds are ended outside the queue's
-/// lock: ending one takes the registry's lock and makes the host slot.
+/// lock: ending one takes the registry's lock and makes the host slot. Here
+/// a batch of [`AWAY`] slots or more is ended and pushed on [`returner`]'s
+/// thread.
 pub(crate) fn send() {
     let push = PUSH.load(Relaxed);
     if push == 0 || !HAS_WAITING.load(Acquire) {
@@ -244,7 +251,35 @@ pub(crate) fn send() {
         }
         out
     };
+    if ready.len() >= AWAY
+        && let Some(away) = returner()
+    {
+        if let Err(std::sync::mpsc::SendError((push, ready))) = away.send((push, ready)) {
+            finish_send(push, ready);
+        }
+        return;
+    }
     finish_send(push, ready);
+}
+
+/// The thread that ends the holds of [`send`]'s large batches and pushes
+/// their slots ([`finish_send`]), one batch after another in the order sent;
+/// `None` if it could not be made (the batches are done where they are).
+fn returner() -> Option<&'static std::sync::mpsc::Sender<(usize, Vec<u64>)>> {
+    static TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<(usize, Vec<u64>)>>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<u64>)>();
+        std::thread::Builder::new()
+            .name("larp-slot-return".into())
+            .spawn(move || {
+                while let Ok((push, ready)) = rx.recv() {
+                    finish_send(push, ready);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    })
+    .as_ref()
 }
 
 fn finish_send(push: usize, ready: Vec<u64>) {
