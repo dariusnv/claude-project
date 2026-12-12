@@ -295,6 +295,10 @@ pub(crate) struct FrameSet {
     /// Its number, never 0 and never another set's: what a record that
     /// carries one of its slots names it by.
     serial: u64,
+    /// The memory its views lie in: from the lowest start to the highest
+    /// end, as [`FRAMED_FROM`] and [`FRAMED_TO`] are for all sets.
+    from: AtomicU64,
+    to: AtomicU64,
     inner: Mutex<SetInner>,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -331,7 +335,12 @@ impl FrameSet {
                 framed: Vec::with_capacity(like.framed.len()),
             }
         });
-        let set = Arc::new(FrameSet { serial: SERIALS.fetch_add(1, Relaxed), inner: Mutex::new(inner) });
+        let set = Arc::new(FrameSet {
+            serial: SERIALS.fetch_add(1, Relaxed),
+            from: AtomicU64::new(u64::MAX),
+            to: AtomicU64::new(0),
+            inner: Mutex::new(inner),
+        });
         let mut open = OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner());
         open.retain(|s| s.strong_count() > 0);
         open.push(Arc::downgrade(&set));
@@ -355,6 +364,13 @@ impl FrameSet {
         }
         if framed.range.1 > FRAMED_TO.load(SeqCst) {
             FRAMED_TO.fetch_max(framed.range.1, SeqCst);
+        }
+        // (The same for this set's own memory.)
+        if framed.range.0 < self.from.load(SeqCst) {
+            self.from.fetch_min(framed.range.0, SeqCst);
+        }
+        if framed.range.1 > self.to.load(SeqCst) {
+            self.to.fetch_max(framed.range.1, SeqCst);
         }
         let framed = Arc::new(framed);
         heap.framed[slot as usize].store(Arc::as_ptr(&framed).cast_mut(), Release);
@@ -632,9 +648,18 @@ pub(crate) fn changed(start: u64, end: u64) {
         return;
     }
     let Some(heap) = heap() else { return };
-    let sets: Vec<Arc<FrameSet>> =
-        OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
-    for set in sets {
+    thread_local! {
+        /// The open sets one call looks through.
+        static SETS: std::cell::Cell<Vec<Arc<FrameSet>>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut sets = SETS.take();
+    sets.extend(OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade));
+    for set in &sets {
+        // (A set whose memory the change does not meet holds no view it
+        // meets: its bounds are widened before a view is among its views.)
+        if set.from.load(SeqCst) >= end || set.to.load(SeqCst) <= start {
+            continue;
+        }
         let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
         for f in inner.framed.iter().filter(|f| f.range.0 < end && start < f.range.1) {
             if heap.owner[f.slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
@@ -642,6 +667,8 @@ pub(crate) fn changed(start: u64, end: u64) {
             }
         }
     }
+    sets.clear();
+    SETS.set(sets);
 }
 
 /// How often a record's staged slot as [`quick`] gives it, or as [`take`]
