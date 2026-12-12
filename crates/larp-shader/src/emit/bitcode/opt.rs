@@ -7,7 +7,9 @@
 //! - [`DEAD`]: instructions without an effect whose result nothing reads
 //!   are left out (the lowering computes every dword of every register a
 //!   console instruction writes; a guarded write reads the register's old
-//!   value whether anything reads the new one or not).
+//!   value whether anything reads the new one or not). A group barrier of
+//!   the same mode as the one before it in its block, with only such
+//!   instructions between, goes.
 //! - [`FOLD`]: integer arithmetic on constants is done here, and identities
 //!   (`x + 0`, `x & -1`, a select between a value and itself, a cast there
 //!   and back, a join of one value) give their operand. So do integer
@@ -624,9 +626,42 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+            self.dedup_barriers();
         }
         if passes & LOADS != 0 {
             self.sink();
+        }
+    }
+
+    /// [`DEAD`]: a group barrier of the same mode as the barrier before it in
+    /// its block, with nothing between them but instructions without an
+    /// effect (no memory access, no wave operation), goes: every thread has
+    /// already met there and nothing between has anything to order.
+    fn dedup_barriers(&mut self) {
+        let Some(barrier) = self.funcs.iter().position(|f| f.name == "dx.op.barrier") else {
+            return;
+        };
+        let effects = self.effects();
+        let reached = self.reached();
+        for b in (0..self.blocks.len()).filter(|&b| reached[b]) {
+            let mut last = None;
+            let mut gone = Vec::new();
+            for &i in &self.blocks[b].body {
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && *f as usize == barrier
+                {
+                    let mode = args.get(1).and_then(|&m| self.int_k(m));
+                    if mode.is_some() && mode == last {
+                        gone.push(i);
+                    }
+                    last = mode;
+                } else if !matches!(self.class(&effects, i), Effect::Pure) {
+                    last = None;
+                }
+            }
+            if !gone.is_empty() {
+                self.blocks[b].body.retain(|i| !gone.contains(i));
+            }
         }
     }
 
