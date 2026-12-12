@@ -72,7 +72,7 @@ pub(crate) fn set_windows_identity(identity: Option<WindowsIdentity>) {
     let _ = WINDOWS_IDENTITY.set(identity);
 }
 
-type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
+type Pending = Mutex<HashMap<Arc<str>, Arc<[u8]>>>;
 
 const PACK_SHARDS: usize = 16;
 const PACK_IDX_MAGIC: &[u8; 8] = b"LARPPK01";
@@ -560,7 +560,7 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { pack: Arc<Pack>, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry { pack: Arc<Pack>, pending: Arc<Pending>, name: Arc<str>, blob: Arc<[u8]>, replace: bool },
     /// Flushes the pack index to disk.
     FlushIndex(Arc<Pack>),
     /// The list of the title's creations.
@@ -569,17 +569,18 @@ enum Job {
 
 /// Publishes the blob for this process and later runs.
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    let name: Arc<str> = name.into();
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
-    pending.insert(name.to_owned(), blob.clone());
+    pending.insert(name.clone(), blob.clone());
     COUNTS.queue.fetch_add(1, Relaxed);
     if !send(Job::Entry {
         pack: store.pack.clone(),
         pending: store.pending.clone(),
-        name: name.to_owned(),
+        name: name.clone(),
         blob,
         replace,
     }) {
-        pending.remove(name);
+        pending.remove(&*name);
         COUNTS.queue.fetch_sub(1, Relaxed);
     }
 }
