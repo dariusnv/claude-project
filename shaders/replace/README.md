@@ -15,9 +15,8 @@ place (or `shader-replace` beside it, a distribution's). The mechanism, the fold
 
 Include `view_heap_layout.hlsli` for the heap's null slot (`NULL_SLOT`), the end of the title's slots
 (`TITLE_LIMIT`) and the heap view's slot (`HEAP_VIEW_SLOT`). The view heap has 1,000,000 slots, the last one
-null (`larp_shader::emit::VIEW_HEAP_LIMIT`, `VIEW_TITLE_LIMIT`): the build passes that size to a source with
-the line `#include "view_heap_layout.hlsli"` (`-DLARP_VIEW_HEAP_SIZE=1000000u`), and the file's own default
-is the same. When packaging a build, copy all of `target/shader-replace/`, the `.views` and `.interface`
+null (`larp_shader::emit::VIEW_HEAP_LIMIT`, `VIEW_TITLE_LIMIT`): `LARP_VIEW_HEAP_SIZE` in the include is that
+size, and the build passes no definition of its own. When packaging a build, copy all of `target/shader-replace/`, the `.views` and `.interface`
 files with the containers.
 
 ## The one rule: you replace the code, not the interface
