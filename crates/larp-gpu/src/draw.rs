@@ -219,8 +219,9 @@ pub(crate) struct State {
     /// is taken out and put back by its pointer, at every bind of a table.
     lent: Option<Box<Built>>,
     /// Single dynamic slots the list took and has not used yet, and the
-    /// title heap they are of.
-    singles: (usize, Vec<u32>),
+    /// title heap they are of, for the last two heaps asked (the one asked
+    /// last first).
+    singles: [(usize, Vec<u32>); 2],
     /// Inline 4-byte-aligned bump-pointer scratch slab for `SLOT_TABLES`
     /// descriptor-slot lists, avoiding `HostList::scratch` Mutex locks and
     /// 256-byte padding on every table bind.
@@ -2192,8 +2193,10 @@ impl State {
         if let Some(b) = lent.as_mut() {
             b.reuse();
         }
-        singles.0 = 0;
-        singles.1.reuse();
+        for (key, free) in singles.iter_mut() {
+            *key = 0;
+            free.reuse();
+        }
         table_slab.clear();
         list_views.reuse();
         const_at_cache.reuse();
@@ -2286,7 +2289,8 @@ impl State {
             + retained_vec_payload_bytes(&table_slots[1])
             + retained_map_payload_bytes(persistent)
             + retained_vec_payload_bytes(built_pool)
-            + retained_vec_payload_bytes(&singles.1)
+            + retained_vec_payload_bytes(&singles[0].1)
+            + retained_vec_payload_bytes(&singles[1].1)
             + retained_map_payload_bytes(list_views)
             + retained_vec_payload_bytes(&upload_blocks.blocks)
             + retained_vec_payload_bytes(&scratch.values)
@@ -4857,10 +4861,15 @@ impl State {
     /// for this list, taken [`SINGLES_AT_ONCE`] at a time and held with the
     /// list's other dynamic slots until its submission has run.
     fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
-        if self.singles.0 != heap_key {
-            self.singles = (heap_key, Vec::new());
+        if self.singles[0].0 != heap_key {
+            // This heap's pool first: the other one, or a new one in place
+            // of it (whose slots stay unused with the list's dynamic ones).
+            if self.singles[1].0 != heap_key {
+                self.singles[1] = (heap_key, Vec::new());
+            }
+            self.singles.swap(0, 1);
         }
-        if let Some(index) = self.singles.1.pop() {
+        if let Some(index) = self.singles[0].1.pop() {
             return Some(index);
         }
         let (first, n) = match host.dynamic(SINGLES_AT_ONCE) {
@@ -4868,7 +4877,7 @@ impl State {
             None => (host.dynamic(1)?, 1),
         };
         self.dynamic.push((heap_key, first, n));
-        self.singles.1.extend((first + 1..first + n).rev());
+        self.singles[0].1.extend((first + 1..first + n).rev());
         Some(first)
     }
 
