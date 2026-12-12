@@ -345,6 +345,8 @@ struct State {
     /// run (1 to 16) the pages that have it.
     small: BTreeMap<u32, Small>,
     runs: [[BTreeSet<u32>; 17]; 2],
+    /// Per class, bit `run` set where `runs[class][run]` has a page.
+    run_mask: [u32; 2],
     /// Blocks given back while a storage read still wrote them (first
     /// page, order and committed pages): free again once it does not
     /// ([`State::settle`]).
@@ -395,6 +397,7 @@ impl State {
             blocks: BTreeMap::new(),
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
+            run_mask: [0; 2],
             resting: Vec::new(),
             kept_bits: vec![0; (pages as usize).div_ceil(64)],
             kept: 0,
@@ -579,6 +582,12 @@ impl State {
         } else {
             set.remove(&page);
         }
+        let mask = &mut self.run_mask[usize::from(s.gpu)];
+        if set.is_empty() {
+            *mask &= !(1 << run);
+        } else {
+            *mask |= 1 << run;
+        }
     }
 
     fn set_small(&mut self, page: u32, s: Small) {
@@ -594,7 +603,10 @@ impl State {
     /// for [`State::block`]).
     fn slots(&mut self, t: &Locked, n: u32, gpu: bool, settled: &mut bool) -> Option<usize> {
         if n <= 15 {
+            // Only the runs that have a page are looked in.
+            let mask = self.run_mask[usize::from(gpu)];
             let found = (n as usize..=16)
+                .filter(|&run| mask & 1 << run != 0)
                 .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
                 .min();
             if let Some(page) = found {
