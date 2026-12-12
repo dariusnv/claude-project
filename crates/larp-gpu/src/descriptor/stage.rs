@@ -1079,11 +1079,13 @@ fn within(runs: &[(u64, u64)], start: u64, end: u64) -> bool {
 }
 
 /// What a record's slot is, found with no lookup: its heap slot, whether
-/// it views a texture.
+/// it views a texture, and the slot it carries if that is what it is
+/// ([`take`] and [`find`] are given it, and only look at its owner again).
 #[derive(Clone, Copy)]
 pub(crate) struct Quick {
     pub(crate) index: u32,
     pub(crate) texture: bool,
+    carried: Option<Carried>,
 }
 
 /// The slot of the view record `r` names, if a kept view of the table
@@ -1098,13 +1100,14 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
             answers(key, r.generation).then_some(Quick {
                 index: key as u32,
                 texture: flags & TEXTURE != 0,
+                carried: None,
             })
         }
         PLACED | MIP => {
             if r.generation >> KIND_SHIFT == PLACED
                 && let Some(c) = carried(r)
             {
-                return Some(Quick { index: c.index, texture: false, });
+                return Some(Quick { index: c.index, texture: false, carried: Some(c) });
             }
             let (i, generation) = carried_entry(r)?;
             let key = PLACED_TABLE.made(i)?.key.load(Acquire);
@@ -1112,6 +1115,7 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
             answers(key, generation).then_some(Quick {
                 index: key as u32,
                 texture: flags & TEXTURE != 0,
+                carried: None,
             })
         }
         _ => None,
@@ -1119,6 +1123,7 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
 }
 
 /// A slot carried in a record ([`carry`]).
+#[derive(Clone, Copy)]
 struct Carried {
     index: u32,
     slot: u32,
@@ -1199,6 +1204,16 @@ fn carried(r: &Record) -> Option<Carried> {
         return None;
     }
     (heap.owner.get(slot as usize)?.load(Acquire) == c.serial).then_some(c)
+}
+
+/// What [`carried`] gives for record `r` now, where `quick` (of the same
+/// record) found its words ([`Quick::carried`]): their check is of the
+/// record alone, so only the owner is looked at again.
+fn carried_again(r: &Record, quick: Option<&Quick>) -> Option<Carried> {
+    match quick.and_then(|q| q.carried) {
+        Some(c) => (heap()?.owner.get(c.slot as usize)?.load(Acquire) == c.serial).then_some(c),
+        None => carried(r),
+    }
 }
 
 /// A staged view's slot as a live list takes it ([`take`], [`find`]), and
@@ -1303,12 +1318,12 @@ pub(crate) enum Got {
 /// those are the draw's): its staged view, found or made now, for the list
 /// being recorded, which is live ([`Live::begin`]): what it gives stands until that
 /// list ends. Nothing is taken for the list: no lock of what is found, no
-/// reference count.
-pub(crate) fn take(r: &Record) -> Got {
+/// reference count. `quick`: what [`quick`] gave for `r`, if it was asked.
+pub(crate) fn take(r: &Record, quick: Option<&Quick>) -> Got {
     match r.generation >> KIND_SHIFT {
         0 => take_kept(r.i, r.generation),
         PLACED => {
-            if let Some(c) = carried(r)
+            if let Some(c) = carried_again(r, quick)
                 && let Some(taken) = take_carried(&c)
             {
                 return Got::Staged(taken);
@@ -1321,15 +1336,15 @@ pub(crate) fn take(r: &Record) -> Got {
 }
 
 /// The staged view record `r` names, if there is one now; none made. For
-/// the list being recorded, as [`take`].
-pub(crate) fn find(r: &Record) -> Option<Taken> {
+/// the list being recorded, as [`take`] (and `quick` as there).
+pub(crate) fn find(r: &Record, quick: Option<&Quick>) -> Option<Taken> {
     match r.generation >> KIND_SHIFT {
         0 => {
             let e = entry_made(r.i)?;
             let kept = kept_answering(e, e.key.load(Acquire), r.generation, None)?;
             Some(Taken { shows: Shows::Kept(kept) })
         }
-        PLACED => match carried(r).and_then(|c| take_carried(&c)) {
+        PLACED => match carried_again(r, quick).and_then(|c| take_carried(&c)) {
             Some(taken) => Some(taken),
             None => match take_entry(r, false) {
                 Got::Staged(taken) => Some(taken),

@@ -4391,7 +4391,7 @@ impl State {
             {
                 return Some(lasts);
             }
-            if let Some(taken) = stage::find(&r)
+            if let Some(taken) = stage::find(&r, Some(&q))
                 && taken.index() == word
             {
                 return match readable(list, kind, taken.view(), Some(&taken)) {
@@ -4556,11 +4556,10 @@ impl State {
         if title.is_none() {
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
+        let quick = if staged_here && let Some(r) = &record { stage::quick(r) } else { None };
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
-        if staged_here
-            && let Some(r) = &record
-            && let Some(q) = stage::quick(r)
+        if let Some(q) = quick
             && let Some(n) = stage::numbered(q.index)
             && self.seen.named.test(n)
         {
@@ -4576,7 +4575,7 @@ impl State {
             if read { readable(list, kind, view, staged) } else { None }
         };
         let view = match record {
-            Some(r) if staged_here => match stage::take(&r) {
+            Some(r) if staged_here => match stage::take(&r, quick.as_ref()) {
                 Got::Staged(taken) => {
                     let index = taken.index();
                     let n = stage::numbered(index);
@@ -5230,7 +5229,7 @@ fn half_twins(
         let view = if heap.index(handle).is_none() {
             None
         } else if let Some(r) = crate::descriptor::staged_record(handle)
-            && let Some(taken) = crate::descriptor::stage::find(&r)
+            && let Some(taken) = crate::descriptor::stage::find(&r, None)
         {
             Some(taken.view().clone())
         } else {
