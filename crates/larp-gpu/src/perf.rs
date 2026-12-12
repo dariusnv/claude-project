@@ -253,8 +253,8 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
     let layer: Vec<String> = LAYER.iter().map(|(_, name)| format!("{name}_ms")).collect();
     let _ = writeln!(out, "frame,t_s,frame_ms,pace_ms,busy_ms,cpu_ms,{},{}", layer.join(","), COUNTED_NAMES.join(","));
     let mut stretch = Sums::default();
-    // Frame and busy times of the session, ms.
-    let mut session: Vec<(f64, f64)> = Vec::new();
+    // Frame and busy times of the session, ms (reordered by each session line).
+    let (mut session, mut session_busy): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
     let mut began = None;
     let (mut flushed, mut summed, mut minutes) = (Instant::now(), Duration::ZERO, 0);
     loop {
@@ -281,7 +281,8 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
             let _ = write!(out, ",{n}");
         }
         let _ = writeln!(out);
-        session.push((frame, busy));
+        session.push(frame);
+        session_busy.push(busy);
         stretch.frames.push(frame);
         stretch.busy += busy;
         stretch.cpu += cpu;
@@ -296,7 +297,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
             println!("perf           {}", stretch_line(&std::mem::take(&mut stretch)));
             if at >= Duration::from_secs(60 * (minutes + 1)) {
                 minutes = at.as_secs() / 60;
-                println!("perf           {}", session_line(&session, at));
+                println!("perf           {}", session_line(&mut session, &mut session_busy, at));
             }
         }
         if flushed.elapsed() >= Duration::from_secs(1) {
@@ -346,22 +347,28 @@ fn stretch_line(s: &Sums) -> String {
     line
 }
 
+/// The value at fraction `p` of `values`, which are reordered.
+fn select(values: &mut [f64], p: f64) -> f64 {
+    let at = ((values.len() - 1) as f64 * p).round() as usize;
+    *values.select_nth_unstable_by(at, f64::total_cmp).1
+}
+
 /// The session's frame rate, lows, frame and busy percentiles, and the
 /// frames longer than two at 60 per second.
-fn session_line(session: &[(f64, f64)], at: Duration) -> String {
-    let frames = sorted(session.iter().map(|f| f.0));
-    let busy = sorted(session.iter().map(|f| f.1));
+fn session_line(frames: &mut [f64], busy: &mut [f64], at: Duration) -> String {
+    let sum = frames.iter().sum::<f64>();
     let long = frames.iter().filter(|&&f| f > 1e3 / 30.0).count();
+    let (p99, p999, p50) = (select(frames, 0.99), select(frames, 0.999), select(frames, 0.5));
     format!(
         "session {:.1} min, {} frames: {:.1} fps, 1% low {:.1}, 0.1% low {:.1}; frame p50 {:.1} p99 {:.1} ms; busy p50 {:.1} p99 {:.1} ms; {long} frames over 33.3 ms",
         at.as_secs_f64() / 60.0,
         frames.len(),
-        frames.len() as f64 * 1e3 / frames.iter().sum::<f64>(),
-        1e3 / percentile(&frames, 0.99),
-        1e3 / percentile(&frames, 0.999),
-        percentile(&frames, 0.5),
-        percentile(&frames, 0.99),
-        percentile(&busy, 0.5),
-        percentile(&busy, 0.99),
+        frames.len() as f64 * 1e3 / sum,
+        1e3 / p99,
+        1e3 / p999,
+        p50,
+        p99,
+        select(busy, 0.5),
+        select(busy, 0.99),
     )
 }
