@@ -343,6 +343,24 @@ unsafe impl Send for HeldResource {}
 /// Slots of a [`Memo`].
 const MEMO_SLOTS: usize = 64;
 
+/// A host copy [`Memo::find_held`] gave, kept by the caller.
+enum Held {
+    /// The fed heap's, never let go (`crate::heapfeed::copy_holding`).
+    Fed(&'static std::sync::Arc<crate::shadow::Shadow>),
+    Counted(std::sync::Arc<crate::shadow::Shadow>),
+}
+
+impl std::ops::Deref for Held {
+    type Target = std::sync::Arc<crate::shadow::Shadow>;
+
+    fn deref(&self) -> &std::sync::Arc<crate::shadow::Shadow> {
+        match self {
+            Held::Fed(s) => s,
+            Held::Counted(s) => s,
+        }
+    }
+}
+
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
 /// length), one per slot by a hash of the two (a later answer takes the
 /// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change was told
@@ -384,6 +402,20 @@ impl Memo {
         if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
             return Some(fed);
         }
+        self.kept(address, len)
+    }
+
+    /// [`Memo::find`] for a caller that keeps the copy over a later ask:
+    /// the fed heap's copy lent (it is held for the run), another counted.
+    fn find_held(&mut self, address: u64, len: u64) -> Option<Held> {
+        if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
+            return Some(Held::Fed(fed));
+        }
+        self.kept(address, len).cloned().map(Held::Counted)
+    }
+
+    /// [`Memo::find`] of bytes outside the fed heap.
+    fn kept(&mut self, address: u64, len: u64) -> Option<&std::sync::Arc<crate::shadow::Shadow>> {
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
         let frame = crate::frame::current();
@@ -4985,12 +5017,12 @@ impl State {
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
-        // (Counted: held over the bind, which asks the memo again.)
-        let Some(args) = self.memo.find(arguments, len).cloned() else {
+        // (Held over the bind, which asks the memo again.)
+        let Some(args) = self.memo.find_held(arguments, len) else {
             return false;
         };
         let counter = match count {
-            Some(at) => match self.memo.find(at, 4).cloned() {
+            Some(at) => match self.memo.find_held(at, 4) {
                 Some(s) => Some((s, at)),
                 None => {
                     return false;
