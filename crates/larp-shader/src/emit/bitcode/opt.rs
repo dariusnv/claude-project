@@ -31,7 +31,8 @@
 //!   one way in is an unconditional branch continues the block it comes
 //!   from. What only one side of a select reads, through instructions read
 //!   once that cannot trap, takes that side of a select on the same
-//!   condition among them.
+//!   condition among them. An `i64` equality of two values built from
+//!   `i32` halves compares the halves.
 //! - [`REUSE`]: an instruction without an effect whose operands are those
 //!   of an earlier one that every path to it has run gives that one's
 //!   result (a descriptor handle made again in each block, an index clamped
@@ -131,6 +132,13 @@ struct FloatNonNeg {
     nonneg_zero: bool,
     /// The value is finite in `[+0.0, 1.0]` with the sign bit 0.
     unit_interval: bool,
+}
+
+/// One `i32` half of an `i64` value ([`Module::i64_halves`]).
+#[derive(Clone, Copy)]
+enum Half {
+    Val(V),
+    K(u32),
 }
 
 /// How many instructions deep [`Module::known_u32_max`] looks for a fold.
@@ -564,6 +572,7 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.retype_float_phis();
                     changed |= self.bitcast_selects();
+                    changed |= self.split_i64_pairs();
                     changed |= self.simplify_guarded_uses();
                     changed |= self.prune();
                     changed |= self.merge_linear_blocks();
@@ -2465,6 +2474,101 @@ impl Module {
                 self.insts[i as usize].op = Op::Select(c, x, y);
                 changed = true;
             }
+        }
+        changed
+    }
+
+    /// The `i32` halves (low, high) of the `i64` value `v` where it is made
+    /// of them without a carry: `zext lo | zext hi << 32` (or `+`), either
+    /// half alone (the other zero), a half joined with a constant whose bits
+    /// in that half are zero, or a constant.
+    fn i64_halves(&self, v: V) -> Option<(Half, Half)> {
+        let zext = |m: &Self, v: V| match v {
+            V::Inst(i) => match m.insts[i as usize].op {
+                Op::Cast(Cast::ZExt, x) if m.int_bits(m.type_of(x)) == Some(32) => Some(x),
+                _ => None,
+            },
+            _ => None,
+        };
+        let high = |m: &Self, v: V| match v {
+            V::Inst(i) => match m.insts[i as usize].op {
+                Op::Bin(Bin::Shl, x, s) if m.int_k(s) == Some((64, 32)) => zext(m, x),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((64, k)) = self.int_k(v) {
+            return Some((Half::K(k as u32), Half::K((k >> 32) as u32)));
+        }
+        if let Some(lo) = zext(self, v) {
+            return Some((Half::Val(lo), Half::K(0)));
+        }
+        if let Some(hi) = high(self, v) {
+            return Some((Half::K(0), Half::Val(hi)));
+        }
+        let V::Inst(i) = v else { return None };
+        let Op::Bin(Bin::Or | Bin::Add, x, y) = self.insts[i as usize].op else {
+            return None;
+        };
+        let ordered = |a: V, b: V| {
+            if let (Some(lo), Some(hi)) = (zext(self, a), high(self, b)) {
+                return Some((Half::Val(lo), Half::Val(hi)));
+            }
+            match (zext(self, a), high(self, a), self.int_k(b)) {
+                (_, Some(hi), Some((64, k))) if k >> 32 == 0 => Some((Half::K(k as u32), Half::Val(hi))),
+                (Some(lo), _, Some((64, k))) if k & 0xffff_ffff == 0 => Some((Half::Val(lo), Half::K((k >> 32) as u32))),
+                _ => None,
+            }
+        };
+        ordered(x, y).or_else(|| ordered(y, x))
+    }
+
+    /// [`FOLD`]: an `i64` equality (or inequality) of two values made of
+    /// `i32` halves ([`Self::i64_halves`]) compares the halves: both equal
+    /// (either different), or the one half where the other is the same
+    /// value. Returns whether one changed.
+    fn split_i64_pairs(&mut self) -> bool {
+        let reached = self.reached();
+        let mut changed = false;
+        for b in (0..self.blocks.len()).filter(|&b| reached[b]) {
+            if !self.blocks[b].body.iter().any(|&i| {
+                matches!(self.insts[i as usize].op, Op::Cmp(pred::EQ | pred::NE, a, _) if self.int_bits(self.type_of(a)) == Some(64))
+            }) {
+                continue;
+            }
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut next = Vec::with_capacity(body.len());
+            for i in body {
+                if let Op::Cmp(p @ (pred::EQ | pred::NE), a, c) = self.insts[i as usize].op
+                    && self.int_bits(self.type_of(a)) == Some(64)
+                    && (self.int_k(a).is_none() || self.int_k(c).is_none())
+                    && let Some(h1) = self.i64_halves(a)
+                    && let Some(h2) = self.i64_halves(c)
+                {
+                    let mut value = |h: Half| match h {
+                        Half::Val(v) => v,
+                        Half::K(k) => self.i32(k),
+                    };
+                    let (lo1, hi1, lo2, hi2) = (value(h1.0), value(h1.1), value(h2.0), value(h2.1));
+                    let ty = self.insts[i as usize].ty;
+                    if hi1 == hi2 {
+                        self.insts[i as usize].op = Op::Cmp(p, lo1, lo2);
+                    } else if lo1 == lo2 {
+                        self.insts[i as usize].op = Op::Cmp(p, hi1, hi2);
+                    } else {
+                        let lo = self.insts.len() as u32;
+                        self.insts.push(Inst { ty, op: Op::Cmp(p, lo1, lo2) });
+                        let hi = self.insts.len() as u32;
+                        self.insts.push(Inst { ty, op: Op::Cmp(p, hi1, hi2) });
+                        let both = if p == pred::EQ { Bin::And } else { Bin::Or };
+                        self.insts[i as usize].op = Op::Bin(both, V::Inst(lo), V::Inst(hi));
+                        next.extend([lo, hi]);
+                    }
+                    changed = true;
+                }
+                next.push(i);
+            }
+            self.blocks[b].body = next;
         }
         changed
     }
