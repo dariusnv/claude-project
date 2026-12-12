@@ -1595,32 +1595,32 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
+    // Range `i` as (start, count); a null size array means one descriptor
     // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
+    let range = |starts: *const u64, sizes: *const u32, i: u32| -> (u64, u32) {
+        // SAFETY: the title passes as many starts and sizes (or null sizes)
+        // as it says ranges, and `i` is below that.
+        unsafe {
+            (
+                *starts.add(i as usize),
+                if sizes.is_null() { 1 } else { *sizes.add(i as usize) },
+            )
+        }
     };
     if dst_starts.is_null() || src_starts.is_null() {
         return;
     }
-    let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
-    let (mut to, mut room) = dst.next().unwrap_or((0, 0));
-    for (mut from, mut left) in src {
+    let (mut to, mut room) = if dst_ranges > 0 { range(dst_starts, dst_sizes, 0) } else { (0, 0) };
+    let mut next_dst = 1;
+    for s in 0..src_ranges {
+        let (mut from, mut left) = range(src_starts, src_sizes, s);
         while left > 0 {
             while room == 0 {
-                let Some(next) = dst.next() else { return };
-                (to, room) = next;
+                if next_dst >= dst_ranges {
+                    return;
+                }
+                (to, room) = range(dst_starts, dst_sizes, next_dst);
+                next_dst += 1;
             }
             let n = left.min(room);
             copy_simple(std::ptr::null(), n, to, from, kind);
