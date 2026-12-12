@@ -3357,16 +3357,11 @@ fn across(
     waited: u64,
     floor: u64,
 ) -> (u64, Option<(u64, [u32; 2])>) {
-    let mut shared = 0;
+    // The newest that meets, or whose touch is not known.
+    let shared = flights.iter().rev().find(|(_, other)| other.is_none_or(|other| meet(t, other))).map_or(0, |f| f.0);
     let (mut latest, mut found) = (0, [0u32; 2]);
     for &(fence, other) in flights {
-        let Some(other) = other else {
-            shared = fence;
-            continue;
-        };
-        if meet(t, other) {
-            shared = fence;
-        }
+        let Some(other) = other else { continue };
         if fence > waited {
             let n = bracketed(t, other, floor);
             if n > 0 {
