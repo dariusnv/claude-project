@@ -5420,26 +5420,10 @@ impl Host {
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy in card memory.
         let declared: Vec<Declared> = back.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect();
-        // The compute flights in the air the sends below go behind
-        // ([`Host::graphics_send`]): the newest, and the host copies they
-        // name (`None`: one of them is not known). Taken before the order of
-        // the queue is held, which the line's lock must not be taken under.
-        let air = self
-            .flights(crate::queues::COMPUTE, 0, |flights, waited| {
-                let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
-                let latest = live.last()?.0;
-                let mut named: Option<FastSet<usize>> = Some(FastSet::default());
-                for (_, t) in &live {
-                    match (t, named.as_mut()) {
-                        (Some(t), Some(n)) => n.extend(
-                            t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
-                        ),
-                        _ => named = None,
-                    }
-                }
-                Some((latest, named))
-            })
-            .flatten();
+        // The newest compute flight in the air the sends below go behind
+        // ([`Host::graphics_send`]). Taken before the order of the queue is
+        // held, which the line's lock must not be taken under.
+        let air = self.newest_flight(crate::queues::COMPUTE, 0);
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -5473,10 +5457,10 @@ impl Host {
         if !dirty.is_empty() || !copies.is_empty() {
             self.sends_made.store(true, Ordering::Relaxed);
         }
-        if let Some((latest, _)) = &air
+        if let Some(latest) = air
             && (!dirty.is_empty() || !copies.is_empty())
         {
-            self.order(crate::queues::GRAPHICS, *latest);
+            self.order(crate::queues::GRAPHICS, latest);
         }
         // A copy between host copies may write or read a buffer the copy
         // queue was sent bytes for (a taken buffer's copy, a buffer
@@ -6487,6 +6471,24 @@ impl Host {
         Some(f(&flights, waited))
     }
 
+    /// The fence value of the newest of [`Host::flights`]' flights of host
+    /// queue `of` above `floor` that is also above the value the other
+    /// queue was told to wait for so far. `None` if there is none.
+    fn newest_flight(&self, of: usize, floor: u64) -> Option<u64> {
+        let latest = self.signalled[of].load(Ordering::Acquire);
+        let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
+        // SAFETY: a plain query.
+        let done = unsafe { self.fences[of].GetCompletedValue() };
+        let floor = floor.max(done);
+        if latest <= floor {
+            return None;
+        }
+        line().line.iter().rev().find_map(|item| match item {
+            Late::Run(flight) if flight.queue == of && flight.fence > floor && flight.fence > waited => Some(flight.fence),
+            _ => None,
+        })
+    }
+
     /// Before a send of the layer's to the graphics queue (title bytes,
     /// textures, tile mappings, copies on the card): behind every compute
     /// flight in the air, as what the title's shaders read through views
@@ -6494,10 +6496,7 @@ impl Host {
     /// compute queue's lists ([`Host::sends_signal`]).
     fn graphics_send(&self) {
         self.sends_made.store(true, Ordering::Relaxed);
-        let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
-            flights.iter().filter(|f| f.0 > waited).last().map(|f| f.0)
-        });
-        if let Some(Some(latest)) = decided {
+        if let Some(latest) = self.newest_flight(crate::queues::COMPUTE, 0) {
             self.order(crate::queues::GRAPHICS, latest);
         }
     }
