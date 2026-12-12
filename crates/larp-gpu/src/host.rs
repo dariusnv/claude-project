@@ -3912,15 +3912,16 @@ fn touches_other(
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
-    ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
-        }
+    if !ranges.is_sorted() {
+        ranges.sort_unstable();
     }
-    *ranges = out;
+    // (in place: `b` is the range after `a`, the one kept)
+    ranges.dedup_by(|b, a| {
+        b.0 <= a.1 && {
+            a.1 = a.1.max(b.1);
+            true
+        }
+    });
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
@@ -3929,15 +3930,15 @@ fn join_copy_ranges(
     more: impl IntoIterator<Item = (usize, usize, usize)>,
 ) {
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
-    ranges.sort_unstable();
-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
-        }
+    if !ranges.is_sorted() {
+        ranges.sort_unstable();
     }
-    *ranges = out;
+    ranges.dedup_by(|b, a| {
+        a.0 == b.0 && b.1 <= a.2 && {
+            a.2 = a.2.max(b.2);
+            true
+        }
+    });
 }
 
 /// Whether anything is in the air.
