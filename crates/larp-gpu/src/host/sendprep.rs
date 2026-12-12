@@ -106,18 +106,16 @@ struct Prefix {
 }
 
 impl Prefix {
-    fn take(&mut self, s: &Summary) {
-        super::join_ranges(&mut self.written, s.writes.iter().map(|&(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut self.by_copy, s.writes.iter().copied());
-        super::join_ranges(&mut self.read, s.reads.iter().map(|&(_, a, b, _)| (a, b)));
+    fn take(&mut self, sums: &[Summary]) {
+        super::join_ranges(&mut self.written, sums.iter().flat_map(|s| s.writes.iter().map(|&(_, a, b)| (a, b))));
+        super::join_copy_ranges(&mut self.by_copy, sums.iter().flat_map(|s| s.writes.iter().copied()));
+        super::join_ranges(&mut self.read, sums.iter().flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))));
     }
 }
 
-/// Returns `true` if `rest` is closed against `p` (safe to cut before `rest`).
+/// Returns `true` if `rest`, which has no `Step::Run`, is closed against `p`
+/// (safe to cut before `rest`).
 fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
-    if rest.iter().any(|s| s.run) {
-        return false;
-    }
     if rest.iter().flat_map(|s| s.title_writes.iter()).any(|&(a, b)| super::touches(&p.read, a, b)) {
         return false;
     }
@@ -176,17 +174,27 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
     let mut t = 0;
     let mut weight = 0u64;
     let mut prefix = Prefix::default();
+    // (the summaries before `taken` are in `prefix`)
+    let mut taken = 0;
+    let last_run = sums.iter().rposition(|s| s.run);
     let mut tries = 0;
     for j in 1..n {
         weight += sums[j - 1].weight;
-        prefix.take(&sums[j - 1]);
-        if t >= targets.len() || weight < targets[t] {
+        if weight < targets[t] {
             continue;
         }
-        if is_cut_safe(&prefix, &sums[j..]) {
+        let safe = !last_run.is_some_and(|r| r >= j) && {
+            prefix.take(&sums[taken..j]);
+            taken = j;
+            is_cut_safe(&prefix, &sums[j..])
+        };
+        if safe {
             bounds.push(j);
             while t < targets.len() && weight >= targets[t] {
                 t += 1;
+            }
+            if t >= targets.len() {
+                break;
             }
         } else {
             tries += 1;
