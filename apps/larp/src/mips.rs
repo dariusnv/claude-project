@@ -206,14 +206,26 @@ impl At {
     /// `xmem_stream_read_to_address_q` of level entry `entry` (from `extra`
     /// bytes into it) of the texinfo's file into `destination`.
     fn read(&self, texinfo: usize, entry: u32, extra: u32, destination: *mut u8, size: u32) {
+        let (file, offset) = self.source(texinfo, entry);
+        self.read_at(file, offset.wrapping_add(u64::from(extra)), destination, size);
+    }
+    /// The texinfo's file object and the file offset of level entry `entry`.
+    fn source(&self, texinfo: usize, entry: u32) -> (u64, u64) {
         let c = &self.m.calls;
         // SAFETY: the title's texinfo; `tex_mip_file_offset_q(texinfo, entry)`,
-        // `tex_mip_file_object_q(file index)` (byte +4), then the read of
-        // (file, offset, destination, destination offset, size).
+        // `tex_mip_file_object_q(file index)` (byte +4).
         unsafe {
-            let offset = self.call2(c.file_offset, texinfo as u64, u64::from(entry)).wrapping_add(u64::from(extra));
+            let offset = self.call2(c.file_offset, texinfo as u64, u64::from(entry));
             let file = self.call1(c.file_object, u64::from(get::<u8>(texinfo + 4)));
-            let f: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = std::mem::transmute(self.f(c.read));
+            (file, offset)
+        }
+    }
+    /// `xmem_stream_read_to_address_q(file, offset, destination, 0, size)`.
+    fn read_at(&self, file: u64, offset: u64, destination: *mut u8, size: u32) {
+        // SAFETY: the title's read of (file, offset, destination, destination
+        // offset, size).
+        unsafe {
+            let f: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = std::mem::transmute(self.f(self.m.calls.read));
             f(file, offset, destination as u64, 0, u64::from(size));
         }
     }
@@ -768,11 +780,18 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
             let level = unsafe { t.call2(t.m.calls.level_bytes, u64::from(get::<u32>(texinfo)), u64::from(at)) } as u32;
             if slices != 0 {
                 let part = level & 0xFFF_0000;
+                // The file, the level's offset and the class's fields are the
+                // same for every slice while the lock is held.
+                let source = wants.then(|| t.source(texinfo, at));
+                let (offset, stride) = (u32::from(class.offset(at)), u32::from(class.stride()));
                 let mut from = 0u32;
                 for slice in 0..u32::from(slices) {
-                    let to = u32::from(class.offset(at)).wrapping_add(slice.wrapping_mul(u32::from(class.stride()))) << 12;
-                    // 0x1443C4B41
-                    t.read_for(handle, wants, texinfo, at, from, to, part);
+                    let to = offset.wrapping_add(slice.wrapping_mul(stride)) << 12;
+                    // 0x1443C4B41: no read when the layer answered the
+                    // change from the card (`wants` false).
+                    if let Some((file, at_file)) = source {
+                        t.read_at(file, at_file.wrapping_add(u64::from(from)), layer::read_into(handle, u64::from(to), u64::from(part)), part);
+                    }
                     from = from.wrapping_add(part);
                 }
             }
