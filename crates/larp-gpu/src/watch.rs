@@ -1006,15 +1006,10 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
 /// refresh, which then copies it once more.
 pub(crate) fn opening(ranges: impl Iterator<Item = (usize, usize)>) {
     // What shaders wrote goes back there: not final any longer
-    // (`crate::finals`).
-    let ranges: Vec<(usize, usize)> = ranges.collect();
-    for &(at, len) in &ranges {
-        crate::finals::written(at, len);
-    }
-    let ranges = ranges.into_iter();
-    // The byte ranges whose guarded blocks are opened.
+    // (`crate::finals`). The byte ranges whose guarded blocks are opened.
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for (at, len) in ranges {
+        crate::finals::written(at, len);
         spans.push((at, at.saturating_add(len)));
     }
     let mut g = guards();
