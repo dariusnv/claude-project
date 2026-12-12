@@ -126,7 +126,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -1020,11 +1020,12 @@ pub(crate) fn left(start: u64, end: u64) {
 }
 
 /// The kept views of placed memory, in [`SHARDS`] maps by the record's
-/// hash. A record's map is locked while its view is made, so it is made
-/// once.
+/// hash. A record's map is locked for writing while its view is made, so it
+/// is made once; a look that finds its view reads the map under the read
+/// lock.
 const SHARDS: usize = 64;
 type Map<T> = HashMap<u64, T, BuildHasherDefault<KeyHasher>>;
-static SHARED: [Mutex<Option<Map<Arc<Kept>>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+static SHARED: [RwLock<Option<Map<Arc<Kept>>>>; SHARDS] = [const { RwLock::new(None) }; SHARDS];
 /// The views of [`SHARED`] with a range: by the record's words, with the
 /// view. A view is put here and taken out with its map locked, where it is
 /// put into and taken out of the map (the map's lock first, then this one;
@@ -1039,7 +1040,7 @@ fn unranged(key: u64) -> Option<Arc<Kept>> {
 }
 
 /// The map of [`SHARED`] the record `key` is in.
-fn shard(key: u64) -> &'static Mutex<Option<Map<Arc<Kept>>>> {
+fn shard(key: u64) -> &'static RwLock<Option<Map<Arc<Kept>>>> {
     let mut h = KeyHasher::default();
     h.write_u64(key);
     &SHARED[(h.finish() >> 40) as usize % SHARDS]
@@ -1558,7 +1559,14 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     // (A placed texture, or a view that runs past the heap: kept across
     // frames, by address.)
     let now = now();
-    let mut shared = shard(key).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(shared) = shard(key).read().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && let Some(found) = shared.get(&key)
+        && !found.met.load(Acquire)
+    {
+        touch(&found.used, now);
+        return Got::Staged(Taken::kept(found));
+    }
+    let mut shared = shard(key).write().unwrap_or_else(|e| e.into_inner());
     let shared = shared.get_or_insert_with(Map::default);
     if let Some(got) = lookup_shared(shared, key, now) {
         return got;
@@ -2027,7 +2035,7 @@ pub(crate) fn sweep() {
         // (Retired and let go after the locks, batched with table sweeps.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
-        if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(shared) = shared.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let idle: Vec<u64> = shared
                 .iter()
                 .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
