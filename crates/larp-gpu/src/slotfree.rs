@@ -61,7 +61,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 /// Frames the submit thread must have begun since a free before its stamp
 /// is taken (module comment).
@@ -151,6 +151,16 @@ static PUSH: AtomicUsize = AtomicUsize::new(0);
 static WAITING: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 /// Fast-path count of entries in [`WAITING`] to avoid locking when empty.
 static WAITING_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// The entries of [`WAITING`] by [`bucket`], raised and lowered with
+/// [`WAITING_COUNT`]: a slot whose bucket is 0 does not wait.
+static BUCKETS: [AtomicU16; 1 << 16] = [const { AtomicU16::new(0) }; 1 << 16];
+
+/// The slot's place in [`BUCKETS`] (its record's index, records being 32
+/// bytes, modulo their number). Slots that share one lie 2 MiB apart, so a
+/// count stays far below `u16::MAX`.
+fn bucket(slot: u64) -> &'static AtomicU16 {
+    &BUCKETS[(slot >> 5) as usize & 0xFFFF]
+}
 
 /// Whether the `desc_view_pool_free` detour is installed and holding freed
 /// view slots back until in-flight GPU work finishes.
@@ -161,7 +171,7 @@ pub(crate) fn active() -> bool {
 /// Whether the slot at `slot` (its record's address) waits here for its push
 /// back to the title's pool.
 pub(crate) fn waits(slot: u64) -> bool {
-    if WAITING_COUNT.load(Acquire) == 0 {
+    if WAITING_COUNT.load(Acquire) == 0 || bucket(slot).load(Acquire) == 0 {
         return false;
     }
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
@@ -189,14 +199,14 @@ pub fn defer(slot: u64) {
     // `crate::descriptor::read_record`, which returns only a stripe value with
     // no write under way and none begun before its Acquire re-check. So a 0 it
     // returns was read at or after this guard's Release, and the insert and
-    // the increment happen-before its `waits(slot)`.
-    if WAITING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(Default::default)
-        .insert(slot)
+    // the increment happen-before its `waits(slot)`. The same holds for the
+    // slot's bucket, raised with them.
     {
-        WAITING_COUNT.fetch_add(1, Release);
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        if waiting.get_or_insert_with(Default::default).insert(slot) {
+            bucket(slot).fetch_add(1, Release);
+            WAITING_COUNT.fetch_add(1, Release);
+        }
     }
     // A write of the record, counted as the layer's writes are
     // (`crate::descriptor::writing`).
@@ -290,6 +300,7 @@ fn finish_send(push: usize, ready: Vec<u64>) {
         let mut removed = 0usize;
         for &slot in &ready {
             if w.remove(&slot) {
+                bucket(slot).fetch_sub(1, Release);
                 removed += 1;
             }
         }
