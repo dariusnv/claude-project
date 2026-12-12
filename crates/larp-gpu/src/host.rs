@@ -1297,8 +1297,10 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     device.ok_or_else(windows::core::Error::empty)
 }
 
-/// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+/// Places of a list's `held_lately`. (At 8, by the address's bits above 6,
+/// a list's copies fell on each other's places and most asks took the lock:
+/// `hold_copy` was 1.5% of the recording threads' time in play.)
+const HELD_LATELY: usize = 64;
 
 /// Places of a list's `read_lately`.
 const READ_LATELY: usize = 64;
@@ -1307,6 +1309,7 @@ const READ_LATELY: usize = 64;
 fn place_of_64(address: usize) -> usize {
     address.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58
 }
+const _: () = assert!(HELD_LATELY == 64 && READ_LATELY == 64);
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -4485,7 +4488,7 @@ impl Host {
             list,
             list7,
             deferred: Mutex::default(),
-            held_lately: Default::default(),
+            held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
             scratch: Mutex::default(),
             named: Mutex::default(),
             read_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; READ_LATELY],
@@ -8129,7 +8132,7 @@ impl HostList {
                         continue;
                     }
                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
-                    let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+                    let lately = &self.held_lately[place_of_64(copy)];
                     if lately.load(Ordering::Relaxed) != copy {
                         deferred.copies_held.entry(copy).or_insert_with(|| shadow.clone());
                         lately.store(copy, Ordering::Relaxed);
@@ -8448,8 +8451,7 @@ impl HostList {
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        let lately = &self.held_lately[place_of_64(copy)];
         let first = if lately.load(Ordering::Relaxed) == copy {
             false
         } else {
