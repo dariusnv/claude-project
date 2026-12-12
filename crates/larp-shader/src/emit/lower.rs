@@ -150,6 +150,19 @@ const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
 
+/// The bits of the two constants `(hi, lo)` whose sum is `1 / (2^w - 1)`, for
+/// [`Lower::norm_quotient_f32`] (`2 <= w <= 16`): `hi` is the f32 nearest the
+/// reciprocal with its low `w` mantissa bits dropped, so that the product of
+/// `hi` and an integer below `2^w` has at most 24 significant bits and is
+/// exact; `lo` is the f32 nearest what `hi` leaves of the reciprocal.
+fn norm_quotient_consts(w: u32) -> (u32, u32) {
+    let d = (1u64 << w) - 1;
+    let inv = 1.0_f64 / (d as f64);
+    let hi_bits = (inv as f32).to_bits() & !((1u32 << w) - 1);
+    let lo = (inv - f64::from(f32::from_bits(hi_bits))) as f32;
+    (hi_bits, lo.to_bits())
+}
+
 /// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
 /// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
 fn inline_f16(c: u8) -> u32 {
@@ -8491,31 +8504,25 @@ impl<'a> Lower<'a> {
             // `x * (2^n - 1)` back to the code (a material index in a vertex
             // colour's alpha). (VIctory da82e444, by cool_fox 9a6c829d6.)
             let x = match numeric {
-                Numeric::Unorm if w <= 16 && !matches!(w, 11 | 12) => {
+                Numeric::Unorm if w <= 16 => {
                     let top = (1u64 << w) - 1;
-                    let q = self.norm_quotient(field, w);
-                    let q = self.as_float(q);
+                    let f = self.s.m.cast(c, Cast::UiToFp, field, self.s.t.f32);
+                    let q = self.norm_quotient_f32(f, w);
                     let (high, one) = (self.s.m.i32(top as u32), self.s.m.f32(1.0f32.to_bits()));
                     let at_top = self.s.m.cmp(c, pred::EQ, field, high);
                     let q = self.s.m.select(c, at_top, one, q);
                     float(self, q)
                 }
-                Numeric::Snorm if w <= 17 && !matches!(w - 1, 11 | 12) => {
+                Numeric::Snorm if w <= 17 => {
                     // Sign-extended from the field's top bit.
                     let k = self.s.m.i32(32 - w);
                     let t = self.s.m.bin(c, Bin::Shl, field, k);
                     let s = self.s.m.bin(c, Bin::AShr, t, k);
                     let top = (1u32 << (w - 1)) - 1;
-                    // The magnitude's quotient, signed (codes at and below
-                    // -top are -1.0 below).
-                    let (zero, sign) = (self.s.m.i32(0), self.s.m.i32(0x8000_0000));
-                    let neg = self.s.m.cmp(c, pred::SLT, s, zero);
-                    let minus = self.s.m.bin(c, Bin::Sub, zero, s);
-                    let m = self.s.m.select(c, neg, minus, s);
-                    let q = self.norm_quotient(m, w - 1);
-                    let sign = self.s.m.select(c, neg, sign, zero);
-                    let q = self.s.m.bin(c, Bin::Or, q, sign);
-                    let q = self.as_float(q);
+                    // The signed code's quotient (codes at and below -top
+                    // are -1.0 below).
+                    let f = self.s.m.cast(c, Cast::SiToFp, s, self.s.t.f32);
+                    let q = self.norm_quotient_f32(f, w - 1);
                     // The lowest value is -1.0 too, as is the one above it.
                     let (high, one) = (self.s.m.i32(top), self.s.m.f32(1.0f32.to_bits()));
                     let at_top = self.s.m.cmp(c, pred::SGE, s, high);
@@ -8539,66 +8546,30 @@ impl<'a> Lower<'a> {
         Ok(out)
     }
 
-    /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
-    /// `0 <= a < d` and `w <= 16`: what the console's buffer unit gives for
-    /// a normalized code. The host's division is not exact (the RX 6700 XT
-    /// returns 8-bit codes one ulp high and some 16-bit codes one ulp low),
-    /// and titles truncate `x * d` back to the code (a material index in a
-    /// vertex colour's alpha), which a quotient one ulp low turns into the
-    /// code below. (VIctory da82e444, by cool_fox 9a6c829d6.)
+    /// The float nearest to `fa / d`, `d = 2^w - 1`, for `fa` a whole number
+    /// of magnitude below `2^w` and `w <= 16`: what the console's buffer unit
+    /// gives for a normalized code. The host's division is not exact (the
+    /// RX 6700 XT returns 8-bit codes one ulp high and some 16-bit codes one
+    /// ulp low), and titles truncate `x * d` back to the code (a material
+    /// index in a vertex colour's alpha), which a quotient one ulp low turns
+    /// into the code below. (VIctory da82e444, by cool_fox 9a6c829d6.)
     ///
-    /// `Q = floor(a * 2^32 / d) = a * K + floor(a * r / d)` with `K =
-    /// floor(2^32 / d)` and `r = 2^32 mod d` (no division when `r` is 1:
-    /// widths dividing 32). `a / d` is never exact for `0 < a < d` (`d`
-    /// odd, `r` coprime to it), so `Q` rounds to 24 bits up exactly when
-    /// its highest dropped bit is set, and the result is that integer (at
-    /// most 2^24, so its conversion is exact on any host) scaled by a power
-    /// of two; `Q` itself when it fits, the quotient's further bits then
-    /// lying below half an ulp. That holds for every code of every width but
-    /// 11 and 12 (checked for all codes of widths 2 to 16),
-    /// (refused by [`Self::format_load`]). The host's conversion of a larger
-    /// integer is not relied on: WARP rounds those above 2^31 otherwise.
-    fn norm_quotient(&mut self, a: V, w: u32) -> V {
-        let c = self.cur;
-        let d = (1u64 << w) - 1;
-        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
-        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
-        let (one, kv) = (k(self, 1), k(self, kk));
-        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
-        if r != 1 {
-            let (rv, dv) = (k(self, r), k(self, d));
-            let t = self.s.m.bin(c, Bin::Mul, a, rv);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            q = self.s.m.bin(c, Bin::Add, q, more);
+    /// `1 / d` is taken as two floats ([`norm_quotient_consts`]): `fa * hi`
+    /// is exact, so `fmad(fa, hi, fa * lo)` rounds once and gives the nearest
+    /// float, fused or not, for every code of every width from 2 to 16 and
+    /// either sign (larpcity #5515, where all 131,068 codes are checked
+    /// against the division in doubles). Three operations, where the
+    /// integer path took some twenty, with a division for the widths that
+    /// do not divide 32 (10-bit normals among them).
+    fn norm_quotient_f32(&mut self, fa: V, w: u32) -> V {
+        if w <= 1 {
+            return fa;
         }
-        // The bits to drop (1 to 8) from the exponent of `q >> 8`, which
-        // converts exactly (fewer than 25 bits); none when `q` fits.
-        let k8 = k(self, 8);
-        let top = self.s.m.bin(c, Bin::LShr, q, k8);
-        let top = self.s.m.cast(c, Cast::UiToFp, top, self.s.t.f32);
-        let top = self.as_int(top);
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, top, k23);
-        let bias = k(self, 127 + 15);
-        let shift = self.s.m.bin(c, Bin::Sub, e, bias);
-        let (zero, b24) = (k(self, 0), k(self, 1 << 24));
-        let fits = self.s.m.cmp(c, pred::IULT, q, b24);
-        let shift = self.s.m.select(c, fits, zero, shift);
-        // Rounded up when the highest dropped bit is set: `a / d` is never
-        // exact, so a dropped half is more than half, never a tie.
-        let up = self.s.m.bin(c, Bin::Shl, q, one);
-        let up = self.s.m.bin(c, Bin::LShr, up, shift);
-        let up = self.s.m.bin(c, Bin::And, up, one);
-        let m = self.s.m.bin(c, Bin::LShr, q, shift);
-        let m = self.s.m.bin(c, Bin::Add, m, up);
-        // At most 2^24: exact as a float, and so its scale by 2^(shift - 32).
-        let f = self.s.m.cast(c, Cast::UiToFp, m, self.s.t.f32);
-        let b95 = k(self, 127 - 32);
-        let scale = self.s.m.bin(c, Bin::Add, shift, b95);
-        let scale = self.s.m.bin(c, Bin::Shl, scale, k23);
-        let scale = self.as_float(scale);
-        let f = self.s.m.bin(c, Bin::Mul, f, scale);
-        self.as_int(f)
+        let c = self.cur;
+        let (hi, lo) = norm_quotient_consts(w);
+        let (hi, lo) = (self.s.m.f32(hi), self.s.m.f32(lo));
+        let rest = self.s.m.bin(c, Bin::Mul, fa, lo);
+        self.fmad(fa, hi, rest)
     }
 
     /// The byte offset a buffer descriptor built around a root descriptor adds
