@@ -2403,7 +2403,20 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         Card(Arc<Hosted>, Plan),
     }
     let got = loop {
-        let looked = with_mips(|m| -> Result<Option<Got>, Arc<Land>> {
+        // The level's plan (a driver call per slice) is made outside the
+        // handles' lock, for the texture shown then; the lock is taken again
+        // below, and a texture shown meanwhile is planned for again.
+        let shown = with_mips(|m| {
+            let r = record(m, handle)?;
+            let l = r.loaded.as_ref()?;
+            if l.objects > 0 {
+                return None;
+            }
+            r.shown.as_ref().map(|(_, shape, hosted)| (shape.clone(), hosted.clone()))
+        });
+        let (planned_shape, planned_hosted) = shown?;
+        let plan = plan(&planned_shape, &planned_hosted, level)?;
+        let looked = with_mips(|m| -> Result<Option<Got>, Option<Arc<Land>>> {
             let Some(r) = record(m, handle) else { return Ok(None) };
             let Some(l) = r.loaded.as_ref() else {
                 return Ok(None);
@@ -2414,14 +2427,14 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             let Some((_, shape, hosted)) = r.shown.clone() else {
                 return Ok(None);
             };
-            let Some(plan) = plan(&shape, &hosted, level) else {
-                return Ok(None);
-            };
+            if !Arc::ptr_eq(&shape, &planned_shape) || !Arc::ptr_eq(&hosted, &planned_hosted) {
+                return Err(None);
+            }
             // A deferred detile ([`hand_out_loaded`]) may still be running:
             // take its landing out and wait for it outside the handles'
             // lock, then look again.
             if let Some(land) = l.landing.clone() {
-                return Err(land);
+                return Err(Some(land));
             }
             match &l.unsent {
                 Some(u) => {
@@ -2444,9 +2457,10 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         });
         match looked {
             Ok(got) => break got,
-            Err(land) => {
+            Err(Some(land)) => {
                 land.wait();
             }
+            Err(None) => {}
         }
     };
     let Some(got) = got else { return None };
