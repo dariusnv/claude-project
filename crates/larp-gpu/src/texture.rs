@@ -9,9 +9,6 @@
 //! title's or a copy on the card; until the first, its host copy holds
 //! zeros. Nothing reads title memory at a use.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::{HostList, host};
@@ -28,8 +25,10 @@ macro_rules! once {
 /// of a view the title placed in its memory in another format
 /// ([`alias`]): every level of every layer as each of the two formats lays
 /// it out for a copy (the same bytes: the texels are as wide), the written
-/// texture's layout first.
-struct Through {
+/// texture's layout first. Made at the view's first copy and kept on the
+/// placed texture's host copy (`crate::resource::HostTexture`), which it
+/// lives as long as.
+pub(crate) struct Through {
     buffer: ID3D12Resource,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -45,9 +44,6 @@ unsafe impl Send for Through {}
 // SAFETY: as above.
 unsafe impl Sync for Through {}
 
-/// The copy buffers of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
-
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
@@ -61,18 +57,17 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
+    let (Some(placed_host), Some(from)) = (
+        crate::resource::host_copy_ref(placed),
         crate::resource::host_resource(source),
     ) else {
         return false;
     };
+    let to = &placed_host.texture;
     let Some(host) = host() else { return false };
     let through = {
-        let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-        let map = map.get_or_insert_with(HashMap::new);
-        match map.get(&(placed as usize)) {
-            Some(through) => through.clone(),
+        match placed_host.through.get() {
+            Some(through) => through,
             None => {
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
@@ -129,12 +124,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     return false;
                 };
                 let [of_written, of_read] = rows;
-                let through = Arc::new(Through {
+                let through = Through {
                     buffer,
                     parts: of_written.into_iter().zip(of_read).collect(),
-                });
-                map.insert(placed as usize, through.clone());
-                through
+                };
+                placed_host.through.get_or_init(|| through)
             }
         }
     };
@@ -205,14 +199,6 @@ pub(crate) fn host_written(resource: This) {
 /// memory. `resource` is a live resource.
 pub(crate) fn host_wrote(resource: usize) -> bool {
     crate::resource::host_wrote(resource as This)
-}
-
-/// The title released a resource.
-pub(crate) fn forget(resource: usize) {
-    let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(through) = through.as_mut() {
-        through.remove(&resource);
-    }
 }
 
 /// One subresource to detile into upload memory: the title's level and

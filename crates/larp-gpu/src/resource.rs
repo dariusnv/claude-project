@@ -1155,6 +1155,10 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// For the texture of a view the title placed in another format over
+    /// a texture the host writes: the buffer its copy goes through
+    /// (`crate::texture::alias`), made at its first copy.
+    pub(crate) through: std::sync::OnceLock<crate::texture::Through>,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1644,6 +1648,7 @@ impl HostTexture {
             filled: false,
             casts: Box::default(),
             rest: None,
+            through: std::sync::OnceLock::new(),
         }
     }
 
@@ -1764,11 +1769,16 @@ pub(crate) fn shape_of(
 pub(crate) fn host_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    host_copy_ref(this).map(|host| &host.texture)
+}
+
+/// [`host_resource`] with the rest of the host copy, borrowed as it is.
+pub(crate) fn host_copy_ref<'a>(this: This) -> Option<&'a HostTexture> {
     if this.is_null() {
         return None;
     }
     let (host, _) = hosted_ref(this)?;
-    Some(&host.texture)
+    Some(&**host)
 }
 
 /// A title texture's host copy, shared, for a list to hold.
@@ -2119,7 +2129,6 @@ impl Drop for Resource {
         if let Some(made) = made {
             crate::host::retire(made);
         }
-        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
