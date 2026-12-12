@@ -573,10 +573,15 @@ pub(crate) fn refresh(
     {
         let mut h = held.lock();
         // Entries of ranges no longer final, inside what is asked: gone.
-        h.retain(|&start, (generation, _)| {
-            !(from <= start && start < to)
-                || finals.iter().any(|&(s, _, g)| s == start && g == *generation)
-        });
+        // (Those outside are left alone.)
+        let dead: Vec<usize> = h
+            .range(from..to.max(from))
+            .filter(|&(&start, &(generation, _))| !finals.iter().any(|&(s, _, g)| s == start && g == generation))
+            .map(|(&start, _)| start)
+            .collect();
+        for start in dead {
+            h.remove(&start);
+        }
         let mut at = from;
         for &(start, end, generation) in &finals {
             let (a, b) = (start.max(from), end.min(to));
