@@ -55,6 +55,12 @@ impl SectionIndex {
         self.count == 0 && self.unindexed == 0
     }
 
+    /// Whether a block of this section's views can have another address:
+    /// two indexed views overlap, or a view is not indexed whole.
+    fn may_alias(&self) -> bool {
+        self.has_overlap || self.unindexed > 0
+    }
+
     fn each_overlapping(&self, start: u64, end: u64, mut f: impl FnMut(u64, u64, usize) -> bool) {
         for &(class, ref map) in &self.classes {
             let max_len = (1u64 << (u32::from(class) + 1)) - 1;
@@ -203,6 +209,18 @@ struct Views {
 static VIEWS: RwLock<Views> = RwLock::new(Views::new());
 static SHOWN: ShownCache = ShownCache::new();
 static HAS_VIEWS: AtomicBool = AtomicBool::new(false);
+/// The sections that may alias ([`SectionIndex::may_alias`]), kept under
+/// the `VIEWS` write lock: while 0, no block has another address.
+static ALIAS_SECTIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// One section's [`SectionIndex::may_alias`] went from `before` to `after`.
+fn note_may_alias(before: bool, after: bool) {
+    match (before, after) {
+        (false, true) => { ALIAS_SECTIONS.fetch_add(1, Release); }
+        (true, false) => { ALIAS_SECTIONS.fetch_sub(1, Release); }
+        _ => {}
+    }
+}
 
 impl Views {
     const fn new() -> Self {
@@ -212,16 +230,20 @@ impl Views {
     fn add_index(&mut self, at: usize, (len, section, offset): (usize, usize, u64)) -> bool {
         if len == 0 { return false; }
         let index = self.by_section.entry(section).or_default();
+        let before = index.may_alias();
         if !is_whole_aligned(at, len, offset) { index.unindexed += 1; }
         let overlaps = aligned_blocks(at, len, offset).is_some_and(|(blk, n)| index.insert(blk, at, n));
+        note_may_alias(before, index.may_alias());
         overlaps || index.unindexed > 0
     }
 
     fn remove_index(&mut self, at: usize, (len, section, offset): (usize, usize, u64)) {
         if len == 0 { return; }
         if let Some(index) = self.by_section.get_mut(&section) {
+            let before = index.may_alias();
             if !is_whole_aligned(at, len, offset) { index.unindexed = index.unindexed.saturating_sub(1); }
             if let Some((sec_block, blocks)) = aligned_blocks(at, len, offset) { index.remove(sec_block, at, blocks); }
+            note_may_alias(before, index.may_alias());
             if index.is_empty() { self.by_section.remove(&section); }
         }
     }
@@ -383,7 +405,7 @@ impl Views {
 /// The other addresses (block starts) whose views show the same section
 /// bytes as the block at `block` (a block start), if a view holds it.
 pub(crate) fn aliases_of_block(block: usize) -> Vec<usize> {
-    if !HAS_VIEWS.load(Acquire) {
+    if !HAS_VIEWS.load(Acquire) || ALIAS_SECTIONS.load(Acquire) == 0 {
         return Vec::new();
     }
     views_read().aliases_of_block(block)
