@@ -1355,6 +1355,76 @@ impl Picked {
     }
 }
 
+/// The slots of one watched range ([`Picks::by_watch`]), in ascending order.
+/// Up to six live in the map's value itself; more go in a tree, which goes
+/// back inline when one slot is left.
+enum WatchSlots {
+    Inline { slots: [u32; 6], len: u8 },
+    Tree(std::collections::BTreeSet<u32>),
+}
+
+impl WatchSlots {
+    fn new(slot: u32) -> Self {
+        Self::Inline { slots: [slot; 6], len: 1 }
+    }
+
+    fn insert(&mut self, slot: u32) {
+        match self {
+            Self::Inline { slots, len } => {
+                let n = usize::from(*len);
+                let Err(i) = slots[..n].binary_search(&slot) else {
+                    return;
+                };
+                if n < slots.len() {
+                    slots.copy_within(i..n, i + 1);
+                    slots[i] = slot;
+                    *len += 1;
+                } else {
+                    let mut tree = std::collections::BTreeSet::new();
+                    tree.extend(*slots);
+                    tree.insert(slot);
+                    *self = Self::Tree(tree);
+                }
+            }
+            Self::Tree(tree) => {
+                tree.insert(slot);
+            }
+        }
+    }
+
+    /// Takes `slot` out; true when no slot is left.
+    fn remove(&mut self, slot: u32) -> bool {
+        match self {
+            Self::Inline { slots, len } => {
+                let n = usize::from(*len);
+                if let Ok(i) = slots[..n].binary_search(&slot) {
+                    slots.copy_within(i + 1..n, i);
+                    *len -= 1;
+                }
+                *len == 0
+            }
+            Self::Tree(tree) => {
+                tree.remove(&slot);
+                // Back inline only at one slot, so a range that moves around
+                // the inline limit does not make a tree at every move.
+                if tree.len() == 1 {
+                    *self = Self::new(*tree.first().unwrap());
+                    return false;
+                }
+                tree.is_empty()
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &u32> {
+        let (inline, tree) = match self {
+            Self::Inline { slots, len } => (slots[..usize::from(*len)].iter(), Default::default()),
+            Self::Tree(tree) => ([].iter(), tree.iter()),
+        };
+        inline.chain(tree)
+    }
+}
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -1369,7 +1439,7 @@ struct Picks {
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
-    by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    by_watch: crate::host::FastMap<(u64, u64), WatchSlots>,
     /// Spatial bucket index (1 MiB buckets) of active keys in `by_watch` with
     /// `end - start <= WATCH_LARGE`, so per-frame `heap_buffers` change checks
     /// visit only buckets overlapping `changes` instead of scanning all tens of
@@ -1644,18 +1714,10 @@ impl Picks {
                 }
             }
         }
-        let emptied = if let Some(at) = self.by_watch.get_mut(&was.watch) {
-            at.remove(&slot);
-            if at.is_empty() {
-                self.by_watch.remove(&was.watch);
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if emptied {
+        if let std::collections::hash_map::Entry::Occupied(mut at) = self.by_watch.entry(was.watch)
+            && at.get_mut().remove(slot)
+        {
+            at.remove();
             self.unindex_watch(was.watch);
         }
         Some(was)
@@ -1679,20 +1741,12 @@ impl Picks {
             *span.to.entry(*to).or_default() += 1;
         }
         let watch = picked.watch;
-        let is_new = match self.by_watch.entry(watch) {
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                o.get_mut().insert(slot);
-                false
-            }
+        match self.by_watch.entry(watch) {
+            std::collections::hash_map::Entry::Occupied(mut o) => o.get_mut().insert(slot),
             std::collections::hash_map::Entry::Vacant(v) => {
-                let mut set = std::collections::BTreeSet::new();
-                set.insert(slot);
-                v.insert(set);
-                true
+                v.insert(WatchSlots::new(slot));
+                self.index_watch(watch);
             }
-        };
-        if is_new {
-            self.index_watch(watch);
         }
         self.slots.insert(slot, picked);
     }
