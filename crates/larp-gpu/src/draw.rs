@@ -3495,7 +3495,7 @@ impl State {
                 return None;
             }
             let handle = heap_ref.handle(index);
-            let view = handle.and_then(|handle| host_ref.mirror(index, handle, true));
+            let view = handle.and_then(|handle| host_ref.mirror_by(index, handle, crate::descriptor::host::By::Pass));
             match (&view, handle) {
                 (Some(view), Some(handle)) => crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
                     let copy = found.map(|((shadow, address, len), _)| {

@@ -151,8 +151,13 @@ pub(crate) enum By {
     /// The title's write of the slot's record (a device call that makes or
     /// copies a view), on the thread that writes.
     Write,
-    /// A draw that reads the slot through a table, or a pass for one.
+    /// A draw that reads the slot through a table.
     Draw,
+    /// The pass over the buffer views shaders pick by index
+    /// (`crate::draw`'s `heap_buffers`), looking at the slot: as a draw
+    /// makes it, but the slot is not named to the next pass
+    /// ([`HostHeap::note_buffer`]).
+    Pass,
     /// A submission's drain, after the fills it sends ahead of its lists
     /// (`super::mirror_now`).
     Drain,
@@ -735,7 +740,13 @@ impl HostHeap {
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all. Returns `true` if a new dword was written
     /// to the write-combined `t255` (`strides`) table.
-    fn note_buffer(&self, index: u32, view: Option<&View>) -> bool {
+    ///
+    /// `tell`: the slot is named to the next pass over the heap's buffers
+    /// ([`HostHeap::buffer_changes`]). Not when the pass itself makes the
+    /// slot ([`By::Pass`]): it is looking at the slot then, and named again
+    /// by its own look every slot the title wrote was looked at in two
+    /// passes, the second finding what the first left.
+    fn note_buffer(&self, index: u32, view: Option<&View>, tell: bool) -> bool {
         if self.sampler {
             return false;
         }
@@ -783,7 +794,7 @@ impl HostHeap {
             }
             buffers.remove(&index)
         };
-        if was {
+        if was && tell {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1058,7 +1069,8 @@ impl HostHeap {
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
-        let for_draw = by == By::Draw;
+        let for_draw = matches!(by, By::Draw | By::Pass);
+        let tell = by != By::Pass;
         if index >= self.count {
             return None;
         }
@@ -1096,13 +1108,13 @@ impl HostHeap {
                 // table cannot observe a null write ahead of t255 == 0.
                 publish_slot_transition(
                     false,
-                    || self.note_buffer(index, None),
+                    || self.note_buffer(index, None, tell),
                     wc_store_fence,
                     || self.make_null_was(index, prev_made, was_buffer),
                 );
                 crate::texevents::not_shown(handle);
             } else {
-                if (for_draw || by == By::Drain) && self.note_buffer(index, None) {
+                if (for_draw || by == By::Drain) && self.note_buffer(index, None, tell) {
                     // Left for later and stale since (or returning from
                     // `slotfree`): flush the cleared t255 entry out of WC
                     // buffers before the slot is reused.
@@ -1202,7 +1214,7 @@ impl HostHeap {
             let publishes_stride = view_stride(&view).is_some() || matches!(view, View::Constant(..));
             publish_slot_transition(
                 publishes_stride,
-                || self.note_buffer(index, Some(&view)),
+                || self.note_buffer(index, Some(&view), tell),
                 wc_store_fence,
                 || {
                     self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
