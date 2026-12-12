@@ -259,13 +259,17 @@ fn readable(at: usize, len: usize) -> bool {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const KERNEL_PAGE: usize = 4096;
     let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
-    // SAFETY: plain data.
-    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
+    // Only the entries each query asks about are written and read.
+    let mut info = [const { std::mem::MaybeUninit::<PSAPI_WORKING_SET_EX_INFORMATION>::uninit() }; 256];
     let mut page = first;
     while page <= last {
         let n = (last - page + 1).min(info.len());
         for (i, entry) in info[..n].iter_mut().enumerate() {
-            entry.VirtualAddress = ((page + i) * KERNEL_PAGE) as *mut _;
+            entry.write(PSAPI_WORKING_SET_EX_INFORMATION {
+                VirtualAddress: ((page + i) * KERNEL_PAGE) as *mut _,
+                // SAFETY: plain data.
+                VirtualAttributes: unsafe { std::mem::zeroed() },
+            });
         }
         // SAFETY: `n` entries of the size given; our own process.
         let asked = unsafe {
@@ -277,8 +281,8 @@ fn readable(at: usize, len: usize) -> bool {
         } != 0;
         for (i, entry) in info[..n].iter().enumerate() {
             // Bit 0 of the answer: the page is in the working set.
-            // SAFETY: plain data the query filled in.
-            let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
+            // SAFETY: an entry written above, which the query filled in.
+            let valid = asked && unsafe { entry.assume_init_ref().VirtualAttributes.Flags } & 1 != 0;
             let mut byte = [0u8];
             if !valid && !crate::host::read_title(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
                 return false;
