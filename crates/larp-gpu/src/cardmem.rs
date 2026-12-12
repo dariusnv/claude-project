@@ -155,9 +155,18 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// under four fifths of the budget. Copies are made as the world loads,
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
+/// counted with the use: a load makes many copies between two looks. A copy
+/// allowed and then not made is given back ([`unplace`]).
 pub(crate) fn may_place(bytes: u64) -> bool {
     !matches!(admit(bytes, false), Admit::Refused)
+}
+
+/// A copy of `bytes` that [`may_place`] allowed is not made after all: its
+/// bytes no longer count as allowed since the look (a look between the two
+/// has already dropped them, and then they come off newer ones).
+pub(crate) fn unplace(bytes: u64) {
+    let mut l = lock_look();
+    l.placed_since = l.placed_since.saturating_sub(bytes);
 }
 
 /// What [`admit`] said.

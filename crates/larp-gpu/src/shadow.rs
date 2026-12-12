@@ -296,7 +296,11 @@ fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, bool)> {
     }
     let reserved = {
         let mut kept = RESERVED.lock().unwrap_or_else(|err| err.into_inner());
-        let reserved = admission_with(card_most(), size, len, CARD_BYTES.load(Ordering::Relaxed), *kept)?;
+        let Some(reserved) = admission_with(card_most(), size, len, CARD_BYTES.load(Ordering::Relaxed), *kept) else {
+            drop(kept);
+            crate::cardmem::unplace(size);
+            return None;
+        };
         CARD_BYTES.fetch_add(size, Ordering::Relaxed);
         if reserved { *kept += size; }
         reserved
@@ -304,6 +308,7 @@ fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, bool)> {
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
         release_card(size, reserved);
+        crate::cardmem::unplace(size);
     }
     buffer.map(|buffer| (buffer, reserved))
 }
@@ -368,12 +373,14 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     if !room || MAPPED.fetch_add(size, Ordering::Relaxed) + size > window_mapped_most() {
         if room {
             MAPPED.fetch_sub(size, Ordering::Relaxed);
+            crate::cardmem::unplace(size);
         }
         return None;
     }
     let made = host.card_mapped_buffer_as(size, true);
     if made.is_none() {
         MAPPED.fetch_sub(size, Ordering::Relaxed);
+        crate::cardmem::unplace(size);
     }
     made
 }
