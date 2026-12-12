@@ -556,6 +556,8 @@ struct Guards {
     /// Block ranges `[first, last)` currently being written inside `our_write`
     /// or under a [`Writing`].
     active_writes: ActiveWrites,
+    /// Room for the blocks [`unguarded`] takes off the guards.
+    room: Vec<usize>,
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -566,6 +568,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     alias_of: BTreeMap::new(),
     views: BTreeSet::new(),
     active_writes: ActiveWrites::new(),
+    room: Vec::new(),
 });
 
 // The other addresses of a guarded block's bytes. The title shows some
@@ -1515,37 +1518,31 @@ fn unguarded(at: usize, len: usize) {
         }
         return;
     }
-    if !g.absent.is_empty() {
-        let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
-        for block in absent {
-            g.absent.remove(&block);
-        }
-    }
-    if !g.views.is_empty() {
-        let views: Vec<usize> = g.views.range(range.clone()).copied().collect();
-        for block in views {
-            g.views.remove(&block);
-        }
-    }
+    g.absent.extract_if(range.clone(), |_| true).for_each(drop);
+    g.views.extract_if(range.clone(), |_| true).for_each(drop);
     if !g.protected.is_empty() {
-        let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
-        for block in blocks {
+        // Taken in order, each off the guards before the next's aliases
+        // are looked at (`release_aliases` asks whether an alias is
+        // guarded).
+        let mut blocks = std::mem::take(&mut g.room);
+        blocks.extend(g.protected.range(range.clone()));
+        for &block in &blocks {
             g.protected.remove(&block);
             g.clean.remove(&block);
             // Its aliases elsewhere still show the old pages, read-only by us.
             let _opened = release_aliases(&mut g, block);
         }
+        blocks.clear();
+        g.room = blocks;
     }
     // Aliases mapped anew here are read-write and show other bytes now.
-    if !g.alias.is_empty() {
-        let aliases: Vec<usize> = g.alias.range(range).map(|(&a, _)| a).collect();
-        for a in aliases {
-            for block in g.alias.remove(&a).unwrap_or_default() {
-                if let Some(set) = g.alias_of.get_mut(&block) {
-                    set.remove(&a);
-                    if set.is_empty() {
-                        g.alias_of.remove(&block);
-                    }
+    let g = &mut *g;
+    for (a, shown) in g.alias.extract_if(range, |_, _| true) {
+        for block in shown {
+            if let Some(set) = g.alias_of.get_mut(&block) {
+                set.remove(&a);
+                if set.is_empty() {
+                    g.alias_of.remove(&block);
                 }
             }
         }
