@@ -1105,16 +1105,32 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<(), HRESULT>
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
+    // A mip transient buffer, which nothing reads before the request has
+    // ended, is handed to the store to read a large result straight into.
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| w.get());
-    if let Some(stored) = stored {
-        let bytes = stored.bytes();
-        let n = bytes.len().min(size);
-        into_destination(request, into, size, |out| {
-            out[..n].copy_from_slice(&bytes[..n]);
-            Ok(n)
-        })?;
-        return Ok(());
+    let mut hit = None;
+    if let Some(wanted) = &wanted {
+        if matches!(into, Some(Destination::Buffer(_))) {
+            into_destination(request, into, size, |out| {
+                hit = wanted.get(Some(out));
+                Ok(match hit { Some(store::Hit::Into(n)) => n, _ => 0 })
+            })?;
+        } else {
+            hit = wanted.get(None);
+        }
+    }
+    match hit {
+        Some(store::Hit::Into(_)) => return Ok(()),
+        Some(store::Hit::Read(stored)) => {
+            let bytes = stored.bytes();
+            let n = bytes.len().min(size);
+            into_destination(request, into, size, |out| {
+                out[..n].copy_from_slice(&bytes[..n]);
+                Ok(n)
+            })?;
+            return Ok(());
+        }
+        None => {}
     }
     let source = unpacked_source(request, bc)?;
     let mut kept = None;
