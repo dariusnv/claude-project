@@ -405,6 +405,15 @@ fn overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Vec
     v
 }
 
+/// [`overlapping`] as each range's start, end and generation, the fields
+/// of a final range, which never change.
+fn overlapping_spans(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Vec<(usize, usize, u64)> {
+    let mut v: Vec<(usize, usize, u64)> =
+        map.range(..to).rev().take_while(|(_, f)| f.end > from).map(|(_, f)| (f.start, f.end, f.generation)).collect();
+    v.reverse();
+    v
+}
+
 /// Ends the final ranges sharing a byte with `[from, to)`; the write lock
 /// only if there are any.
 pub(crate) fn end(from: usize, to: usize) {
@@ -467,11 +476,12 @@ impl Held {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `[a, b)` of `f` is in the copy now, at `f`'s generation.
-    fn mark(&self, f: &Final, a: usize, b: usize) {
+    /// `[a, b)` of the final range at `start` is in the copy now, at
+    /// `generation`, the range's.
+    fn mark(&self, start: usize, generation: u64, a: usize, b: usize) {
         let mut held = self.lock();
-        let entry = held.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
-        if entry.0 != f.generation {
+        let entry = held.entry(start).or_insert_with(|| (generation, Vec::new()));
+        if entry.0 != generation {
             // Another generation took the entry meanwhile: what was copied
             // here is not its bytes.
             return;
@@ -513,9 +523,8 @@ fn merge_interval(parts: &mut Vec<(usize, usize)>, a: usize, b: usize) {
     parts.truncate(write + 1);
 }
 
-/// `[a, b)` without `parts` (in order, apart).
-fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+/// `[a, b)` without `parts` (in order, apart), given to `out` in order.
+fn missing(parts: &[(usize, usize)], a: usize, b: usize, mut out: impl FnMut(usize, usize)) {
     let mut at = a;
     for &(x, y) in parts {
         if y <= at {
@@ -525,7 +534,7 @@ fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> 
             break;
         }
         if x > at {
-            out.push((at, x));
+            out(at, x);
         }
         at = at.max(y);
         if at >= b {
@@ -533,9 +542,8 @@ fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> 
         }
     }
     if at < b {
-        out.push((at, b));
+        out(at, b);
     }
-    out
 }
 
 /// Brings `[from, to)` of a host copy up to date as far as final ranges
@@ -555,31 +563,31 @@ pub(crate) fn refresh(
     if !touches(from, to) {
         return None;
     }
-    let finals = overlapping(&finals().map, from, to);
+    let finals = overlapping_spans(&finals().map, from, to);
     if finals.is_empty() {
         return None;
     }
     let mut plain = Vec::new();
-    let mut upload: Vec<(usize, usize, &Arc<Final>)> = Vec::new();
+    // What to copy: a part, and the start and generation of its range.
+    let mut upload: Vec<(usize, usize, usize, u64)> = Vec::new();
     {
         let mut h = held.lock();
         // Entries of ranges no longer final, inside what is asked: gone.
         h.retain(|&start, (generation, _)| {
             !(from <= start && start < to)
-                || finals.iter().any(|f| f.start == start && f.generation == *generation)
+                || finals.iter().any(|&(s, _, g)| s == start && g == *generation)
         });
         let mut at = from;
-        for f in &finals {
-            let (a, b) = (f.start.max(from), f.end.min(to));
+        for &(start, end, generation) in &finals {
+            let (a, b) = (start.max(from), end.min(to));
             if at < a {
                 plain.push((at, a));
             }
-            let entry = h.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
-            if entry.0 != f.generation {
-                *entry = (f.generation, Vec::new());
+            let entry = h.entry(start).or_insert_with(|| (generation, Vec::new()));
+            if entry.0 != generation {
+                *entry = (generation, Vec::new());
             }
-            let wanted = missing(&entry.1, a, b);
-            upload.extend(wanted.into_iter().map(|(x, y)| (x, y, f)));
+            missing(&entry.1, a, b, |x, y| upload.push((x, y, start, generation)));
             at = b;
         }
         if at < to {
@@ -587,9 +595,9 @@ pub(crate) fn refresh(
         }
     }
     let mut copied = 0;
-    for &(a, b, f) in &upload {
+    for &(a, b, start, generation) in &upload {
         copied += copy(a, b);
-        held.mark(f, a, b);
+        held.mark(start, generation, a, b);
     }
     Some((plain, copied))
 }
