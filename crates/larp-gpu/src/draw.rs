@@ -3895,13 +3895,47 @@ impl State {
                 selected.extend(table_plan.halves.iter().copied().filter(|&k| k < LIST_MOST));
                 &selected[..]
             };
+            let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
+            // The entries named by their bytes' place that the stage reads
+            // and whose word its program takes as a slot alone
+            // (`slot_views`, below): most stages take none so.
+            let takes_slots = table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0);
+            // A list that stands under these counts with no entry owed, read
+            // as it lies: what [`State::stand`] and the rest of this turn
+            // come to for it, with one look at the list and nothing moved
+            // (most binds: a draw's second stage reads the tables of its
+            // first, and a persistent table stands from draw to draw).
+            if table_plan.half_dwords.is_empty()
+                && let Some(built) = self.built_made(compute, at)
+                && built.part == self.part
+                && built.list == list.id()
+                && built.live == self.live.serial()
+                && built.heap == heap_key
+                && built.counts == now
+                && built.owed == 0
+                && reach as usize <= built.words.len()
+                && !(takes_slots && !built.bytes.is_empty())
+                && built.writes
+                    == match described {
+                        Described::Persistent(i) => crate::tablefill::writes(i),
+                        _ => 0,
+                    }
+            {
+                starts.push(Placed {
+                    slot,
+                    source: Source::Table(at),
+                    len: built.words.len(),
+                    chunk: built.chunk,
+                    offset: built.offset,
+                });
+                continue;
+            }
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
-            let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
             let twins = if table_plan.half_dwords.is_empty() {
@@ -3911,12 +3945,8 @@ impl State {
             };
             let built = self.built_ref(compute, at);
             let len = built.words.len();
-            // The entries named by their bytes' place that the stage reads
-            // and whose word its program takes as a slot alone
-            // (`slot_views`): each with the class the layout names it as.
-            // (None where the program takes no entry so, with no look at
-            // each: most stages.)
-            let takes_slots = table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0);
+            // The entries the stage takes as slots alone (`takes_slots`):
+            // each with the class the layout names it as.
             viewed.clear();
             if takes_slots && !built.bytes.is_empty() {
                 viewed.extend(
@@ -4351,6 +4381,15 @@ impl State {
                 self.persistent.entry(i).or_insert_with(|| pool.pop().unwrap_or_default())
             }
         }
+    }
+
+    /// The list at `at`, if it holds one.
+    fn built_made(&self, compute: bool, at: At) -> Option<&Built> {
+        let built: &Built = match at {
+            At::Slot(slot) => &self.table_slots[usize::from(compute)].get(usize::from(slot))?.built,
+            At::Persistent(i) => self.persistent.get(&i)?,
+        };
+        built.made.then_some(built)
     }
 
     /// The list at `at`, which [`State::built_mut`] has made.
