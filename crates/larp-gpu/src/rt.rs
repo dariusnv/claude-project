@@ -1760,40 +1760,62 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     crate::list::with_recording(list as crate::object::This, |l, state| {
-        let mut m = map();
-        let m = m.get_or_insert_with(BTreeMap::new);
-        let Some(from) = m.get(&source) else {
-            gone(m, dest);
+        let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
+            let old = map().as_mut().and_then(|m| gone(m, dest));
+            drop(old);
             return;
         };
-        let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
-        // A compacted structure takes updates as its source did (D3D12 keeps in it what an
-        // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
-        // bytes: the title updates it in place, in the range of the compacted size) and is not
-        // compacted again; a clone keeps the source's flags and compacted size.
-        let (updatable, compactable, compacted, updated) = match compact {
-            Some(_) => (from.updatable, false, None, None),
-            None => (from.updatable, from.compactable, from.compacted.clone(), from.updated.clone()),
+        // What the copy takes of the map, under its lock; the copy is recorded with the lock let
+        // go and mapped under it again (as in [`record_jobs`]: the title orders a free of `dest`
+        // or `source` after its own use of them). A structure taken out drops with no lock held.
+        let taken = {
+            let mut m = map();
+            let m = m.get_or_insert_with(BTreeMap::new);
+            match m.get(&source) {
+                None => Err(gone(m, dest)),
+                Some(from) => {
+                    let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+                    // A compacted structure takes updates as its source did (D3D12 keeps in it
+                    // what an update needs while ALLOW_UPDATE is set, and an update's output
+                    // needs its input's bytes: the title updates it in place, in the range of
+                    // the compacted size) and is not compacted again; a clone keeps the
+                    // source's flags and compacted size.
+                    let (updatable, compactable, compacted, updated) = match compact {
+                        Some(_) => (from.updatable, false, None, None),
+                        None => (from.updatable, from.compactable, from.compacted.clone(), from.updated.clone()),
+                    };
+                    let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
+                    let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
+                    // The copy's positions: the destination's own range again where it holds
+                    // them, else a new one.
+                    let fits =
+                        |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
+                    let range = from_range.as_ref().and_then(|f| {
+                        let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
+                        own.or_else(|| allocate(f.len))
+                    });
+                    if top && from_range.is_some() && range.is_none() {
+                        // No room for the instance array: no host structure.
+                        Err(gone(m, dest))
+                    } else {
+                        Ok((
+                            (from_gpu, top, holds),
+                            (updatable, compactable, compacted, updated),
+                            (from_resource, from_span, from_range, ranges, range),
+                        ))
+                    }
+                }
+            }
         };
-        let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
-        let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
-        let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
-            gone(m, dest);
+        let Ok((
+            (from_gpu, top, holds),
+            (updatable, compactable, compacted, updated),
+            (from_resource, from_span, from_range, ranges, range),
+        )) = taken
+        else {
             return;
         };
         let (resource, gpu) = (block, dest);
-        // The copy's positions: the destination's own range again where it holds them, else a
-        // new one.
-        let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
-        let range = from_range.as_ref().and_then(|f| {
-            let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
-            own.or_else(|| allocate(f.len))
-        });
-        if top && from_range.is_some() && range.is_none() {
-            // No room for the instance array: no host structure.
-            gone(m, dest);
-            return;
-        }
         let how = if compact.is_some() {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
         } else {
@@ -1833,8 +1855,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
-        put(
-            m,
+        let old = put(
+            map().get_or_insert_with(BTreeMap::new),
             dest,
             Structure {
                 resource,
@@ -1852,6 +1874,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 updated,
             },
         );
+        drop(old);
     });
 }
 
