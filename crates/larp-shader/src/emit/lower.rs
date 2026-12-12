@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Term, V, pred};
 use super::container::SigElement;
-use super::shader::{Shader, flags};
+use super::shader::{RAW_MOST, Shader, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
@@ -7979,15 +7979,17 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// `count` dwords from byte `addr` of raw buffer `h` (through a view
-    /// that begins `shift` bytes early, [`Self::shifted`]), in block `b`:
-    /// one `rawBufferLoad` per 4 dwords. Each dword out of the view's bounds
-    /// reads 0 on its own, as a load of that dword alone does.
+    /// `count` dwords from byte `base + k0` of raw buffer `h` (through a
+    /// view that begins `shift` bytes early, [`Self::shifted_at`] where the
+    /// chunk's offset past `base` is below 64, else [`Self::shifted`]), in
+    /// block `b`: one `rawBufferLoad` per 4 dwords. Each dword out of the
+    /// view's bounds reads 0 on its own, as a load of that dword alone does.
     fn raw_load_dwords(
         &mut self,
         b: usize,
         h: V,
-        addr: V,
+        base: V,
+        k0: u32,
         shift: Option<V>,
         count: u32,
     ) -> Vec<V> {
@@ -7998,15 +8000,22 @@ impl<'a> Lower<'a> {
         let mut k = 0;
         while k < count {
             let len = (count - k).min(4);
-            let mut a = if k == 0 {
-                addr
-            } else {
-                let off = self.s.m.i32(4 * k);
-                self.s.m.bin(b, Bin::Add, addr, off)
+            let off = k0.wrapping_add(4 * k);
+            let a = match shift {
+                Some(shift) if off < 64 => self.shifted_at(base, off, shift),
+                _ => {
+                    let a = if off == 0 {
+                        base
+                    } else {
+                        let off = self.s.m.i32(off);
+                        self.s.m.bin(b, Bin::Add, base, off)
+                    };
+                    match shift {
+                        Some(shift) => self.shifted(a, shift),
+                        None => a,
+                    }
+                }
             };
-            if let Some(shift) = shift {
-                a = self.shifted(a, shift);
-            }
             let mask = self.s.m.i8((1u8 << len) - 1);
             let r = self.s.op(
                 b,
@@ -8065,15 +8074,28 @@ impl<'a> Lower<'a> {
         let kind = self.used_kind(src);
         let c = self.cur;
         let (base, extra) = self.built_offset(src)?;
-        let offset = &((*offset as u32).wrapping_add(base) as i32);
-        let mut addr = self.s.m.i32(*offset as u32);
-        if let Some(x) = extra {
-            addr = self.s.m.bin(c, Bin::Add, addr, x);
-        }
+        let imm = (*offset as u32).wrapping_add(base);
+        let offset = &(imm as i32);
+        // The byte: what the code computes of it, plus `imm`.
+        let mut rest = extra;
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(inst, soffset)?;
-            addr = self.s.m.bin(c, Bin::Add, addr, so);
+            rest = Some(match rest {
+                Some(r) => self.s.m.bin(c, Bin::Add, r, so),
+                None => so,
+            });
         }
+        let k = self.s.m.i32(imm);
+        let addr = match rest {
+            Some(r) if imm != 0 => self.s.m.bin(c, Bin::Add, r, k),
+            Some(r) => r,
+            None => k,
+        };
+        // Raw loads at the computed part and `imm` past it.
+        let (at_base, at_k) = match rest {
+            Some(r) => (r, imm),
+            None => (addr, 0),
+        };
         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
             return Err("a descriptor built around a table in the code");
         }
@@ -8108,7 +8130,7 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let raw: Vec<_> = self
-                .raw_load_dwords(self.cur, h, addr, shift, count)
+                .raw_load_dwords(self.cur, h, at_base, at_k, shift, count)
                 .into_iter()
                 .map(|x| (x, zero))
                 .collect();
@@ -8134,7 +8156,7 @@ impl<'a> Lower<'a> {
             let h = self.handle(src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let xs = self.raw_load_dwords(c, h, addr, shift, count);
+            let xs = self.raw_load_dwords(c, h, at_base, at_k, shift, count);
             for (k, x) in xs.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
@@ -8159,7 +8181,7 @@ impl<'a> Lower<'a> {
                 let whole = self.s.m.i32(!3);
                 let aligned = self.s.m.bin(c, Bin::And, addr, whole);
                 let byte = self.s.m.bin(c, Bin::Add, at, aligned);
-                let xs = self.raw_load_dwords(c, h, byte, None, count);
+                let xs = self.raw_load_dwords(c, h, byte, 0, None, count);
                 for (k, x) in xs.into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
@@ -9418,6 +9440,41 @@ impl<'a> Lower<'a> {
         let biased = self.s.m.bin(c, Bin::Add, off, shift);
         let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
         self.s.m.select(c, wrapped, off, biased)
+    }
+
+    /// The byte offset `base + k` (`k` below 64: bytes of one access past
+    /// a base that accesses share) through a raw view that begins `shift`
+    /// bytes early, in the current block: [`Self::shifted`] of it wherever
+    /// that lies at or below `RAW_MOST - 64`, and an offset past every host
+    /// view (a raw view shows at most `CONSTANTS_REACH` bytes) wherever it
+    /// lies above, as it does there. The base is shifted and bounded once,
+    /// and `k` added after. In compute programs: `base + shift`
+    /// wrap-checked, at most `RAW_MOST - 64`. Elsewhere, with no sum that
+    /// can wrap: `min(base, RAW_MOST - 64 - shift) + shift` (a shift lies
+    /// below `CONSTANTS_REACH`), which [`Shader::op`] is told is bounded.
+    fn shifted_at(&mut self, base: V, k: u32, shift: V) -> V {
+        let c = self.cur;
+        let cap = self.s.m.i32(RAW_MOST - 64);
+        let i32t = self.s.t.i32;
+        let compute = self.s.threads.is_some();
+        let u = if compute {
+            let t = self.shifted(base, shift);
+            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[t, cap])
+        } else {
+            let room = self.s.m.bin(c, Bin::Sub, cap, shift);
+            let t = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[base, room]);
+            self.s.m.bin(c, Bin::Add, t, shift)
+        };
+        let at = if k == 0 {
+            u
+        } else {
+            let k = self.s.m.i32(k);
+            self.s.m.bin(c, Bin::Add, u, k)
+        };
+        if !compute {
+            self.s.capped.insert(at);
+        }
+        at
     }
 
     /// The heap index of a descriptor that may differ between lanes,
@@ -13059,17 +13116,31 @@ impl<'a> Lower<'a> {
             l.i32_of(v)
         };
         let index = if *idxen { Some(vaddr(self, 0)?) } else { None };
-        let mut off = self.s.m.i32(u32::from(*offset));
+        // The byte offset: what the code computes of it (`rest`), plus `imm`.
+        let mut imm = u32::from(*offset);
+        let mut rest: Option<V> = None;
+        let plus = |l: &mut Self, rest: Option<V>, t: V| match rest {
+            Some(r) => Some(l.s.m.bin(c, Bin::Add, r, t)),
+            None => Some(t),
+        };
+        let joined = |l: &mut Self, rest: Option<V>, imm: u32| {
+            let k = l.s.m.i32(imm);
+            match rest {
+                Some(r) if imm != 0 => l.s.m.bin(c, Bin::Add, r, k),
+                Some(r) => r,
+                None => k,
+            }
+        };
         if *offen {
             let o = vaddr(self, u8::from(*idxen))?;
-            off = self.s.m.bin(c, Bin::Add, off, o);
+            rest = plus(self, rest, o);
         }
         if !matches!(
             soffset,
             Operand::Scalar { code: NULL, .. } | Operand::Const(128)
         ) {
             let so = self.operand(inst, soffset)?;
-            off = self.s.m.bin(c, Bin::Add, off, so);
+            rest = plus(self, rest, so);
         }
         let src = self
             .descriptors
@@ -13091,12 +13162,9 @@ impl<'a> Lower<'a> {
         let half = if typed { self.half_place(src, inst) } else { None };
         let halves = half.is_some();
         let (base, extra) = self.built_offset(src)?;
-        if base != 0 {
-            let b = self.s.m.i32(base);
-            off = self.s.m.bin(c, Bin::Add, off, b);
-        }
+        imm = imm.wrapping_add(base);
         if let Some(x) = extra {
-            off = self.s.m.bin(c, Bin::Add, off, x);
+            rest = plus(self, rest, x);
         }
         // A buffer the program picks from the view heap by an index it
         // computes: no used-resource entry gives its stride, the host's
@@ -13111,7 +13179,7 @@ impl<'a> Lower<'a> {
             && used.is_none()
         {
             let at = self.s.m.bin(c, Bin::Mul, element, stride);
-            off = self.s.m.bin(c, Bin::Add, at, off);
+            rest = plus(self, rest, at);
             index = None;
         }
         // A structured buffer by its used-resource entry's stride: raw
@@ -13126,13 +13194,14 @@ impl<'a> Lower<'a> {
         {
             let k = self.s.m.i32(u.stride);
             let at = self.s.m.bin(c, Bin::Mul, element, k);
-            off = self.s.m.bin(c, Bin::Add, at, off);
+            rest = plus(self, rest, at);
             index = None;
         }
         if used.is_some_and(|u| u.kind == ResourceType::Cbv) && !typed {
             // A constant buffer read per lane (a dynamically indexed array).
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
             // stride, as the vector loads of whole rows suggest.
+            let off = joined(self, rest, imm);
             let byte = match index {
                 Some(i) => {
                     let sixteen = self.s.m.i32(16);
@@ -13173,7 +13242,7 @@ impl<'a> Lower<'a> {
             && let Some(element) = index
             && used.is_some_and(|u| u.stride == 1)
         {
-            off = self.s.m.bin(c, Bin::Add, element, off);
+            rest = plus(self, rest, element);
             index = None;
         }
         // Every access through a raw handle (all but typed ones through a
@@ -13182,12 +13251,21 @@ impl<'a> Lower<'a> {
         // (`shader.rs` `SLOT_SHIFTS`). One kind of view, raw, then serves
         // every access to an untyped buffer. (An access still by index has
         // no stride the code or the host knows, and stops below.)
-        if (!typed || format.is_some())
-            && index.is_none()
-            && let Some(shift) = self.view_shift(src)?
-        {
-            off = self.shifted(off, shift);
-        }
+        // A computed part and a small `imm` past it: [`Self::shifted_at`],
+        // which the accesses of one computed part share.
+        let shift = if (!typed || format.is_some()) && index.is_none() {
+            self.view_shift(src)?
+        } else {
+            None
+        };
+        let off = match (shift, rest) {
+            (Some(shift), Some(r)) if imm < 64 => self.shifted_at(r, imm, shift),
+            (Some(shift), _) => {
+                let o = joined(self, rest, imm);
+                self.shifted(o, shift)
+            }
+            (None, _) => joined(self, rest, imm),
+        };
         if narrow {
             return Err("a byte or 16-bit buffer access");
         }

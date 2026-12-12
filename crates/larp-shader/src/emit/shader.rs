@@ -291,6 +291,10 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// Raw byte offsets already at most [`RAW_MOST`] (`lower.rs`
+    /// `shifted_at` outside compute programs): [`Shader::op`] adds no bound
+    /// of its own to them.
+    pub capped: std::collections::HashSet<V>,
 }
 
 impl Shader {
@@ -376,6 +380,7 @@ impl Shader {
             lds: None,
             main,
             entry,
+            capped: Default::default(),
         }
     }
 
@@ -446,7 +451,10 @@ impl Shader {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { RAW_MOST };
                 let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t {
+                if args.len() > at
+                    && self.m.type_of(args[at]) == i32t
+                    && !(most == RAW_MOST && self.capped.contains(&args[at]))
+                {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
                     if args.len() <= bounded_stack.len() {
