@@ -147,12 +147,13 @@ impl Translated {
 
 impl Shader {
     /// The digest of the rules by hash that apply to its program
-    /// (`larp_shader::emit::rules_for`), made on first use. (A made stage's
-    /// name is not a hash; it has no container, so no rules.)
-    fn rules(&self) -> [u8; 32] {
+    /// (`larp_shader::emit::rules_for`), made on first use from its
+    /// container's console programs. (A made stage's name is not a hash; it
+    /// has no container, so no rules.)
+    fn rules(&self, programs: &[larp_shader::NativeProgram]) -> [u8; 32] {
         *self.rules.get_or_init(|| {
             let h = u64::from_str_radix(&self.hash, 16).unwrap_or_default();
-            larp_shader::emit::rules_for(&self.container, h)
+            larp_shader::emit::rules_for(&self.container, h, programs)
         })
     }
 
@@ -276,9 +277,9 @@ fn translate(s: &Shader, quad_masked: bool) -> Result<Translated, String> {
         None => Vec::new(),
     };
     let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container, || s.rules())?
+        crate::shader_cache::host_shader_quad_masked(container, || s.rules(&programs))?
     } else {
-        crate::shader_cache::host_shader(container, || s.rules())?
+        crate::shader_cache::host_shader(container, || s.rules(&programs))?
     };
     Ok(native_half(host, programs))
 }

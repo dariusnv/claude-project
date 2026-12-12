@@ -32,6 +32,7 @@
 
 use crate::dxbc::{Container, FourCC};
 use crate::ir::Reg;
+use crate::native::NativeProgram;
 
 /// A stretch of one program's code replaced by other code.
 pub(crate) struct Code {
@@ -444,8 +445,9 @@ pub const NO_RULES: [u8; 32] = [0; 32];
 /// entry edited, added or removed changes the key of the programs it applies to and of no
 /// other. What an entry's fields mean is this file's and the lowering's code, which are.
 /// `h` is the container's hash as the tables name it: the first 8 bytes of its BLAKE3,
-/// big-endian.
-pub fn rules_for(container: &[u8], h: u64) -> [u8; 32] {
+/// big-endian. `programs` are the container's console programs (`crate::native_programs` of
+/// its DXIL part, none without one).
+pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
@@ -455,7 +457,7 @@ pub fn rules_for(container: &[u8], h: u64) -> [u8; 32] {
     let mut f = Feed(blake3::Hasher::new());
     // [`CODE`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`)
-    let program = super::translated_program(&c).ok();
+    let program = programs.iter().find(|p| super::translates(p));
     for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
         let Code { len, fnv, from, to, words } = rule;
         f.u64(1);

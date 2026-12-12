@@ -313,16 +313,20 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
     crate::native_programs(dxil.data)?
         .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
-            )
-        })
+        .find(translates)
         .ok_or(ShaderError::Unsupported {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })
+}
+
+/// Whether `p` is of a stage [`translated_program`] takes: the first such program of a
+/// container is the one translated.
+fn translates(p: &NativeProgram) -> bool {
+    matches!(
+        p.stage,
+        HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+    )
 }
 
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
