@@ -4385,16 +4385,18 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
-        let place = self.s.m.bin(c, Bin::URem, page, places);
-        let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
         let at = self.begin_guarded(Some(missing));
+        // (the place made where the store is, which only a missing page reaches)
+        let g = self.cur;
+        let places = k(self, MEMORY_FAULTS - 1);
+        let place = self.s.m.bin(g, Bin::URem, page, places);
+        let one = k(self, 1);
+        let place = self.s.m.bin(g, Bin::Add, place, one);
+        let k2 = k(self, 2);
+        let place = self.s.m.bin(g, Bin::Shl, place, k2);
         self.s.op(
             self.cur,
             "rawBufferStore.i32",
