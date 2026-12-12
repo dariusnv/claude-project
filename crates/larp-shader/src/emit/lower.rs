@@ -5292,6 +5292,55 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// An integer median two of whose operands are constants, or one the
+    /// least or greatest value of the type (larpcity #4501): a clamp between
+    /// the constants (a bound at the type's end left out), or the nearer of
+    /// the two others, as host minimum and maximum operations in place of
+    /// four compares and selects. None for any other median.
+    fn integer_median_bounds(&mut self, signed: bool, operands: [V; 3]) -> Option<V> {
+        // DXIL's IMin and IMax, or UMin and UMax, and the type's ends.
+        let (min, max, floor, ceiling) = if signed {
+            (38, 37, i64::from(i32::MIN), i64::from(i32::MAX))
+        } else {
+            (40, 39, 0, i64::from(u32::MAX))
+        };
+        let ordered = |k: i64| if signed { i64::from(k as i32) } else { i64::from(k as u32) };
+        let mut inputs = operands.map(|v| (v, self.s.m.int_value(v).map(ordered)));
+        inputs.sort_by_key(|(_, constant)| constant.is_none());
+        let [(_, first), (b, second), (d, third)] = inputs;
+        let first = first?;
+        let i32t = self.s.t.i32;
+        let Some(second) = second else {
+            // Without the least value, the median is the lesser of the two
+            // others; without the greatest, the greater.
+            let op = if first == floor {
+                min
+            } else if first == ceiling {
+                max
+            } else {
+                return None;
+            };
+            return Some(self.s.op(self.cur, "binary.i32", Attr::ReadNone, i32t, op, &[b, d]));
+        };
+        let (lo, hi) = (first.min(second), first.max(second));
+        if let Some(v) = third {
+            return Some(self.s.m.i32(v.clamp(lo, hi) as u32));
+        }
+        if lo == hi {
+            return Some(self.s.m.i32(lo as u32));
+        }
+        let mut value = d;
+        if lo > floor {
+            let lo = self.s.m.i32(lo as u32);
+            value = self.s.op(self.cur, "binary.i32", Attr::ReadNone, i32t, max, &[value, lo]);
+        }
+        if hi < ceiling {
+            let hi = self.s.m.i32(hi as u32);
+            value = self.s.op(self.cur, "binary.i32", Attr::ReadNone, i32t, min, &[value, hi]);
+        }
+        Some(value)
+    }
+
     /// A console wave64 program in host waves of 32: the first console thread of this host wave
     /// (0, 32, 64, ...). A GPU need not give a host wave consecutive thread indices (NVIDIA's
     /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
@@ -11078,12 +11127,12 @@ impl<'a> Lower<'a> {
                         let t = pick(self, gt, a, b);
                         pick(self, gt, t, d)
                     }
-                    _ => {
+                    _ => self.integer_median_bounds(signed, [a, b, d]).unwrap_or_else(|| {
                         let lo = pick(self, lt, a, b);
                         let hi = pick(self, gt, a, b);
                         let t = pick(self, lt, hi, d);
                         pick(self, gt, lo, t)
-                    }
+                    }),
                 }
             }
             "v_perm_b32" => {
