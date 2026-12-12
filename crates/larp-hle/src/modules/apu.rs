@@ -329,6 +329,9 @@ pub extern "system" fn XApuEnqueueCommand(
         // SAFETY: optional out parameter.
         unsafe { total.write(state.commands) };
     }
+    // The result is queued: a waiter the event wakes finds it, and does not
+    // wait for this lock.
+    drop(state);
     if id.options & SIGNAL != 0 && !connection.event.is_null() {
         // SAFETY: our event.
         unsafe { SetEvent(connection.event) };
