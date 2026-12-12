@@ -1128,16 +1128,15 @@ unsafe fn instance_key(v: &ViewItems, image: usize, object: usize, pool: usize) 
 }
 
 /// Whether the frame's instance map holds `key`, probed as its inserter
-/// probes it (a group with an empty control byte ends the search).
+/// probes it (a group with an empty control byte ends the search). `map` is
+/// its group count and groups, as its globals hold them.
 ///
 /// # Safety
-/// The map's globals are the title's, as `v` says, in an image at `image`.
-unsafe fn map_holds(v: &ViewItems, image: usize, key: u32) -> bool {
-    // SAFETY: by the contract: the map's count and groups, each group read
-    // only inside the count.
+/// `map` is read from the map's globals, as `v` says, while the map stands.
+unsafe fn map_holds(v: &ViewItems, map: (u32, usize), key: u32) -> bool {
+    let (groups_n, groups) = map;
+    // SAFETY: by the contract: each group read only inside the count.
     unsafe {
-        let groups_n = global::<u32>(image + v.map);
-        let groups: usize = global(image + v.map + size_of::<u64>());
         if groups_n == 0 || groups == 0 || !groups_n.is_power_of_two() {
             return false;
         }
@@ -1174,7 +1173,8 @@ unsafe fn map_holds(v: &ViewItems, image: usize, key: u32) -> bool {
 /// begun", then the title's watchdog). Such entries are left out of the
 /// list the job reads (a list of our own, the title's put back at the
 /// return), so their objects are not drawn in this view this frame. Costs a hash
-/// probe per entry; the list is untouched when every object is held.
+/// probe per run of entries naming the same object; the list is untouched
+/// when every object is held.
 ///
 /// # Safety
 /// `vis` is the view the title passed to its finish job, at the job's entry.
@@ -1200,7 +1200,12 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
         if entries == 0 || count == 0 || count > WALK_GUARD {
             return original(vis);
         }
-        let unheld = |i: usize| -> bool {
+        let map = (global::<u32>(image + v.map), global::<usize>(image + v.map + size_of::<u64>()));
+        // The verdict of the entry before, by its object and pool: entries in
+        // a row often name the same object, and the map does not change
+        // before the job runs.
+        let mut last: Option<(usize, usize, bool)> = None;
+        let mut unheld = |i: usize| -> bool {
             let entry = entries + v.entry * i;
             let entity: usize = load(entry + v.entry_entity_at);
             if entity != 0 && load::<u8>(entity + v.skip_at) & v.skip_bit != 0 {
@@ -1208,7 +1213,14 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
             }
             let object: usize = load(entry + v.entry_object_at);
             let pool = if object == 0 { 0 } else { load::<u8>(object + v.pool_at) as usize };
-            instance_key(v, image, object, pool).is_some_and(|key| !map_holds(v, image, key))
+            if let Some((o, p, verdict)) = last
+                && (o, p) == (object, pool)
+            {
+                return verdict;
+            }
+            let verdict = instance_key(v, image, object, pool).is_some_and(|key| !map_holds(v, map, key));
+            last = Some((object, pool, verdict));
+            verdict
         };
         let Some(first) = (0..count).find(|&i| unheld(i)) else {
             return original(vis);
