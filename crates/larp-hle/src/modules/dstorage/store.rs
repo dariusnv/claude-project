@@ -679,17 +679,25 @@ impl Wanted<'_> {
                 reader.return_scratch(record);
                 return (Vec::new(), None);
             };
-            if record.len() < need {
-                record.resize(need, 0);
+            // The record is read into the buffer's spare room, not zeroed
+            // first: its length is set only once every byte is in.
+            record.clear();
+            record.reserve(need);
+            // SAFETY: `reserve` made room for `need` bytes; nothing reads them
+            // before `read_all_at` has written all of them.
+            let spare = unsafe { std::slice::from_raw_parts_mut(record.as_mut_ptr(), need) };
+            let ok = read_all_at(file, spare, loc.offset).is_ok();
+            if ok {
+                // SAFETY: the read filled all `need` bytes.
+                unsafe { record.set_len(need) };
             }
-            let ok = read_all_at(file, &mut record[..need], loc.offset).is_ok();
             (record, Some(ok))
         });
         let Some(read) = read else {
             return Err(Unread::NoReader);
         };
         let start = RECORD_HEAD + loc.path_len as usize;
-        let slice = &record[..need];
+        let slice = &record[..];
         let ok = read
             && slice[..4] == RECORD_MAGIC.to_le_bytes()
             && slice[4..8] == loc.path_len.to_le_bytes()
