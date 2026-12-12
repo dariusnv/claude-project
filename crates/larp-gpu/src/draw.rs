@@ -3506,7 +3506,11 @@ impl State {
                 _ => None,
             }
         };
-        let looked: Vec<Option<Picked>> = if slots.len() >= 128 {
+        // On the kept threads only when the slots are many (a heap's first
+        // pass, a log overrun): a pass in play looks at a thousand or two,
+        // a tenth of a millisecond here, and handing them out had this
+        // thread wait for the last job's thread to be given a processor.
+        let looked: Vec<Option<Picked>> = if slots.len() >= 4096 {
             const CHUNK: usize = 256;
             let parts = slots.len().div_ceil(CHUNK);
             #[allow(clippy::type_complexity)]
