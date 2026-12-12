@@ -3655,13 +3655,23 @@ fn plan_card_order(runs: &[&HostList]) {
         if line.written.is_empty() {
             return;
         }
+        // The copies `by_copy` names as writers, the only ones looked up.
+        let mut keys: Vec<usize> = Vec::new();
+        for &(o, _, _) in &line.by_copy {
+            if o != 0 && !keys.contains(&o) {
+                keys.push(o);
+            }
+        }
         let mut owners: Vec<(usize, Arc<crate::shadow::Shadow>)> = Vec::new();
         for item in &line.line {
+            if owners.len() == keys.len() {
+                break;
+            }
             if let Late::Run(flight) = item {
                 // (Closed ranges count as the copy's they came from.)
                 for shadow in flight.back.iter().map(|(s, _)| s).chain(flight.closed.iter().map(|(_, _, from)| from)) {
                     let key = Arc::as_ptr(shadow) as usize;
-                    if !owners.iter().any(|o| o.0 == key) {
+                    if keys.contains(&key) && !owners.iter().any(|o| o.0 == key) {
                         owners.push((key, shadow.clone()));
                     }
                 }
