@@ -12434,11 +12434,10 @@ impl<'a> Lower<'a> {
                 let mut cs = vec![fu; 4];
                 for (k, slot) in cs.iter_mut().enumerate().take(coords) {
                     let mut x = raw[if *a16 { k / 2 } else { k }];
-                    if *a16 {
-                        let c = l.cur;
-                        let (sh, mask) = (l.s.m.i32(16 * (k as u32 % 2)), l.s.m.i32(0xFFFF));
-                        let t = l.s.m.bin(c, Bin::LShr, x, sh);
-                        x = l.s.m.bin(c, Bin::And, t, mask);
+                    // (the high half moved down; the conversion reads only the low 16 bits)
+                    if *a16 && k % 2 == 1 {
+                        let sixteen = l.s.m.i32(16);
+                        x = l.s.m.bin(l.cur, Bin::LShr, x, sixteen);
                     }
                     *slot = to_float(l, x);
                 }
@@ -12593,16 +12592,10 @@ impl<'a> Lower<'a> {
                 fu
             };
             // With a16 the bias is an f16 in the low half of its word (the word is whole, the
-            // value is not).
+            // value is not), which is all the conversion reads.
             let read_bias = |l: &mut Self| -> Result<V, Why> {
                 let bias = addr_u32(l, usize::from(offset_word))?;
-                Ok(if *a16 {
-                    let low = l.s.m.i32(0xFFFF);
-                    let bias = l.s.m.bin(c, Bin::And, bias, low);
-                    to_float(l, bias)
-                } else {
-                    l.as_float(bias)
-                })
+                Ok(if *a16 { to_float(l, bias) } else { l.as_float(bias) })
             };
             // The operation and its opcode, or none where the reads are made here (a gather at a
             // level).

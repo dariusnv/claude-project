@@ -15,7 +15,8 @@
 //!   and back, a join of one value) give their operand. So do integer
 //!   identities with more terms: constants added in a row, a value less
 //!   itself, a shift of a shift by constants, an unsigned division by a
-//!   power of two, `dx.op` integer arithmetic on constants; and, from a
+//!   power of two, `dx.op` integer arithmetic on constants, a constant
+//!   word an f16 conversion reads as its low half alone; and, from a
 //!   bound on a value ([`Module::known_u32_max`]), a `UMin` it cannot pass,
 //!   a mask of bits it cannot have, a shift there and back that loses no
 //!   bit, an unsigned compare with a constant it cannot reach, the bits of
@@ -1819,6 +1820,17 @@ impl Module {
                 _ => None,
             },
             ("dx.op.unary.i32", &[op, x]) if k(op) == Some(30) => k(x).map(u32::reverse_bits),
+            // LegacyF16ToF32 reads the low 16 bits of its word: a constant word becomes those
+            // bits alone, so that conversions of one half are one value.
+            ("dx.op.legacyF16ToF32", &[_, x]) if let Some(w) = k(x).filter(|&w| w > 0xFFFF) => {
+                let t = self.type_of(x);
+                let low = self.k(t, 32, u64::from(w & 0xFFFF));
+                if let Op::Call(_, args) = &mut self.insts[i as usize].op {
+                    args[1] = low;
+                }
+                *changed = true;
+                return None;
+            }
             // IMax, IMin, UMax, UMin.
             ("dx.op.binary.i32", &[op, a, b]) => match (k(op), k(a), k(b)) {
                 (Some(37), Some(a), Some(b)) => Some((a as i32).max(b as i32) as u32),
