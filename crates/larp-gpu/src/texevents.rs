@@ -2989,6 +2989,13 @@ pub(crate) struct Upload {
 unsafe impl Send for Upload {}
 
 impl Upload {
+    /// Whether `next`, recorded right after it, writes every byte it writes:
+    /// the same host texture, both with bytes laid out by the same shape.
+    pub(crate) fn superseded_by(&self, next: &Self) -> bool {
+        Arc::ptr_eq(&self.hosted, &next.hosted)
+            && matches!((&self.from, &next.from), (Some((_, _, a)), Some((_, _, b))) if Arc::ptr_eq(a, b))
+    }
+
     /// The upload memory it copies from, to hold until its submission
     /// finished.
     pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {

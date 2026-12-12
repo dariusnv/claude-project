@@ -5235,7 +5235,12 @@ impl Host {
                     if !to_copy.is_empty() {
                         list.ResourceBarrier(&to_copy);
                     }
-                    for upload in &drained.uploads {
+                    // An upload the next one writes over is not copied (its
+                    // buffer is still held below).
+                    for (i, upload) in drained.uploads.iter().enumerate() {
+                        if drained.uploads.get(i + 1).is_some_and(|next| upload.superseded_by(next)) {
+                            continue;
+                        }
                         let Some((buffer, copies)) = upload.copies() else { continue };
                         let Some(texture) = upload.hosted.made() else { continue };
                         for (subresource, footprint) in copies {
