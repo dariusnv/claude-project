@@ -330,7 +330,9 @@ pub(crate) struct Twin {
 pub(crate) fn twin_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    if this.is_null() {
+    // Only a texture for depth and unordered access both has a twin
+    // ([`twin_texture`]).
+    if this.is_null() || resource(this).desc.flags & 6 != 6 {
         return None;
     }
     // The twin lives as long as the host copy ([`hosted_ref`]).
@@ -343,7 +345,8 @@ pub(crate) fn twin_resource<'a>(
 pub(crate) fn twin_plane_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    if this.is_null() {
+    // As in `twin_resource`: only such a texture has a twin.
+    if this.is_null() || resource(this).desc.flags & 6 != 6 {
         return None;
     }
     let (_, twin) = hosted_ref(this)?;
