@@ -10100,12 +10100,16 @@ unsafe fn scoped_uav_barriers<'a>(
     list: &ID3D12GraphicsCommandList,
     resources: impl IntoIterator<Item = &'a ID3D12Resource>,
 ) {
-    let mut seen: Vec<usize> = Vec::new();
-    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+    let resources = resources.into_iter();
+    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(resources.size_hint().0);
     for resource in resources {
-        let ptr = resource.as_raw() as usize;
-        if !seen.contains(&ptr) {
-            seen.push(ptr);
+        let ptr = resource.as_raw();
+        // SAFETY: every barrier pushed is a UAV barrier; its resource is
+        // read as the pointer it holds.
+        let seen = barriers
+            .iter()
+            .any(|b| unsafe { std::mem::transmute_copy::<_, *mut std::ffi::c_void>(&b.Anonymous.UAV.pResource) } == ptr);
+        if !seen {
             barriers.push(D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                 Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
