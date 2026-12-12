@@ -7739,6 +7739,9 @@ impl HostList {
         }
         self.pass_state.store(false, Ordering::Relaxed);
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
