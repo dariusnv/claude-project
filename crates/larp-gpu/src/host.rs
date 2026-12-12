@@ -2042,7 +2042,7 @@ unsafe impl Send for Scratch {}
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        give_chunks(std::mem::take(&mut self.chunks));
+        give_chunks(&mut self.chunks);
     }
 }
 
@@ -2071,34 +2071,49 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bo
     host.upload_buffer(size).map(|(buffer, data)| (buffer, data, false))
 }
 
-/// Things of some sizes that nothing holds now, kept for whoever next asks
-/// for one of the same size.
+/// Chunks of the two scratch sizes that nothing holds now, kept for whoever
+/// next asks for one of the same size: a stack of each, the one given last
+/// on top, with [`SPARE_MOST`] bytes in all.
 struct Spare<T> {
-    kept: Vec<(T, u64)>,
+    first: Vec<T>,
+    full: Vec<T>,
     bytes: u64,
 }
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0 }
+        Spare { first: Vec::new(), full: Vec::new(), bytes: 0 }
     }
 
-    /// A kept thing of `size` bytes, the one given last.
+    /// A kept chunk of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        let chunk = match size {
+            SCRATCH_FIRST => self.first.pop()?,
+            SCRATCH_CHUNK => self.full.pop()?,
+            _ => return None,
+        };
         self.bytes -= size;
-        Some(self.kept.remove(at).0)
+        Some(chunk)
     }
 
-    /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
-    /// `most`: then it comes back.
-    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
-        if self.bytes + size > most {
-            return Some(thing);
+    /// Keeps `chunks` (each with its size) in their order while the kept
+    /// bytes stay within [`SPARE_MOST`]; those that do not fit stay in
+    /// `chunks`.
+    fn give(&mut self, chunks: &mut Vec<(T, u64)>) {
+        let kept = chunks.extract_if(.., |&mut (_, size)| {
+            if !matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK) || size > SPARE_MOST - self.bytes {
+                return false;
+            }
+            self.bytes += size;
+            true
+        });
+        for (chunk, size) in kept {
+            if size == SCRATCH_FIRST {
+                self.first.push(chunk);
+            } else {
+                self.full.push(chunk);
+            }
         }
-        self.bytes += size;
-        self.kept.push((thing, size));
-        None
     }
 }
 
@@ -2124,22 +2139,19 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
 /// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
-/// without the pool.
-fn give_chunks(chunks: Vec<(Chunk, u64)>) {
+/// without the pool. `chunks` is left empty, its room kept for the list's
+/// next chunks (up to four).
+fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
-    let mut freed = Vec::new();
-    {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        for (chunk, size) in chunks {
-            if let Some(chunk) = spare.give(chunk, size, SPARE_MOST) {
-                freed.push(chunk);
-            }
-        }
-    }
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).give(chunks);
     // Freed outside the lock.
-    drop(freed);
+    if chunks.capacity() > 4 {
+        *chunks = Vec::new();
+    } else {
+        chunks.clear();
+    }
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -7737,7 +7749,7 @@ impl HostList {
         (scratch.current, scratch.used) = (0, 0);
         // Every submission of the list has run: nothing reads its
         // scratch memory any more, and the next list to ask takes it.
-        give_chunks(std::mem::take(&mut scratch.chunks));
+        give_chunks(&mut scratch.chunks);
     }
 
     /// A command of the title's about to be recorded uses title texture
