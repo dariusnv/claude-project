@@ -2052,30 +2052,48 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
 }
 
 /// Whether the host supports typed unordered access views in `format`.
+/// Asked once per format: the answers of formats below 256 (every DXGI
+/// format) are kept in `KNOWN` (0 not asked yet, 1 no, 2 yes).
 fn typed_store(format: u32) -> bool {
-    static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
-        return ok;
-    }
-    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-        Format: DXGI_FORMAT(format as i32),
-        ..Default::default()
+    static KNOWN: [std::sync::atomic::AtomicU8; 256] = [const { std::sync::atomic::AtomicU8::new(0) }; 256];
+    static OTHERS: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+    let ask = || {
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: DXGI_FORMAT(format as i32),
+            ..Default::default()
+        };
+        host().is_some_and(|h| {
+            // SAFETY: a plain query into a struct of its size.
+            unsafe {
+                h.device.CheckFeatureSupport(
+                    D3D12_FEATURE_FORMAT_SUPPORT,
+                    (&raw mut support).cast(),
+                    size_of_val(&support) as u32,
+                )
+            }
+            .is_ok()
+                && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
+        })
     };
-    let ok = host().is_some_and(|h| {
-        // SAFETY: a plain query into a struct of its size.
-        unsafe {
-            h.device.CheckFeatureSupport(
-                D3D12_FEATURE_FORMAT_SUPPORT,
-                (&raw mut support).cast(),
-                size_of_val(&support) as u32,
-            )
+    let Some(known) = KNOWN.get(format as usize) else {
+        let mut others = OTHERS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, ok)) = others.iter().find(|(f, _)| *f == format) {
+            return ok;
         }
-        .is_ok()
-            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
-    });
-    known.push((format, ok));
-    ok
+        let ok = ask();
+        others.push((format, ok));
+        return ok;
+    };
+    match known.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            // (Two threads that ask at once get the same answer.)
+            let ok = ask();
+            known.store(if ok { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            ok
+        }
+    }
 }
 
 /// Whether an unordered view in `format` can be made (any other view can):
