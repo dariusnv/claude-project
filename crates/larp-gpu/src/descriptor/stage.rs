@@ -275,7 +275,13 @@ unsafe impl Sync for Staged {}
 impl Drop for Staged {
     fn drop(&mut self) {
         if let Some(heap) = heap() {
-            heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
+            // (In a burst the slots are given back together, [`let_go`].)
+            let batched = SLOT_BATCH
+                .try_with(|b| b.borrow_mut().as_mut().map(|b| b.push(self.slot)).is_some())
+                .unwrap_or(false);
+            if !batched {
+                heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
+            }
         }
         // A running submission may still read it.
         if let Some(resource) = self.resource.take() {
@@ -525,12 +531,50 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 
 /// Lets go the ended views and sets no live list can find any more: a
 /// burst (a sweep's, #889) on the releasing thread,
-/// not on the thread that records or submits.
+/// not on the thread that records or submits. The staging slots of the
+/// views are given back under one lock of the heap's free list.
 fn let_go(ready: Vec<Ended>) {
     if ready.len() >= REAPED_FROM {
-        crate::host::reap_now(0, ready);
+        crate::host::reap_now(0, Batched(ready));
     } else {
-        drop(ready);
+        drop_batched(ready);
+    }
+}
+
+thread_local! {
+    /// While the thread lets go of a burst ([`drop_batched`]): the slots of
+    /// the staged views it dropped, to give back together.
+    static SLOT_BATCH: std::cell::RefCell<Option<Vec<u32>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Drops `ready`, giving the slots of the staged views that go with it back
+/// at the end, together.
+fn drop_batched(ready: Vec<Ended>) {
+    // (A burst let go of while one is: given back with the outer one.)
+    let outer = SLOT_BATCH.with_borrow_mut(|b| {
+        let outer = b.is_none();
+        if outer {
+            *b = Some(Vec::new());
+        }
+        outer
+    });
+    drop(ready);
+    if outer {
+        let slots = SLOT_BATCH.with_borrow_mut(Option::take).unwrap_or_default();
+        if !slots.is_empty()
+            && let Some(heap) = heap()
+        {
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
+        }
+    }
+}
+
+/// A burst the reaper lets go of ([`drop_batched`] on its thread).
+struct Batched(Vec<Ended>);
+
+impl Drop for Batched {
+    fn drop(&mut self) {
+        drop_batched(std::mem::take(&mut self.0));
     }
 }
 
