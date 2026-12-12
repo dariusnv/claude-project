@@ -50,6 +50,7 @@ const FACTORY: Guid = Guid::new(
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
@@ -509,7 +510,12 @@ fn work(scheduler: &'static Scheduler, normal_priority: bool) {
             continue;
         };
         drop(lanes);
-        let result = execute(&job.request, job.into.as_ref());
+        // A read or a landing that panics fails its request, as any failed
+        // read does (the title stops at it), and the worker goes on: the
+        // request's staging, its hold on a mip buffer and its place in the
+        // lanes are given back below as for any other.
+        let mut result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&job.request, job.into.as_ref())))
+            .unwrap_or_else(|_| Err(fail(&job.request, E_FAIL)));
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -526,7 +532,10 @@ fn work(scheduler: &'static Scheduler, normal_priority: bool) {
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
         if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
+            let ok = result.is_ok();
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| larp_gpu::mips::landed(into, ok))).is_err() && ok {
+                result = Err(fail(&job.request, E_FAIL));
+            }
         }
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion.
