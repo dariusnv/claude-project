@@ -656,7 +656,8 @@ unsafe fn physical_chunks(map: *const u8) -> impl Iterator<Item = (usize, usize)
 /// address or its loop's counter).
 extern "system" fn chunks_placed(map: *const u8) {
     // SAFETY: the map the title passed, alive for this call.
-    let chunks: Vec<(usize, usize)> = unsafe { physical_chunks(map) }.collect();
+    let chunks: Vec<(usize, usize)> =
+        unsafe { physical_chunks(map) }.filter(|&(address, size)| address != 0 && size != 0).collect();
     larp_hle::streamed::placed(pager_windows(), &chunks);
 }
 

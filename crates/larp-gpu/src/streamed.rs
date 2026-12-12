@@ -95,8 +95,9 @@ pub(crate) fn alias(at: usize) -> Option<usize> {
 }
 
 /// The title placed a resource whose physical chunks are `chunks`
-/// (address in window A as its map names it, bytes): each is final from
-/// now on, with a new generation, in place of any final range it overlaps.
+/// (address in window A as its map names it, bytes; neither 0): each is
+/// final from now on, with a new generation, in place of any final range
+/// it overlaps.
 /// Called by the front end's detour of
 /// `xmem_pager_writeback_ranges_if_unaliased_q`, on the thread whose place
 /// constructors ran.
@@ -114,10 +115,9 @@ pub(crate) fn alias(at: usize) -> Option<usize> {
 /// later hand-out of the range writes it as ever.
 pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     note_windows(windows);
-    let chunks: Vec<(usize, usize)> = chunks.iter().copied().filter(|&(title, size)| title != 0 && size != 0).collect();
     // In window A, where the title's memory is.
-    let given = crate::mips::placed_pages(&chunks);
-    for &(title, size) in &chunks {
+    let given = crate::mips::placed_pages(chunks);
+    for &(title, size) in chunks {
         let start = windows.bound(title);
         let Some(end) = start.checked_add(size) else { continue };
         crate::finals::make(Class::Streamed, start, end, title);
