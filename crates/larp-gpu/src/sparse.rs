@@ -400,10 +400,14 @@ pub(crate) fn send(host: &crate::host::Host) {
             }
             idle.pop_front();
             let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
-            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
-                continue;
-            }
-            let Some(k) = e.chunks.remove(&c) else { continue };
+            let k = match e.chunks.entry(c) {
+                std::collections::btree_map::Entry::Occupied(o)
+                    if o.get().mapped && o.get().users == 0 && o.get().idle_at == Some(at) =>
+                {
+                    o.remove()
+                }
+                _ => continue,
+            };
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
