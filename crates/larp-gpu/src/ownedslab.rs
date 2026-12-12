@@ -254,14 +254,14 @@ impl<H: Clone> Slabs<H> {
             out.ask = self.early_ask();
             return out;
         }
-        // The last heap is let go here: the copies in it hold it. Its book
-        // goes now (an atomic); the heap after the lock.
-        out.gone = self.now.take().map(|n| n.heap);
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
             return out;
         }
         let Some(heap) = make() else { return out };
         let Some((at, end)) = fit(0, bytes) else { return out };
+        // The last heap is let go here, once the next is made: the copies in
+        // it hold it. Its book goes now (an atomic); the heap after the lock.
+        out.gone = self.now.take().map(|n| n.heap);
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts });
         counts.live.fetch_add(bytes, Relaxed);
