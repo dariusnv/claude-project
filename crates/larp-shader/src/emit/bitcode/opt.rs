@@ -48,7 +48,9 @@
 //!   cannot tell which). So does a read of a raw buffer through a view that
 //!   cannot write, of the same read in a block above it, where no way
 //!   between them passes such an instruction (a loop's header and a block
-//!   where ways meet that do begin a new stretch).
+//!   where ways meet that do begin a new stretch). Last, a read moves down
+//!   into the block below its own where its readers are, never into a
+//!   loop, while no write lies on a way between (`Module::sink`).
 //! - [`FIXED`]: a read of a buffer the program cannot change gives the
 //!   result of the same read in a block above it (one every path to it has
 //!   run), as a value without an effect does: in a program that stores to
@@ -574,6 +576,9 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+        }
+        if passes & LOADS != 0 {
+            self.sink();
         }
     }
 
@@ -2636,6 +2641,296 @@ impl Module {
             }
         }
         true
+    }
+
+    /// Whether `p` points, through `getelementptr`s, into a variable of the
+    /// thread's own or of the group's shared memory (no view reads it).
+    fn private_or_shared(&self, mut p: V) -> bool {
+        loop {
+            match p {
+                V::Global(g) => {
+                    let g = &self.globals[g as usize];
+                    return g.init.is_none() && matches!(g.space, 0 | 3);
+                }
+                V::Inst(i) => match self.insts[i as usize].op {
+                    Op::Gep(_, base, _) => p = base,
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+    }
+
+    /// [`LOADS`]: reads of constant buffers, stage inputs and view sizes,
+    /// system values of constant arguments, and reads of buffers and images
+    /// (`rawBufferLoad`, `bufferLoad`, `textureLoad`, `sampleLevel`,
+    /// `textureGather`), with the casts and fields taken of them, move down
+    /// into the block below theirs that every reader lies in or below,
+    /// before the first reader there. Never into a loop they were not in;
+    /// not where a quad, derivative or wave operation reads them, directly
+    /// or through others (a lane that does not run the block would not have
+    /// the value); a read of memory not where a write (a store, atomic,
+    /// barrier or other call with an effect, but for outputs, a fence of
+    /// shared memory alone, and stores to the thread's or group's own
+    /// memory) lies after it in its block, before the reader in the block
+    /// it goes to, or in a block on a way between.
+    fn sink(&mut self) {
+        /// Where a value is read: by an instruction, or at the end of a
+        /// block (a join's value from it, its branch's condition).
+        #[derive(Clone, Copy)]
+        enum Reader {
+            Inst(u32),
+            End(usize),
+        }
+        if self.blocks.is_empty() {
+            return;
+        }
+        let effects = self.effects();
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        // The blocks of each loop, one set per header.
+        let mut loops: Vec<(usize, Vec<bool>)> = Vec::new();
+        for &b in &tree.order {
+            for &h in successors(self.blocks[b].term).iter() {
+                if !dominates(&tree.idom, h, b) {
+                    continue;
+                }
+                let at = match loops.iter().position(|l| l.0 == h) {
+                    Some(at) => at,
+                    None => {
+                        let mut blocks = vec![false; n];
+                        blocks[h] = true;
+                        loops.push((h, blocks));
+                        loops.len() - 1
+                    }
+                };
+                let mut stack = vec![b];
+                while let Some(x) = stack.pop() {
+                    if !loops[at].1[x] {
+                        loops[at].1[x] = true;
+                        stack.extend(tree.preds[x].iter().copied());
+                    }
+                }
+            }
+        }
+        let mut depth = vec![0usize; n];
+        for &b in &tree.order[1..] {
+            depth[b] = depth[tree.idom[b]] + 1;
+        }
+        // Per function: moved, a read of memory, a system value, a quad,
+        // derivative or wave operation.
+        let mut moved = vec![false; self.funcs.len()];
+        let mut reads = vec![false; self.funcs.len()];
+        let mut sysval = vec![false; self.funcs.len()];
+        let mut quad = vec![false; self.funcs.len()];
+        for (f, func) in self.funcs.iter().enumerate() {
+            let name = func.name.strip_prefix("dx.op.").unwrap_or(&func.name);
+            let base = name.split('.').next().unwrap_or(name);
+            quad[f] = matches!(base, "sample" | "sampleBias" | "sampleCmp" | "calculateLOD" | "checkAccessFullyMapped")
+                || ["deriv", "quad", "wave"].iter().any(|p| name.starts_with(p));
+            match effects[f] {
+                Effect::Pure if matches!(base, "cbufferLoadLegacy" | "getDimensions" | "loadInput") => {
+                    moved[f] = true;
+                }
+                Effect::Pure
+                    if matches!(
+                        base,
+                        "threadId"
+                            | "threadIdInGroup"
+                            | "groupId"
+                            | "flattenedThreadIdInGroup"
+                            | "coverage"
+                            | "sampleIndex"
+                            | "isFrontFace"
+                    ) =>
+                {
+                    moved[f] = true;
+                    sysval[f] = true;
+                }
+                Effect::Reads
+                    if ["rawBufferLoad", "bufferLoad", "textureLoad", "sampleLevel", "textureGather"]
+                        .iter()
+                        .any(|r| name.starts_with(r)) =>
+                {
+                    moved[f] = true;
+                    reads[f] = true;
+                }
+                _ => {}
+            }
+        }
+        let output = |f: usize| {
+            let name = self.funcs[f].name.strip_prefix("dx.op.").unwrap_or(&self.funcs[f].name);
+            [
+                "storeOutput",
+                "storePatchConstant",
+                "storeVertexOutput",
+                "storePrimitiveOutput",
+                "emitIndices",
+                "setMeshOutputCounts",
+            ]
+            .iter()
+            .any(|o| name.starts_with(o))
+        };
+        let mut is_write = vec![false; self.insts.len()];
+        let mut has_write = vec![false; n];
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                let write = match &self.insts[i as usize].op {
+                    Op::Store(p, _) | Op::AtomicRmw(_, p, _) | Op::CmpXchg(p, _, _) => !self.private_or_shared(*p),
+                    Op::Call(f, args) => {
+                        effects[*f as usize] == Effect::Writes
+                            && !output(*f as usize)
+                            && !(self.funcs[*f as usize].name == "dx.op.barrier"
+                                && matches!(args[..], [op, mode] if self.int_k(op).is_some_and(|k| k.1 == 80)
+                                    && self.int_k(mode).is_some_and(|k| k.1 == 8)))
+                    }
+                    _ => false,
+                };
+                is_write[i as usize] = write;
+                has_write[b] |= write;
+            }
+        }
+        let movable = |op: &Op| match op {
+            Op::Cast(..) | Op::Extract(..) => true,
+            Op::Call(f, args) => {
+                moved[*f as usize] && (!sysval[*f as usize] || args.iter().all(|&a| matches!(a, V::Const(_))))
+            }
+            _ => false,
+        };
+        let mut home = vec![usize::MAX; self.insts.len()];
+        let mut readers: Vec<Vec<Reader>> = vec![Vec::new(); self.insts.len()];
+        // Read on a way in from a block the entry does not reach: stays.
+        let mut pinned = vec![false; self.insts.len()];
+        let mut feeds_quad = vec![false; self.insts.len()];
+        let mut work = Vec::new();
+        for &b in &tree.order {
+            let blk = &self.blocks[b];
+            for &i in blk.phis.iter().chain(&blk.body) {
+                home[i as usize] = b;
+                if let Op::Call(f, _) = self.insts[i as usize].op
+                    && quad[f as usize]
+                {
+                    feeds_quad[i as usize] = true;
+                    work.push(i);
+                }
+            }
+            for &i in &blk.phis {
+                if let Op::Phi(inc) = &self.insts[i as usize].op {
+                    for &(v, from) in inc {
+                        if let V::Inst(j) = v {
+                            readers[j as usize].push(Reader::End(from));
+                            pinned[j as usize] |= tree.idom[from] == usize::MAX;
+                        }
+                    }
+                }
+            }
+            for &i in &blk.body {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(j) = v {
+                        readers[j as usize].push(Reader::Inst(i));
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(j), ..)) = blk.term {
+                readers[j as usize].push(Reader::End(b));
+            }
+        }
+        while let Some(u) = work.pop() {
+            for_each_operand(&self.insts[u as usize].op, |v| {
+                if let V::Inst(j) = v
+                    && !feeds_quad[j as usize]
+                {
+                    feeds_quad[j as usize] = true;
+                    work.push(j);
+                }
+            });
+        }
+        let common = |mut a: usize, mut b: usize| {
+            while depth[a] > depth[b] {
+                a = tree.idom[a];
+            }
+            while depth[b] > depth[a] {
+                b = tree.idom[b];
+            }
+            while a != b {
+                a = tree.idom[a];
+                b = tree.idom[b];
+            }
+            a
+        };
+        let mut seen = vec![0u32; n];
+        let mut mark = 0u32;
+        let mut stack = Vec::new();
+        // Readers before what they read: a value goes after its readers did.
+        for &b in tree.order.iter().rev() {
+            for i in self.blocks[b].body.clone().into_iter().rev() {
+                if !movable(&self.insts[i as usize].op)
+                    || readers[i as usize].is_empty()
+                    || pinned[i as usize]
+                    || feeds_quad[i as usize]
+                {
+                    continue;
+                }
+                let at = |r: &Reader| match *r {
+                    Reader::Inst(u) => home[u as usize],
+                    Reader::End(e) => e,
+                };
+                let rs = &readers[i as usize];
+                let mut to = rs[1..].iter().fold(at(&rs[0]), |t, r| common(t, at(r)));
+                while loops.iter().any(|l| l.1[to] && !l.1[b]) {
+                    to = tree.idom[to];
+                }
+                if to == b {
+                    continue;
+                }
+                let Some(cur) = self.blocks[b].body.iter().position(|&x| x == i) else {
+                    continue;
+                };
+                let pos = rs
+                    .iter()
+                    .filter_map(|r| match *r {
+                        Reader::Inst(u) if home[u as usize] == to => {
+                            self.blocks[to].body.iter().position(|&x| x == u)
+                        }
+                        _ => None,
+                    })
+                    .min()
+                    .unwrap_or(self.blocks[to].body.len());
+                if matches!(self.insts[i as usize].op, Op::Call(f, _) if reads[f as usize]) {
+                    if self.blocks[b].body[cur + 1..].iter().any(|&x| is_write[x as usize])
+                        || self.blocks[to].body[..pos].iter().any(|&x| is_write[x as usize])
+                    {
+                        continue;
+                    }
+                    // The blocks on a way from `b` to `to`.
+                    if !tree.preds[to].iter().all(|&p| p == b) {
+                        mark += 1;
+                        seen[b] = mark;
+                        seen[to] = mark;
+                        stack.clear();
+                        stack.extend(tree.preds[to].iter().copied());
+                        let mut blocked = false;
+                        while let Some(u) = stack.pop() {
+                            if seen[u] == mark {
+                                continue;
+                            }
+                            seen[u] = mark;
+                            if has_write[u] {
+                                blocked = true;
+                                break;
+                            }
+                            stack.extend(tree.preds[u].iter().copied());
+                        }
+                        if blocked {
+                            continue;
+                        }
+                    }
+                }
+                self.blocks[b].body.remove(cur);
+                self.blocks[to].body.insert(pos, i);
+                home[i as usize] = to;
+            }
+        }
     }
 
     /// Whether instruction `i` must stay whatever reads it.
