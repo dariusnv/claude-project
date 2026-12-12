@@ -13,7 +13,10 @@
 //!   and back, a join of one value) give their operand. So do integer
 //!   identities with more terms: constants added in a row, a value less
 //!   itself, a shift of a shift by constants, an unsigned division by a
-//!   power of two, `dx.op` integer arithmetic on constants. Float
+//!   power of two, `dx.op` integer arithmetic on constants; and, from a
+//!   bound on a value ([`Module::known_u32_max`]), a `UMin` it cannot pass,
+//!   a mask of bits it cannot have, a shift there and back that loses no
+//!   bit. Float
 //!   arithmetic is left alone: `x + 0.0` and `x * 1.0` are not `x` for
 //!   every `x`.
 //! - [`REUSE`]: an instruction without an effect whose operands are those
@@ -98,6 +101,9 @@ pub(crate) struct Usage {
 }
 
 const EMPTY_SLOT: u32 = u32::MAX;
+
+/// How many instructions deep [`Module::known_u32_max`] looks for a fold.
+const BOUND_DEPTH: u32 = 12;
 
 /// Result of looking up (and inserting on miss) an instruction in [`InstSet`].
 enum Lookup {
@@ -968,7 +974,7 @@ impl Module {
                     _ => None,
                 }
             }
-            Op::Call(..) => self.fold_call(i),
+            Op::Call(..) => self.fold_call(i, changed),
             _ => None,
         }
     }
@@ -1043,18 +1049,55 @@ impl Module {
                     return None;
                 };
                 let (_, s1) = self.int_k(s1)?;
-                if op1 != op || s1 + s2 >= u64::from(bits) {
+                if op1 == op && s1 + s2 < u64::from(bits) {
+                    let s = self.k(ty, bits, s1 + s2);
+                    return self.rewrite(i, Op::Bin(op, x, s), changed);
+                }
+                // Shifted back right by at least as much as left, where the
+                // left shift lost no bit: one shift right by the rest.
+                if op1 != Bin::Shl
+                    || op != Bin::LShr
+                    || bits != 32
+                    || s1 == 0
+                    || s1 > s2
+                    || s2 >= 32
+                    || self.known_u32_max(x, BOUND_DEPTH) > u32::MAX >> s1
+                {
                     return None;
                 }
-                let s = self.k(ty, bits, s1 + s2);
-                self.rewrite(i, Op::Bin(op, x, s), changed)
+                if s1 == s2 {
+                    return Some(x);
+                }
+                let s = self.k(ty, bits, s2 - s1);
+                self.rewrite(i, Op::Bin(Bin::LShr, x, s), changed)
+            }
+            (Bin::And, _, Some(m)) | (Bin::And, Some(m), _) if bits == 32 => {
+                let (x, m_v) = if kb.is_some() { (a, b) } else { (b, a) };
+                let m = m as u32;
+                // `((y << s) >> s) & m` with no bit of `m` from `32 - s` up:
+                // `y & m`.
+                if let V::Inst(l) = x
+                    && let Op::Bin(Bin::LShr, shl, s) = self.insts[l as usize].op
+                    && let Some((32, s)) = self.int_k(s)
+                    && (1..32).contains(&s)
+                    && let V::Inst(shl) = shl
+                    && let Op::Bin(Bin::Shl, y, s2) = self.insts[shl as usize].op
+                    && self.int_k(s2) == Some((32, s))
+                    && m >> (32 - s) == 0
+                {
+                    return self.rewrite(i, Op::Bin(Bin::And, y, m_v), changed);
+                }
+                // The low bits of a value that has no other.
+                (m.wrapping_add(1).is_power_of_two() && self.known_u32_max(x, BOUND_DEPTH) <= m)
+                    .then_some(x)
             }
             _ => None,
         }
     }
 
-    /// [`FOLD`] of the call `i`: `dx.op` integer arithmetic on constants.
-    fn fold_call(&mut self, i: u32) -> Option<V> {
+    /// [`FOLD`] of the call `i`: `dx.op` integer arithmetic on constants,
+    /// and `UMin` of a value that cannot pass the other operand.
+    fn fold_call(&mut self, i: u32, changed: &mut bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         let Op::Call(f, args) = &self.insts[i as usize].op else {
             return None;
@@ -1076,11 +1119,69 @@ impl Module {
                 (Some(38), Some(a), Some(b)) => Some((a as i32).min(b as i32) as u32),
                 (Some(39), Some(a), Some(b)) => Some(a.max(b)),
                 (Some(40), Some(a), Some(b)) => Some(a.min(b)),
+                (Some(40), _, _) if self.int_bits(ty) == Some(32) => {
+                    return self.fold_umin(i, a, b, changed);
+                }
                 _ => None,
             },
             _ => None,
         };
         r.map(|r| self.k(ty, 32, u64::from(r)))
+    }
+
+    /// [`FOLD`] of `i`, `UMin(a, b)` of 32-bit values, not both constants:
+    /// the operand the other cannot be below, or a nested constant bound
+    /// made the smaller one.
+    fn fold_umin(&mut self, i: u32, a: V, b: V, changed: &mut bool) -> Option<V> {
+        if a == b {
+            return Some(a);
+        }
+        let (ka, kb) = (self.int_k(a).map(|k| k.1 as u32), self.int_k(b).map(|k| k.1 as u32));
+        if kb == Some(0) {
+            return Some(b);
+        }
+        if ka == Some(0) {
+            return Some(a);
+        }
+        if let Some(k) = kb
+            && self.known_u32_max(a, BOUND_DEPTH) <= k
+        {
+            return Some(a);
+        }
+        if let Some(k) = ka
+            && self.known_u32_max(b, BOUND_DEPTH) <= k
+        {
+            return Some(b);
+        }
+        // `UMin(UMin(x, k1), k2)` with `k2 < k1`: `UMin(x, k2)`.
+        let inner_k = |v: V| -> Option<(V, u32)> {
+            let V::Inst(j) = v else { return None };
+            let Op::Call(f, args) = &self.insts[j as usize].op else {
+                return None;
+            };
+            let &[op, x, y] = &args[..] else { return None };
+            if self.funcs[*f as usize].name != "dx.op.binary.i32" || self.int_k(op) != Some((32, 40)) {
+                return None;
+            }
+            match (self.int_k(x), self.int_k(y)) {
+                (_, Some((_, k))) => Some((x, k as u32)),
+                (Some((_, k)), _) => Some((y, k as u32)),
+                _ => None,
+            }
+        };
+        for (n, k, other) in [(1, kb, a), (2, ka, b)] {
+            if let Some(k) = k
+                && let Some((x, kc)) = inner_k(other)
+                && k < kc
+            {
+                if let Op::Call(_, args) = &mut self.insts[i as usize].op {
+                    args[n] = x;
+                }
+                *changed = true;
+                return None;
+            }
+        }
+        None
     }
 
     /// Whether a `dx.op.*` name and arguments represent a pure value-only math

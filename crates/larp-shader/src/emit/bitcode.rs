@@ -459,6 +459,154 @@ impl Module {
         }
     }
 
+    /// A bound the unsigned value of the integer `v` (of at most 32 bits)
+    /// does not pass, looking `depth` instructions deep; `u32::MAX` when
+    /// none is known.
+    pub(crate) fn known_u32_max(&self, v: V, depth: u32) -> u32 {
+        self.known_u32_max_in(v, depth, &mut Vec::new())
+    }
+
+    fn known_u32_max_in(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> u32 {
+        if let Some((bits, k)) = self.int_k(v) {
+            return if bits <= 32 { k as u32 } else { u32::MAX };
+        }
+        let (V::Inst(idx), Some(next)) = (v, depth.checked_sub(1)) else {
+            return u32::MAX;
+        };
+        let TypeDef::Int(bits) = self.types[self.insts[idx as usize].ty.0 as usize] else {
+            return u32::MAX;
+        };
+        if bits > 32 {
+            return u32::MAX;
+        }
+        let type_max = if bits < 32 { (1u32 << bits) - 1 } else { u32::MAX };
+        let mut of = |v: V| self.known_u32_max_in(v, next, visiting);
+        let bound = match &self.insts[idx as usize].op {
+            Op::Cast(Cast::ZExt, x) => match self.types[self.type_of(*x).0 as usize] {
+                TypeDef::Int(b) if b < 32 => of(*x).min((1u32 << b) - 1),
+                _ => type_max,
+            },
+            Op::Cast(Cast::Trunc, x) => of(*x),
+            Op::Bin(Bin::And, x, y) => of(*x).min(of(*y)),
+            Op::Bin(Bin::LShr, x, y) => match self.int_k(*y) {
+                Some((_, s)) if s < u64::from(bits) => of(*x).min(type_max) >> s,
+                Some(_) => type_max,
+                // Shifted right by any amount: no larger.
+                None => of(*x),
+            },
+            Op::Bin(Bin::Shl, x, y) => match self.int_k(*y) {
+                Some((_, s)) if s < u64::from(bits) => {
+                    let shifted = u64::from(of(*x)) << s;
+                    if shifted <= u64::from(type_max) {
+                        shifted as u32
+                    } else {
+                        // The low `s` bits are zero whatever else.
+                        type_max & !((1u32 << s) - 1)
+                    }
+                }
+                _ => type_max,
+            },
+            Op::Bin(Bin::Add, x, y) => {
+                let sum = u64::from(of(*x)) + u64::from(of(*y));
+                if sum <= u64::from(type_max) { sum as u32 } else { type_max }
+            }
+            Op::Bin(Bin::Sub, x, y) => {
+                if self.int_k(*y).is_some_and(|(_, k)| k == 0) {
+                    of(*x)
+                } else if self.int_k(*y).is_some_and(|(_, k)| k == 1)
+                    && let V::Inst(sx) = *x
+                    && let Op::Bin(Bin::Shl, one, w) = self.insts[sx as usize].op
+                    && self.int_k(one).is_some_and(|(_, k)| k == 1)
+                {
+                    // `(1 << w) - 1`.
+                    let mw = of(w);
+                    if mw < bits { (1u32 << mw) - 1 } else { type_max }
+                } else {
+                    type_max
+                }
+            }
+            Op::Bin(Bin::Mul, x, y) => {
+                let prod = u64::from(of(*x)) * u64::from(of(*y));
+                if prod <= u64::from(type_max) { prod as u32 } else { type_max }
+            }
+            Op::Bin(Bin::Or, x, y) => {
+                let (ma, mb) = (of(*x), of(*y));
+                if ma == 0 {
+                    mb
+                } else if mb == 0 {
+                    ma
+                } else {
+                    u32::MAX >> (ma | mb).leading_zeros()
+                }
+            }
+            Op::Bin(Bin::UDiv, x, y) => match self.int_k(*y) {
+                Some((_, d)) if d > 0 && d <= u64::from(type_max) => of(*x) / d as u32,
+                _ => type_max,
+            },
+            Op::Bin(Bin::URem, _, y) => match self.int_k(*y) {
+                Some((_, d)) if d > 0 && d <= u64::from(type_max) => d as u32 - 1,
+                _ => type_max,
+            },
+            Op::Select(cond, x, y) => {
+                if let Some((1, k)) = self.int_k(*cond) {
+                    if k != 0 { of(*x) } else { of(*y) }
+                } else if let V::Inst(ci) = *cond
+                    && let Op::Cmp(p @ (pred::IUGE | pred::IULT), ca, cb) = self.insts[ci as usize].op
+                    && let Some((cb_bits, k)) = self.int_k(cb)
+                    && cb_bits <= 32
+                    && of(ca) < k as u32
+                {
+                    // `ca < k` holds: the side it chooses.
+                    if p == pred::IUGE { of(*y) } else { of(*x) }
+                } else {
+                    of(*x).max(of(*y))
+                }
+            }
+            Op::Phi(inc) => {
+                if inc.is_empty() || visiting.contains(&idx) {
+                    return type_max;
+                }
+                visiting.push(idx);
+                let mut most = 0u32;
+                for &(val, _) in inc {
+                    most = most.max(self.known_u32_max_in(val, next, visiting));
+                    if most >= type_max {
+                        break;
+                    }
+                }
+                visiting.pop();
+                most
+            }
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let op = args.first().and_then(|&a| self.int_value(a));
+                match (name, op, &args[..]) {
+                    // UMin, UMax.
+                    ("dx.op.binary.i32", Some(40), &[_, a, b]) => of(a).min(of(b)),
+                    ("dx.op.binary.i32", Some(39), &[_, a, b]) => of(a).max(of(b)),
+                    // Ibfe (51) and Ubfe (52) of width 0 give 0; Ubfe of a
+                    // width below 32 has that many bits. Ibfe sign-extends.
+                    ("dx.op.tertiary.i32", Some(51 | 52), &[_, w, _, _]) => {
+                        match self.int_k(w) {
+                            Some((_, 0)) => 0,
+                            Some((_, w)) if op == Some(52) && w < 32 => (1u32 << w) - 1,
+                            _ => type_max,
+                        }
+                    }
+                    // A group has at most 1024 threads, a wave 128 lanes.
+                    ("dx.op.flattenedThreadIdInGroup.i32", Some(96), _)
+                    | ("dx.op.threadIdInGroup.i32", Some(95), _) => 1023,
+                    ("dx.op.waveGetLaneIndex", Some(111), _) => 127,
+                    // Countbits.
+                    ("dx.op.unaryBits.i32", Some(31), _) => 32,
+                    _ => type_max,
+                }
+            }
+            _ => type_max,
+        };
+        bound.min(type_max)
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
