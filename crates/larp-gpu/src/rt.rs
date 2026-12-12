@@ -2422,14 +2422,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
         return false;
     }
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
-    // the call.
-    let decoded: u64 = jobs
-        .iter()
-        .flat_map(|j| {
-            let indices = j.decodes.iter().map(|d| decoded_indices(d.2));
-            indices.chain(j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)))
-        })
-        .sum();
+    // the call, one decode for each distinct input ([`decode_plan`]), indices first.
+    let indices = jobs.iter().flat_map(|j| j.decodes.iter().map(|&(_, source, n, swap)| DecodeKey::Indices(source, n, swap)));
+    let positions =
+        jobs.iter().flat_map(|j| j.positions.iter().map(|&(_, source, n, stride)| DecodeKey::Positions(source, n, stride)));
+    let (decoded, plan) = decode_plan(indices.chain(positions));
+    let mut offsets = plan.into_iter();
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
     if decoded > 0
@@ -2437,12 +2435,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     {
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
-        let mut at = 0u64;
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
         }
         for job in &mut jobs {
             for &(g, (source, bias), triangles, swap) in &job.decodes {
+                let (at, first) = offsets.next().expect("one offset per decode");
+                if !first {
+                    job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
+                    continue;
+                }
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
                     let constants = [triangles, u32::from(swap), bias as u32, 0];
@@ -2452,7 +2454,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                     l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
                     job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
                 }
-                at += decoded_indices(triangles);
             }
         }
         if jobs.iter().any(|j| !j.positions.is_empty()) {
@@ -2460,6 +2461,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
         }
         for job in &mut jobs {
             for &(g, (source, bias), vertices, stride) in &job.positions {
+                let (at, first) = offsets.next().expect("one offset per decode");
+                if !first {
+                    job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
+                    continue;
+                }
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
                     let constants = [vertices, stride, bias as u32, 0];
@@ -2469,7 +2475,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                     l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
                     job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
                 }
-                at += (u64::from(vertices) * 12).next_multiple_of(256);
             }
         }
         passes = true;
@@ -3110,6 +3115,39 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
 /// The bytes [`DECODE`] writes for `triangles` triangles, on 256 bytes: 12 a pair.
 fn decoded_indices(triangles: u32) -> u64 {
     (u64::from(triangles.div_ceil(2)) * 12).next_multiple_of(256)
+}
+
+/// Every input of one decode in [`record_jobs`]: indices (source and bias, triangles, corner
+/// swap) or positions (source and bias, vertices, stride). The sources are not written
+/// between the decodes of one call, and the builds only read the outputs, so two decodes
+/// with one key write the same bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum DecodeKey {
+    Indices((u64, u64), u32, bool),
+    Positions((u64, u64), u32, u32),
+}
+
+/// The decode buffer's bytes for `keys`, and per key, in order, its output's offset in the
+/// buffer and whether it is the first with that key (the one decoded).
+fn decode_plan(keys: impl Iterator<Item = DecodeKey>) -> (u64, Vec<(u64, bool)>) {
+    let mut seen: crate::host::FastMap<DecodeKey, u64> = crate::host::FastMap::default();
+    let mut bytes = 0;
+    let mut plan = Vec::new();
+    for key in keys {
+        let size = match key {
+            DecodeKey::Indices(_, n, _) => decoded_indices(n),
+            DecodeKey::Positions(_, n, _) => (u64::from(n) * 12).next_multiple_of(256),
+        };
+        let mut first = false;
+        let offset = *seen.entry(key).or_insert_with(|| {
+            first = true;
+            let at = bytes;
+            bytes += size;
+            at
+        });
+        plan.push((offset, first));
+    }
+    (bytes, plan)
 }
 
 /// The console's packed index buffer (DXGI format 53) as 16-bit
