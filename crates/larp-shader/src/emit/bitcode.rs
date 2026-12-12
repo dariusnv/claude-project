@@ -264,9 +264,10 @@ struct Func {
 }
 
 /// A metadata node operand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Md(u32);
 
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum MdDef {
     Str(String),
     Value(Ty, V),
@@ -301,6 +302,8 @@ pub(crate) struct Module {
     insts: Vec<Inst>,
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
+    /// Each node by its content: two nodes with the same content are one.
+    md_ids: FxHashMap<MdDef, Md>,
     named: Vec<(String, Vec<Md>)>,
 }
 
@@ -830,18 +833,24 @@ impl Module {
         self.blocks[block].term
     }
 
+    fn md(&mut self, def: MdDef) -> Md {
+        if let Some(&m) = self.md_ids.get(&def) {
+            return m;
+        }
+        let m = Md(self.mds.len() as u32);
+        self.mds.push(def.clone());
+        self.md_ids.insert(def, m);
+        m
+    }
     pub fn md_str(&mut self, s: &str) -> Md {
-        self.mds.push(MdDef::Str(s.into()));
-        Md(self.mds.len() as u32 - 1)
+        self.md(MdDef::Str(s.into()))
     }
     pub fn md_value(&mut self, v: V) -> Md {
         let ty = self.type_of(v);
-        self.mds.push(MdDef::Value(ty, v));
-        Md(self.mds.len() as u32 - 1)
+        self.md(MdDef::Value(ty, v))
     }
     pub fn md_node(&mut self, ops: Vec<Option<Md>>) -> Md {
-        self.mds.push(MdDef::Node(ops));
-        Md(self.mds.len() as u32 - 1)
+        self.md(MdDef::Node(ops))
     }
     pub fn named_md(&mut self, name: &str, nodes: Vec<Md>) {
         self.named.push((name.into(), nodes));
