@@ -1143,16 +1143,19 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         let mut host = HOST.take();
         host.clear();
-        TRANSITIONS.with_borrow_mut(|transitions| {
-            transitions.clear();
-            host.extend(barriers.iter().filter_map(|b| host_barrier(b, transitions)));
-            crate::barriers::title_transitions(list, transitions);
-        });
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        let mut on_buffer = false;
+        TRANSITIONS.with_borrow_mut(|transitions| {
+            transitions.clear();
+            host.extend(barriers.iter().filter_map(|b| {
+                on_buffer = on_buffer
+                    || b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some();
+                host_barrier(b, transitions)
+            }));
+            crate::barriers::title_transitions(list, transitions);
+        });
+        if on_buffer {
             host.push(UAV_BARRIER);
         }
         if !host.is_empty() {
