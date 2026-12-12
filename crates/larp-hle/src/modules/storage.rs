@@ -147,9 +147,12 @@ extern "system" fn space_info(_: This, out: *mut SpaceInfo) -> HRESULT {
 /// Tells our prompts apart from other calls on the same block.
 static PROMPT: u8 = 0;
 
-/// There is nobody to ask: granted when the quota has room, else declined.
+/// There is nobody to ask: granted when the quota has room, else declined
+/// (the host disk's free space is not asked).
 extern "system" fn prompt_for_space(_: This, bytes: u64, block: *mut AsyncBlock) -> HRESULT {
-    let hr = if bytes <= space().total_free {
+    let title = runtime::title();
+    let total_free = title.storage_bytes.saturating_sub(used_bytes(&title.storage));
+    let hr = if bytes <= total_free {
         S_OK
     } else {
         E_ABORT
