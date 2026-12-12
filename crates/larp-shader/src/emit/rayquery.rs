@@ -534,26 +534,32 @@ fn emit_ray_commit(s: &mut Shader, block: usize, rq: V, yes: V, flags: u32) -> (
     (commit, join)
 }
 
-/// Whether an f32 value is finite (neither NaN nor +/-Inf), tested in integer
-/// arithmetic so host drivers cannot fold it away under fast-math.
-fn emit_is_finite_f32(s: &mut Shader, block: usize, f: V) -> V {
-    let bits = s.m.cast(block, Cast::Bitcast, f, s.t.i32);
-    let mask = s.m.i32(0x7FFF_FFFF);
-    let abs = s.m.bin(block, Bin::And, bits, mask);
-    let inf = s.m.i32(0x7F80_0000);
-    s.m.cmp(block, pred::IULT, abs, inf)
-}
-
 /// Emits ray-validity checks in `block`: `tmin`, `origin`, and `direction` must be
-/// finite (not NaN/Inf) and `max(tmin, 0.0) <= tmax` (accepting `tmax = +Inf` and
+/// finite (not NaN/Inf, tested in integer arithmetic so host drivers cannot fold it
+/// away under fast-math: the largest magnitude's bits are below infinity's) and `max(tmin, 0.0) <= tmax` (accepting `tmax = +Inf` and
 /// `tmin == tmax`, rejecting `tmax = NaN` or `tmax = -Inf`), returning `(valid, clamped_tmin)`.
 fn emit_ray_valid(s: &mut Shader, block: usize, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
     let zero = s.m.f32(0);
     let t0 = s.op(block, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[tmin, zero]);
     // Ordered `<=`: rejects NaN / -Inf `tmax`, while preserving `+Inf` `tmax` and `tmin == tmax`.
     let mut valid = s.m.cmp(block, pred::OLE, t0, tmax);
+    let mut largest = None;
     for &v in [tmin].iter().chain(&origin).chain(&direction) {
-        let finite = emit_is_finite_f32(s, block, v);
+        if s.m.float_k(v).is_some_and(f32::is_finite) {
+            continue;
+        }
+        let bits = s.m.cast(block, Cast::Bitcast, v, s.t.i32);
+        let mask = s.m.i32(0x7FFF_FFFF);
+        let abs = s.m.bin(block, Bin::And, bits, mask);
+        largest = Some(match largest {
+            // UMax.
+            Some(m) => s.op(block, "binary.i32", Attr::ReadNone, s.t.i32, 39, &[m, abs]),
+            None => abs,
+        });
+    }
+    if let Some(largest) = largest {
+        let inf = s.m.i32(0x7F80_0000);
+        let finite = s.m.cmp(block, pred::IULT, largest, inf);
         valid = s.m.bin(block, Bin::And, valid, finite);
     }
     (valid, t0)

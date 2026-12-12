@@ -15,7 +15,8 @@
 //!   and back, a join of one value) give their operand. So do integer
 //!   identities with more terms: constants added in a row, a value less
 //!   itself, a shift of a shift by constants, an unsigned division by a
-//!   power of two, `dx.op` integer arithmetic on constants, a constant
+//!   power of two, `dx.op` integer arithmetic on constants, a `UMax` with
+//!   zero or of a value and itself, a constant
 //!   word an f16 conversion reads as its low half alone; and, from a
 //!   bound on a value ([`Module::known_u32_max`]), a `UMin` it cannot pass,
 //!   a mask of bits it cannot have, a shift there and back that loses no
@@ -1837,6 +1838,9 @@ impl Module {
                 (Some(38), Some(a), Some(b)) => Some((a as i32).min(b as i32) as u32),
                 (Some(39), Some(a), Some(b)) => Some(a.max(b)),
                 (Some(40), Some(a), Some(b)) => Some(a.min(b)),
+                (Some(39), Some(0), _) => return Some(b),
+                (Some(39), _, Some(0)) => return Some(a),
+                (Some(39), _, _) if a == b => return Some(a),
                 (Some(40), _, _) if self.int_bits(ty) == Some(32) => {
                     return self.fold_umin(i, a, b, changed);
                 }
