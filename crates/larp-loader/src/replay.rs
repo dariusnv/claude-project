@@ -90,8 +90,9 @@ fn block() -> usize {
 }
 
 /// Called by the thunk with the flag 0, before the function's first run:
-/// how many more runs follow it.
-extern "C" fn begin(entry: *const Entry) -> u32 {
+/// how many more runs follow it. When there are any, the calling thread's
+/// block goes to `block_out`, for `pass` and `restore`.
+extern "C" fn begin(entry: *const Entry, block_out: *mut usize) -> u32 {
     // SAFETY: an entry of `replay_install`, never freed.
     if unsafe { (*entry).dirty } != 0 {
         // Not a call under way in the sense of the others: what it calls
@@ -103,7 +104,12 @@ extern "C" fn begin(entry: *const Entry) -> u32 {
     if depth > 0 {
         return 0;
     }
-    snapshot_added_count() as u32
+    let count = snapshot_added_count();
+    if count > 0 {
+        // SAFETY: a slot in the thunk's frame.
+        unsafe { block_out.write(block()) };
+    }
+    count as u32
 }
 
 fn snapshot_added_count() -> usize {
@@ -117,12 +123,12 @@ fn replay_slot(left: u32) -> Option<usize> {
 }
 
 /// Before each added run (`left` of them still to make, this one counted):
-/// the thread's bytes say it records for that slot.
-extern "C" fn pass(_entry: *const Entry, left: u32) {
+/// the thread's bytes say it records for that slot. `block` is the one
+/// `begin` gave.
+extern "C" fn pass(_entry: *const Entry, left: u32, block: usize) {
     let Some(slot) = replay_slot(left) else {
         return;
     };
-    let block = block();
     // SAFETY: the title's TLS block of this thread, which a thread running
     // title code has, at the offsets of the title's two bytes.
     unsafe {
@@ -138,12 +144,12 @@ extern "C" fn pass(_entry: *const Entry, left: u32) {
 
 /// After the added runs, before the function runs as the title called it
 /// (last, so what it leaves in the calling thread's own state is what the
-/// title left there): the thread's two bytes as they were.
-extern "C" fn restore(_entry: *const Entry) {
+/// title left there): the thread's two bytes as they were. `block` is the
+/// one `begin` gave, if `pass` ran.
+extern "C" fn restore(_entry: *const Entry, block: usize) {
     if !FAKED.replace(false) {
         return;
     }
-    let block = block();
     // SAFETY: as in `pass`.
     unsafe {
         ((block + INDEX_AT.load(Ordering::Relaxed)) as *mut u8).write(INDEX_WAS.get());
@@ -162,13 +168,14 @@ extern "C" fn end(entry: *const Entry) {
         }
         return;
     }
+    let rows = DIRTY_ROWS.each_ref().map(|row| row.load(Ordering::Relaxed));
     for added in &ADDED[..ADDED_COUNT.load(Ordering::Acquire)] {
         let slot = added.load(Ordering::Relaxed) as usize + 1;
-        for row in &DIRTY_ROWS {
+        for row in rows {
             // SAFETY: a dirty word of an added slot, in memory the caller
             // of `replay_dirty` keeps for good; its thread clears bits in
             // it meanwhile.
-            unsafe { (*((row.load(Ordering::Relaxed) + slot * 4) as *const std::sync::atomic::AtomicU32)).fetch_or(dirty, Ordering::Relaxed) };
+            unsafe { (*((row + slot * 4) as *const std::sync::atomic::AtomicU32)).fetch_or(dirty, Ordering::Relaxed) };
         }
     }
 }
@@ -177,10 +184,14 @@ extern "C" fn end(entry: *const Entry) {
 macro_rules! run {
     () => {
         "
-        lea rsi, [rbp + 0x30]
-        lea rdi, [rsp + 0x20]
-        mov ecx, 8
-        rep movsq
+        movups xmm4, [rbp + 0x30]
+        movups [rsp + 0x20], xmm4
+        movups xmm4, [rbp + 0x40]
+        movups [rsp + 0x30], xmm4
+        movups xmm4, [rbp + 0x50]
+        movups [rsp + 0x40], xmm4
+        movups xmm4, [rbp + 0x60]
+        movups [rsp + 0x50], xmm4
         mov rcx, [rsp + 0x80]
         mov rdx, [rsp + 0x88]
         mov r8, [rsp + 0x90]
@@ -245,6 +256,7 @@ std::arch::global_asm!(
         movaps [rsp + 0xE0], xmm3
         mov rbx, r11
         mov rcx, rbx
+        lea rdx, [rsp + 0x60]
         call {begin}
         mov r12d, eax
     3:
@@ -252,6 +264,7 @@ std::arch::global_asm!(
         jz 4f
         mov rcx, rbx
         mov edx, r12d
+        mov r8, [rsp + 0x60]
         call {pass}
         ",
         run!(),
@@ -260,6 +273,7 @@ std::arch::global_asm!(
         jmp 3b
     4:
         mov rcx, rbx
+        mov rdx, [rsp + 0x60]
         call {restore}
         ",
         run!(),
