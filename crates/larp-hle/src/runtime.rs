@@ -103,9 +103,9 @@ impl Title {
 }
 
 /// Each element of an XML text as its path from the root (`Game/TitleId`)
-/// and its trimmed text up to the first child, the predefined entities
-/// decoded; comments, CDATA sections, declarations and attributes are
-/// skipped.
+/// and its trimmed text up to the first child (none for a self-closing
+/// one), the predefined entities decoded; comments, CDATA sections,
+/// declarations and attributes are skipped.
 fn elements(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut path: Vec<&str> = Vec::new();
@@ -138,10 +138,14 @@ fn elements(text: &str) -> Vec<(String, String)> {
             .next()
             .unwrap_or("");
         path.push(name);
-        let body = rest[..rest.find('<').unwrap_or(rest.len())].trim();
-        let body = [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")]
-            .iter()
-            .fold(body.to_owned(), |b, (entity, c)| b.replace(entity, c));
+        let body = if closed { "" } else { rest[..rest.find('<').unwrap_or(rest.len())].trim() };
+        let body = if body.contains('&') {
+            [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")]
+                .iter()
+                .fold(body.to_owned(), |b, (entity, c)| b.replace(entity, c))
+        } else {
+            body.to_owned()
+        };
         out.push((path.join("/"), body));
         if closed {
             path.pop();
