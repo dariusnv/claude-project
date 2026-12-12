@@ -565,13 +565,21 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
-/// its high bits in [`SHAPE_INDEX`].
+/// its high bits in [`SHAPE_INDEX`]. The resource words and the view words
+/// are folded two at a time in two lanes, which are mixed at the end.
 fn shape_hash(shape: &Shape) -> u64 {
-    let mut h = u64::from(shape.0);
-    for &word in shape.1.iter().chain(&shape.2) {
-        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 29;
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let (mut h1, mut h2) = (u64::from(shape.0), 0u64);
+    for k in 0..7 {
+        let a = u64::from(shape.1[2 * k]) | u64::from(shape.1[2 * k + 1]) << 32;
+        let b = u64::from(shape.2[2 * k]) | u64::from(shape.2[2 * k + 1]) << 32;
+        h1 = (h1 ^ a).wrapping_mul(K);
+        h1 ^= h1 >> 29;
+        h2 = (h2 ^ b).wrapping_mul(K);
+        h2 ^= h2 >> 29;
     }
+    let mut h = (h1 ^ h2.rotate_left(32)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 32;
     h
 }
 
