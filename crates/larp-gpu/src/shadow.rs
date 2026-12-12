@@ -1087,8 +1087,9 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
 /// What [`Shadow::copy_back_with`] does with a piece that differs from the
 /// snapshot: `host` is the copy's bytes there, `old` the snapshot's. From
 /// the first byte that differs to the last, title memory is read into
-/// `title` (scratch, sized to that stretch) by `read` (the stretch's offset
-/// in the piece, where to), the GPU's bytes are put in ([`merge_piece`])
+/// `title` (scratch, given that stretch's length by the read) by `read` (the
+/// stretch's offset in the piece, where to, its length), the GPU's bytes
+/// are put in ([`merge_piece`])
 /// and `host` takes the result. The stretch's offset in the piece, with
 /// `runs` (scratch) holding the runs to store, as offsets in the stretch
 /// (the bytes are `title`'s); none if nothing differs or title memory is
@@ -1098,7 +1099,7 @@ fn back_piece(
     old: &[u8],
     title: &mut Vec<u8>,
     runs: &mut Vec<(usize, usize)>,
-    read: impl FnOnce(usize, &mut [u8]) -> bool,
+    read: impl FnOnce(usize, &mut Vec<u8>, usize) -> bool,
 ) -> Option<usize> {
     // From the first byte that differs to the last: title memory is read
     // there only (a shader that sets a few words of a piece cost a read, a
@@ -1107,9 +1108,7 @@ fn back_piece(
     let last = last_difference(host, old).unwrap_or(first);
     let n = last + 1 - first;
     let (host, old) = (&mut host[first..=last], &old[first..=last]);
-    title.clear();
-    title.resize(n, 0);
-    if !read(first, title) {
+    if !read(first, title, n) {
         return None;
     }
     // Title memory with the GPU's bytes put in; the copy takes the title's
@@ -1913,7 +1912,7 @@ impl Shadow {
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                 let old = &before[at - from..at - from + n];
-                let read = |first: usize, title: &mut [u8]| crate::host::read_title((start + at + first) as *const u8, title);
+                let read = |first: usize, title: &mut Vec<u8>, n: usize| crate::host::read_title_into((start + at + first) as *const u8, title, n);
                 let Some(first) = back_piece(host, old, &mut title, &mut runs, read) else {
                     continue;
                 };
@@ -1968,11 +1967,9 @@ impl Shadow {
         let last = last_difference(now, held).unwrap_or(first);
         let (at, n) = (at + first, last + 1 - first);
         let (now, held) = (&now[first..=last], &mut held[first..=last]);
-        title.clear();
-        title.resize(n, 0);
         // Title memory not there: looked at again when the next flight
         // that declared the range lands (the snapshot stays as it is).
-        if !crate::host::read_title((start + at) as *const u8, title) {
+        if !crate::host::read_title_into((start + at) as *const u8, title, n) {
             let id = self.id;
             race(5, || format!("copy {id}: merge of {:#x}+{n:#x} left, title memory not there", start + at));
             return 0;
@@ -2590,10 +2587,8 @@ impl Shadow {
         let last = last_difference(gpu, old).unwrap_or(first);
         let (at, n) = (at + first, last + 1 - first);
         let (gpu, old) = (&gpu[first..=last], &mut old[first..=last]);
-        title.clear();
-        title.resize(n, 0);
         let mut written = 0;
-        if crate::host::read_title((start + at) as *const u8, title) {
+        if crate::host::read_title_into((start + at) as *const u8, title, n) {
             // As in `copy_back_with`: the card's byte where it is not what
             // it was before the submission, else the title's as read; the
             // CPU's side takes that, and only the card's runs are stored.

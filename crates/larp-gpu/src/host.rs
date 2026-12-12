@@ -9262,6 +9262,20 @@ pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
+/// [`read_title`] of `len` bytes into `dst`, emptied first and given its
+/// length only once the read has written all of them: nothing is written
+/// into it before the read. Empty if the read fails.
+pub(crate) fn read_title_into(src: *const u8, dst: &mut Vec<u8>, len: usize) -> bool {
+    dst.clear();
+    dst.reserve(len);
+    let ok = read(src, dst.as_mut_ptr(), len);
+    if ok {
+        // SAFETY: the read wrote all `len` bytes, in room reserved for them.
+        unsafe { dst.set_len(len) };
+    }
+    ok
+}
+
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
