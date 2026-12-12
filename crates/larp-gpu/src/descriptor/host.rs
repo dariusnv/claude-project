@@ -574,12 +574,6 @@ impl HostHeap {
         self.dynamic_base - 1
     }
 
-    /// The title slots this heap has host slots for; fewer than the title's
-    /// when the host caps its size.
-    pub(crate) fn count(&self) -> u32 {
-        self.count
-    }
-
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {

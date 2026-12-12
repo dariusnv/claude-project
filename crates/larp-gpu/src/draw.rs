@@ -3770,15 +3770,21 @@ impl State {
 
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made
-    /// readable for the draw.
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+    /// readable for the draw; with `samplers`, only for a table of a
+    /// sampler heap. An entry outside the table's heap, or at or past the
+    /// host heap's count, has no host slot of its own: nothing is made.
+    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool, samplers: bool) {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
+        let Some(heap) = self.heap_of(table) else {
+            return;
+        };
+        if samplers && !heap.samplers() {
+            return;
+        }
         let handle = table + u64::from(u.table_offset_dwords) * 4;
-        let Some(heap) = self.heap_of(handle) else {
-            return;
-        };
+        // (`mirror` makes nothing at or past the host heap's count.)
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
@@ -3792,22 +3798,6 @@ impl State {
         }
     }
 
-    /// Whether the table entry `u` names lies at or past the host heap's
-    /// count: the title's slot there has no host slot of its own.
-    fn past_host(&self, u: &UsedResource, compute: bool) -> bool {
-        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return false;
-        };
-        let end = table + u64::from(u.table_offset_dwords) * 4;
-        let Some(heap) = self.heap_of(table) else {
-            return false;
-        };
-        let (Some(host), Some(index)) = (heap.host(), heap.index(end)) else {
-            return false;
-        };
-        index >= host.count()
-    }
-
     /// For a stage that reads no table through lists: the host slots of
     /// the entries `used` names in sampler tables, made from the title's
     /// records. (The translator reads every view descriptor of a table
@@ -3816,12 +3806,7 @@ impl State {
     fn sampler_tables(&self, list: &HostList, used: &[UsedResource], compute: bool) {
         // (The plan's entries read through tables.)
         for u in used {
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-                continue;
-            };
-            if self.heap_of(table).is_some_and(|h| h.samplers()) && !self.past_host(u, compute) {
-                self.table_entry(list, u, compute);
-            }
+            self.table_entry(list, u, compute, true);
         }
     }
 
@@ -3919,9 +3904,7 @@ impl State {
             // when it lies in it.)
             let Some(first) = heap.index(table) else {
                 for u in &table_plan.used {
-                    if !self.past_host(u, compute) {
-                        self.table_entry(list, u, compute);
-                    }
+                    self.table_entry(list, u, compute, false);
                 }
                 continue;
             };
