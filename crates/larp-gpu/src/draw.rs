@@ -4602,15 +4602,19 @@ impl State {
                         }
                     }
                     let texture = taken.is_texture();
-                    if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
+                    let first = n.and_then(|n| self.seen.ready(list, n, kind, texture));
+                    let mut made = false;
+                    if first.is_none()
                         && let Some(steady) = after(taken.view(), Some(&taken))
                         && let Some(n) = n
                     {
                         self.seen.made_ready(list, n, steady);
+                        made = true;
                     }
                     // Owed at its next read unless the list's bits say the
-                    // slot is ready for the kind.
-                    let ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
+                    // slot is ready for the kind. (Only `made_ready` sets
+                    // bits: with none set since, the first answer stands.)
+                    let ready = if made { n.and_then(|n| self.seen.ready(list, n, kind, texture)) } else { first };
                     let lasts = ready.unwrap_or(Lasts::Counts);
                     return Some(Entry { word: index, owed: ready.is_none(), lasts, own: Own::None });
                 }
