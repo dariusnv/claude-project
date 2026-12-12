@@ -1284,6 +1284,14 @@ struct Picks {
     /// spans out from every slot at every pass was most of the pass (some
     /// 80,000 slots for 6,400 copies, each hashed into a map made anew).
     spans: crate::host::FastMap<usize, Span>,
+    /// The spans as a pass gives them to its list
+    /// (`HostList::defer_heap_refreshes`): each copy, where its span begins
+    /// and how long it is. Made again only when a span came, went or moved
+    /// an outer end (`spans_moved`): a pass in play changes few slots, and
+    /// making the list anew at every pass counted every copy and looked up
+    /// both ends of every span, some 6,000 of each a frame.
+    published: std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>,
+    spans_moved: bool,
     /// Slots left out of a pass because they were not written since the last
     /// one and their watched range now lies over a buffer the GPU owns with
     /// no registered buffer covering it (upstream `larp-gpu` `draw.rs`,
@@ -1512,11 +1520,18 @@ impl Picks {
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
-                for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
+                for (ends, at, low) in [(&mut span.from, from, true), (&mut span.to, to, false)] {
                     if let Some(n) = ends.get_mut(at) {
                         *n -= 1;
                         if *n == 0 {
                             ends.remove(at);
+                            // The span's outer end, if no view is left at or
+                            // beyond it (and the span itself, if none is left).
+                            self.spans_moved |= if low {
+                                ends.keys().next().is_none_or(|k| k > at)
+                            } else {
+                                ends.keys().next_back().is_none_or(|k| k < at)
+                            };
                         }
                     }
                 }
@@ -1552,6 +1567,10 @@ impl Picks {
                 from: Default::default(),
                 to: Default::default(),
             });
+            // A new span, or a view beyond one of its ends.
+            if span.from.keys().next().is_none_or(|k| from < k) || span.to.keys().next_back().is_none_or(|k| to > k) {
+                self.spans_moved = true;
+            }
             *span.from.entry(*from).or_default() += 1;
             *span.to.entry(*to).or_default() += 1;
         }
@@ -3584,18 +3603,20 @@ impl State {
                 }
             }
         }
-        // Per host copy, the span its picked views cover ([`Picks`]' own).
-        let span_count = picks.spans.len();
-        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = {
-            let mut out = Vec::with_capacity(span_count);
-            for span in picks.spans.values() {
-                let (Some(&from), Some(&to)) = (span.from.keys().next(), span.to.keys().next_back()) else {
-                    continue;
-                };
-                out.push((span.shadow.clone(), from, to - from));
-            }
-            out
-        };
+        // Per host copy, the span its picked views cover ([`Picks`]' own),
+        // as the last pass gave them unless one moved since.
+        if picks.spans_moved {
+            picks.published = picks
+                .spans
+                .values()
+                .filter_map(|span| {
+                    let (&from, &to) = (span.from.keys().next()?, span.to.keys().next_back()?);
+                    Some((span.shadow.clone(), from, to - from))
+                })
+                .collect();
+            picks.spans_moved = false;
+        }
+        let spans = picks.published.clone();
         drop(kept);
         list.defer_heap_refreshes(&spans);
         Some(gpu)
