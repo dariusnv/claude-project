@@ -830,15 +830,18 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     // Pages shown already where the title maps them stay out of the runs
     // (a run with one of them inside would be taken away and mapped again
     // whole, a gap over a page that does not change).
-    let shown: Vec<bool> = {
+    thread_local! {
+        static SHOWN: std::cell::Cell<Vec<bool>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut shown = SHOWN.take();
+    shown.clear();
+    {
         let physical = physical();
-        (0..n)
-            .map(|i| {
-                // SAFETY: inside the title's `n` pages.
-                !clear(i) && shown_already(&physical, address(i) as usize, unsafe { std::slice::from_raw_parts(pages.add(i), 1) })
-            })
-            .collect()
-    };
+        shown.extend((0..n).map(|i| {
+            // SAFETY: inside the title's `n` pages.
+            !clear(i) && shown_already(&physical, address(i) as usize, unsafe { std::slice::from_raw_parts(pages.add(i), 1) })
+        }));
+    }
     let mut i = 0;
     while i < n {
         if shown[i] {
@@ -860,6 +863,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         }
         i += run;
     }
+    SHOWN.set(shown);
     1
 }
 
@@ -1171,18 +1175,16 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     }
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
-    // inside.
-    let first = physical
+    // inside. What is mapped again of a view starts before `base` or at
+    // `end`, never inside, so the next view starting inside is the next one
+    // to take.
+    let mut first = physical
         .views
         .range(..=base)
         .next_back()
         .filter(|(at, (size, _))| *at + size > base)
         .map(|(at, _)| *at);
-    let hit: Vec<usize> = first
-        .into_iter()
-        .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
-        .collect();
-    for at in hit {
+    while let Some(at) = first.take().or_else(|| physical.views.range(base + 1..end).next().map(|(at, _)| *at)) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
