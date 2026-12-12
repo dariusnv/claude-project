@@ -3391,8 +3391,13 @@ impl State {
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), 0);
-        let (index, shadow) = match self.root_uav_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
+        let index = match self.root_uav_slots.get(&key) {
+            Some((index, shadow)) => {
+                if let (Some(a), Some(s)) = (address, shadow) {
+                    ready(a, s);
+                }
+                *index
+            }
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1) else {
@@ -3413,12 +3418,12 @@ impl State {
                 }
                 self.root_uav_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
-                (index, shadow)
+                if let Some((a, s)) = &shadow {
+                    ready(*a, s);
+                }
+                index
             }
         };
-        if let Some((a, s)) = &shadow {
-            ready(*a, s);
-        }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
