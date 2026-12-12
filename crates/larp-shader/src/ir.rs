@@ -228,10 +228,17 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             blocks[b].exit = match flow {
                 Flow::Next => Exit::Jump(fallthrough()?),
                 Flow::Jump(t) => Exit::Jump(block_at(t)?),
-                Flow::Branch(t) => Exit::Branch {
-                    taken: block_at(t)?,
-                    not_taken: fallthrough()?,
-                },
+                Flow::Branch(t) => {
+                    let (taken, not_taken) = (block_at(t)?, fallthrough()?);
+                    // A branch to its next instruction goes one way: a jump, without the
+                    // instruction (a jump closed by `s_cbranch_*` is a branch a stripped
+                    // form left out, [`left`]).
+                    if taken == not_taken {
+                        blocks[b].exit = Exit::Jump(taken);
+                        continue;
+                    }
+                    Exit::Branch { taken, not_taken }
+                }
                 Flow::Stop if name == "s_setpc_b64" => Exit::Indirect,
                 Flow::Stop => Exit::End,
             };
