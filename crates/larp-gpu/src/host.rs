@@ -4636,7 +4636,7 @@ fn hand_back(back: &[Declared]) {
         }
         work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
     }
-    let found = crate::shadow::find_all(&work);
+    let found = crate::shadow::find_all_stretches(&work);
     for ((shadow, from, to), found) in work.iter().zip(found) {
         shadow.copy_back_with(*from, to - from, found);
     }

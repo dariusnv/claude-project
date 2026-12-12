@@ -984,9 +984,25 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
 /// For each of `work` (a copy not in the card's memory
 /// and a range `[address, end)` its shaders may have written, declared and
 /// not yet done), the 64 KiB pieces that differ from the snapshot, as
-/// [`Shadow::copy_back_with`] takes them; found on several threads.
+/// (offset, bytes), as [`Shadow::relay_merge`] takes them; found on several
+/// threads.
 pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, usize)>> {
-    let scans = work
+    find_pieces(scans(work), |now, old| (now != old).then_some(now.len()))
+}
+
+/// [`find_all`], each piece with where in it its bytes first and last
+/// differ, as (offset, (bytes, first, last)), as [`Shadow::copy_back_with`]
+/// takes them.
+pub(crate) fn find_all_stretches(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, (usize, usize, usize))>> {
+    find_pieces(scans(work), |now, old| {
+        let first = first_difference(now, old)?;
+        Some((now.len(), first, last_difference(now, old).unwrap_or(first)))
+    })
+}
+
+/// What [`find_pieces`] looks through for each of `work`.
+fn scans(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<(usize, usize, usize, usize, usize)> {
+    work
         .iter()
         .map(|(shadow, address, end)| {
             let (from, to) = shadow.inside(*address, end.saturating_sub(*address));
@@ -1003,23 +1019,26 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
                 }
             }
         })
-        .collect();
-    find_pieces(scans)
+        .collect()
 }
 
 /// For each of `scans` (where a copy's bytes are, where its snapshot's
 /// are, the title address the copy starts at, offsets from and to): the
 /// 64 KiB pieces (cut at multiples of 64 KiB of title memory, as
-/// [`Shadow::differing`] cuts them) of `[from, to)` whose bytes differ, as
-/// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
+/// [`Shadow::differing`] cuts them) of `[from, to)` for which `look` (the
+/// copy's bytes of the piece, the snapshot's) finds something, as (offset,
+/// what it found) in order. On several threads ([`wide`]), in pieces of
 /// work of about [`WIDE_JOB`] bytes that hold whole pieces.
-fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
+fn find_pieces<T: Clone + Send + 'static>(
+    scans: Vec<(usize, usize, usize, usize, usize)>,
+    look: fn(&[u8], &[u8]) -> Option<T>,
+) -> Vec<Vec<(usize, T)>> {
     // What a job finds: (which scan, its place among that scan's jobs, the
     // pieces).
-    type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
+    type Found<T> = Vec<(usize, usize, Vec<(usize, T)>)>;
     // A job's part of a scan: the scan, then which and place.
     type Part = (usize, usize, usize, usize, usize, usize, usize);
-    let found: Arc<Mutex<Found>> = Arc::default();
+    let found: Arc<Mutex<Found<T>>> = Arc::default();
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<Part> = Vec::new();
     let mut bytes = 0;
@@ -1030,7 +1049,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         }
         let found = found.clone();
         jobs.push(Box::new(move || {
-            let mut mine: Found = Vec::with_capacity(group.len());
+            let mut mine: Found<T> = Vec::with_capacity(group.len());
             for (data, before, start, from, to, which, place) in group {
                 let mut pieces = Vec::new();
                 let mut at = from;
@@ -1046,8 +1065,8 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
                             std::slice::from_raw_parts((before + at) as *const u8, n),
                         )
                     };
-                    if now != old {
-                        pieces.push((at, n));
+                    if let Some(t) = look(now, old) {
+                        pieces.push((at, t));
                     }
                     at += n;
                 }
@@ -1092,7 +1111,8 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
 
 /// What [`Shadow::copy_back_with`] does with a piece that differs from the
 /// snapshot: `host` is the copy's bytes there, `old` the snapshot's. From
-/// the first byte that differs to the last, title memory is read into
+/// the first byte that differs to the last (`first`, `last`, as
+/// [`find_all_stretches`] found them), title memory is read into
 /// `title` (scratch, given that stretch's length by the read) by `read` (the
 /// stretch's offset in the piece, where to, its length), the GPU's bytes
 /// are put in ([`merge_piece`])
@@ -1103,6 +1123,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
 fn back_piece(
     host: &mut [u8],
     old: &[u8],
+    (first, last): (usize, usize),
     title: &mut Vec<u8>,
     runs: &mut Vec<(usize, usize)>,
     read: impl FnOnce(usize, &mut Vec<u8>, usize) -> bool,
@@ -1110,8 +1131,6 @@ fn back_piece(
     // From the first byte that differs to the last: title memory is read
     // there only (a shader that sets a few words of a piece cost a read, a
     // walk and a write of all 64 KiB of it).
-    let first = first_difference(host, old)?;
-    let last = last_difference(host, old).unwrap_or(first);
     let n = last + 1 - first;
     let (host, old) = (&mut host[first..=last], &old[first..=last]);
     if !read(first, title, n) {
@@ -1893,8 +1912,12 @@ impl Shadow {
     /// [`Shadow::writing`] and not yet done: `Host::execute` passes the
     /// union of a submission's ranges, each byte once, then calls
     /// [`Shadow::copy_back_done`]. `found` is the pieces of the range that
-    /// differ from the snapshot, found beforehand ([`find_all`]).
-    pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Vec<(usize, usize)>) -> usize {
+    /// differ from the snapshot, with where they differ, found beforehand
+    /// ([`find_all_stretches`]) once the submission had run: what may write
+    /// the declared ranges since (the merge under writes) puts the same
+    /// bytes into the copy and the snapshot, so the stretch found holds
+    /// every byte that differs now.
+    pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Vec<(usize, (usize, usize, usize))>) -> usize {
         // (Memory the GPU owns has no declared ranges to put back.)
         if self.owned {
             return 0;
@@ -1912,18 +1935,18 @@ impl Shadow {
             // By 64 KiB piece: title memory read only where the GPU wrote.
             let differing = found;
             // The pieces' guards opened together.
-            self.opening(differing.iter().copied());
+            self.opening(differing.iter().map(|&(at, (n, _, _))| (at, n)));
             // Sized to each stretch read (`back_piece`): a zeroed 64 KiB per
             // range, most of whose ranges differ nowhere, was most of the
             // work for small ranges.
             let (mut title, mut runs) = (Vec::new(), Vec::new());
-            for (at, n) in differing {
+            for (at, (n, first, last)) in differing {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                 let old = &before[at - from..at - from + n];
                 let read = |first: usize, title: &mut Vec<u8>, n: usize| crate::host::read_title_into((start + at + first) as *const u8, title, n);
-                let Some(first) = back_piece(host, old, &mut title, &mut runs, read) else {
+                let Some(first) = back_piece(host, old, (first, last), &mut title, &mut runs, read) else {
                     continue;
                 };
                 // Only the runs the GPU changed ([`merge_piece`]).
