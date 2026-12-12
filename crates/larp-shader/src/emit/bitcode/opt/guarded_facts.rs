@@ -9,8 +9,10 @@
 //! Transfer, from a demand `d = (T, F)`:
 //! - `select(c, t, f)`: `c` gets `d`; `t` gets `(T + conj(c), F)`; `f` gets
 //!   `(T, F + disj(c))`, where `conj` splits an `and` tree into its leaves and
-//!   `disj` an `or` tree. When `d` already says which way `c` goes, only that
-//!   arm is read, with `d`, and `c` gets nothing known.
+//!   `disj` an `or` tree. When `c` is `xor(x, true)`, `t` also gets `x` and
+//!   `disj(x)` as false and `f` gets `x` as true. When `d` already says
+//!   which way `c` goes, only that arm is read, with `d`, and `c` gets nothing
+//!   known.
 //! - `and(a, b)` (`i1`): `a` gets `d`, `b` gets `(T + conj(a), F)` (operands
 //!   in id order) when `b` passes the bounded poison-free cone check; `or(a,
 //!   b)` the same with `(T, F + disj(a))`, since `b` matters only where `a`
@@ -183,18 +185,40 @@ fn implied_false(m: &Module, v: V, d: &Facts, depth: u8) -> bool {
             implied_false(m, a, d, depth - 1) && implied_false(m, b, d, depth - 1)
         }
         Op::Bin(Bin::Xor, a, b) if matches!(m.types[inst.ty.0 as usize], TypeDef::Int(1)) => {
-            let is_true = |x: V| match x {
-                V::Const(c) => matches!(
-                    m.consts.get(c as usize),
-                    Some((t, super::super::Const::Int(k)))
-                        if matches!(m.types[t.0 as usize], TypeDef::Int(1)) && (*k & 1) != 0
-                ),
-                _ => false,
-            };
-            (is_true(b) && implied_true(&m.insts, a, &d.t, depth - 1))
-                || (is_true(a) && implied_true(&m.insts, b, &d.t, depth - 1))
+            (is_true(m, b) && implied_true(&m.insts, a, &d.t, depth - 1))
+                || (is_true(m, a) && implied_true(&m.insts, b, &d.t, depth - 1))
         }
         _ => false,
+    }
+}
+
+/// `v` is the `i1` constant `true`.
+fn is_true(m: &Module, v: V) -> bool {
+    match v {
+        V::Const(c) => matches!(
+            m.consts.get(c as usize),
+            Some((t, super::super::Const::Int(k)))
+                if matches!(m.types[t.0 as usize], TypeDef::Int(1)) && (*k & 1) != 0
+        ),
+        _ => false,
+    }
+}
+
+/// `x` when `c` is `xor(x, true)` of type `i1`, that is `not x`.
+fn negated(m: &Module, c: V) -> Option<V> {
+    let V::Inst(id) = c else { return None };
+    let inst = &m.insts[id as usize];
+    match inst.op {
+        Op::Bin(Bin::Xor, a, b) if matches!(m.types[inst.ty.0 as usize], TypeDef::Int(1)) => {
+            if is_true(m, b) {
+                Some(a)
+            } else if is_true(m, a) {
+                Some(b)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -220,17 +244,29 @@ fn atoms(insts: &Insts, c: V, bin: Bin) -> Set {
     s.union(Set::leaves(insts, c, bin))
 }
 
-fn arm_true(insts: &Insts, d: Facts, c: V) -> Facts {
+/// Where `c` is true: `c` and its `and` leaves are true; when `c` is
+/// `not x`, `x` and its `or` leaves are false.
+fn arm_true(m: &Module, d: Facts, c: V) -> Facts {
+    let f = match negated(m, c) {
+        Some(x) => d.f.union(atoms(&m.insts, x, Bin::Or)),
+        None => d.f,
+    };
     Facts {
-        t: d.t.union(atoms(insts, c, Bin::And)),
-        f: d.f,
+        t: d.t.union(atoms(&m.insts, c, Bin::And)),
+        f,
     }
 }
 
-fn arm_false(insts: &Insts, d: Facts, c: V) -> Facts {
+/// Where `c` is false: `c` and its `or` leaves are false; when `c` is
+/// `not x`, `x` is true.
+fn arm_false(m: &Module, d: Facts, c: V) -> Facts {
+    let mut t = d.t;
+    if let Some(V::Inst(x)) = negated(m, c) {
+        t.insert(x);
+    }
     Facts {
-        t: d.t,
-        f: d.f.union(atoms(insts, c, Bin::Or)),
+        t,
+        f: d.f.union(atoms(&m.insts, c, Bin::Or)),
     }
 }
 
@@ -248,11 +284,11 @@ fn is_i1_and_or(m: &Module, i: u32) -> Option<(Bin, V, V)> {
 
 /// What the second operand of `bin(first, second)` may assume: `first` is
 /// true where an `and`'s second operand matters, false where an `or`'s does.
-fn second_arm(insts: &Insts, bin: Bin, d: Facts, first: V) -> Facts {
+fn second_arm(m: &Module, bin: Bin, d: Facts, first: V) -> Facts {
     if bin == Bin::And {
-        arm_true(insts, d, first)
+        arm_true(m, d, first)
     } else {
-        arm_false(insts, d, first)
+        arm_false(m, d, first)
     }
 }
 
@@ -369,7 +405,7 @@ impl Module {
             if let Some((bin, a, b)) = is_i1_and_or(self, i) {
                 let (first, second) = if a <= b { (a, b) } else { (b, a) };
                 let sd = if is_poison_free_cone(self, &effects, second, 8) {
-                    second_arm(&self.insts, bin, d, first)
+                    second_arm(self, bin, d, first)
                 } else {
                     d
                 };
@@ -393,8 +429,8 @@ impl Module {
                         push(&mut demand, &mut in_work, &mut work, if want { t } else { f }, d);
                     } else {
                         push(&mut demand, &mut in_work, &mut work, c, d);
-                        let td = arm_true(&self.insts, d, c);
-                        let fd = arm_false(&self.insts, d, c);
+                        let td = arm_true(self, d, c);
+                        let fd = arm_false(self, d, c);
                         push(&mut demand, &mut in_work, &mut work, t, td);
                         push(&mut demand, &mut in_work, &mut work, f, fd);
                     }
@@ -480,7 +516,7 @@ impl Module {
                     let (a_first, first, second) =
                         if a <= b2 { (true, a, b2) } else { (false, b2, a) };
                     let sd = if is_poison_free_cone(self, &effects, second, 8) {
-                        second_arm(&self.insts, bin, d, first)
+                        second_arm(self, bin, d, first)
                     } else {
                         d
                     };
@@ -503,8 +539,8 @@ impl Module {
                             // Every live consumer unwraps `i` directly.
                             continue;
                         }
-                        let td = arm_true(&self.insts, d, c);
-                        let fd = arm_false(&self.insts, d, c);
+                        let td = arm_true(self, d, c);
+                        let fd = arm_false(self, d, c);
                         let nc = subst(self, c, &d);
                         let nt = subst(self, t, &td);
                         let nf = subst(self, f, &fd);
