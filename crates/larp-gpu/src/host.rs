@@ -1024,6 +1024,23 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     );
 }
 
+/// Raises the calling thread, one of the layer's own that the title's frame
+/// waits for, to `THREAD_PRIORITY_HIGHEST`: where the title runs its
+/// fourteen job threads and the layer the title's recording threads
+/// (`crate::list`'s `recording_priority`), together more threads than the
+/// machine has processors. Left at normal priority such a thread ran only
+/// once one of those slept, and whoever waited for it (a recording thread
+/// for the heap pass's jobs, the submit thread for a flight to land or a
+/// list to come back) waited as long: in the profile of play a recording
+/// thread stood 1 to 1.5 ms in `shadow::wide` on a third of the frames.
+/// These threads sleep until they are given work, so they take no time
+/// from the title's otherwise.
+pub(crate) fn frame_priority() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    // SAFETY: the pseudo-handle of this thread.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+}
+
 fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
     static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
         OnceLock::new();
@@ -4125,6 +4142,7 @@ pub(crate) fn settle_now() {
 /// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
 /// process ends it.
 fn lander() {
+    frame_priority();
     loop {
         let landed = {
             let mut line = line();
@@ -4143,6 +4161,7 @@ fn lander() {
 /// away from a queue's own calls ([`Host::execute_late`]; it takes locks a waiter may
 /// hold). It never ends; the process ends it.
 fn late_helper() {
+    frame_priority();
     loop {
         {
             let mut line = line();
@@ -4208,6 +4227,7 @@ fn relay_worker() {
     let Some(host) = host() else {
         return;
     };
+    frame_priority();
     // SAFETY: a plain event of our own.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
