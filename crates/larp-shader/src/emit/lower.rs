@@ -5835,13 +5835,14 @@ impl<'a> Lower<'a> {
             some = self.s.m.cmp(at, pred::NE, all, z);
         }
         let mut gone = self.s.m.bin(at, Bin::Xor, some, t);
+        let mut live = some;
         // A wave gone at a branch around this one is gone here, whoever answered there.
         if let Some(around) = around
             && !around.ended
         {
             gone = self.s.m.bin(at, Bin::Or, gone, around.gone);
+            live = self.s.m.bin(at, Bin::Xor, gone, t);
         }
-        let live = self.s.m.bin(at, Bin::Xor, gone, t);
         // The end: it misses no meeting where the host wave answered (its region holds
         // none, and an early-out's region runs to the end of the program), where the group
         // did (every thread of the group ends) or where a console wave did (the threads of
