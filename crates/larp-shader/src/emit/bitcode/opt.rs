@@ -27,7 +27,9 @@
 //!   round a loop as an integer) joins the floats, and a bitcast of a
 //!   select nothing else reads, of values already in the other type,
 //!   selects those: the bits are the same. An integer constant with a
-//!   signalling NaN's bits is not made a float constant.
+//!   signalling NaN's bits is not made a float constant. A block whose
+//!   one way in is an unconditional branch continues the block it comes
+//!   from.
 //! - [`REUSE`]: an instruction without an effect whose operands are those
 //!   of an earlier one that every path to it has run gives that one's
 //!   result (a descriptor handle made again in each block, an index clamped
@@ -557,6 +559,7 @@ impl Module {
                     changed |= self.bitcast_selects();
                     changed |= self.simplify_guarded_uses();
                     changed |= self.prune();
+                    changed |= self.merge_linear_blocks();
                 }
                 if !changed {
                     break;
@@ -2248,6 +2251,73 @@ impl Module {
         }
         for blk in &mut self.blocks {
             blk.body.retain(|&id| repl[id as usize].is_none());
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        true
+    }
+
+    /// [`FOLD`]: a block whose one way in is an unconditional branch
+    /// continues the block it comes from: its joins (each of the one value
+    /// on that way) give that value, and the joins after it take their
+    /// values from the block it went into. Returns whether a block went.
+    fn merge_linear_blocks(&mut self) -> bool {
+        if self.blocks.len() < 2 {
+            return false;
+        }
+        let reached = self.reached();
+        let mut ways_in = vec![0u32; self.blocks.len()];
+        for blk in &self.blocks {
+            for &s in successors(blk.term).iter() {
+                ways_in[s] += 1;
+            }
+        }
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut changed = false;
+        for b in (0..self.blocks.len()).filter(|&b| reached[b]) {
+            while let Some(Term::Br(to)) = self.blocks[b].term {
+                let one_way = |p: &u32| match &self.insts[*p as usize].op {
+                    Op::Phi(inc) => matches!(inc[..], [(_, from)] if from == b),
+                    _ => false,
+                };
+                if to == 0
+                    || to == b
+                    || ways_in[to] != 1
+                    || !self.blocks[to].phis.iter().all(one_way)
+                {
+                    break;
+                }
+                let next = std::mem::take(&mut self.blocks[to]);
+                for p in next.phis {
+                    if let Op::Phi(inc) = &self.insts[p as usize].op {
+                        repl[p as usize] = Some(inc[0].0);
+                    }
+                }
+                self.blocks[b].body.extend(next.body);
+                self.blocks[b].term = next.term;
+                for &s in successors(next.term).iter() {
+                    for &p in &self.blocks[s].phis {
+                        if let Op::Phi(inc) = &mut self.insts[p as usize].op {
+                            for x in inc.iter_mut().filter(|x| x.1 == to) {
+                                x.1 = b;
+                            }
+                        }
+                    }
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            return false;
+        }
+        for blk in &mut self.blocks {
             if let Some(Term::CondBr(c, t, f)) = blk.term {
                 blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
             }
