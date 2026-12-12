@@ -8,7 +8,8 @@
 //! that is missing or older than the source or than any include (`*.hlsli`,
 //! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
 //! source is copied beside the output. A file that fails, or is misnamed,
-//! fails the build.
+//! fails the build. When none fails, an output whose source is gone (and a
+//! `.dxil.part` left behind) is removed, so that no run loads it.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
@@ -25,6 +26,7 @@
 //! wrote into that folder is therefore followed by one more run of the
 //! script, which writes nothing.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -145,6 +147,8 @@ fn replacements() {
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
     let mut jobs: Vec<(&Path, PathBuf, &'static str)> = Vec::new();
+    // The names of the outputs that have a source.
+    let mut made: HashSet<String> = HashSet::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -160,6 +164,7 @@ fn replacements() {
         };
         let from = modified(path);
         if kind != "hlsl" {
+            made.insert(format!("{name}.{kind}"));
             let to = out.join(format!("{name}.{kind}"));
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
@@ -168,6 +173,7 @@ fn replacements() {
             }
             continue;
         }
+        made.insert(format!("{name}.dxil"));
         let to = out.join(format!("{name}.dxil"));
         if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
             continue;
@@ -200,6 +206,26 @@ fn replacements() {
         let mut compile_failed = compile_failed.into_inner().unwrap();
         compile_failed.sort_by_key(|(index, _)| *index);
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+    }
+    if failed.is_empty() {
+        for entry in std::fs::read_dir(&out).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
+                continue;
+            };
+            // The folder of the 2,097,152-slot heap's containers, which no
+            // build makes and no run reads.
+            if file == "heap-2097152" && path.is_dir() {
+                if let Err(e) = std::fs::remove_dir_all(&path) {
+                    failed.push(format!("{}: {e}", path.display()));
+                }
+                continue;
+            }
+            let output = file.ends_with(".dxil") || file.ends_with(".views") || file.ends_with(".interface") || file.ends_with(".dxil.part");
+            if output && path.is_file() && !made.contains(file) && let Err(e) = std::fs::remove_file(&path) {
+                failed.push(format!("{}: {e}", path.display()));
+            }
+        }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }
