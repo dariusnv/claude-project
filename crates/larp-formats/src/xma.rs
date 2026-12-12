@@ -440,8 +440,10 @@ fn log2(v: usize) -> u32 {
 /// n/2-point complex FFT.
 ///
 /// The rotations come from [`Rotations`], built once per subframe size, so
-/// a subframe costs no sines or cosines and no allocation.
-fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
+/// a subframe costs no sines or cosines and no allocation. `re` and `im`
+/// are working memory ([`Scratch`]): every point is written before it is
+/// read.
+fn imdct_half(input: &[f32], out: &mut [f32], scale: f32, re: &mut [f64; 256], im: &mut [f64; 256]) {
     let n = input.len();
     if n < 2 {
         return;
@@ -456,18 +458,9 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
         }
     };
     match m {
-        64 => {
-            let (mut re, mut im) = ([0f64; 64], [0f64; 64]);
-            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
-        }
-        128 => {
-            let (mut re, mut im) = ([0f64; 128], [0f64; 128]);
-            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
-        }
-        256 => {
-            let (mut re, mut im) = ([0f64; 256], [0f64; 256]);
-            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
-        }
+        64 => imdct_half_inner(input, out, scale, rotations, &mut re[..64], &mut im[..64]),
+        128 => imdct_half_inner(input, out, scale, rotations, &mut re[..128], &mut im[..128]),
+        256 => imdct_half_inner(input, out, scale, rotations, &mut re[..], &mut im[..]),
         _ => imdct_half_heap(input, out, scale, rotations, m),
     }
 }
@@ -825,6 +818,17 @@ pub struct Decoder {
     transform: bool,
     transform_band: [bool; MAX_BANDS],
     parsed_all_subframes: bool,
+    scratch: Box<Scratch>,
+}
+
+/// A subframe's working memory: its dequantised coefficients (`tmp`) and
+/// the transform's points (`re`, `im`, [`imdct_half`]). Each use writes
+/// every element it reads first, so nothing flows from one use to the next.
+#[derive(Clone)]
+struct Scratch {
+    re: [f64; 256],
+    im: [f64; 256],
+    tmp: [f32; FRAME_SAMPLES],
 }
 
 /// What the decoder needs from the stream format: the channel count and
@@ -889,6 +893,7 @@ impl Decoder {
             transform: false,
             transform_band: [false; MAX_BANDS],
             parsed_all_subframes: false,
+            scratch: Box::new(Scratch { re: [0.0; 256], im: [0.0; 256], tmp: [0.0; FRAME_SAMPLES] }),
         }
     }
 
@@ -1391,7 +1396,9 @@ impl Decoder {
             // Output in [-1, 1] for 16-bit streams.
             let scale = 2.0 / subframe_len as f32 / 32768.0;
             let sfb = self.sfb_offsets[self.table_idx];
-            let mut tmp = [0f32; FRAME_SAMPLES];
+            // The bands cover `..subframe_len` with no gap: `tmp` is written
+            // there before the transform reads it.
+            let Scratch { re, im, tmp } = &mut *self.scratch;
             let quants = quant_table();
             for i in 0..self.channels_for_cur_subframe {
                 let ch = &mut self.ch[self.channel_indexes[i]];
@@ -1407,7 +1414,7 @@ impl Decoder {
                         *t = c * quant;
                     }
                 }
-                imdct_half(&tmp[..subframe_len], &mut ch.out[at..at + subframe_len], scale);
+                imdct_half(&tmp[..subframe_len], &mut ch.out[at..at + subframe_len], scale, re, im);
             }
         } else {
             for i in 0..self.channels_for_cur_subframe {
