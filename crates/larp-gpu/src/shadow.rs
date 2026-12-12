@@ -131,6 +131,10 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Its uploads of title memory ([`owned_upload`]) one at a time, in the
+    /// order they take it, so that a later upload holds later bytes. Taken
+    /// after the table's lock and before [`OWNED_SENDS`].
+    upload_order: Mutex<()>,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -1470,6 +1474,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            upload_order: Mutex::new(()),
         }
     }
 
@@ -3203,24 +3208,28 @@ static OWNED_UPLOADS: AtomicU64 = AtomicU64::new(0);
 /// go.
 ///
 /// The piece is cut here, before anything is stored: `Err` where upload
-/// memory must be made first. The caller then stores nothing, lets both
+/// memory must be made first. The caller then stores nothing, lets the
 /// locks go, makes it ([`crate::staging::Want::make`]) and tries the store
 /// again with it (`made`), so that the copy is never in the table while its
 /// first upload is not queued and [`OWNED_SENDS`] is free. What of `made`
 /// is not used stays in it, for the caller to drop with no lock held.
 ///
-/// The one place the two locks nest, in this order. Nothing done under
-/// [`OWNED_SENDS`] takes the table's lock, waits for a thread that holds
-/// it, or makes memory on the host: the cut from upload memory made
-/// already, the store of the copy with what goes with it (the buffer
+/// The one place the table's lock and [`OWNED_SENDS`] nest. The locks an
+/// upload holds are taken in one order: the table's, the copy's
+/// (`upload_order`, taken by the caller before this), [`OWNED_SENDS`].
+/// Nothing done under [`OWNED_SENDS`] or a copy's lock takes the table's
+/// lock or another copy's, or waits for a thread that holds one; nothing
+/// under [`OWNED_SENDS`] makes memory on the host: the cut from upload
+/// memory made already, the store of the copy with what goes with it (the buffer
 /// object's first use, the readback's note of its copy, the staged views'
 /// change: locks of their own, under which nothing else is taken), the
 /// read of title memory (it does not wait for a change of the mapping,
 /// `crate::safecopy::read`), and the counts' and checks' own locks. Its
 /// cost: the table's write lock, which every recording thread's
-/// find waits for, is held while this waits for an upload under way on
-/// another thread (a cut and a read of title memory), at a copy's first use
-/// only; this copy's own bytes are read with the table let go.
+/// find waits for, is held while this waits for another thread's hold of
+/// [`OWNED_SENDS`] (a cut or a queueing, or another copy's first upload),
+/// at a copy's first use only; this copy's own bytes are read with the
+/// table let go.
 fn first_sends(
     len: u64,
     made: &mut Option<crate::staging::Made>,
@@ -3234,17 +3243,24 @@ fn first_sends(
 /// The bytes of title memory under the copy `shadow` (a taken buffer's, a
 /// buffer object's), now, into upload memory that goes to the copy on the
 /// card ahead of the next submission's lists ([`owned_sends`];
-/// `Host::small_send`). The piece is cut, the bytes read and the upload
-/// queued in one section of [`OWNED_SENDS`]: a later upload holds later
-/// bytes, whichever threads make them. Upload memory is made with the lock
-/// let go (`crate::staging`): the submitting thread waits for this lock.
+/// `Host::small_send`). The whole upload holds the copy's own lock
+/// ([`Shadow`]'s `upload_order`), so a later upload of a copy holds later
+/// bytes, whichever threads make them; uploads of different copies are
+/// independent. The piece is cut, and the upload queued, in two short
+/// sections of [`OWNED_SENDS`]; the bytes are read between them, into the
+/// piece, which is the caller's alone until it is queued (its arena is not
+/// used again meanwhile, `crate::staging`). Upload memory is made with
+/// [`OWNED_SENDS`] let go: the submitting thread waits for that lock.
 fn owned_upload(shadow: &Arc<Shadow>) {
+    let _order = shadow.upload_order.lock().unwrap_or_else(|e| e.into_inner());
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
-                owned_upload_held(sends, piece, shadow);
+                drop(sends);
+                let send = owned_bytes(piece, shadow);
+                queue_send(OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()), send);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return;
@@ -3278,12 +3294,27 @@ fn no_upload(shadow: &Shadow) {
 
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
-/// `shadow.len` bytes at least).
+/// `shadow.len` bytes at least): the bytes are read and the upload queued
+/// with the lock held throughout (a copy's first use, [`first_sends`]).
 fn owned_upload_held(
-    mut sends: std::sync::MutexGuard<'static, Sends>,
+    sends: std::sync::MutexGuard<'static, Sends>,
     piece: crate::staging::Piece,
     shadow: &Arc<Shadow>,
 ) {
+    let send = owned_bytes(piece, shadow);
+    queue_send(sends, send);
+}
+
+/// Queues `send` for the next submission ([`owned_sends`]), `sends` being
+/// [`OWNED_SENDS`] held.
+fn queue_send(mut sends: std::sync::MutexGuard<'static, Sends>, send: OwnedSend) {
+    sends.sends.push(send);
+    OWNED_WAITING.store(true, Ordering::Release);
+}
+
+/// The bytes of title memory under the copy `shadow`, now, read into
+/// `piece` (of `shadow.len` bytes at least): the upload to queue.
+fn owned_bytes(piece: crate::staging::Piece, shadow: &Arc<Shadow>) -> OwnedSend {
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
@@ -3310,8 +3341,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
-    OWNED_WAITING.store(true, Ordering::Release);
+    OwnedSend { copy: shadow.clone(), upload, offset, len, arena }
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -3670,10 +3700,15 @@ fn lookup(address: u64, end: u64) -> Option<Arc<Shadow>> {
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
             let sends = if first && !no_memory {
+                // The copy's upload lock first (nobody else sees the copy
+                // yet): a close's upload of it, once it is found, takes it
+                // before [`OWNED_SENDS`] too.
+                let order = copy.upload_order.lock().unwrap_or_else(|e| e.into_inner());
                 match first_sends(copy.len, &mut upload) {
-                    Ok(sends) => Some(sends),
+                    Ok(sends) => Some((order, sends)),
                     Err(want) => {
-                        // Nothing stored: both locks let go while it is made.
+                        // Nothing stored: the locks let go while it is made.
+                        drop(order);
                         drop(map);
                         drop(upload.take());
                         match want.make() {
@@ -3695,8 +3730,12 @@ fn lookup(address: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             entry.shadow = Some(copy.clone());
             drop(map);
-            match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy),
+            // (Moved in whole: the copy's lock goes before the copy does.)
+            match { sends } {
+                Some((order, (sends, piece))) => {
+                    owned_upload_held(sends, piece, &copy);
+                    drop(order);
+                }
                 None if first => no_upload(&copy),
                 None => {}
             }
