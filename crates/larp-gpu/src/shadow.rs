@@ -3150,6 +3150,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         };
         if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload, object }) {
             told = told.max(old.end);
+            stale.extend(old.shadow);
         }
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
@@ -3507,8 +3508,13 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     let mut map = buffers_mut();
     // Another buffer or a window answers for its range from now on (told
     // under the lock).
-    if let Some(entry) = map.remove(&(start, resource)) {
-        crate::descriptor::stage::changed(start, entry.end);
+    let Some(entry) = map.remove(&(start, resource)) else { return };
+    crate::descriptor::stage::changed(start, entry.end);
+    drop(map);
+    // Its copy let go with the table's lock let go, once the submissions
+    // running now have finished.
+    if let Some(shadow) = entry.shadow {
+        crate::host::retire(shadow);
     }
 }
 
