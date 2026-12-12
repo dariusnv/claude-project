@@ -378,8 +378,10 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
             };
             let x = lanes(src, &vec, &uni);
             if let Some(w) = inst.write(Reg::S(code)) {
+                // one lane's own value, given to every lane: not any lane's `Own`
                 let s = l
                     .and_then(|l| x.get(l as usize).copied())
+                    .filter(|s| !matches!(s, Sym::Own(_)))
                     .unwrap_or(Sym::Unknown);
                 uni.insert(w, s);
             }
@@ -540,7 +542,12 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                 for l in 0..wave {
                     match dpp_lane(d, l) {
                         Some((src, zero, on)) if src < wave => {
-                            f.push(if zero { Sym::K(0) } else { s[src as usize] });
+                            // another lane's own value is not this lane's `Own`
+                            f.push(match s[src as usize] {
+                                _ if zero => Sym::K(0),
+                                Sym::Own(_) if src != l => Sym::Unknown,
+                                x => x,
+                            });
                             if !on {
                                 writes &= !(1u64 << l);
                             }
@@ -600,7 +607,10 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                             .map(|l| {
                                 let other = (l & !31) | ((l & 16) ^ 16);
                                 let pick = (s >> (4 * (l & 15)) & 15) as u32;
-                                a[(other | pick) as usize]
+                                match a[(other | pick) as usize] {
+                                    Sym::Own(_) if other | pick != l => Sym::Unknown,
+                                    x => x,
+                                }
                             })
                             .collect()
                     }
