@@ -1380,11 +1380,12 @@ impl Decoder {
             self.scale_factors(b)?;
         }
 
+        // The coefficients are read only when some channel transmits.
         for i in 0..self.channels_for_cur_subframe {
             let c = self.channel_indexes[i];
             if self.ch[c].transmit_coefs && b.pos < b.end {
                 self.coefficients(b, c)?;
-            } else {
+            } else if transmit_coeffs {
                 self.ch[c].coeffs[..subframe_len].fill(0.0);
             }
         }
