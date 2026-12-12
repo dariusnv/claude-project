@@ -51,7 +51,8 @@ const VIEWS: u32 = 64;
 
 /// What the planes are drawn with: the heap of their views, the root
 /// signature, and a pipeline for each back buffer format, blending or not
-/// (`None`: the host refused).
+/// (`None`: the host refused), made from the vertex and pixel shader
+/// compiled once for all of them.
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -60,6 +61,7 @@ struct Pass {
     next: AtomicU32,
     root: ID3D12RootSignature,
     made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    shaders: OnceLock<(Vec<u8>, Vec<u8>)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -138,6 +140,7 @@ impl Pass {
                 next: AtomicU32::new(0),
                 root,
                 made: Mutex::default(),
+                shaders: OnceLock::new(),
             })
         }
     }
@@ -160,10 +163,18 @@ impl Pass {
         pipeline
     }
 
+    /// Called under `made`'s lock, so the shaders are compiled once (again
+    /// at the next make if that failed).
     fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
-        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        let (vs, ps) = match self.shaders.get() {
+            Some(shaders) => shaders,
+            None => {
+                let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
+                let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+                self.shaders.get_or_init(|| (vs, ps))
+            }
+        };
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
