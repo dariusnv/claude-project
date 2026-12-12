@@ -8046,11 +8046,11 @@ impl HostList {
         let Some(plane) = &twin.plane else { return };
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
-            crate::barriers::record_textures(&self.list, &[write]);
+            crate::barriers::record_textures7(&self.list7, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
             record_plane_pass(&self.list, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
-            crate::barriers::record_textures(&self.list, &[back]);
+            crate::barriers::record_textures7(&self.list7, &[back]);
         });
         self.pass_state.store(true, Ordering::Relaxed);
     }

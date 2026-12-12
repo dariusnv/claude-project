@@ -206,10 +206,16 @@ pub(crate) fn behind(
         }
     }
     let list = last.record_behind(|list| {
-        // The textures are live (the runs and the work hold them).
-        crate::barriers::record_textures(list, &to);
+        // The textures are live (the runs and the work hold them). `to`
+        // and `from` are empty together.
+        let list7 = (!to.is_empty()).then(|| crate::barriers::list7(list));
+        if let Some(list7) = &list7 {
+            crate::barriers::record_textures7(list7, &to);
+        }
         buffers::record(list, &kept);
-        crate::barriers::record_textures(list, &from);
+        if let Some(list7) = &list7 {
+            crate::barriers::record_textures7(list7, &from);
+        }
         readbacks::record(list, &buffer_copies);
     });
     let Some(list) = list else {

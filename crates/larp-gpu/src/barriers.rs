@@ -373,9 +373,22 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     if barriers.is_empty() {
         return;
     }
+    record(&list7(list), &[], barriers);
+}
+
+/// `list`, a list of the layer's own, as `ID3D12GraphicsCommandList7`
+/// (for [`record_textures7`]).
+pub(crate) fn list7(list: &ID3D12GraphicsCommandList) -> ID3D12GraphicsCommandList7 {
     match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => record(&list7, &[], barriers),
+        Ok(list7) => list7,
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    }
+}
+
+/// [`record_textures`] into a list of the layer's own already cast.
+pub(crate) fn record_textures7(list7: &ID3D12GraphicsCommandList7, barriers: &[Texture]) {
+    if !barriers.is_empty() {
+        record(list7, &[], barriers);
     }
 }
 
