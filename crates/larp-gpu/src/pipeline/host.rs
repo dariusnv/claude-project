@@ -425,6 +425,9 @@ pub(crate) struct TablePlan {
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
     pub(crate) every_slot: bool,
+    /// Whether it takes any entry as a slot (`every_slot`, or a bit of
+    /// `slot_bits`).
+    pub(crate) takes_slots: bool,
 }
 
 impl Plan {
@@ -474,6 +477,16 @@ impl Plan {
                 let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
                 halves.sort_unstable();
                 halves.dedup();
+                let mut slot_bits = Vec::new();
+                for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
+                    let at = v.1 as usize / 64;
+                    if slot_bits.len() <= at {
+                        slot_bits.resize(at + 1, 0u64);
+                    }
+                    slot_bits[at] |= 1 << (v.1 % 64);
+                }
+                let every_slot = host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY));
+                let takes_slots = every_slot || slot_bits.iter().any(|&w| w != 0);
                 TablePlan {
                     slot,
                     used,
@@ -481,18 +494,9 @@ impl Plan {
                     named_bits,
                     halves,
                     half_dwords,
-                    slot_bits: {
-                        let mut bits = Vec::new();
-                        for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
-                            let at = v.1 as usize / 64;
-                            if bits.len() <= at {
-                                bits.resize(at + 1, 0u64);
-                            }
-                            bits[at] |= 1 << (v.1 % 64);
-                        }
-                        bits
-                    },
-                    every_slot: host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY)),
+                    slot_bits,
+                    every_slot,
+                    takes_slots,
                 }
             })
             .collect();

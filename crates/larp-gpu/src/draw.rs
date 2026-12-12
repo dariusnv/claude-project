@@ -3912,7 +3912,7 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`, below): most stages take none so.
-            let takes_slots = table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0);
+            let takes_slots = table_plan.takes_slots;
             let slot_taken = |k: TableSlot| {
                 table_plan.every_slot || table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
             };
