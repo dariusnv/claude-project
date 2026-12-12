@@ -64,6 +64,8 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// The digest of the rules by hash that apply to it ([`Shader::rules`]).
+    rules: OnceLock<[u8; 32]>,
     /// Whether this compute shader is one of the ray-tracing structure builder's
     /// ([`of_builder`]), cached once on first pipeline creation.
     builder: OnceLock<bool>,
@@ -97,6 +99,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                rules: OnceLock::new(),
                 builder: OnceLock::new(),
             })
         })
@@ -135,12 +138,22 @@ impl Translated {
 }
 
 impl Shader {
+    /// The digest of the rules by hash that apply to its program
+    /// (`larp_shader::emit::rules_for`), made on first use. (A made stage's
+    /// name is not a hash; it has no container, so no rules.)
+    fn rules(&self) -> [u8; 32] {
+        *self.rules.get_or_init(|| {
+            let h = u64::from_str_radix(&self.hash, 16).unwrap_or_default();
+            larp_shader::emit::rules_for(&self.container, h)
+        })
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let mut done = translate(&self.container, false);
+                let mut done = translate(self, false);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
                 let mut without = false;
@@ -190,7 +203,7 @@ impl Shader {
                 if self.stage != "pixel" || self.translated()?.replaced {
                     return None;
                 }
-                translate(&self.container, true).ok()
+                translate(self, true).ok()
             })
             .as_ref()
     }
@@ -225,6 +238,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        rules: OnceLock::new(),
         builder: OnceLock::new(),
     }))
 }
@@ -242,19 +256,20 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     Some(native_half(host, programs))
 }
 
-/// The translation of `container`, or with `quad_masked` its quad mask variant
+/// The translation of `s`'s container, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+fn translate(s: &Shader, quad_masked: bool) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
+    let container = &s.container[..];
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let programs = match c.part(FourCC::DXIL) {
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
     let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
+        crate::shader_cache::host_shader_quad_masked(container, || s.rules())?
     } else {
-        crate::shader_cache::host_shader(container)?
+        crate::shader_cache::host_shader(container, || s.rules())?
     };
     Ok(native_half(host, programs))
 }

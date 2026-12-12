@@ -59,22 +59,27 @@ fn build() -> &'static [u8; 32] {
 }
 
 /// The translation of a console shader container, from the cache when
-/// there is one.
-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+/// there is one; `rules` gives the digest of the rules by hash that apply
+/// to it (`larp_shader::emit::rules_for`).
+pub(crate) fn host_shader(container: &[u8], rules: impl FnOnce() -> [u8; 32]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| timed(c, |c| larp_shader::emit::translate(c).map_err(|e| e.to_string()));
-    translation(container, "shader.dxil", translate)
+    translation(container, rules, "shader.dxil", translate)
 }
 
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
-pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
+pub(crate) fn host_shader_quad_masked(
+    container: &[u8],
+    rules: impl FnOnce() -> [u8; 32],
+) -> Result<HostShader, String> {
     let translate = |c: &[u8]| timed(c, |c| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string()));
-    translation(container, "shader-quad-mask.dxil", translate)
+    translation(container, rules, "shader-quad-mask.dxil", translate)
 }
 
 fn translation(
     container: &[u8],
+    rules: impl FnOnce() -> [u8; 32],
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
@@ -83,7 +88,7 @@ fn translation(
             cache,
             id,
             build(),
-            &larp_shader::emit::rules_for(container),
+            &rules(),
             container,
             translate,
         ),
@@ -133,7 +138,7 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &rules[..], container].concat();
+    let input = [&build[..], &rules[..], container];
     let converter = Translate {
         id,
         translate,

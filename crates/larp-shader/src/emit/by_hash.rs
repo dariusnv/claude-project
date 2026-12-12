@@ -58,9 +58,10 @@ const S_NOP: u32 = 0xBF80_0000;
 /// The rules of [`CODE`] for a program's GFX10 code as stored, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
+    // (the code's FNV only where a rule has its length)
+    let (len, mut fnv) = (code.len(), None);
     CODE.iter()
-        .filter(move |r| r.len == len && r.fnv == fnv)
+        .filter(move |r| r.len == len && r.fnv == *fnv.get_or_insert_with(|| code_key(code)))
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program.
@@ -442,11 +443,12 @@ pub const NO_RULES: [u8; 32] = [0; 32];
 /// (`by_hash/`, `sites/`) are not among the translator's sources ([`crate::sources`]): an
 /// entry edited, added or removed changes the key of the programs it applies to and of no
 /// other. What an entry's fields mean is this file's and the lowering's code, which are.
-pub fn rules_for(container: &[u8]) -> [u8; 32] {
+/// `h` is the container's hash as the tables name it: the first 8 bytes of its BLAKE3,
+/// big-endian.
+pub fn rules_for(container: &[u8], h: u64) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
-    let h = hash(&c);
     let mut f = Feed(blake3::Hasher::new());
     // [`CODE`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`)

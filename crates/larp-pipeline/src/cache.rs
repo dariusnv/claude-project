@@ -12,12 +12,15 @@ use crate::Converter;
 pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
-    pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+    /// The key of the input that is `parts` one after the other.
+    pub fn new(converter: &dyn Converter, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -46,9 +49,10 @@ impl Cache {
         self.root.join(&hex[..2]).join(&hex[2..])
     }
 
-    /// Returns the cached output for `input`, converting it first if needed.
-    pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
-        let key = CacheKey::new(converter, input);
+    /// Returns the cached output for the input that is `parts` one after the
+    /// other, converting it first if needed.
+    pub fn get_or_convert(&self, converter: &dyn Converter, parts: &[&[u8]]) -> Result<PathBuf> {
+        let key = CacheKey::new(converter, parts);
         let path = self.path_for(&key);
         let found = path.is_file();
         if found {
@@ -61,7 +65,7 @@ impl Cache {
             return Ok(path.clone());
         }
         let output = converter
-            .convert(input)
+            .convert(&parts.concat())
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
