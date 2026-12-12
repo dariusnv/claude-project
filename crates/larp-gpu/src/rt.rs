@@ -283,38 +283,51 @@ impl Drop for Range {
 
 /// Free runs of a range of bytes, taken first fit: offset to length, none touching another. The
 /// positions' pool ([`Pool`]) and each buffer of the prebuilt structures ([`Slab`]) are one.
-struct Runs(BTreeMap<u64, u64>);
+struct Runs {
+    free: BTreeMap<u64, u64>,
+    /// A length no free run has (none that long or longer), found by a [`take`](Runs::take)
+    /// that had none; `u64::MAX` when none is known. A take only shortens the runs; a give
+    /// forgets it.
+    none_from: u64,
+}
 
 impl Runs {
     /// `len` bytes, all free.
     fn new(len: u64) -> Runs {
-        Runs(BTreeMap::from([(0, len)]))
+        Runs { free: BTreeMap::from([(0, len)]), none_from: u64::MAX }
     }
 
     /// The first free run of `len` bytes.
     fn take(&mut self, len: u64) -> Option<u64> {
-        let (&at, &free) = self.0.iter().find(|e| *e.1 >= len)?;
-        self.0.remove(&at);
+        if len >= self.none_from {
+            return None;
+        }
+        let Some((&at, &free)) = self.free.iter().find(|e| *e.1 >= len) else {
+            self.none_from = len;
+            return None;
+        };
+        self.free.remove(&at);
         if free > len {
-            self.0.insert(at + len, free - len);
+            self.free.insert(at + len, free - len);
         }
         Some(at)
     }
 
     /// `len` bytes at `at` free again, joined with the free runs beside them.
     fn give(&mut self, at: u64, len: u64) {
+        self.none_from = u64::MAX;
         let (mut from, mut n) = (at, len);
-        if let Some((&before, &l)) = self.0.range(..at).next_back()
+        if let Some((&before, &l)) = self.free.range(..at).next_back()
             && before + l == at
         {
-            self.0.remove(&before);
+            self.free.remove(&before);
             from = before;
             n += l;
         }
-        if let Some(l) = self.0.remove(&(at + len)) {
+        if let Some(l) = self.free.remove(&(at + len)) {
             n += l;
         }
-        self.0.insert(from, n);
+        self.free.insert(from, n);
     }
 }
 
