@@ -21,7 +21,8 @@
 //!   every `x`; but a legacy multiply's zero guard
 //!   (`select(a == 0 || b == 0, +0.0, a * b)`) is the product where the
 //!   factors' signs and bounds make it give the same bits with and
-//!   without denormals flushed.
+//!   without denormals flushed, and a float is not equal to zero where it
+//!   cannot be zero or a denormal (at least a positive normal constant).
 //! - [`REUSE`]: an instruction without an effect whose operands are those
 //!   of an earlier one that every path to it has run gives that one's
 //!   result (a descriptor handle made again in each block, an index clamped
@@ -697,6 +698,40 @@ impl Module {
         (biased + u32::from(bits & 0x7f_ffff != 0)) as f32 - 127.0
     }
 
+    /// Whether the `f32` value `v` is never `±0.0` nor a denormal (so never
+    /// equal to zero, denormals flushed or not), looking `depth`
+    /// instructions deep: a normal constant, `FMax` with a positive normal
+    /// constant (at least that constant, of a NaN too), and `FMax`, `FMin`,
+    /// a select, `FAbs` or a negation of such values.
+    fn never_zero_f32(&self, v: V, depth: u32) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return k.is_normal();
+        }
+        let (V::Inst(i), Some(depth)) = (v, depth.checked_sub(1)) else {
+            return false;
+        };
+        let of = |x: V| self.never_zero_f32(x, depth);
+        match &self.insts[i as usize].op {
+            Op::Select(_, a, b) => of(*a) && of(*b),
+            // `-0.0 - x`: the negation.
+            Op::Bin(Bin::Sub, z, x) if self.float_k(*z).is_some_and(|k| k.to_bits() == 0x8000_0000) => {
+                of(*x)
+            }
+            Op::Call(f, args) => match (self.funcs[*f as usize].name.as_str(), &args[..]) {
+                ("dx.op.unary.f32", &[op, x]) if self.int_k(op) == Some((32, 6)) => of(x),
+                ("dx.op.binary.f32", &[op, a, b]) => match self.int_k(op) {
+                    Some((32, 35)) => {
+                        self.is_pos_normal_f32_const(a) || self.is_pos_normal_f32_const(b) || (of(a) && of(b))
+                    }
+                    Some((32, 36)) => of(a) && of(b),
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Whether `v` is the constant `+0.0` (not `-0.0`).
     fn is_pos_zero_f32_const(&self, v: V) -> bool {
         matches!(v, V::Const(c) if matches!(self.consts[c as usize].1, Const::Float(0)))
@@ -1173,6 +1208,14 @@ impl Module {
                 }
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
+                // A value that is never zero nor a denormal is not equal to
+                // zero.
+                let zero = |v: V| self.float_k(v).is_some_and(|k| k.to_bits() & 0x7fff_ffff == 0);
+                if p == pred::OEQ
+                    && ((zero(b) && self.never_zero_f32(a, 4)) || (zero(a) && self.never_zero_f32(b, 4)))
+                {
+                    return Some(self.bool(false));
+                }
                 // Two float constants compare one way (`v_mul_legacy` asks
                 // whether its constant factor is zero).
                 let (V::Const(x), V::Const(y)) = (a, b) else {
