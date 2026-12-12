@@ -53,9 +53,9 @@ pub(crate) struct Readback {
     /// Odd while the layer writes its title memory (a landing); moved by
     /// every landing and every upload.
     seq: AtomicU64,
-    /// The hash of its title memory as the layer last left it (a landing)
-    /// or sent it up (an upload); `None` before either.
-    hash: Mutex<Option<[u8; 32]>>,
+    /// Its title memory as the layer last left it (a landing) or sent it
+    /// up (an upload); `None` before either, or where it was not readable.
+    left: Mutex<Option<Vec<u8>>>,
 }
 
 impl Readback {
@@ -86,43 +86,57 @@ impl Readback {
         std::sync::atomic::fence(Ordering::Release);
     }
 
-    /// Publishes `hash` and ends a landing write (odd -> even `seq`) under
-    /// `self.hash` so readers cannot compare a pre-landing byte snapshot
-    /// against a post-landing hash.
-    fn finish_land(&self, hash: Option<[u8; 32]>) {
-        let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = hash;
+    /// Publishes `bytes` (`None`: not readable) and ends a landing write
+    /// (odd -> even `seq`) under `self.left` so readers cannot compare a
+    /// pre-landing byte snapshot against post-landing bytes.
+    fn finish_land(&self, bytes: Option<&[u8]>) {
+        let mut slot = self.left.lock().unwrap_or_else(|e| e.into_inner());
+        set_left(&mut slot, bytes);
         self.seq.fetch_add(1, Ordering::Release);
     }
 
-    /// Publishes an uploaded hash and advances `seq` by 2 under `self.hash`.
-    fn finish_upload(&self, hash: [u8; 32]) {
-        let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = Some(hash);
+    /// Publishes uploaded bytes and advances `seq` by 2 under `self.left`.
+    fn finish_upload(&self, bytes: &[u8]) {
+        let mut slot = self.left.lock().unwrap_or_else(|e| e.into_inner());
+        set_left(&mut slot, Some(bytes));
         self.seq.fetch_add(2, Ordering::Release);
     }
 
-    /// Evaluates `sample()` under the `seq` seqlock and compares it against
-    /// `self.hash` only if `seq` remained unchanged and even across both the
-    /// sample read and the `self.hash` lookup.
-    fn compare_seqlocked(&self, sample: impl FnOnce() -> Option<[u8; 32]>) -> Compared {
+    /// Reads its title memory under the `seq` seqlock and compares it with
+    /// `self.left` only if `seq` remained unchanged and even across both the
+    /// read and the `self.left` lookup.
+    fn compare_seqlocked(&self) -> Compared {
         let seq = self.seq.load(Ordering::Acquire);
         if seq % 2 != 0 {
             return Compared::NotJudged;
         }
-        let Some(now) = sample() else {
-            return Compared::NotJudged;
-        };
-        std::sync::atomic::fence(Ordering::Acquire);
-        let slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
-        if self.seq.load(Ordering::Acquire) != seq {
-            return Compared::NotJudged;
+        SCRATCH.with_borrow_mut(|now| {
+            if !read_object(self, now) {
+                return Compared::NotJudged;
+            }
+            std::sync::atomic::fence(Ordering::Acquire);
+            let slot = self.left.lock().unwrap_or_else(|e| e.into_inner());
+            if self.seq.load(Ordering::Acquire) != seq {
+                return Compared::NotJudged;
+            }
+            match &*slot {
+                Some(want) if want[..] == now[..] => Compared::Equal(seq),
+                Some(_) => Compared::Different { seq, had_bytes: true },
+                None => Compared::Different { seq, had_bytes: false },
+            }
+        })
+    }
+}
+
+/// `slot` set to `bytes`, keeping its allocation.
+fn set_left(slot: &mut Option<Vec<u8>>, bytes: Option<&[u8]>) {
+    match bytes {
+        Some(bytes) => {
+            let left = slot.get_or_insert_with(Vec::new);
+            left.clear();
+            left.extend_from_slice(bytes);
         }
-        match *slot {
-            Some(want) if want == now => Compared::Equal(now, seq),
-            Some(_) => Compared::Different { now, seq, had_hash: true },
-            None => Compared::Different { now, seq, had_hash: false },
-        }
+        None => *slot = None,
     }
 }
 
@@ -131,14 +145,13 @@ impl Readback {
 enum Compared {
     /// A landing or upload ran concurrently, or title memory was unreadable.
     NotJudged,
-    /// Sample matched `self.hash` at the observed even `seq`.
-    Equal([u8; 32], u64),
-    /// Sample differed from `self.hash` (or `self.hash` was `None`) at an
+    /// Sample matched `self.left` at the observed even `seq`.
+    Equal(u64),
+    /// Sample differed from `self.left` (or `self.left` was `None`) at an
     /// uncontested even `seq`.
     Different {
-        now: [u8; 32],
         seq: u64,
-        had_hash: bool,
+        had_bytes: bool,
     },
 }
 
@@ -167,12 +180,13 @@ pub(crate) fn created(start: usize, len: usize) {
         alive: Mutex::new(true),
         buffers: Mutex::default(),
         seq: AtomicU64::new(0),
-        hash: Mutex::new(None),
+        left: Mutex::new(None),
     });
     // What the layer leaves there to begin with is what the creation left:
     // a lock closed before the card copy is made (the title's forced reads)
     // is then judged against it, not taken for a CPU write.
-    *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(&rb);
+    let mut bytes = Vec::new();
+    *rb.left.lock().unwrap_or_else(|e| e.into_inner()) = read_object(&rb, &mut bytes).then_some(bytes);
     let end = start + len;
     let mut map = objects_mut();
     let over: Vec<usize> = map.range(..end).rev().take_while(|(s, r)| *s + r.len > start).map(|(s, _)| *s).collect();
@@ -339,16 +353,16 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>) {
     last.defer_readback_backs(backs);
 }
 
-/// The hash of the object's title memory now; `None` if not readable.
-fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
-    thread_local! {
-        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    SCRATCH.with(|s| {
-        let mut s = s.borrow_mut();
-        s.resize(rb.len, 0);
-        crate::host::read_title(rb.start as *const u8, &mut s).then(|| *blake3::hash(&s).as_bytes())
-    })
+thread_local! {
+    /// A thread's copy of an object's title memory ([`read_object`]).
+    static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The object's title memory now, read into `into` (resized to its
+/// length); false if not readable.
+fn read_object(rb: &Readback, into: &mut Vec<u8>) -> bool {
+    into.resize(rb.len, 0);
+    crate::host::read_title(rb.start as *const u8, into)
 }
 
 /// The copies of a submission that has run: each range written at the
@@ -382,14 +396,14 @@ pub(crate) fn land(backs: Vec<Back>) {
         unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
         // The whole object as the layer leaves it: what a lock's close
         // compares title memory with.
-        rb.finish_land(title_hash(rb));
+        SCRATCH.with_borrow_mut(|now| rb.finish_land(read_object(rb, now).then_some(&now[..])));
     }
 }
 
 /// `bytes`, the object's title memory, went up to its card copy
 /// (`crate::shadow`'s uploads): what the layer left on the card.
 pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
-    rb.finish_upload(*blake3::hash(bytes).as_bytes());
+    rb.finish_upload(bytes);
 }
 
 // ----- The title's locks -----
@@ -398,11 +412,11 @@ pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
 /// title memory differing from what the layer last left there is a CPU
 /// write, which goes up whole to the card ahead of the next submission.
 pub(crate) fn closing(rb: &Readback) {
-    match rb.compare_seqlocked(|| title_hash(rb)) {
+    match rb.compare_seqlocked() {
         Compared::NotJudged => {
             return;
         }
-        Compared::Equal(_, _) => {
+        Compared::Equal(_) => {
             return;
         }
         Compared::Different { .. } => {}

@@ -3364,7 +3364,7 @@ fn owned_bytes(piece: crate::staging::Piece, shadow: &Arc<Shadow>) -> OwnedSend 
         }
         None => {
             // A readback object: what goes up is what the layer left on the
-            // card, hashed beside (the upload memory is write-combined).
+            // card, read beside (the upload memory is write-combined).
             if let Some(rb) = &shadow.readback {
                 let mut beside = vec![0u8; len as usize];
                 if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
