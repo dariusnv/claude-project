@@ -306,8 +306,18 @@ static FRAMED_FROM: AtomicU64 = AtomicU64::new(u64::MAX);
 static FRAMED_TO: AtomicU64 = AtomicU64::new(0);
 
 impl FrameSet {
-    fn new() -> Arc<Self> {
-        let set = Arc::new(FrameSet { serial: SERIALS.fetch_add(1, Relaxed), inner: Mutex::default() });
+    /// A new set, with room for as many slots, resources and views as
+    /// `like` (the set it follows) holds.
+    fn new(like: Option<&FrameSet>) -> Arc<Self> {
+        let inner = like.map_or_else(SetInner::default, |like| {
+            let like = like.inner.lock().unwrap_or_else(|e| e.into_inner());
+            SetInner {
+                slots: Vec::with_capacity(like.slots.len()),
+                resources: Vec::with_capacity(like.resources.len()),
+                framed: Vec::with_capacity(like.framed.len()),
+            }
+        });
+        let set = Arc::new(FrameSet { serial: SERIALS.fetch_add(1, Relaxed), inner: Mutex::new(inner) });
         let mut open = OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner());
         open.retain(|s| s.strong_count() > 0);
         open.push(Arc::downgrade(&set));
@@ -1747,7 +1757,7 @@ thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
         let mine = Arc::new(Mutex::new(Mine {
             slots: Vec::new(),
-            set: FrameSet::new(),
+            set: FrameSet::new(None),
             framed_in: 0,
             fallback: Map::default(),
             made: 0,
@@ -1791,7 +1801,7 @@ impl Mine {
         }
         self.made = 0;
         self.fallback.clear();
-        self.set = FrameSet::new();
+        self.set = FrameSet::new(Some(&self.set));
     }
 
     /// Makes `view`, a placed buffer view of per-frame memory `range`, in a
