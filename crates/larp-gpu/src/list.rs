@@ -1122,15 +1122,15 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         thread_local! {
             static TRANSITIONS: std::cell::RefCell<Vec<crate::barriers::Transition>> =
                 Default::default();
+            /// The host barriers of the call, kept for the thread's next.
+            static HOST: std::cell::RefCell<Vec<Barrier>> = Default::default();
         }
-        let mut host: Vec<Barrier> = TRANSITIONS.with_borrow_mut(|transitions| {
+        let mut host = HOST.take();
+        host.clear();
+        TRANSITIONS.with_borrow_mut(|transitions| {
             transitions.clear();
-            let host = barriers
-                .iter()
-                .filter_map(|b| host_barrier(b, transitions))
-                .collect();
+            host.extend(barriers.iter().filter_map(|b| host_barrier(b, transitions)));
             crate::barriers::title_transitions(list, transitions);
-            host
         });
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
@@ -1154,6 +1154,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
         }
+        HOST.set(host);
     }
     0
 }
