@@ -63,7 +63,8 @@ const LAYER: [(Work, &str); 8] = [
     (Work::Translate, "translate"),
 ];
 
-/// What is counted per frame.
+/// What is counted per frame. The rare ones, from `Stalls` on, are given
+/// over the whole stretch in the 10 s lines.
 #[derive(Clone, Copy)]
 pub(crate) enum Count {
     /// Draws, mesh dispatches among them.
@@ -314,7 +315,8 @@ fn sorted(values: impl Iterator<Item = f64>) -> Vec<f64> {
 }
 
 /// A stretch's frame rate, 1% low and worst frame, then per frame its busy
-/// and CPU time, the layer's time by kind of work and the counts.
+/// and CPU time, the layer's time by kind of work and the counts; pipeline
+/// waits and translations, rare, are counted over the stretch.
 fn stretch_line(s: &Sums) -> String {
     let n = s.frames.len() as f64;
     let frames = sorted(s.frames.iter().copied());
@@ -329,9 +331,14 @@ fn stretch_line(s: &Sums) -> String {
     for (w, name) in LAYER {
         line += &format!(" {name} {:.2}", s.work[w as usize] / n);
     }
-    line += ";";
-    for (count, name) in s.counts.iter().zip(COUNTED_NAMES) {
+    line += "; per frame";
+    let rare = Count::Stalls as usize;
+    for (count, name) in s.counts.iter().zip(COUNTED_NAMES).take(rare) {
         line += &format!(" {:.1} {name}", *count as f64 / n);
+    }
+    line += "; in the 10 s";
+    for (count, name) in s.counts.iter().zip(COUNTED_NAMES).skip(rare) {
+        line += &format!(" {count} {name}");
     }
     line
 }
