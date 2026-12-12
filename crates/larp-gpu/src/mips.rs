@@ -1604,6 +1604,10 @@ impl<T: StoreTexture> Store<T> {
             }
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            // A kept texture replaced by another goes, as one dropped does.
+            if !s.hosted.same(hosted) {
+                self.going.push_back((crate::host::started(), frame, s.bytes));
+            }
         }
         self.insert_entry(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0 });
         self.drop_coarser_kept(name, frame);
