@@ -439,22 +439,42 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
 }
 
-/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
+/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer). Ops whose
+/// tiles follow on in the buffer and, mapped, in the heap are one range.
 fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
-    ops.sort_by_key(key);
+    // By tile within a group: no tile is in two ops, so their order is free.
+    ops.sort_by_key(|o| (key(o), o.tile));
+    let mut coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = Vec::new();
+    let mut sizes: Vec<D3D12_TILE_REGION_SIZE> = Vec::new();
+    let mut flags: Vec<D3D12_TILE_RANGE_FLAGS> = Vec::new();
+    let mut offsets: Vec<u32> = Vec::new();
+    let mut counts: Vec<u32> = Vec::new();
     for group in ops.chunk_by(|a, b| key(a) == key(b)) {
-        let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
-            group.iter().map(|o| D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
-        let sizes: Vec<D3D12_TILE_REGION_SIZE> =
-            group.iter().map(|o| D3D12_TILE_REGION_SIZE { NumTiles: o.tiles, UseBox: false.into(), ..Default::default() }).collect();
-        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = group
-            .iter()
-            .map(|o| if o.heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL })
-            .collect();
-        let offsets: Vec<u32> = group.iter().map(|o| o.heap.as_ref().map_or(0, |h| h.1)).collect();
-        let counts: Vec<u32> = group.iter().map(|o| o.tiles).collect();
-        let n = group.len() as u32;
+        coords.clear();
+        sizes.clear();
+        flags.clear();
+        offsets.clear();
+        counts.clear();
+        for o in group {
+            let offset = o.heap.as_ref().map_or(0, |h| h.1);
+            if let (Some(c), Some(&at), Some(n)) = (coords.last(), offsets.last(), counts.last_mut())
+                && c.X + *n == o.tile
+                && (o.heap.is_none() || at + *n == offset)
+            {
+                *n += o.tiles;
+                if let Some(size) = sizes.last_mut() {
+                    size.NumTiles += o.tiles;
+                }
+                continue;
+            }
+            coords.push(D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 });
+            sizes.push(D3D12_TILE_REGION_SIZE { NumTiles: o.tiles, UseBox: false.into(), ..Default::default() });
+            flags.push(if o.heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL });
+            offsets.push(offset);
+            counts.push(o.tiles);
+        }
+        let n = coords.len() as u32;
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
         unsafe {
