@@ -308,12 +308,6 @@ struct SpareStates {
 }
 
 impl SpareStates {
-    fn take(&mut self) -> Option<Box<crate::draw::State>> {
-        let (state, bytes) = self.states.pop()?;
-        self.payload_bytes -= bytes;
-        Some(state)
-    }
-
     fn keep(&mut self, state: Box<crate::draw::State>, bytes: usize) -> Result<(), Box<crate::draw::State>> {
         if bytes > SPARE_STATE_PAYLOAD_BYTES_MOST
             || self.states.len() >= IDLE_MOST.0
@@ -332,13 +326,17 @@ static SPARE_STATES: std::sync::Mutex<SpareStates> = std::sync::Mutex::new(Spare
     payload_bytes: 0,
 });
 
-/// A cleared draw state ([`SPARE_STATES`]), or a new one.
-fn spare_state() -> Box<crate::draw::State> {
-    SPARE_STATES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .unwrap_or_default()
+/// Up to `n` cleared draw states ([`SPARE_STATES`]) in one hold, the next
+/// to hand out last; [`keep_spare_states`] takes back the ones not used.
+fn spare_states(n: usize) -> Vec<(Box<crate::draw::State>, usize)> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    let at = spare.states.len().saturating_sub(n);
+    let taken: Vec<_> = spare.states.drain(at..).collect();
+    spare.payload_bytes -= taken.iter().map(|(_, bytes)| bytes).sum::<usize>();
+    taken
 }
 
 /// Keeps only states within the pool's count and estimated payload bounds,
@@ -391,12 +389,47 @@ fn fresh_list() -> Option<crate::host::HostList> {
     }
 }
 
+/// Up to `n` host lists that have run ([`IDLE`]) in one hold, the next to
+/// hand out last; [`keep_idle`] takes back the ones not used.
+fn idle_lists(n: usize) -> Vec<Idle> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let at = idle.0.len().saturating_sub(n);
+    let taken: Vec<Idle> = idle.0.drain(at..).collect();
+    idle.1 -= taken.iter().map(|Idle(_, bytes)| bytes).sum::<u64>();
+    taken
+}
+
+/// Gives back the host lists of [`idle_lists`] a submission did not use,
+/// as many as [`IDLE_MOST`] allows (others may have given lists back
+/// meanwhile); the rest are dropped after the lock is let go.
+fn keep_idle(lists: Vec<Idle>) {
+    if lists.is_empty() {
+        return;
+    }
+    let mut over = Vec::new();
+    {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        for Idle(list, bytes) in lists {
+            if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                idle.0.push(Idle(list, bytes));
+                idle.1 += bytes;
+            } else {
+                over.push(list);
+            }
+        }
+    }
+    drop(over);
+}
+
 /// A closed host list on no allocator, for a title list whose host side a
 /// submission takes: the title's next call on its list is a reset, which
-/// opens it on the thread that records ([`reset`]). One that has run, or a
-/// new one.
-fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| {
+/// opens it on the thread that records ([`reset`]). One that has run (from
+/// `idle`, [`idle_lists`]), or a new one.
+fn spare_list(idle: &mut Vec<Idle>) -> Option<crate::host::HostList> {
+    idle.pop().map(|Idle(list, _)| list).or_else(|| {
         crate::host::host().and_then(|h| {
             let mut list = h.new_closed_list().ok()?;
             list.mark_title();
@@ -634,6 +667,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
     let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::with_capacity(lists.len());
+    let named = lists.iter().filter(|this| !this.is_null()).count();
+    let mut idle = idle_lists(named);
+    let mut states = spare_states(named);
     for &this in lists {
         if this.is_null() {
             continue;
@@ -653,7 +689,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        let Some(fresh) = spare_list(&mut idle) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -665,10 +701,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let spare = spare_state();
+        let uploads = std::mem::take(list.uploads.get_mut().unwrap_or_else(|e| e.into_inner()));
+        let spare = states.pop().map(|(state, _)| state).unwrap_or_default();
         let state = std::mem::replace(list.state.0.get_mut(), spare);
-        let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
+        let single =gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
             .map(|part| {
@@ -704,6 +740,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         }
         seen.push((this, single.then(|| (parts.len() - 1, places))));
     }
+    keep_idle(idle);
+    keep_spare_states(states.into_iter().map(|(state, _)| state));
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
     parts
@@ -741,6 +779,9 @@ pub(crate) fn detach(lists: &[This], distinct: bool) -> (Vec<Detached>, Vec<usiz
     // (only a submission that names a list twice looks them up).
     let mut seen: Vec<(This, Vec<usize>)> = Vec::with_capacity(if distinct { 0 } else { lists.len() });
     let mut order = Vec::with_capacity(lists.len());
+    let named = lists.iter().filter(|this| !this.is_null()).count();
+    let mut idle = idle_lists(named);
+    let mut states = spare_states(named);
     for &this in lists {
         if this.is_null() {
             continue;
@@ -749,7 +790,7 @@ pub(crate) fn detach(lists: &[This], distinct: bool) -> (Vec<Detached>, Vec<usiz
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        let Some(fresh) = spare_list(&mut idle) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -760,8 +801,8 @@ pub(crate) fn detach(lists: &[This], distinct: bool) -> (Vec<Detached>, Vec<usiz
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let spare = spare_state();
+        let uploads = std::mem::take(list.uploads.get_mut().unwrap_or_else(|e| e.into_inner()));
+        let spare = states.pop().map(|(state, _)| state).unwrap_or_default();
         let state = std::mem::replace(list.state.0.get_mut(), spare);
         let first = taken.len();
         for part in earlier {
@@ -781,6 +822,8 @@ pub(crate) fn detach(lists: &[This], distinct: bool) -> (Vec<Detached>, Vec<usiz
             seen.push((this, (first..taken.len()).collect()));
         }
     }
+    keep_idle(idle);
+    keep_spare_states(states.into_iter().map(|(state, _)| state));
     (taken, order)
 }
 
