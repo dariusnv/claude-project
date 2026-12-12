@@ -1170,7 +1170,13 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
     if !crate::host::read_title(from as *const u8, into) {
         return None;
     }
-    Some(Constants::At(buffer.to_owned(), offset))
+    Some(Constants::At(lent(&buffer), offset))
+}
+
+/// The interface pointer of `buffer`, not counted ([`Constants::At`]).
+fn lent(buffer: &ID3D12Resource) -> std::ptr::NonNull<std::ffi::c_void> {
+    // SAFETY: a live interface's pointer is not null.
+    unsafe { std::ptr::NonNull::new_unchecked(buffer.as_raw()) }
 }
 
 /// Where a draw reads the constants of a table's constant view
@@ -1181,7 +1187,10 @@ enum Constants {
     InHeap(u32),
     /// At this byte of a buffer of the host's, on 256 bytes with room for
     /// the view: a raw view is made of them at a slot of the list's own.
-    At(ID3D12Resource, u64),
+    /// The buffer is lent, not counted: the memo's copy, the fed heap's, or
+    /// the list's scratch or constants buffer, each alive until the list's
+    /// entry has its slot.
+    At(std::ptr::NonNull<std::ffi::c_void>, u64),
 }
 
 /// Where a table's constant view of `size` bytes at `address` reads its
@@ -1218,7 +1227,7 @@ fn table_constants(
             && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
         {
             shadow.refresh(list, address, u64::from(size));
-            return Some(Constants::At(shadow.buffer.clone(), offset));
+            return Some(Constants::At(lent(&shadow.buffer), offset));
         }
     }
     // Memory whose bytes are in a buffer on the card (what flights' shaders
@@ -1244,9 +1253,9 @@ fn table_constants(
         } else if shadow.room(address) >= u64::from(size).next_multiple_of(256)
             && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
         {
-            return Some(Constants::At(shadow.buffer.clone(), offset));
+            return Some(Constants::At(lent(&shadow.buffer), offset));
         }
-        list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at))
+        list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(lent(&buffer), at))
     };
     if crate::host::flights_write(address as usize, address as usize + size as usize)
         && let Some(shadow) = memo.find(address, u64::from(size))
@@ -1265,7 +1274,7 @@ fn table_constants(
     }
     let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
     list.defer_fill(to, address as *const u8, size as usize, true);
-    Some(Constants::At(buffer.to_owned(), offset))
+    Some(Constants::At(lent(&buffer), offset))
 }
 
 
@@ -4655,7 +4664,7 @@ impl State {
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset)) => {
-                    let index = self.const_at_slot(heap_key, host, &buffer, offset, size)?;
+                    let index = self.const_at_slot(heap_key, host, buffer, offset, size)?;
                     constants(index)
                 }
                 None => {
@@ -4734,19 +4743,21 @@ impl State {
         &mut self,
         heap_key: usize,
         host: &crate::descriptor::host::HostHeap,
-        buffer: &ID3D12Resource,
+        buffer: std::ptr::NonNull<std::ffi::c_void>,
         offset: u64,
         size: u32,
     ) -> Option<u32> {
         // (With the room a constant buffer view of them had:
         // each source holds them on 256 bytes.)
         let aligned_size = u64::from(size).next_multiple_of(256);
-        let key = (heap_key, buffer.as_raw() as usize, offset, aligned_size);
+        let key = (heap_key, buffer.as_ptr() as usize, offset, aligned_size);
         if let Some(&cached) = self.const_at_cache.get(&key) {
             return Some(cached);
         }
         let index = self.single(heap_key, host)?;
-        host.raw_at(index, buffer, offset, aligned_size);
+        // SAFETY: a buffer lent by `Constants::At`, alive for this call.
+        let buffer = unsafe { windows::core::InterfaceRef::<ID3D12Resource>::from_raw(buffer) };
+        host.raw_at(index, &buffer, offset, aligned_size);
         self.const_at_cache.insert(key, index);
         Some(index)
     }

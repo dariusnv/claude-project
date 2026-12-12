@@ -8027,13 +8027,14 @@ impl HostList {
 
     /// [`Self::card_constants`], as the buffer and the byte in it (on 256
     /// bytes) the copy is at: what a raw view of the bytes is made from (a
-    /// table's constants, `crate::draw`).
+    /// table's constants, `crate::draw`). The buffer is lent, not counted:
+    /// the list makes it once and keeps it while it lives.
     pub(crate) fn card_constants_at(
         &self,
         shadow: &crate::shadow::Shadow,
         address: u64,
         len: u64,
-    ) -> Option<(ID3D12Resource, u64)> {
+    ) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)> {
         const SIZE: u64 = 1 << 20;
         let host = host()?;
         let offset = shadow.offset_in(address)?;
@@ -8078,7 +8079,8 @@ impl HostList {
                 address as usize,
                 (address + len) as usize,
             ));
-            Some((buffer.clone(), at))
+            // SAFETY: the list's buffer, kept while the list lives.
+            Some((windows::core::InterfaceRef::from_raw(std::ptr::NonNull::new_unchecked(buffer.as_raw())), at))
         }
     }
 
