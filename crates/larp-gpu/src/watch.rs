@@ -1275,7 +1275,8 @@ pub fn kernel_wrote(at: usize, len: usize) {
 struct Spans {
     /// To tell them apart.
     next: u64,
-    /// Reads under way: number, start and end.
+    /// Reads under way that are not in a thread's slot ([`READ_SLOTS`]):
+    /// number, start and end.
     reads: Vec<(u64, usize, usize)>,
     /// Changes: number, start, end, and whether under way (else waiting for
     /// the reads over its bytes to end; no read begins over them meanwhile,
@@ -1329,6 +1330,7 @@ impl Drop for Span {
         let mut s = spans();
         if self.1 {
             s.changes.retain(|c| c.0 != self.0);
+            CHANGES_HELD.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         } else if let Some(i) = s.reads.iter().position(|r| r.0 == self.0) {
             s.reads.swap_remove(i);
         }
@@ -1336,6 +1338,128 @@ impl Drop for Span {
             SPANS_LEFT.notify_all();
         }
     }
+}
+
+// A read in place is noted in its thread's slot, with no lock, while no
+// change of mapping is in [`SPANS`]; with one there, it is noted there, as
+// above. A change scans the slots after it is in [`SPANS`].
+//
+// Why the two never miss each other: a read stores its slot (`seq` made
+// odd) and then loads [`CHANGES_HELD`]; a change stores [`CHANGES_HELD`]
+// (raised, under the spans' lock) and then loads the slots' `seq`. All
+// four are `SeqCst`, so in their one total order one of the stores comes
+// first: either the read finds the count raised (it gives its slot back and
+// goes by the spans' lock, where the change is), or the change finds the
+// slot odd (and waits for it). Giving a slot back is the same pair the
+// other way: the read makes `seq` even and then loads the count; a change
+// that found the slot odd raised the count before, so the read finds it
+// raised and tells the waiters under the spans' lock, which the change
+// holds from its scan until it waits.
+
+/// A thread's read in place: `[at, end)` while `seq` is odd. Taken by one
+/// thread at a time (`taken`).
+struct ReadSlot {
+    seq: std::sync::atomic::AtomicUsize,
+    at: std::sync::atomic::AtomicUsize,
+    end: std::sync::atomic::AtomicUsize,
+    taken: AtomicBool,
+}
+
+/// The threads' slots; a thread finding none free goes by the spans' lock.
+static READ_SLOTS: [ReadSlot; 256] = [const {
+    ReadSlot {
+        seq: std::sync::atomic::AtomicUsize::new(0),
+        at: std::sync::atomic::AtomicUsize::new(0),
+        end: std::sync::atomic::AtomicUsize::new(0),
+        taken: AtomicBool::new(false),
+    }
+}; 256];
+
+/// How many of [`READ_SLOTS`] were ever taken (the ones a change scans).
+static READ_SLOTS_USED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many changes of mapping are in [`SPANS`] (waiting or under way).
+static CHANGES_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The thread's slot, given back when the thread ends.
+struct OwnSlot(Option<&'static ReadSlot>);
+
+impl OwnSlot {
+    fn take() -> OwnSlot {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
+        for (i, slot) in READ_SLOTS.iter().enumerate() {
+            if !slot.taken.load(Relaxed) && slot.taken.compare_exchange(false, true, Acquire, Relaxed).is_ok() {
+                READ_SLOTS_USED.fetch_max(i + 1, SeqCst);
+                return OwnSlot(Some(slot));
+            }
+        }
+        OwnSlot(None)
+    }
+}
+
+impl Drop for OwnSlot {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0 {
+            slot.taken.store(false, Ordering::Release);
+        }
+    }
+}
+
+thread_local! {
+    static OWN_SLOT: OwnSlot = OwnSlot::take();
+}
+
+/// A read in place noted in the thread's slot.
+struct SlotRead(&'static ReadSlot);
+
+impl Drop for SlotRead {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0.seq.fetch_add(1, SeqCst);
+        if CHANGES_HELD.load(SeqCst) != 0 {
+            let s = spans();
+            if s.waiting > 0 {
+                SPANS_LEFT.notify_all();
+            }
+        }
+    }
+}
+
+/// `[at, end)` noted in the thread's slot, if no change of mapping is in
+/// [`SPANS`]; `None` (and nothing noted) if one is, if the thread has no
+/// slot, or if its slot holds a read already.
+fn slot_read(at: usize, end: usize) -> Option<SlotRead> {
+    use std::sync::atomic::Ordering::{Relaxed, Release, SeqCst};
+    let slot = OWN_SLOT.try_with(|o| o.0).ok().flatten()?;
+    if slot.seq.load(Relaxed) & 1 != 0 {
+        return None;
+    }
+    // The range is stored after the slot's last giving back, as a change's
+    // scan reading it expects (`slot_reads_meet`).
+    std::sync::atomic::fence(Release);
+    slot.at.store(at, Relaxed);
+    slot.end.store(end, Relaxed);
+    slot.seq.fetch_add(1, SeqCst);
+    let read = SlotRead(slot);
+    (CHANGES_HELD.load(SeqCst) == 0).then_some(read)
+}
+
+/// Whether a read in a thread's slot meets `[at, end)`. A slot whose read
+/// changes while it is looked at is looked at again.
+fn slot_reads_meet(at: usize, end: usize) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
+    let used = READ_SLOTS_USED.load(SeqCst);
+    READ_SLOTS[..used].iter().any(|slot| loop {
+        let seq = slot.seq.load(SeqCst);
+        if seq & 1 == 0 {
+            break false;
+        }
+        let (a, b) = (slot.at.load(Relaxed), slot.end.load(Relaxed));
+        std::sync::atomic::fence(Acquire);
+        if slot.seq.load(Relaxed) == seq {
+            break meet(a, b, at, end);
+        }
+    })
 }
 
 /// The lowest and the end of the highest address a change of mapping ever
@@ -1439,8 +1563,10 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         s.next += 1;
         let id = s.next;
         s.changes.push((id, at, end, false));
+        CHANGES_HELD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         while s.reads.iter().any(|r| meet(r.1, r.2, at, end))
             || s.changes.iter().any(|c| c.3 && meet(c.1, c.2, at, end))
+            || slot_reads_meet(at, end)
         {
             s = spans_wait(s);
         }
@@ -1454,8 +1580,10 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     }
 }
 
-/// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] Span);
+/// What a read of title memory in place holds ([`title_memory_reading`]):
+/// its thread's slot, or its place in [`SPANS`].
+#[allow(dead_code)]
+pub struct Reading(Result<SlotRead, Span>);
 
 /// For reading title memory `[at, at + len)` in place: until what it
 /// returns is dropped, the runtime changes no mapping of those bytes, so
@@ -1463,11 +1591,14 @@ pub struct Reading(#[allow(dead_code)] Span);
 /// nor held across anything that maps title memory.
 pub fn title_memory_reading(at: usize, len: usize) -> Reading {
     let end = at.saturating_add(len);
+    if let Some(read) = slot_read(at, end) {
+        return Reading(Ok(read));
+    }
     let mut s = spans();
     while s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         s = spans_wait(s);
     }
-    Reading(s.read(at, end))
+    Reading(Err(s.read(at, end)))
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
@@ -1475,11 +1606,14 @@ pub fn title_memory_reading(at: usize, len: usize) -> Reading {
 /// that has another way to read and would rather not wait.
 pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
     let end = at.saturating_add(len);
+    if let Some(read) = slot_read(at, end) {
+        return Some(Reading(Ok(read)));
+    }
     let mut s = spans();
     if s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         return None;
     }
-    Some(Reading(s.read(at, end)))
+    Some(Reading(Err(s.read(at, end))))
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
