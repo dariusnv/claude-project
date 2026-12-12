@@ -299,10 +299,14 @@ impl Pack {
         if std::fs::write(&tmp, &out).is_ok() {
             if std::fs::rename(&tmp, &idx).is_err() {
                 let _ = std::fs::remove_file(&idx);
-                let _ = std::fs::rename(&tmp, &idx);
+                if std::fs::rename(&tmp, &idx).is_err() {
+                    // Not written: the next flush tries again.
+                    self.dirty.store(true, Ordering::SeqCst);
+                }
             }
         } else {
             let _ = std::fs::remove_file(&tmp);
+            self.dirty.store(true, Ordering::SeqCst);
         }
     }
 }
