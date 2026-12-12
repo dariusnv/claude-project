@@ -529,6 +529,9 @@ struct Lower<'a> {
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
+    /// A view table's list byte in `t<SLOT_TABLES>`, made once in the entry
+    /// block, by root parameter ([`Self::list_base`]).
+    list_bases: HashMap<usize, V>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -2953,6 +2956,7 @@ impl<'a> Lower<'a> {
             strides: HashMap::new(),
             shifts: HashMap::new(),
             constants: HashMap::new(),
+            list_bases: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -9440,6 +9444,47 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The byte in `t<SLOT_TABLES>` of the list of the view table that root
+    /// parameter `param` names, `(user >> 5) << 2`, made once in the entry
+    /// block (the host sets every dword of a table's user data to its
+    /// offset). Entry `k`'s word is at `+ 4k`: the host's table offsets
+    /// stay at or below 2^32 - 2^24 (`draw.rs`), so `(user + 32k) >> 5` is
+    /// `(user >> 5) + k` for a fixed entry up to 2^24 bytes in.
+    fn list_base(&mut self, param: usize) -> Option<V> {
+        if let Some(&v) = self.list_bases.get(&param) {
+            return Some(v);
+        }
+        let Val::I32(u) = self.user(param, 0) else {
+            return None;
+        };
+        let entry = self.s.entry;
+        let five = self.s.m.i32(5);
+        let two = self.s.m.i32(2);
+        let slot = self.s.m.bin(entry, Bin::LShr, u, five);
+        let base = self.s.m.bin(entry, Bin::Shl, slot, two);
+        self.list_bases.insert(param, base);
+        Some(base)
+    }
+
+    /// The list word at `byte` of `t<SLOT_TABLES>`, in the current block.
+    fn list_word(&mut self, byte: V) -> V {
+        let c = self.cur;
+        let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(c, r, 0);
+        self.as_int(f)
+    }
+
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
@@ -9451,6 +9496,26 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
+        // A table's view at a fixed entry: its list word at the list's byte,
+        // made once ([`Self::list_base`]), plus 4 per entry.
+        if root == RootType::Table
+            && !sampler
+            && a.dynamic.is_none()
+            && let Some(total) = a.offset.checked_add(4 * u32::from(first))
+            && total & 31 == 0
+            && total <= 1 << 24
+            && let Some(base) = self.list_base(a.param)
+        {
+            let c = self.cur;
+            let byte = match total >> 3 {
+                0 => base,
+                k => {
+                    let k = self.s.m.i32(k);
+                    self.s.m.bin(c, Bin::Add, base, k)
+                }
+            };
+            return Ok(self.list_word(byte));
+        }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem {
             base,
@@ -9498,20 +9563,7 @@ impl<'a> Lower<'a> {
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
-                let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
-                let iu = self.s.m.undef(i32t);
-                let mask = self.s.m.i8(1);
-                let align = self.s.m.i32(4);
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, byte, iu, mask, align],
-                );
-                let f = self.s.m.extract(c, r, 0);
-                self.as_int(f)
+                self.list_word(byte)
             }
             RootType::ResourceHeap => {
                 // (`dx.op.binary` UMin, as `Shader::heap_handle` clamps)

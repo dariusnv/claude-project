@@ -2754,7 +2754,13 @@ impl State {
     fn user_value(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
         match (self.roots_ref(compute).get(usize::from(slot)), root) {
             (Some(Root::Table(handle)), RootType::Table) => match self.heap_of(*handle) {
-                Some(heap) => (handle - heap.start) as u32,
+                Some(heap) => {
+                    let user = (handle - heap.start) as u32;
+                    // As for a table read through a list: room for a fixed
+                    // entry of up to 2^24 bytes without a wrap.
+                    debug_assert!(user <= u32::MAX - (1 << 24), "table offset {user:#x}");
+                    user
+                }
                 None => 0,
             },
             (Some(Root::Constants(c)), RootType::Constants) => {
@@ -3126,7 +3132,14 @@ impl State {
                         None
                     };
                     values[u.index as usize] = match listed {
-                        Some(p) => (p.offset * 8) as u32,
+                        Some(p) => {
+                            let user = (p.offset * 8) as u32;
+                            // The translator adds a fixed entry of up to
+                            // 2^24 bytes to a table's offset without a wrap
+                            // (`larp_shader` `list_base`).
+                            debug_assert!(user <= u32::MAX - (1 << 24), "table offset {user:#x}");
+                            user
+                        }
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
