@@ -152,17 +152,13 @@ struct Version {
     display: String,
     /// Blob names; blob `i` is the file `i`.
     blobs: Vec<String>,
+    /// Blob sizes in bytes, in the order of `blobs`.
+    sizes: Vec<u64>,
 }
 
 impl Version {
     fn blob(&self, i: usize) -> PathBuf {
         self.dir.join(i.to_string())
-    }
-
-    fn sizes(&self) -> Vec<(String, u64)> {
-        let size = |i| std::fs::metadata(self.blob(i)).map_or(0, |m| m.len());
-        let blobs = self.blobs.iter().enumerate();
-        blobs.map(|(i, n)| (n.clone(), size(i))).collect()
     }
 }
 
@@ -228,18 +224,23 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
             continue;
         }
-        let complete = (0..blobs.len()).try_fold(true, |ok, b| -> std::io::Result<bool> {
+        let mut complete = true;
+        let mut sizes = Vec::with_capacity(blobs.len());
+        for b in 0..blobs.len() {
             match std::fs::metadata(path.join(b.to_string())) {
-                Ok(m) => Ok(ok && m.is_file()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(e),
+                Ok(m) => {
+                    complete &= m.is_file();
+                    sizes.push(m.len());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => complete = false,
+                Err(e) => return Err(e),
             }
-        })?;
+        }
         if !complete { continue; }
         for old in &committed[i + 1..] {
             let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
         }
-        return Ok(Some(Version { dir: path, highest, name, display, blobs }));
+        return Ok(Some(Version { dir: path, highest, name, display, blobs, sizes }));
     }
     if highest == 0 { Ok(None) } else {
         Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "no complete committed save version"))
@@ -295,8 +296,9 @@ fn commit(
     Ok(())
 }
 
-/// The containers under a provider's root, by exact name.
-fn containers(root: &Path) -> Vec<(String, PathBuf)> {
+/// The containers under a provider's root, by exact name, with their
+/// current versions.
+fn containers(root: &Path) -> Vec<(String, PathBuf, Version)> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -309,19 +311,15 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         } else if file.contains('~')
             && let Ok(Some(v)) = current(&path)
         {
-            out.push((v.name, path));
+            out.push((v.name.clone(), path, v));
         }
     }
-    out.sort();
+    out.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     out
 }
 
 fn used_bytes(root: &Path) -> u64 {
-    containers(root)
-        .iter()
-        .filter_map(|(name, dir)| current_named(dir, name).ok().flatten())
-        .map(|v| v.sizes().iter().map(|(_, size)| size).sum::<u64>())
-        .sum()
+    containers(root).iter().map(|(.., v)| v.sizes.iter().sum::<u64>()).sum()
 }
 
 struct Provider {
@@ -449,8 +447,8 @@ impl Update {
             return UPDATE_TOO_BIG;
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
-            let sizes = v.sizes();
-            let changed = sizes.iter().filter(|(n, _)| self.changes.iter().any(|(c, _)| c == n));
+            let sizes = v.blobs.iter().zip(&v.sizes);
+            let changed = sizes.filter(|(n, _)| self.changes.iter().any(|(c, _)| c == *n));
             changed.map(|(_, size)| size).sum()
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
@@ -565,15 +563,14 @@ fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callba
         let _saves = saves_lock();
         containers(root)
             .into_iter()
-            .filter(|(name, _)| keep(name))
-            .filter_map(|(name, dir)| current_named(&dir, &name).ok().flatten())
-            .map(|v| {
+            .filter(|(name, ..)| keep(name))
+            .map(|(.., v)| {
                 let modified = std::fs::metadata(v.dir.join(MANIFEST))
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_secs() as i64);
-                let size = v.sizes().iter().map(|(_, s)| s).sum();
+                let size = v.sizes.iter().sum();
                 let count = v.blobs.len() as u32;
                 (cstring(&v.name), cstring(&v.display), count, size, modified)
             })
@@ -734,7 +731,7 @@ extern "system" fn enumerate_blobs(
     let blobs = {
         let _saves = saves_lock();
         let version = current_named(&c.dir, &c.name).ok().flatten();
-        version.map(|v| v.sizes()).unwrap_or_default()
+        version.map(|v| v.blobs.into_iter().zip(v.sizes).collect::<Vec<_>>()).unwrap_or_default()
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
         let name = cstring(&name);
