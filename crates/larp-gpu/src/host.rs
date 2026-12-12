@@ -2693,14 +2693,16 @@ impl Deferred {
             return;
         }
         let mut ask_map: FastMap<usize, (usize, usize)> = FastMap::default();
+        let mut refreshes = false;
         for step in &self.copies {
-            if let Step::Refresh(shadow, address, len) = step
-                && !shadow.unwatched()
-            {
-                let key = std::sync::Arc::as_ptr(shadow) as usize;
-                let end = address.saturating_add(*len);
-                let span = ask_map.entry(key).or_insert((*address, end));
-                *span = (span.0.min(*address), span.1.max(end));
+            if let Step::Refresh(shadow, address, len) = step {
+                refreshes = true;
+                if !shadow.unwatched() {
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
+                    let end = address.saturating_add(*len);
+                    let span = ask_map.entry(key).or_insert((*address, end));
+                    *span = (span.0.min(*address), span.1.max(end));
+                }
             }
         }
         if !ask_map.is_empty() {
@@ -2709,10 +2711,13 @@ impl Deferred {
                 self.ask_spans.push((ptr, a, b));
             }
         }
-        let raw = std::mem::take(&mut self.copies);
-        let mut out: Vec<Step> = Vec::with_capacity(raw.len());
-        let mut seg_idx: FastMap<usize, usize> = FastMap::default();
-        let mut seg: Vec<Option<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>> = Vec::new();
+        // Without a refresh every step stays as it is.
+        if !refreshes {
+            return;
+        }
+        let (mut out, mut seg_idx, mut seg) = COMPACT.take();
+        let mut raw = std::mem::take(&mut self.copies);
+        out.reserve(raw.len());
         let emit_one = |shadow: std::sync::Arc<crate::shadow::Shadow>,
                         mut ranges: Vec<(usize, usize)>,
                         out: &mut Vec<Step>| {
@@ -2751,7 +2756,7 @@ impl Deferred {
             }
             seg_idx.clear();
         };
-        for step in raw {
+        for step in raw.drain(..) {
             match step {
                 Step::Refresh(shadow, address, len) => {
                     if len == 0 {
@@ -2792,7 +2797,21 @@ impl Deferred {
         }
         flush_all(&mut seg_idx, &mut seg, &mut out);
         self.copies = out;
+        raw.reuse();
+        COMPACT.set((raw, seg_idx, seg));
     }
+}
+
+thread_local! {
+    /// A thread's containers for [`Deferred::compact_refreshes`], kept
+    /// between lists it closes: the step list it builds and the refreshes
+    /// of the segment it is in.
+    #[allow(clippy::type_complexity)]
+    static COMPACT: std::cell::RefCell<(
+        Vec<Step>,
+        FastMap<usize, usize>,
+        Vec<Option<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>>,
+    )> = std::cell::RefCell::default();
 }
 
 /// The most bytes of capacity one container of a list's ([`Deferred`],
