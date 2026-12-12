@@ -7038,8 +7038,12 @@ impl<'a> Lower<'a> {
                 if bytes == 0 {
                     base
                 } else {
+                    // ((a + bytes) mod 2^32) >> 2, as the console's address wraps: a negative
+                    // base with a positive offset is an address in range.
                     let o = l.s.m.i32(bytes / 4);
-                    l.s.m.bin(c, Bin::Add, base, o)
+                    let sum = l.s.m.bin(c, Bin::Add, base, o);
+                    let mask = l.s.m.i32(0x3FFF_FFFF);
+                    l.s.m.bin(c, Bin::And, sum, mask)
                 }
             } else {
                 let o = l.s.m.i32(bytes);
