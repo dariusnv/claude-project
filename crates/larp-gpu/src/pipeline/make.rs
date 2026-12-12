@@ -1091,6 +1091,7 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     }
     static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
+        let _time = crate::perf::timed(crate::perf::Work::Stall, crate::perf::Count::Stalls);
         until_made(p, left);
     });
 }
