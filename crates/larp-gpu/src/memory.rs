@@ -86,7 +86,8 @@ struct Memory {
     frame: u64,
     /// The frame now, for `Numbered::used`.
     now: u64,
-    /// Pages asked for this frame that are not the title's memory.
+    /// Pages asked for this frame that are not the title's memory, or that
+    /// no buffer a copy can be given from holds whole.
     refused: std::collections::HashSet<u64>,
 }
 
@@ -229,11 +230,13 @@ impl Memory {
             .filter(whole)
             .or_else(|| crate::shadow::find(start, PAGE).filter(whole))
         else {
+            self.refused.insert(page);
             return;
         };
         // SAFETY: a live buffer.
         let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+            self.refused.insert(page);
             return;
         }
         // A buffer of pieces: the section around the page.
