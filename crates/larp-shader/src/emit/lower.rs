@@ -8175,12 +8175,7 @@ impl<'a> Lower<'a> {
         if let Some((h, at)) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
             let Some(base) = constant else {
-                // At a byte the code computes, taken down to a dword's start
-                // as a constant buffer's rows are read: `(addr + 4k) & !3` is
-                // `(addr & !3) + 4k` mod 2^32.
-                let whole = self.s.m.i32(!3);
-                let aligned = self.s.m.bin(c, Bin::And, addr, whole);
-                let byte = self.s.m.bin(c, Bin::Add, at, aligned);
+                let byte = self.constants_base(at, addr);
                 let xs = self.raw_load_dwords(c, h, byte, 0, None, count);
                 for (k, x) in xs.into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
@@ -9179,27 +9174,16 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// The dword at the computed byte `a` (taken down to a dword's start,
-    /// as a constant buffer's rows are read) of the constants at byte `at`
-    /// of raw buffer `h` ([`Self::table_constants`]).
-    fn constants_dword(&mut self, h: V, at: V, a: V) -> V {
+    /// The byte of the raw buffer of the constants at byte `at`
+    /// ([`Self::table_constants`]) that the computed byte `a` of them lies
+    /// at, taken down to a dword's start as a constant buffer's rows are
+    /// read. Dword `k` after it is at `+ 4k`: `(a + 4k) & !3` is
+    /// `(a & !3) + 4k` mod 2^32.
+    fn constants_base(&mut self, at: V, a: V) -> V {
         let c = self.cur;
         let whole = self.s.m.i32(!3);
         let a = self.s.m.bin(c, Bin::And, a, whole);
-        let byte = self.s.m.bin(c, Bin::Add, at, a);
-        let iu = self.s.m.undef(self.s.t.i32);
-        let mask = self.s.m.i8(1);
-        let align = self.s.m.i32(4);
-        let r = self.s.op(
-            c,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[h, byte, iu, mask, align],
-        );
-        let x = self.s.m.extract(c, r, 0);
-        self.as_int(x)
+        self.s.m.bin(c, Bin::Add, at, a)
     }
 
     /// A read of the table's constant view `src` names, for
@@ -13223,13 +13207,22 @@ impl<'a> Lower<'a> {
                 Some((h, _)) => h,
                 None => self.handle(src, false, (13, 0x1_0000))?,
             };
-            for k in 0..count {
-                let four = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = match placed {
-                    Some((_, at)) => self.constants_dword(h, at, a),
-                    None => self.cbuffer_dword(h, a),
-                };
+            let xs = match placed {
+                Some((_, at)) => {
+                    let first = self.constants_base(at, byte);
+                    self.raw_load_dwords(self.cur, h, first, 0, None, count)
+                }
+                None => {
+                    let mut xs = Vec::new();
+                    for k in 0..count {
+                        let four = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(c, Bin::Add, byte, four);
+                        xs.push(self.cbuffer_dword(h, a));
+                    }
+                    xs
+                }
+            };
+            for (k, x) in xs.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
