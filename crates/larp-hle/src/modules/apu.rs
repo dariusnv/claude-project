@@ -534,6 +534,16 @@ impl Converter {
         let frames = active.len() / channels;
         let target = if target.is_finite() { target.clamp(*PITCHES.start(), *PITCHES.end()) } else { self.pitch };
         let ramp = ramp.abs();
+        // At pitch 1 from a whole frame, with no ramp, every output frame is
+        // the input frame at its position: the loop's arithmetic over the
+        // span at once, the position and pitch left as the loop leaves them.
+        if self.pitch == 1.0 && target == 1.0 && ramp == 0.0 && self.pos.to_bits() == 0 && frames > 1 {
+            let used = frames - 1;
+            Self::append_unity(&mut self.output, active, used * channels, channels);
+            self.input_head += used * channels;
+            self.compact_input();
+            return used;
+        }
         while (self.pos as usize) + 1 < frames {
             let i = self.pos as usize;
             let t = (self.pos - i as f64) as f32;
@@ -556,6 +566,14 @@ impl Converter {
         self.pos -= used as f64;
         self.compact_input();
         used
+    }
+
+    /// [`Converter::run`]'s output for `samples` samples of `active` at
+    /// whole positions: its expression with a step of 0, so a NaN or a
+    /// signed zero comes out as it does there.
+    #[inline(never)]
+    fn append_unity(output: &mut VecDeque<f32>, active: &[f32], samples: usize, channels: usize) {
+        output.extend(active[..samples].iter().zip(&active[channels..]).map(|(&a, &b)| a + (b - a) * 0.0));
     }
 
     /// Reclaims consumed prefix without shifting on every command: clears
