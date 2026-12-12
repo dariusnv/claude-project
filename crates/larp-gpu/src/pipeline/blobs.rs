@@ -35,7 +35,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -90,12 +90,14 @@ struct PackLoc {
 struct PackState {
     known: HashMap<[u8; 16], PackLoc>,
     readers: [Option<Arc<File>>; PACK_SHARDS],
-    dirty: bool,
 }
 
 struct Pack {
     dir: PathBuf,
     state: RwLock<PackState>,
+    /// An entry was added since the index was last written: set after the
+    /// entry is in `known`, cleared before the index is read from it.
+    dirty: AtomicBool,
     write_lock: Mutex<[Option<File>; PACK_SHARDS]>,
 }
 
@@ -151,8 +153,8 @@ impl Pack {
             state: RwLock::new(PackState {
                 known,
                 readers: std::array::from_fn(|_| None),
-                dirty: false,
             }),
+            dirty: AtomicBool::new(false),
             write_lock: Mutex::new(std::array::from_fn(|_| None)),
         })
     }
@@ -256,8 +258,8 @@ impl Pack {
                             hash16,
                         },
                     );
-                    guard.dirty = true;
                 }
+                self.dirty.store(true, Ordering::SeqCst);
                 COUNTS.written.fetch_add(1, Relaxed);
                 true
             }
@@ -270,27 +272,30 @@ impl Pack {
         }
     }
 
+    /// Writes the index if an entry was added since it was last written. It
+    /// is read from `known` under the read lock: readers go on meanwhile, and
+    /// an entry added after the dirty mark was cleared is in what is read or
+    /// marks the index dirty again for the next flush.
     fn flush_index(&self) {
-        let snapshot: Vec<([u8; 16], PackLoc)> = {
-            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-            if !guard.dirty {
-                return;
+        if !self.dirty.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let out = {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::with_capacity(PACK_IDX_MAGIC.len() + guard.known.len() * PACK_ENTRY_BYTES);
+            out.extend_from_slice(PACK_IDX_MAGIC);
+            for (key, loc) in &guard.known {
+                out.extend_from_slice(key);
+                out.push(loc.shard);
+                out.extend_from_slice(&loc.offset.to_le_bytes());
+                out.extend_from_slice(&loc.len.to_le_bytes());
+                out.extend_from_slice(&loc.hash16);
             }
-            guard.dirty = false;
-            guard.known.iter().map(|(&k, &v)| (k, v)).collect()
+            out
         };
         let _ = std::fs::create_dir_all(&self.dir);
         let idx = index_path(&self.dir);
         let tmp = idx.with_extension(format!("{}.tmp", std::process::id()));
-        let mut out = Vec::with_capacity(PACK_IDX_MAGIC.len() + snapshot.len() * PACK_ENTRY_BYTES);
-        out.extend_from_slice(PACK_IDX_MAGIC);
-        for (key, loc) in snapshot {
-            out.extend_from_slice(&key);
-            out.push(loc.shard);
-            out.extend_from_slice(&loc.offset.to_le_bytes());
-            out.extend_from_slice(&loc.len.to_le_bytes());
-            out.extend_from_slice(&loc.hash16);
-        }
         if std::fs::write(&tmp, &out).is_ok() {
             if std::fs::rename(&tmp, &idx).is_err() {
                 let _ = std::fs::remove_file(&idx);
