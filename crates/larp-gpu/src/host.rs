@@ -2457,9 +2457,13 @@ StructuredBuffer<uint> now : register(t0);
 RWStructuredBuffer<uint> differs : register(u0);
 RWStructuredBuffer<uint> table : register(u1);
 RWStructuredBuffer<uint> fetched : register(u2);
-groupshared uint ticket;
+// By the loop's turn, alternately: a turn's slot is written again two
+// turns later, after every thread passed the next turn's barrier, which
+// each reaches only after reading it.
+groupshared uint ticket[2];
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
+    uint turn = 0u;
     [loop]
     for (uint i = group.x; i < pieces; i += groups) {
         if (t == 0u) {
@@ -2470,11 +2474,11 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
                 entry = k;
             }
             table[1u + (out_at / 4u) + i] = entry;
-            ticket = entry;
+            ticket[turn & 1u] = entry;
         }
         GroupMemoryBarrierWithGroupSync();
-        uint k = ticket;
-        GroupMemoryBarrierWithGroupSync();
+        uint k = ticket[turn & 1u];
+        turn += 1u;
         if (k != NONE && (k - landed) < slots) {
             uint piece = first + i;
             uint lo = piece * 65536u;
