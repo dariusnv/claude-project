@@ -813,9 +813,15 @@ impl HostPipeline {
                 },
             )
         };
-        // The same code as bytes for the pipeline's name on disk, borrowed
-        // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+        // The same code by its BLAKE3, made once per translation, for the
+        // pipeline's name on disk (a stage's DXIL runs to hundreds of
+        // kilobytes); no stage is no code.
+        let dxil = |i: usize| {
+            stages
+                .get(i)
+                .and_then(|&(s, _, quad)| translation(s, quad))
+                .map_or_else(|| *blake3::hash(&[]).as_bytes(), Translated::dxil_digest)
+        };
         if compute.is_some() {
             let root = make_root()?;
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -915,7 +921,10 @@ impl HostPipeline {
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
+            Some(gs) => {
+                let gs = *blake3::hash(gs).as_bytes();
+                super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), gs], &state)
+            }
             None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
         };
         let primary_name = name(rect_gs.as_ref());
@@ -1226,13 +1235,6 @@ fn mesh_pipeline(
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
-}
-
-/// The bytes of a stage's shader code, borrowed from its translation (none
-/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
-/// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
 }
 
 /// Root-descriptor flags for a non-tabled root parameter (upstream

@@ -127,6 +127,8 @@ pub(crate) struct Translated {
     /// Binding plan derived from this translated shader, initialized lazily
     /// after any `shader_replace::apply` mutation and shared across pipelines.
     plan: OnceLock<Arc<host::Plan>>,
+    /// The BLAKE3 of `host.dxil` ([`Translated::dxil_digest`]).
+    dxil_digest: OnceLock<[u8; 32]>,
 }
 
 impl Translated {
@@ -134,6 +136,12 @@ impl Translated {
     /// once on first use (after any `shader_replace::apply` mutation).
     pub(crate) fn plan(&self) -> Arc<host::Plan> {
         Arc::clone(self.plan.get_or_init(|| Arc::new(host::Plan::of(self))))
+    }
+
+    /// The BLAKE3 of its DXIL, made once on first use (after any
+    /// `shader_replace::apply` mutation), for the names of its pipelines.
+    pub(crate) fn dxil_digest(&self) -> [u8; 32] {
+        *self.dxil_digest.get_or_init(|| *blake3::hash(&self.host.dxil).as_bytes())
     }
 }
 
@@ -230,6 +238,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         threads: None,
         replaced: false,
         plan: OnceLock::new(),
+        dxil_digest: OnceLock::new(),
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -301,6 +310,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         threads,
         replaced: false,
         plan: OnceLock::new(),
+        dxil_digest: OnceLock::new(),
     }
 }
 
