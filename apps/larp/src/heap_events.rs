@@ -764,6 +764,11 @@ static SETTERS: Setters = Setters { materials: Mutex::new(Vec::new()), done: Con
 /// that binds take the lock only while some setter is in flight.
 static SETTING: AtomicUsize = AtomicUsize::new(0);
 
+/// How many binds wait in [`setters_done`]; changed and read only with
+/// [`SETTERS`] locked, so that a setter wakes the waiters only when there
+/// are some.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
 /// A setter of the material's instances in flight on this thread, from
 /// before its function to after its announcement.
 struct Setting(usize);
@@ -788,8 +793,11 @@ impl Drop for Setting {
             materials.swap_remove(i);
         }
         SETTING.fetch_sub(1, Ordering::SeqCst);
+        let waiting = WAITING.load(Ordering::Relaxed) != 0;
         drop(materials);
-        SETTERS.done.notify_all();
+        if waiting {
+            SETTERS.done.notify_all();
+        }
     }
 }
 
@@ -800,9 +808,11 @@ fn setters_done(material: usize) {
     if !materials.contains(&material) {
         return;
     }
+    WAITING.fetch_add(1, Ordering::Relaxed);
     while materials.contains(&material) {
         materials = SETTERS.done.wait(materials).unwrap_or_else(PoisonError::into_inner);
     }
+    WAITING.fetch_sub(1, Ordering::Relaxed);
 }
 
 /// The instances of the material at `material`, as its writer left them.
