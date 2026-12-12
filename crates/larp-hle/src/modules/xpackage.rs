@@ -46,8 +46,10 @@ fn is_ours(id: *const c_char) -> bool {
     text(id).is_some_and(|id| id == identifier())
 }
 
-/// Bytes in the package folder, counted once.
-fn package_bytes() -> u64 {
+/// Bytes in the package folder, counted once (the first call walks the
+/// folder; a call meanwhile waits for it). Call after the title's image and
+/// its path are set.
+pub fn package_bytes() -> u64 {
     fn size(dir: &Path) -> u64 {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return 0;

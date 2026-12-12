@@ -64,6 +64,9 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // The package's size, which the title asks for with an installation's
+    // progress, is counted now off the title's threads.
+    std::thread::spawn(larp_hle::modules::xpackage::package_bytes);
     // The frame log goes beside the launcher's log, in `logs` next to the
     // cache folder, or in the cache folder when there is none.
     let logs = cfg.cache_dir.parent().map(|p| p.join("logs")).filter(|d| d.is_dir());
