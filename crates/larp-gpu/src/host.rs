@@ -3942,8 +3942,7 @@ fn recheck_plan() -> bool {
                 }
                 true
             }
-            // Each piece looked at, not only up to the first stale one.
-            Planned::Refresh(pieces) => !pieces.iter().fold(false, |any, (w, a, b)| stale(w, *a, b - a) || any),
+            Planned::Refresh(pieces) => !pieces.iter().any(|(w, a, b)| stale(w, *a, b - a)),
             Planned::Wait(..) => true,
         });
         p.extend(waits);
