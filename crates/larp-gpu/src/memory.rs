@@ -544,7 +544,9 @@ pub(crate) fn ready(
     // shortcut: a shader that reaches a page of an idle copy through a
     // pointer it read (no root view, no constant, no fault: the page has its
     // copy) reads it as it stands; the copy is brought up to date again once
-    // something names it.
+    // something names it. (The idle test comes first: it is one load, and
+    // an idle copy is not noted as looked at, so a list that names it later
+    // and looks again brings it up to date.)
     let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
     let looks = [(0, 2, true), (1, 3, writes)];
     let now = m.now;
@@ -553,13 +555,10 @@ pub(crate) fn ready(
             continue;
         }
         for c in m.copies.iter().flatten() {
-            if !list.first_use(key(each, c.id)) {
+            if c.used.get() + IDLE_FRAMES <= now || !list.first_use(key(each, c.id)) {
                 continue;
             }
             let (start, len) = c.span();
-            if c.used.get() + IDLE_FRAMES <= now {
-                continue;
-            }
             if each == 2 {
                 c.shadow.refresh(list, start, len);
             } else if c.shadow.uploaded() {
