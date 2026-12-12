@@ -4134,8 +4134,12 @@ impl State {
                 built.words.resize(count.max(1) as usize, host.title_null());
                 built.at.clear();
                 built.at.resize(built.words.len(), 0);
+                // Only a fill with a layout is built from the list before
+                // (vodka #664): another keeps no records.
                 built.records.clear();
-                built.records.resize(built.entries.len(), None);
+                if layout != 0 {
+                    built.records.resize(built.entries.len(), None);
+                }
             }
             // What lasted until a count that moved is owed again by a
             // carried entry, as by a standing list's below.
@@ -4154,7 +4158,9 @@ impl State {
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
                 // SAFETY: an entry of the table in the view heap, 32 bytes.
-                let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
+                let record = (layout != 0)
+                    .then(|| title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() }))
+                    .flatten();
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
@@ -4201,7 +4207,9 @@ impl State {
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
-                built.records[i] = record;
+                if layout != 0 {
+                    built.records[i] = record;
+                }
                 built.entries[i] = walked(e, &entry);
             }
             built.owe();
