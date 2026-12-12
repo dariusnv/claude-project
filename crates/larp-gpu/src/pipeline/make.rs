@@ -100,16 +100,16 @@ fn lru_record(p: &Arc<Pending>, frame: u64) {
     {
         return;
     }
-    let mut entries = LRU_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
-    let ptr = Arc::as_ptr(p);
-    if let Some(e) = entries.iter_mut().find(|e| e.pending.as_ptr() == ptr) {
-        e.last_frame = e.last_frame.max(frame);
-        return;
+    // Entered once: the exchange from `u64::MAX` (never recorded, or
+    // evicted, which takes the entry out) has one winner. Later records
+    // only move the pipeline's own frame.
+    if prev == u64::MAX {
+        let mut entries = LRU_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
+        entries.push(LruEntry {
+            pending: Arc::downgrade(p),
+            last_frame: frame,
+        });
     }
-    entries.push(LruEntry {
-        pending: Arc::downgrade(p),
-        last_frame: frame,
-    });
 }
 
 fn lru_evict_cold(target_keep: usize, current_frame: u64) {
@@ -117,6 +117,12 @@ fn lru_evict_cold(target_keep: usize, current_frame: u64) {
     entries.retain(|e| e.pending.strong_count() > 0);
     if entries.len() <= target_keep {
         return;
+    }
+    // The frame each was last recorded in.
+    for e in entries.iter_mut() {
+        if let Some(p) = e.pending.upgrade() {
+            e.last_frame = p.last_lru_frame.load(Ordering::Relaxed);
+        }
     }
     entries.sort_by_key(|e| e.last_frame);
     let mut excess = entries.len().saturating_sub(target_keep);
@@ -173,7 +179,8 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
-    /// Last frame synced to `LRU_ENTRIES` (`u64::MAX` = never / evicted).
+    /// The last frame it was recorded in for `LRU_ENTRIES`, which reads
+    /// it there (`u64::MAX` = never / evicted).
     last_lru_frame: AtomicU64,
 }
 
