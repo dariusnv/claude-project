@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
+use larp_shader::emit::{DirectConstant, HostShader, StaticSampler, UserData};
 use larp_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -77,6 +77,15 @@ pub(crate) fn host_shader_quad_masked(
     translation(container, rules, "shader-quad-mask.dxil", translate)
 }
 
+/// The translation of a console shader container with every table constant
+/// view read through the lists (`larp_shader::emit::translate_with_lists`),
+/// from the cache when there is one: an entry of its own, beside the
+/// program's translation.
+pub(crate) fn host_shader_with_lists(container: &[u8], rules: impl FnOnce() -> [u8; 32]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| timed(c, |c| larp_shader::emit::translate_with_lists(c).map_err(|e| e.to_string()));
+    translation(container, rules, "shader-lists.dxil", translate)
+}
+
 fn translation(
     container: &[u8],
     rules: impl FnOnce() -> [u8; 32],
@@ -116,8 +125,9 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         self.id
     }
     fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        // Version 1 did not distinguish translations made for 32-lane hosts; 2 had no
+        // `direct_constants`.
+        3
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
@@ -250,6 +260,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.direct_constants.len() as u32);
+    for d in &s.direct_constants {
+        for value in [u32::from(d.root_slot), u32::from(d.table_param), d.entry, d.end] {
+            word(&mut out, value);
+        }
+    }
     word(&mut out, s.dxil.len() as u32);
     out.extend(MAGIC);
     out
@@ -326,6 +342,17 @@ fn decode(mut bytes: Vec<u8>) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut direct_constants = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        direct_constants.push(DirectConstant {
+            root_slot: u8::try_from(r.word()?).ok().filter(|&s| larp_shader::emit::is_direct_constant_slot(s))?,
+            table_param: u8::try_from(r.word()?).ok()?,
+            entry: r.word()?,
+            // (The host keeps that many bytes readable: none read is no entry's.)
+            end: r.word().filter(|end| (1..=1 << 16).contains(end))?,
+        });
+    }
     if !r.0.is_empty() {
         return None;
     }
@@ -342,6 +369,7 @@ fn decode(mut bytes: Vec<u8>) -> Option<HostShader> {
         half_views,
         constant_reads,
         slot_views,
+        direct_constants,
     })
 }
 

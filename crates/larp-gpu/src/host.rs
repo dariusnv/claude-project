@@ -1529,6 +1529,9 @@ pub(crate) struct HostList {
     /// Moved wherever `Deferred::refreshed` is emptied while the list
     /// records: with [`HostList::id`], [`HostList::refresh_key`].
     refresh_epoch: std::sync::atomic::AtomicU64,
+    /// How often it recorded something that may write memory on the card
+    /// ([`HostList::card_writes`]).
+    card_writes: std::sync::atomic::AtomicU64,
     /// The title's occlusion queries recorded into it (`crate::query`).
     queries: crate::query::OnList,
 }
@@ -4795,6 +4798,7 @@ impl Host {
             card_closed: Mutex::default(),
             id: std::sync::atomic::AtomicU64::new(fresh_id()),
             refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+            card_writes: std::sync::atomic::AtomicU64::new(0),
             queries: crate::query::OnList::default(),
         })
     }
@@ -8317,13 +8321,26 @@ impl HostList {
         address: u64,
         len: u64,
     ) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)> {
+        self.card_constants_padded(shadow, address, len, len)
+    }
+
+    /// [`Self::card_constants_at`], with zeros after the `len` bytes to `end`
+    /// (at most the 64 KiB of `crate::shadow::zeros`).
+    pub(crate) fn card_constants_padded(
+        &self,
+        shadow: &crate::shadow::Shadow,
+        address: u64,
+        len: u64,
+        end: u64,
+    ) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)> {
         const SIZE: u64 = 1 << 20;
         let host = host()?;
         let offset = shadow.offset_in(address)?;
         if len == 0 || shadow.left(address) < len {
             return None;
         }
-        let room = len.next_multiple_of(256);
+        let room = end.max(len).next_multiple_of(256);
+        let zeros = if end > len { Some(&crate::shadow::zeros_buffer()?.0) } else { None };
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
             let buffer = host.uav_buffer(SIZE)?;
@@ -8354,6 +8371,9 @@ impl HostList {
                 self.list.ResourceBarrier(&[uav_barrier_for(&shadow.buffer)]);
             }
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
+            if let Some(zeros) = zeros {
+                self.list.CopyBufferRegion(buffer, at + len, zeros, 0, (end - len).min(0x1_0000));
+            }
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -8777,6 +8797,16 @@ impl HostList {
     /// the list asked for is in `refreshed`.
     pub(crate) fn refresh_key(&self) -> (u64, u64) {
         (self.id(), self.refresh_epoch.load(Ordering::Relaxed))
+    }
+
+    /// How often the list recorded something that may write memory on the card.
+    pub(crate) fn card_writes(&self) -> u64 {
+        self.card_writes.load(Ordering::Relaxed)
+    }
+
+    /// Counts one ([`Self::card_writes`]).
+    pub(crate) fn note_card_write(&self) {
+        self.card_writes.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Holds host copy `shadow` (one whose card buffer is the layer's,
