@@ -824,11 +824,21 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
     if set(from, to) {
         note(g, from, to);
     } else {
-        for block in from..to {
+        let mut block = from;
+        while block < to {
             if set(block, block + 1) {
                 note(g, block, block + 1);
-            } else if block < uncommitted_end(block) {
-                g.absent.insert(block);
+                block += 1;
+                continue;
+            }
+            // A region the query finds reserved or free is so all along:
+            // each of its blocks would fail and be noted absent.
+            let end = uncommitted_end(block).min(to);
+            if block < end {
+                g.absent.extend(block..end);
+                block = end;
+            } else {
+                block += 1;
             }
         }
     }
