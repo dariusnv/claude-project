@@ -11935,8 +11935,7 @@ impl<'a> Lower<'a> {
                     }
                     let lo = to_f16(self, f);
                     if v.opsel >> 3 & 1 == 0 {
-                        // The low half: the shared write below, keeping the
-                        // emitted bytes (and so drivers' caches) as before.
+                        // The low half: the shared write below.
                         self.low_half(inst, reg, lo)
                     } else {
                         // A pixel interpolates in every lane; guards only hide inactive ones.
@@ -12061,17 +12060,16 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit
-    /// results keep the register's high half (GFX10).
+    /// `x` (an f16 in the low bits, none above them, as [`Self::f16_narrow`] gives it) as the
+    /// low half of VGPR `reg`: 16-bit results keep the register's high half (GFX10).
     fn low_half(&mut self, inst: &Inst, reg: u8, x: V) -> V {
         let c = self.cur;
         let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
             Some(Ok(o)) => o,
             _ => self.s.m.i32(0),
         };
-        let (high, low) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF));
+        let high = self.s.m.i32(0xFFFF_0000);
         let old = self.s.m.bin(c, Bin::And, old, high);
-        let x = self.s.m.bin(c, Bin::And, x, low);
         self.s.m.bin(c, Bin::Or, old, x)
     }
 
