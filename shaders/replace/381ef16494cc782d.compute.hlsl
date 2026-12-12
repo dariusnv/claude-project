@@ -83,9 +83,7 @@
 //   hit's instance has a copy that holds its (geometry, primitive), and the console's three loads, at 12 x
 //   slot with the order byte 0x09, are the copy's vertices: the load through the order byte's bits 1:0
 //   vertex 1 (+12), the 66072 term vertex 0 (+0), bits 3:2 vertex 2 (+24). The normal, the instance
-//   transform and the facing test are the title's code. It also counts lanes (u252, from byte 34000; README
-//   "Ray tracing"): blocks 0 (site 1), 1 (site 2), 2 (sites 3 and 4), 3 (sites 5 and 6), 12 and 13 the
-//   facing test;
+//   transform and the facing test are the title's code;
 // - the title's stop: each walk counts its passes per lane (console, sites 1-7: v36, v35, v34, v34, v33, v33,
 //   v26; 0 at E, one more at each top-level pass of the wave and at each of the lane's bottom-level node
 //   tests; sites 4 and 6 start again from 0) and, after each bottom-level node test, leaves the walk with its
@@ -146,12 +144,7 @@ RWByteAddressBuffer rt_pool : register(u254, space1);
 // the copy of its bottom level, or all ones. Read only.
 RWByteAddressBuffer rt_instances0 : register(u248, space1);
 RWByteAddressBuffer rt_instances1 : register(u249, space1);
-// The counters: from byte RT_COUNTS_AT, block b (0 site 1, 1 site 2, 2 sites 3 and 4, 3 sites 5
-// and 6) at dword 3b lanes at its position test, 3b + 1 lanes with positions, 3b + 2 normals of
-// length 0; dword 12 lanes at the facing test, 13 lanes passing it.
-RWByteAddressBuffer rt_counts : register(u252, space1);
 #define RT_NONE 4294967295u
-#define RT_COUNTS_AT 34000u
 // The pool address of triangle `primitive` of geometry `geometry` in the copy at `copy`, or
 // RT_NONE (no copy, or no such triangle in it).
 uint rt_triangle(uint copy, uint geometry, uint primitive)
@@ -165,16 +158,6 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
     if (primitive >= first.y - first.x)
         return RT_NONE;
     return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
-}
-// Adds the active lanes where `lanes` holds to counter `i`, once a wave.
-void rt_count(uint i, bool lanes)
-{
-    uint n = WaveActiveCountBits(lanes);
-    if (WaveIsFirstLane() && n != 0u)
-    {
-        uint was;
-        rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
-    }
 }
 cbuffer _63_65 : register(b0, space0)
 {
@@ -1802,8 +1785,6 @@ void comp_main()
                                                 // The position reads: the committed hit's triangle in its bottom level's copy
                                                 // (rq1_tri), when its instance has one.
                                                 bool _20527 = rq1_tri != RT_NONE;
-                                                rt_count(0u, true);
-                                                rt_count(1u, _20527);
                                                 bool _20528 = !_20527;
                                                 uint _41738;
                                                 uint _41741;
@@ -1898,7 +1879,6 @@ void comp_main()
                                                     float _20879 = _20878.x;
                                                     float _20881 = _20878.y;
                                                     float _20883 = _20878.z;
-                                                    rt_count(2u, !(dot(cross(_20779 - _20828, _20878 - _20828), cross(_20779 - _20828, _20878 - _20828)) > 0.0f));
                                                     bool _20885 = !(16777215u < _20626);
                                                     bool _20887 = _20263 ? _20885 : (_20264 ? _20885 : true);
                                                     uint _20928;
@@ -4570,8 +4550,6 @@ void comp_main()
                                                         // The position reads: the committed hit's triangle in its bottom level's copy
                                                         // (rq34_tri), when its instance has one.
                                                         bool _30399 = rq34_tri != RT_NONE;
-                                                        rt_count(6u, true);
-                                                        rt_count(7u, _30399);
                                                         bool _30400 = !_30399;
                                                         uint _41168;
                                                         uint _41171;
@@ -4664,7 +4642,6 @@ void comp_main()
                                                             float _30751 = _30750.x;
                                                             float _30753 = _30750.y;
                                                             float _30755 = _30750.z;
-                                                            rt_count(8u, !(dot(cross(_30644 - _30701, _30750 - _30701), cross(_30644 - _30701, _30750 - _30701)) > 0.0f));
                                                             bool _30757 = !(16777215u < _30501);
                                                             bool _30759 = _30132 ? _30757 : (_30133 ? _30757 : true);
                                                             uint _30800;
@@ -6328,8 +6305,6 @@ void comp_main()
                                                 // The position reads: the committed hit's triangle in its bottom level's copy
                                                 // (rq2_tri), when its instance has one.
                                                 bool _5629 = rq2_tri != RT_NONE;
-                                                rt_count(3u, true);
-                                                rt_count(4u, _5629);
                                                 bool _5630 = !_5629;
                                                 uint _42432;
                                                 uint _42435;
@@ -6424,7 +6399,6 @@ void comp_main()
                                                     float _5986 = _5985.x;
                                                     float _5988 = _5985.y;
                                                     float _5990 = _5985.z;
-                                                    rt_count(5u, !(dot(cross(_5886 - _5935, _5985 - _5935), cross(_5886 - _5935, _5985 - _5935)) > 0.0f));
                                                     bool _5992 = !(16777215u < _5728);
                                                     bool _5994 = _5365 ? _5992 : (_5366 ? _5992 : true);
                                                     uint _6036;
@@ -8975,8 +8949,6 @@ void comp_main()
                                                         // The position reads: the committed hit's triangle in its bottom level's copy
                                                         // (rq56_tri), when its instance has one.
                                                         bool _15165 = rq56_tri != RT_NONE;
-                                                        rt_count(9u, true);
-                                                        rt_count(10u, _15165);
                                                         bool _15166 = !_15165;
                                                         uint _41887;
                                                         uint _41890;
@@ -9069,7 +9041,6 @@ void comp_main()
                                                             float _15517 = _15516.x;
                                                             float _15519 = _15516.y;
                                                             float _15521 = _15516.z;
-                                                            rt_count(11u, !(dot(cross(_15410 - _15467, _15516 - _15467), cross(_15410 - _15467, _15516 - _15467)) > 0.0f));
                                                             bool _15523 = !(16777215u < _15267);
                                                             bool _15525 = _14898 ? _15523 : (_14899 ? _15523 : true);
                                                             uint _15566;
@@ -10443,8 +10414,6 @@ void comp_main()
                                 precise float _32753 = _32752 + asfloat(_32745 ? asuint(_32747) : _31948);
                                 precise float _32758 = asfloat(_31346) * _32298;
                                 precise float _32759 = _32758 + asfloat(_32745 ? asuint(_32753) : _31948);
-                                rt_count(12u, _32745);
-                                rt_count(13u, _32745 && (0.100000001490116119384765625f <= _32759));
                                 _40801 = uint(4294967295u == (_32745 ? ((_32745 && (0.100000001490116119384765625f <= asfloat(_32745 ? asuint(_32759) : _31948))) ? 4294967295u : 0u) : 0u));
                                 _40802 = _32744;
                             }
