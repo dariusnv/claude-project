@@ -227,7 +227,11 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K` and `_M`, the presets requested:
+/// K for DLAA, ultra quality, quality and balanced (the model NVIDIA means
+/// for them, and the cheaper one: 0.6 to 0.7 ms less of the card's frame at
+/// quality than M), M for performance and ultra performance.
+const PRESET_K: u32 = 11;
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -787,15 +791,15 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    for hint in [
-        c"DLSS.Hint.Render.Preset.DLAA",
-        c"DLSS.Hint.Render.Preset.Quality",
-        c"DLSS.Hint.Render.Preset.Balanced",
-        c"DLSS.Hint.Render.Preset.Performance",
-        c"DLSS.Hint.Render.Preset.UltraPerformance",
-        c"DLSS.Hint.Render.Preset.UltraQuality",
+    for (hint, preset) in [
+        (c"DLSS.Hint.Render.Preset.DLAA", PRESET_K),
+        (c"DLSS.Hint.Render.Preset.Quality", PRESET_K),
+        (c"DLSS.Hint.Render.Preset.Balanced", PRESET_K),
+        (c"DLSS.Hint.Render.Preset.Performance", PRESET_M),
+        (c"DLSS.Hint.Render.Preset.UltraPerformance", PRESET_M),
+        (c"DLSS.Hint.Render.Preset.UltraQuality", PRESET_K),
     ] {
-        map.set_u32(hint, PRESET_M);
+        map.set_u32(hint, preset);
     }
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open host list, a map of the core's and its out pointer.
