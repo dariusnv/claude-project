@@ -21,7 +21,7 @@ Larp\
 └── bin\
     ├── larp.exe               target\release\larp.exe from the build
     ├── owned.txt              optional: owned DLC ids (see the README)
-    ├── shader-replace\        target\shader-replace from the build, with its subfolders
+    ├── shader-replace\        target\shader-replace from the build, all of it
     ├── dlss\nvngx_dlss.dll    NVIDIA's DLSS model
     └── D3D12\                 D3D12Core.dll and d3d12SDKLayers.dll from Microsoft's Agility SDK 1.620.2
 ```

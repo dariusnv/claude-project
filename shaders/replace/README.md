@@ -11,17 +11,14 @@ place (or `shader-replace` beside it, a distribution's). The mechanism, the fold
   `main`).
 - Nothing derived from the title's files goes in this folder beyond what the HLSL itself states.
 
-## Descriptor heap layouts
+## The view heap's layout
 
-Include `view_heap_layout.hlsli` for the null slot, title view limit and shared heap view slot. The build
-writes the 1,000,000-slot DXIL to the replacement directory and the 2,097,152-slot DXIL to its
-`heap-2097152/` subdirectory. The loader selects the variant using the active heap size and shares the
-base file's binding declarations with the wide variant. If any installed replacement lacks a usable
-wide variant, the layer uses the 1,000,000-slot heap for the whole run. When packaging a build, copy
-the entire `target/shader-replace/` tree, including the subdirectory and the binding declarations.
-
-Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
-the descriptor heap layout.
+Include `view_heap_layout.hlsli` for the heap's null slot (`NULL_SLOT`), the end of the title's slots
+(`TITLE_LIMIT`) and the heap view's slot (`HEAP_VIEW_SLOT`). The view heap has 1,000,000 slots, the last one
+null (`larp_shader::emit::VIEW_HEAP_LIMIT`, `VIEW_TITLE_LIMIT`): the build passes that size to a source with
+the line `#include "view_heap_layout.hlsli"` (`-DLARP_VIEW_HEAP_SIZE=1000000u`), and the file's own default
+is the same. When packaging a build, copy all of `target/shader-replace/`, the `.views` and `.interface`
+files with the containers.
 
 ## The one rule: you replace the code, not the interface
 
