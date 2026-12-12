@@ -488,42 +488,42 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     S_OK
 }
 
-/// Reads the named blobs (all of them for `None`) of a container.
-fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
+/// One blob as the public API lays it out: name, size, data.
+const BLOB: usize = 24;
+
+/// Reads the named blobs (all of them for `None`) of a container, laid out
+/// as the title reads them: the blob array, then each name (NUL-terminated)
+/// and its data, with pointers `base` plus offset. Also gives the count.
+fn read(c: &Container, names: Option<Vec<String>>, base: usize) -> Result<(Vec<u8>, usize), HRESULT> {
+    use std::io::Read as _;
     let _saves = saves_lock();
     let version = current_named(&c.dir, &c.name)
         .map_err(|e| io_error(&c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
-    let names = names.unwrap_or_else(|| version.blobs.clone());
-    names
-        .into_iter()
-        .map(|name| {
-            let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
-            Ok((name, data))
-        })
-        .collect()
-}
-
-/// One blob as the public API lays it out: name, size, data.
-const BLOB: usize = 24;
-
-/// Blobs laid out as the title reads them: the blob array, then each name
-/// (NUL-terminated) and its data, with pointers `base` plus offset.
-fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Vec<u8> {
-    let mut out = vec![0u8; blobs.len() * BLOB];
-    for (i, (name, data)) in blobs.iter().enumerate() {
+    // Each name with its blob's index; a name the version lacks fails when
+    // its turn comes, after the blobs before it are read.
+    let picked: Vec<(&str, Option<usize>)> = match &names {
+        None => version.blobs.iter().enumerate().map(|(i, n)| (n.as_str(), Some(i))).collect(),
+        Some(names) => names.iter().map(|n| (n.as_str(), version.blobs.iter().position(|b| b == n))).collect(),
+    };
+    let room: usize = picked.iter().map(|(n, i)| n.len() + 1 + i.map_or(0, |i| version.sizes[i] as usize)).sum();
+    let mut out = Vec::with_capacity(picked.len() * BLOB + room);
+    out.resize(picked.len() * BLOB, 0);
+    for (k, &(name, i)) in picked.iter().enumerate() {
+        let i = i.ok_or(BLOB_NOT_FOUND)?;
         let name_at = base + out.len();
         out.extend_from_slice(name.as_bytes());
         out.push(0);
         let data_at = base + out.len();
-        out.extend_from_slice(data);
-        let entry = &mut out[i * BLOB..(i + 1) * BLOB];
+        let len = std::fs::File::open(version.blob(i))
+            .and_then(|mut file| file.read_to_end(&mut out))
+            .map_err(|e| io_error(&c.dir, &e))?;
+        let entry = &mut out[k * BLOB..(k + 1) * BLOB];
         entry[..8].copy_from_slice(&name_at.to_le_bytes());
-        entry[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        entry[8..12].copy_from_slice(&(len as u32).to_le_bytes());
         entry[16..].copy_from_slice(&data_at.to_le_bytes());
     }
-    out
+    Ok((out, picked.len()))
 }
 
 /// The names a title passes (`count` strings, or all blobs if null).
@@ -759,17 +759,16 @@ extern "system" fn read_blobs(
     };
     // SAFETY: the title passes its count.
     let wanted = unsafe { count.as_ref() }.copied().unwrap_or(0);
-    let blobs = match read(c, names(blob_names, wanted)) {
-        Ok(blobs) => blobs,
+    let (bytes, blobs) = match read(c, names(blob_names, wanted), out as usize) {
+        Ok(read) => read,
         Err(hr) => return hr,
     };
-    let bytes = layout(&blobs, out as usize);
     if out.is_null() || size < bytes.len() {
         return BUFFER_TOO_SMALL;
     }
     // SAFETY: the buffer holds `size` bytes, checked above.
     unsafe { out.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
-    put(count, blobs.len() as u32)
+    put(count, blobs as u32)
 }
 
 /// Read on the save thread; the result holds the layout with pointers
@@ -785,7 +784,7 @@ extern "system" fn read_async(
         return xasync::finished(block, (&raw const READ).cast(), E_INVALIDARG);
     };
     let (c, names) = (c.clone(), names(blob_names, count));
-    queued(block, (&raw const READ).cast(), move || read(&c, names).map(|blobs| layout(&blobs, 0)))
+    queued(block, (&raw const READ).cast(), move || read(&c, names, 0).map(|(bytes, _)| bytes))
 }
 extern "system" fn read_result(
     _: This,
