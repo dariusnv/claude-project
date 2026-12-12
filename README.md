@@ -67,6 +67,8 @@ Then:
 
 On the first start larp compiles the game's graphics pipelines, which takes a while, and shows a count across the top of the picture. The game gets no controller input until that is done. Later starts load the compiled pipelines from the cache. A new NVIDIA driver makes them compile again once.
 
+`install.ps1` does all of this for the owner's test install, `..\experiment-bin` beside this repository: run it after a build to put that build in (see `AGENTS.md`).
+
 More detail: [setup](docs/setup-and-quickstart.md), [the launchers](docs/launchers/README.md), [controller, settings menu and mods](docs/controls-and-input.md), [command line and environment variables](docs/environment-variables.md), [troubleshooting](docs/troubleshooting-and-crashes.md).
 
 ## Where files go

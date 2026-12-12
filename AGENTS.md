@@ -11,10 +11,14 @@ This fork of larp is cut down to one supported setup. Keep it that way unless th
 - Environment variables the code reads: `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, `LARP_OWNED`, and the internal `LARP_RELAUNCHED_FROM`. Do not add new ones.
 - Do not bring back what was removed: AMD/Intel/Linux/Wine paths, keyboard and mouse play, PlayStation/SDL pads, Series S, frame generation, HDR, FSR and other upscalers, diagnostics builds, statistics and report-only log lines, other CLI commands, test suites. The one exception is the frame log (`crates/larp-gpu/src/perf.rs`), which the owner uses to measure each build in play: keep its columns and lines when you change the code it times.
 
+## Testing in the game
+- `C:\Users\Darius\Desktop\larp\experiment-bin` is the test install of this repo, set up like the owner's other installs: the launchers, `bin\` (with the D3D12 runtime, DLSS and the C++ runtime), `cache\`, `logs\`, `mods\` (Kerosene), `game-dir.txt`, and `data\` a junction to the shared `save\`.
+- To install a build: `cargo build --release --locked`, then `pwsh -NoProfile -File install.ps1`. It copies `larp.exe`, `target\shader-replace` and the launchers, backs up `save\` to `..\backups\` first, and notes the commit in `experiment-bin\builds.txt`. Close the game first: a running `larp.exe` cannot be replaced.
+- Run the game to test your changes whenever it helps; the PC plays it fine while you build and work. Start it with `experiment-bin\4-Play-SeriesX-Gamepad-Xbox.bat`. The log and the frame log (`perf-*.csv`) go to `experiment-bin\logs\`.
+- `save\` is the only copy of the owner's saves (`install.ps1` backs it up): never delete it or write to it by hand. The owner's other installs (`..\builds\`, `larp.ps1`, `forks.json`) are theirs; change them only when asked.
+
 ## Hard rules
 - **Never run `rustfmt` or `cargo fmt`**, and turn off format-on-save. The tree is not rustfmt-formatted; formatting it rewrites most files (about 32,000 extra lines). `rust-toolchain.toml` installs the rustfmt component anyway: do not use it.
-- **Never write to `C:\Users\Darius\Desktop\larp` outside this `experiment` folder.** The parent folder is the owner's live game install (builds, saves, mods): read it if you must, never change it.
-- **One cargo invocation at a time.** Builds and checks share a target folder and its lock; do not start a second one in parallel.
 - **Keep `Cargo.lock` current.** Builds use `--locked`; a change to dependencies or crate versions updates `Cargo.lock` in the same change.
 - Game-derived output (caches, dumps, extracted files) never goes inside the repository; larp refuses cache and data folders inside the tree (`.larp-root`).
 - No game files, binaries (`.exe`, `.dll`, `.pdb`) or NVIDIA/Microsoft SDK files in the repository.
@@ -22,7 +26,8 @@ This fork of larp is cut down to one supported setup. Keep it that way unless th
 ## Build
 - Toolchain: from `rust-toolchain.toml` (1.98.1, `x86_64-pc-windows-msvc`).
 - Build: `cargo build --release --locked`. `apps/larp/build.rs` also compiles `shaders/replace` into `target/shader-replace` with dxc (Windows SDK, or `DXC`), and fails the build if one shader fails.
-- There are no tests: the owner removed them to keep the tree small. Done means the release build passes with no warnings; say what you ran and what only the owner can check in the game.
+- Builds and checks share one target folder (`E:\cargo-target\main`, set by the global cargo config); cargo locks it, so a second build waits for the first.
+- There are no tests: the owner removed them to keep the tree small. Done means the release build passes with no warnings, and, for a change to what runs in play, a start of the game from `experiment-bin` with no new errors in its log. Say what you ran and what only the owner can judge (how it plays, long sessions).
 
 ## Code notes
 - The translator's sources are hashed verbatim into the translated-shader cache key (`.gitattributes` keeps them LF). Editing `crates/larp-shader/src` makes players' caches translate again; a new module there must be listed in `larp_shader::sources()` (`crates/larp-shader/src/lib.rs`).
