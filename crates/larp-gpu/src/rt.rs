@@ -944,32 +944,52 @@ unsafe impl Send for Lease {}
 impl Lease {
     /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
     /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made.
+    ///
+    /// A new slab's buffer is made with [`SLABS`] let go; where a slab has room by then (another
+    /// thread's new one, or a range given back), the range is taken there and the buffer let go.
     fn take(size: u64) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
-        let mut s = slabs();
-        let found = if len > SLAB_OWN {
-            None
-        } else {
-            s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
+        let first_fit = |s: &mut Slabs| {
+            if len > SLAB_OWN {
+                None
+            } else {
+                s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
+            }
         };
-        let (id, at) = match found {
+        let mut s = slabs();
+        let mut unused = None;
+        let (id, at) = match first_fit(&mut s) {
             Some(f) => f,
             None => {
+                drop(s);
                 let whole = if len > SLAB_OWN { len } else { SLAB };
                 let (resource, _) = structure_buffer(whole, false)?;
-                // SAFETY: a live buffer.
-                let gpu = unsafe { resource.GetGPUVirtualAddress() };
-                let mut free = Runs::new(whole);
-                let at = free.take(len)?;
-                let id = s.next;
-                s.next += 1;
-                s.by_id.insert(id, Slab { resource, gpu, free, used: 0 });
-                (id, at)
+                s = slabs();
+                match first_fit(&mut s) {
+                    Some(f) => {
+                        unused = Some(resource);
+                        f
+                    }
+                    None => {
+                        // SAFETY: a live buffer.
+                        let gpu = unsafe { resource.GetGPUVirtualAddress() };
+                        let mut free = Runs::new(whole);
+                        let at = free.take(len)?;
+                        let id = s.next;
+                        s.next += 1;
+                        s.by_id.insert(id, Slab { resource, gpu, free, used: 0 });
+                        (id, at)
+                    }
+                }
             }
         };
         let b = s.by_id.get_mut(&id)?;
         b.used += len;
         let (resource, gpu) = (b.resource.clone(), b.gpu + at);
+        drop(s);
+        if let Some(r) = unused {
+            crate::host::retire(r);
+        }
         Some(Lease { slab: id, at, len, resource, gpu })
     }
 }
@@ -998,8 +1018,8 @@ impl Drop for Lease {
 // Lock order: the title's arena lock (taken inside its size and owns entries, `crate::bvh`)
 // is never taken while a lock of this module is held; [`BLOCKS`] is taken alone, or before
 // [`MAP`]'s ([`range_at`] lets it go first; [`freed`] takes them one after the other); the
-// slabs' lock ([`SLABS`]) is held while a structure buffer is made, which takes no other lock
-// of this module. A structure dropped under [`MAP`]'s lock gives its range back ([`SLABS`], the
+// slabs' lock ([`SLABS`]) is let go while a structure buffer is made ([`Lease::take`]). A
+// structure dropped under [`MAP`]'s lock gives its range back ([`SLABS`], the
 // positions' pool): those are taken after [`MAP`]'s there and never before it. The reserved
 // buffers' lock (`crate::sparse`) comes after every lock of this module: a span is taken or
 // dropped under any of them or none (a record, a range, what a top level holds or a heap slot
