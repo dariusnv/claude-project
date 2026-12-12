@@ -4034,6 +4034,22 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     blocked_by(&snapshot.written, &snapshot.by_copy, runs)
 }
 
+/// [`Host::submit`]'s lists, ends of groups and groups of runs.
+type SubmitVecs = (Vec<Option<ID3D12CommandList>>, Vec<usize>, Vec<usize>);
+
+thread_local! {
+    /// The vectors of the thread's last submission, empty.
+    static SUBMIT_VECS: std::cell::RefCell<SubmitVecs> = std::cell::RefCell::default();
+}
+
+/// The vectors of a submission, emptied, kept for the thread's next.
+fn keep_submit_vecs((mut lists, mut ends, mut groups_of): SubmitVecs) {
+    lists.reuse();
+    ends.reuse();
+    groups_of.reuse();
+    SUBMIT_VECS.set((lists, ends, groups_of));
+}
+
 /// The line's `written` and `by_copy` as they were under its lock, in
 /// vectors the thread keeps between snapshots ([`IN_AIR_KEPT`]).
 struct InAir {
@@ -7105,9 +7121,11 @@ impl Host {
         self.object_send(this_submission);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
-        let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
-        // Where each run's lists start in `lists`.
-        let mut firsts = Vec::with_capacity(runs.len());
+        // The submission's lists; where groups of them end
+        // ([`Host::send_groups`]), and per run the group its list is in.
+        let (mut lists, mut ends, mut groups_of) = SUBMIT_VECS.take();
+        lists.reserve(2 * runs.len());
+        groups_of.reserve(runs.len());
         // Reuse the submitting thread's `Batch` capacity across submissions.
         thread_local! {
             static BATCH_POOL: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
@@ -7196,10 +7214,6 @@ impl Host {
             usize,
             Vec<(ID3D12Resource, u64, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
         )> = Vec::new();
-        // Where groups of `lists` end ([`Host::send_groups`]), and per run
-        // the group its list is in.
-        let mut ends: Vec<usize> = Vec::new();
-        let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
             // Fills of this list to be done on the CPU once the flights
@@ -7220,7 +7234,6 @@ impl Host {
                 }
             }
             let had_deferred = list.run_deferred(&mut batch);
-            firsts.push(lists.len());
             let repeat = list.repeat();
             if repeat.again
                 && repeat.syncs
@@ -7437,6 +7450,7 @@ impl Host {
                     writes.push((at, what, bytes, mark));
                 }
             }
+            keep_submit_vecs((lists, ends, groups_of));
             let sent = Sent {
                 number: this_submission,
                 queue,
@@ -7470,6 +7484,7 @@ impl Host {
                 }
             }
         }
+        keep_submit_vecs((lists, ends, groups_of));
         FINISHED.store(this_submission, Ordering::SeqCst);
         // SAFETY: a plain query.
         if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
