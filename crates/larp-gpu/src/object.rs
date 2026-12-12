@@ -71,8 +71,10 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
-    let _ = refs.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
-    refs.load(Ordering::Relaxed)
+    match refs.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)) {
+        Ok(n) => n - 1,
+        Err(_) => 0,
+    }
 }
 
 /// Answers an interface query (or any call handing out an object): a new
