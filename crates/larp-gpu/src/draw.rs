@@ -245,7 +245,7 @@ pub(crate) struct State {
     root_fills: crate::host::FastMap<(u64, u64), (u64, (u64, u64))>,
     /// The blocks the list handed out to the title (`list.rs`,
     /// `allocate_upload`) since its reset.
-    upload_blocks: Vec<UploadBlock>,
+    upload_blocks: UploadBlocks,
     /// The host lists the recording was continued on (cuts at waits).
     part: u64,
     /// Vectors a bind fills and empties again ([`Scratch`]).
@@ -527,6 +527,41 @@ struct UploadBlock {
     /// offset there and the host GPU address. Made at the first bind, and
     /// again after a cut (the part before keeps its own memory).
     copy: Option<(ID3D12Resource, u64, u64)>,
+}
+
+/// The blocks a list handed out ([`UploadBlock`]), and the lowest start
+/// and the highest end among them (`u64::MAX` and 0 with none): an address
+/// outside those lies in none.
+struct UploadBlocks {
+    blocks: Vec<UploadBlock>,
+    span: (u64, u64),
+}
+
+impl Default for UploadBlocks {
+    fn default() -> Self {
+        UploadBlocks { blocks: Vec::new(), span: (u64::MAX, 0) }
+    }
+}
+
+impl UploadBlocks {
+    fn push(&mut self, block: UploadBlock) {
+        self.span = (self.span.0.min(block.start), self.span.1.max(block.start + block.len));
+        self.blocks.push(block);
+    }
+
+    fn reuse(&mut self) {
+        use crate::host::Reuse;
+        self.blocks.reuse();
+        self.span = (u64::MAX, 0);
+    }
+
+    /// The block `address` lies in.
+    fn index(&self, address: u64) -> Option<usize> {
+        if address < self.span.0 || address >= self.span.1 {
+            return None;
+        }
+        self.blocks.iter().position(|b| b.start <= address && address - b.start < b.len)
+    }
 }
 
 impl Drop for State {
@@ -1746,14 +1781,14 @@ fn root_view(
 /// shortcut: found again here, not taken from the list's slot.
 fn view_bias(
     roots: &[Root],
-    blocks: &[UploadBlock],
+    blocks: &UploadBlocks,
     slot: u8,
     offset: impl FnOnce(u64) -> Option<u64>,
 ) -> u32 {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
     };
-    if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
+    if blocks.index(address).is_some() {
         return (address & 15) as u32;
     }
     offset(address).map_or(0, |at| (at & 15) as u32)
@@ -2253,7 +2288,7 @@ impl State {
             + retained_vec_payload_bytes(built_pool)
             + retained_vec_payload_bytes(&singles.1)
             + retained_map_payload_bytes(list_views)
-            + retained_vec_payload_bytes(upload_blocks)
+            + retained_vec_payload_bytes(&upload_blocks.blocks)
             + retained_vec_payload_bytes(&scratch.values)
             + retained_vec_payload_bytes(&scratch.addresses)
             + retained_vec_payload_bytes(&scratch.constants)
@@ -2303,7 +2338,7 @@ impl State {
 
     /// Whether `address` lies in a block the list handed out.
     fn in_upload_block(&self, address: u64) -> bool {
-        self.upload_blocks.iter().any(|b| b.start <= address && address - b.start < b.len)
+        self.upload_blocks.index(address).is_some()
     }
 
     /// For a root view at `address` inside a block the list handed out:
@@ -2312,7 +2347,8 @@ impl State {
     /// of the block from there on. The bytes are filled when the list is
     /// submitted, once per block and host list.
     fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
-        let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
+        let i = self.upload_blocks.index(address)?;
+        let block = &mut self.upload_blocks.blocks[i];
         if block.copy.is_none() {
             let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
             list.defer_fill(to, block.start as *const u8, block.len as usize, false);
@@ -2751,7 +2787,7 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.mark_used();
         self.part += 1;
-        for block in &mut self.upload_blocks {
+        for block in &mut self.upload_blocks.blocks {
             block.copy = None;
         }
         self.set_again(list);
