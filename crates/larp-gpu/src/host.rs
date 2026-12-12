@@ -3485,9 +3485,19 @@ const SWEEP_SETTLE_MS: u64 = 5000;
 static IN_AIR: std::sync::RwLock<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
     std::sync::RwLock::new((Vec::new(), Vec::new()));
 
+/// The start of the first and the end of the last of [`IN_AIR`]'s
+/// `written` (`usize::MAX` and 0 with none), stored with it under its
+/// lock: memory outside them is in none, which [`flights_write`] answers
+/// without the lock.
+static IN_AIR_MIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+static IN_AIR_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The line's `written` and `by_copy` are these now.
 fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
+    use std::sync::atomic::Ordering::Release;
     let mut now = IN_AIR.write().unwrap_or_else(|e| e.into_inner());
+    IN_AIR_MIN.store(written.first().map_or(usize::MAX, |r| r.0), Release);
+    IN_AIR_MAX.store(written.last().map_or(0, |r| r.1), Release);
     now.0.clear();
     now.0.extend_from_slice(written);
     now.1.clear();
@@ -3497,6 +3507,10 @@ fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)])
 /// Whether title memory `[from, to)` lies in what flights in the air may
 /// write (with [`Host::execute_late`]).
 pub(crate) fn flights_write(from: usize, to: usize) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    if to <= IN_AIR_MIN.load(Acquire) || from >= IN_AIR_MAX.load(Acquire) {
+        return false;
+    }
     touches(&IN_AIR.read().unwrap_or_else(|e| e.into_inner()).0, from, to)
 }
 
