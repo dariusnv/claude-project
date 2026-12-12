@@ -970,9 +970,27 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
     let finished = finished();
+    let_go_finished_small(finished);
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
     crate::heaps::trim_idle();
+}
+
+/// The small lists whose submission has finished ([`SMALL_LISTS`]) give
+/// back their allocators and the copies they name, outside the pool's lock
+/// (an allocator's drop resets it), so that those copies can go
+/// (`crate::shadow::let_go_idle`) with no small list asked for.
+fn let_go_finished_small(finished: u64) {
+    let mut released = Vec::new();
+    {
+        let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, lease, _, held) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+            if lease.is_some() || !held.is_empty() {
+                released.push((lease.take(), std::mem::take(held)));
+            }
+        }
+    }
+    drop(released);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -4691,19 +4709,20 @@ impl Host {
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
-        let mut released_leases = Vec::new();
+        let mut released = Vec::new();
         let kept = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back
-            // outside `SMALL_LISTS` (allocator drop resets the allocator).
-            for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                if let Some(l) = lease.take() {
-                    released_leases.push(l);
+            // Those whose submission has finished give their allocators and
+            // the copies they name back outside `SMALL_LISTS` (allocator drop
+            // resets the allocator).
+            for (_, lease, _, held) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+                if lease.is_some() || !held.is_empty() {
+                    released.push((lease.take(), std::mem::take(held)));
                 }
             }
             pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
         };
-        drop(released_leases);
+        drop(released);
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::DIRECT)?,
