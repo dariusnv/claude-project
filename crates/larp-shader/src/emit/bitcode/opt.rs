@@ -29,7 +29,9 @@
 //!   selects those: the bits are the same. An integer constant with a
 //!   signalling NaN's bits is not made a float constant. A block whose
 //!   one way in is an unconditional branch continues the block it comes
-//!   from.
+//!   from. What only one side of a select reads, through instructions read
+//!   once that cannot trap, takes that side of a select on the same
+//!   condition among them.
 //! - [`REUSE`]: an instruction without an effect whose operands are those
 //!   of an earlier one that every path to it has run gives that one's
 //!   result (a descriptor handle made again in each block, an index clamped
@@ -560,6 +562,7 @@ impl Module {
                     changed |= self.simplify_guarded_uses();
                     changed |= self.prune();
                     changed |= self.merge_linear_blocks();
+                    changed |= self.narrow_guarded_selects();
                 }
                 if !changed {
                     break;
@@ -2375,6 +2378,138 @@ impl Module {
                 };
                 self.insts[i as usize].op = Op::Select(c, x, y);
                 changed = true;
+            }
+        }
+        changed
+    }
+
+    /// [`FOLD`]: what one side of a select reads alone, through
+    /// instructions that one reader each has, that have no effect and cannot
+    /// trap (no division), counts only where the select's condition picks
+    /// that side; a select on the same condition among them gives that
+    /// side's operand there. Returns whether an instruction changed.
+    fn narrow_guarded_selects(&mut self) -> bool {
+        let reached = self.reached();
+        let mut conds: FxHashMap<V, u32> = FxHashMap::default();
+        let mut shared = false;
+        for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+            for &i in &blk.body {
+                if let Op::Select(c, _, _) = self.insts[i as usize].op {
+                    let n = conds.entry(c).or_insert(0);
+                    *n += 1;
+                    shared |= *n == 2;
+                }
+            }
+        }
+        if !shared {
+            return false;
+        }
+        let effects = self.effects();
+        let mut uses = vec![0u32; self.insts.len()];
+        for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        uses[u as usize] += 1;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(u), _, _)) = blk.term {
+                uses[u as usize] += 1;
+            }
+        }
+        let passes_through = |insts: &[Inst], i: u32| match insts[i as usize].op {
+            Op::Bin(op, ..) => !matches!(op, Bin::SDiv | Bin::UDiv | Bin::URem),
+            Op::Cast(..) | Op::Cmp(..) | Op::Extract(..) | Op::Select(..) => true,
+            Op::Call(f, _) => effects[f as usize] == Effect::Pure,
+            _ => false,
+        };
+        // An instruction no one reads any more no longer reads its operands.
+        let drop_dead = |dead: &mut Vec<u32>, uses: &mut [u32], insts: &[Inst]| {
+            while let Some(d) = dead.pop() {
+                let pure = match &insts[d as usize].op {
+                    Op::Call(f, _) => effects[*f as usize] == Effect::Pure,
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
+                    _ => true,
+                };
+                if !pure {
+                    continue;
+                }
+                for_each_operand(&insts[d as usize].op, |v| {
+                    if let V::Inst(o) = v
+                        && uses[o as usize] > 0
+                    {
+                        uses[o as usize] -= 1;
+                        if uses[o as usize] == 0 {
+                            dead.push(o);
+                        }
+                    }
+                });
+            }
+        };
+        let mut changed = false;
+        let mut dead = Vec::new();
+        let mut seen = vec![0u32; self.insts.len()];
+        let mut stamp = 0u32;
+        let mut stack: Vec<(V, bool)> = Vec::new();
+        for b in (0..self.blocks.len()).rev().filter(|&b| reached[b]) {
+            for k in (0..self.blocks[b].body.len()).rev() {
+                let s = self.blocks[b].body[k];
+                let Op::Select(cond, t, f) = self.insts[s as usize].op else {
+                    continue;
+                };
+                if conds.get(&cond).copied().unwrap_or(0) < 2 {
+                    continue;
+                }
+                stamp += 1;
+                stack.clear();
+                stack.push((t, true));
+                stack.push((f, false));
+                while let Some((v, side)) = stack.pop() {
+                    let V::Inst(u) = v else { continue };
+                    if uses[u as usize] != 1 || seen[u as usize] == stamp || !passes_through(&self.insts, u) {
+                        continue;
+                    }
+                    seen[u as usize] = stamp;
+                    // The operand a select on `cond` gives on this side.
+                    let picked = |insts: &[Inst], x: V| match x {
+                        V::Inst(j) => match insts[j as usize].op {
+                            Op::Select(c2, t2, f2) if c2 == cond => {
+                                let p = if side { t2 } else { f2 };
+                                (p != x).then_some((j, p))
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let mut op = self.insts[u as usize].op.clone();
+                    let mut narrowed = false;
+                    map_operands(&mut op, |x| {
+                        let Some((j, p)) = picked(&self.insts, x) else {
+                            if matches!(x, V::Inst(_)) {
+                                stack.push((x, side));
+                            }
+                            return x;
+                        };
+                        if uses[j as usize] > 0 {
+                            uses[j as usize] -= 1;
+                            if uses[j as usize] == 0 {
+                                dead.push(j);
+                            }
+                        }
+                        if let V::Inst(n) = p {
+                            uses[n as usize] += 1;
+                            stack.push((p, side));
+                        }
+                        drop_dead(&mut dead, &mut uses, &self.insts);
+                        narrowed = true;
+                        p
+                    });
+                    if narrowed {
+                        self.insts[u as usize].op = op;
+                        changed = true;
+                    }
+                }
             }
         }
         changed
