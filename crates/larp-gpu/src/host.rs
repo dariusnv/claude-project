@@ -61,8 +61,31 @@ struct TargetViews {
     uavs: ID3D12DescriptorHeap,
 }
 
+/// What this thread last made at each of its target slots
+/// ([`TargetViews`]), the render target slots and then the depth slot: the
+/// resource (held, so no other resource takes its address meanwhile) and
+/// the description's words. A view asked again of the same resource with
+/// the same description is the one in the slot.
+type TargetMade = [Option<(Option<ID3D12Resource>, Option<[u32; 10]>)>; TARGET_SLOTS as usize + 1];
+
 thread_local! {
     static TARGET_VIEWS: std::cell::OnceCell<TargetViews> = const { std::cell::OnceCell::new() };
+    static TARGET_MADE: std::cell::RefCell<TargetMade> = const { std::cell::RefCell::new([const { None }; TARGET_SLOTS as usize + 1]) };
+}
+
+/// Whether this thread's target slot `at` ([`TARGET_MADE`]) holds the view
+/// of `resource` with the description `words` already; if not, it is
+/// noted as holding it, for the caller to make.
+fn made_before(at: usize, resource: Option<&ID3D12Resource>, words: Option<[u32; 10]>) -> bool {
+    TARGET_MADE.with_borrow_mut(|made| {
+        let same = made[at]
+            .as_ref()
+            .is_some_and(|(r, w)| r.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) && *w == words);
+        if !same {
+            made[at] = Some((resource.cloned(), words));
+        }
+        same
+    })
 }
 
 pub(crate) struct Host {
@@ -7471,33 +7494,28 @@ impl Host {
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         // (A list binds no more targets than there are slots.)
         let slot = slot % TARGET_SLOTS;
+        let mut handle = self.target_views().0;
+        handle.ptr += (slot * self.rtv_size) as usize;
+        let words = desc.map(crate::descriptor::host::view_words);
+        if made_before(slot as usize, resource, words) {
+            return handle;
+        }
         // A view of a mip or slice the host texture does not have is a
         // typed null view instead (`descriptor::host::in_texture`: a render
         // target view's description is laid out as an unordered access
         // view's): the host would draw into memory that is not the
         // texture's.
-        let resource = match (resource, desc) {
-            (Some(texture), Some(d))
-                if !crate::descriptor::host::in_texture(
-                    texture,
-                    &crate::descriptor::host::view_words(d),
-                    2,
-                    true,
-                ) =>
-            {
-                None
-            }
+        let resource = match (resource, words) {
+            (Some(texture), Some(words)) if !crate::descriptor::host::in_texture(texture, &words, 2, true) => None,
             _ => resource,
         };
         // SAFETY: a slot of this thread's heap and a live resource, or none
         // with a description (a typed null view).
         unsafe {
-            let mut handle = self.target_views().0;
-            handle.ptr += (slot * self.rtv_size) as usize;
             self.device
                 .CreateRenderTargetView(resource, desc.map(|d| d as *const _), handle);
-            handle
         }
+        handle
     }
 
     /// A host depth view of `resource` in this thread's depth slot, valid
@@ -7508,13 +7526,16 @@ impl Host {
         resource: &ID3D12Resource,
         desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let handle = self.target_views().1;
+        if made_before(TARGET_SLOTS as usize, Some(resource), desc.map(crate::descriptor::host::view_words)) {
+            return handle;
+        }
         // SAFETY: this thread's depth slot and a live resource.
         unsafe {
-            let handle = self.target_views().1;
             self.device
                 .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
-            handle
         }
+        handle
     }
 
     /// This thread's own non-shader-visible unordered access slot, valid until
