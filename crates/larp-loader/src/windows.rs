@@ -218,33 +218,41 @@ impl LoadedImage {
         self.write_slots(&slots)
     }
 
-    /// The IAT slot (RVA) of the import of a DLL whose name holds `dll`
-    /// (any case) and whose symbol name holds `symbol`, and the address it
-    /// was bound to; None if the image has no such import.
-    pub fn bound_import(&self, dll: &str, symbol: &str) -> Option<(u32, usize)> {
+    /// The IAT slots (RVAs) of the imports, delay-loaded ones last, of a
+    /// DLL whose name holds `dll` (any case) and whose symbol name holds
+    /// `symbol`.
+    fn import_slots<'a>(&'a self, dll: &str, symbol: &'a str) -> impl Iterator<Item = u32> + 'a {
         let dll = dll.to_ascii_lowercase();
-        let entry = self
-            .info
+        self.info
             .imports
             .iter()
-            .filter(|m| m.dll.to_ascii_lowercase().contains(&dll))
+            .chain(&self.info.delay_imports)
+            .filter(move |m| m.dll.to_ascii_lowercase().contains(&dll))
             .flat_map(|m| &m.entries)
-            .find(|e| matches!(&e.symbol, ImportSymbol::Name { name, .. } if name.contains(symbol)))?;
-        let slot = (self.base() + entry.iat_slot_rva as usize) as *const u64;
-        // SAFETY: the parser only yields slots inside the image, which are
-        // readable once mapped.
-        Some((entry.iat_slot_rva, unsafe { slot.read_volatile() } as usize))
+            .filter(move |e| matches!(&e.symbol, ImportSymbol::Name { name, .. } if name.contains(symbol)))
+            .map(|e| e.iat_slot_rva)
     }
 
-    /// Puts `hook` in the IAT slot [`Self::bound_import`] finds, once
-    /// imports are bound; returns what the slot held (the function to call
-    /// on). None if the image has no such import. The title must not run
-    /// yet.
+    /// The first IAT slot (RVA) [`Self::import_slots`] finds, and the
+    /// address it was bound to; None if the image has no such import.
+    pub fn bound_import(&self, dll: &str, symbol: &str) -> Option<(u32, usize)> {
+        let rva = self.import_slots(dll, symbol).next()?;
+        let slot = (self.base() + rva as usize) as *const u64;
+        // SAFETY: the parser only yields slots inside the image, which are
+        // readable once mapped.
+        Some((rva, unsafe { slot.read_volatile() } as usize))
+    }
+
+    /// Puts `hook` in every IAT slot [`Self::import_slots`] finds, once
+    /// imports are bound; returns what the first one held (the function to
+    /// call on). None if the image has no such import. The title must not
+    /// run yet.
     pub fn hook_import(&self, dll: &str, symbol: &str, hook: usize) -> Result<Option<usize>> {
-        let Some((rva, original)) = self.bound_import(dll, symbol) else {
+        let Some((_, original)) = self.bound_import(dll, symbol) else {
             return Ok(None);
         };
-        self.write_slots(&[(rva, hook)])?;
+        let slots: Vec<(u32, usize)> = self.import_slots(dll, symbol).map(|rva| (rva, hook)).collect();
+        self.write_slots(&slots)?;
         Ok(Some(original))
     }
 
