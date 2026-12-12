@@ -6633,8 +6633,10 @@ impl<'a> Lower<'a> {
         let not_helper = self.s.m.bin(c, Bin::Xor, helper, t);
         let own = self.s.m.bin(c, Bin::And, own, not_helper);
         let own = self.s.m.cast(c, Cast::ZExt, own, self.s.t.i32);
-        let mut any = own;
-        for n in 0..4 {
+        // (the four lanes of the quad, this one among them)
+        let k0 = self.s.m.i32(0);
+        let mut any = self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, self.s.t.i32, 122, &[own, k0]);
+        for n in 1..4 {
             let kn = self.s.m.i32(n);
             let read = self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, self.s.t.i32, 122, &[own, kn]);
             any = self.s.m.bin(c, Bin::Or, any, read);
