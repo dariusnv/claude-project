@@ -820,8 +820,7 @@ impl Views {
     /// without a resource (0: all).
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
         let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
-        let fresh = !self.index.contains_key(&view);
-        let words = self.entry_made(view);
+        let (words, fresh) = self.entry_made(view);
         if ownerless && fresh {
             self.ownerless.push_back((words[0], words[1]));
             while cap != 0 && self.ownerless.len() > cap {
@@ -840,20 +839,22 @@ impl Views {
     /// frame, so telling the heap pass to remake them would null a slot
     /// the title has not replaced yet.
     fn free_ownerless(&mut self, i: u32, generation: u32) {
-        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+        let Some((view, current)) = self.list.get(i as usize) else {
             return;
         };
-        if current != generation || self.index.get(&view) != Some(&i) {
+        if *current != generation || self.index.get(view) != Some(&i) {
             return;
         }
-        self.index.remove(&view);
+        self.index.remove(view);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         self.free.push(i);
     }
 
-    fn entry_made(&mut self, view: View) -> [u32; 2] {
-        let i = match self.index.get(&view) {
-            Some(&i) => i,
+    /// The record words of `view` as a table entry, and whether its entry
+    /// was made now.
+    fn entry_made(&mut self, view: View) -> ([u32; 2], bool) {
+        let (i, fresh) = match self.index.get(&view) {
+            Some(&i) => (i, false),
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
@@ -869,10 +870,10 @@ impl Views {
                     self.by_resource.entry(r).or_default().push(i);
                 }
                 self.index.insert(view, i);
-                i
+                (i, true)
             }
         };
-        [i, self.list[i as usize].1]
+        ([i, self.list[i as usize].1], fresh)
     }
 }
 
