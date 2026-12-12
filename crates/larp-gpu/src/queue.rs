@@ -36,7 +36,7 @@ struct Queue {
     desc: QueueDesc,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
-    held: std::sync::Mutex<Vec<Held>>,
+    held: std::sync::Mutex<std::collections::VecDeque<Held>>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
@@ -150,7 +150,7 @@ fn watch_values() {
             waiting.iter().any(|&q| {
                 // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
                 let held = unsafe { &(*(q as *const Queue)).held };
-                held.try_lock().is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
+                held.try_lock().is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
             })
         });
         if met {
@@ -235,7 +235,7 @@ fn submit_cut(this: This, lists: &[This]) {
             let mut held = lock(&queue(this).held);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order, [0; 2]));
+                held.push_back(Held::Run(taken, order, [0; 2]));
             }
         }
         let mut waiting = lock(waiting_queues());
@@ -258,7 +258,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     if held.is_empty() {
         return false;
     }
-    held.push(what());
+    held.push_back(what());
     true
 }
 
@@ -277,7 +277,7 @@ fn drain_held(all: bool) {
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
             loop {
-                let met = match held.first() {
+                let met = match held.front() {
                     None => break,
                     Some(Held::Wait(fence, value))
                         if !all && crate::fence::value(fence.as_this()) < *value =>
@@ -293,7 +293,8 @@ fn drain_held(all: bool) {
                     },
                     Some(_) => None,
                 };
-                match held.remove(0) {
+                let Some(first) = held.pop_front() else { break };
+                match first {
                     Held::Wait(..) => {}
                     Held::Value(_) => {
                         // The part behind the wait goes behind the write
@@ -349,12 +350,12 @@ fn drain_held(all: bool) {
                                     break;
                                 }
                                 for _ in 0..peek {
-                                    match held.remove(0) {
-                                        Held::Wait(..) | Held::Value(_) => {}
+                                    match held.pop_front() {
+                                        Some(Held::Wait(..) | Held::Value(_)) => {}
                                         _ => unreachable!(),
                                     }
                                 }
-                                if let Held::Run(more_lists, more_order, more_after) = held.remove(0) {
+                                if let Some(Held::Run(more_lists, more_order, more_after)) = held.pop_front() {
                                     after[0] = after[0].max(gate_after[0]).max(more_after[0]);
                                     after[1] = after[1].max(gate_after[1]).max(more_after[1]);
                                     let base = lists.len();
@@ -652,7 +653,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind {
-                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
+                held.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), value));
             }
             behind
         };
