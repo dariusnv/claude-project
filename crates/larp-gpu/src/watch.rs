@@ -879,11 +879,10 @@ pub(crate) fn views_mapped(at: usize, len: usize) {
 /// Not if the guards' lock is held (by this thread, or another): the
 /// caller reads through the kernel.
 ///
-/// 0 if it is; else why not: 1 the guards'
-/// lock is held, 2 some block is view memory the guards know but not
-/// read-only by us now (open for writing, absent, an alias), 3 some block
-/// is memory the guards do not keep (write-watched heaps, windows outside
-/// title memory, anything else).
+/// 0 if it is; else why not: 1 the guards' lock is held, 3 some block is
+/// not read-only by us now (view memory open for writing, absent or an
+/// alias; memory the guards do not keep: write-watched heaps, windows
+/// outside title memory, anything else).
 pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
     if len == 0 {
         return 3;
@@ -894,13 +893,7 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return 1,
     };
-    if first_missing(&g.protected, first, last) == last {
-        return 0;
-    }
-    let known = |b: &usize| {
-        g.protected.contains(b) || g.absent.contains(b) || g.views.contains(b) || g.alias.contains_key(b) || g.alias_of.contains_key(b)
-    };
-    if (first..last).all(|b| known(&b)) { 2 } else { 3 }
+    if first_missing(&g.protected, first, last) == last { 0 } else { 3 }
 }
 
 /// Sets one block's protection; true if it was set.
