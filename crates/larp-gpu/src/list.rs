@@ -552,8 +552,12 @@ fn cut(this: This, wait: ValueWait) {
 /// the purpose and writes them every frame (its cross-queue fences), so a
 /// slot is named by the first frame's waits; a write into a slot no wait
 /// has named yet counts when its flight has run, later than its place,
-/// never earlier.
+/// never earlier. Words are never taken out, so a copy of the set is
+/// what it held then; [`WAITED_VERSION`] counts its changes.
 static WAITED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+
+/// Raised, under [`WAITED`]'s lock, each time a word is added to it.
+static WAITED_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Notes the memory `wait` reads ([`WAITED`]).
 fn waited_at(wait: &ValueWait) {
@@ -563,19 +567,31 @@ fn waited_at(wait: &ValueWait) {
     }
     let mut waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
     let words = waited.get_or_insert_with(Default::default);
+    let mut added = false;
     for word in (address as u64 & !7..address as u64 + bytes as u64).step_by(8) {
-        words.insert(word);
+        added |= words.insert(word);
+    }
+    if added {
+        WAITED_VERSION.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 
 /// Whether a value wait has named any of the `bytes` at `address`
-/// ([`WAITED`]).
+/// ([`WAITED`]). Each thread asks its own copy of the set, taken again
+/// under the lock when [`WAITED_VERSION`] has moved since.
 fn waited(address: u64, bytes: usize) -> bool {
-    let waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(words) = waited.as_ref() else {
-        return false;
-    };
-    (address & !7..address + bytes as u64).step_by(8).any(|word| words.contains(&word))
+    thread_local! {
+        static SEEN: std::cell::RefCell<(u64, std::collections::HashSet<u64>)> = Default::default();
+    }
+    let version = WAITED_VERSION.load(std::sync::atomic::Ordering::Acquire);
+    SEEN.with_borrow_mut(|(seen, words)| {
+        if *seen != version {
+            let waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
+            *words = waited.clone().unwrap_or_default();
+            *seen = WAITED_VERSION.load(std::sync::atomic::Ordering::Relaxed);
+        }
+        (address & !7..address + bytes as u64).step_by(8).any(|word| words.contains(&word))
+    })
 }
 
 /// A bottom-of-pipe value write into memory a value wait has named
