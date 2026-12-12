@@ -289,6 +289,8 @@ pub(crate) struct Shader {
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
+    /// Whether the user-data buffer's handle was made (its annotation awaits its size).
+    user_data_annotated: bool,
     main: V,
     pub entry: usize,
     /// Raw byte offsets already at most [`RAW_MOST`] (`lower.rs`
@@ -378,6 +380,7 @@ impl Shader {
             wave_size: None,
             lds_dwords: 0,
             lds: None,
+            user_data_annotated: false,
             main,
             entry,
             capped: Default::default(),
@@ -510,6 +513,7 @@ impl Shader {
             &[bind, i, f],
         );
         // The size is known in `finish`, which fixes this placeholder.
+        self.user_data_annotated = true;
         self.annotate(block, h, 13, u32::MAX)
     }
 
@@ -1118,13 +1122,16 @@ impl Shader {
         container::build(&parts)
     }
 
-    /// The user-data buffer's annotation carries its size, known only now.
+    /// The user-data buffer's annotation carries its size, known only now (where the
+    /// handle was made).
     fn fix_user_data_size(&mut self, size: u32) {
+        if !self.user_data_annotated {
+            return;
+        }
         let old = [self.m.i32(13), self.m.i32(u32::MAX)];
         let old = self.m.aggregate(self.t.props, &old);
         let new = [self.m.i32(13), self.m.i32(size)];
-        let new = self.m.aggregate(self.t.props, &new);
-        self.m.replace_const(old, new);
+        self.m.set_aggregate(old, &new);
     }
 
     fn signature_md(&mut self, elements: Vec<SigElement>) -> Option<Md> {

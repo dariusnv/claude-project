@@ -614,11 +614,22 @@ impl Module {
         bound.min(type_max)
     }
 
-    /// Gives constant `old` the content of `new` (both stay valid).
-    pub fn replace_const(&mut self, old: V, new: V) {
-        if let (V::Const(o), V::Const(n)) = (old, new) {
-            self.consts[o as usize] = self.consts[n as usize].clone();
+    /// Gives the constant aggregate `old` the constant `fields` in place (no new row).
+    pub fn set_aggregate(&mut self, old: V, fields: &[V]) {
+        let V::Const(o) = old else { return };
+        let ids = fields
+            .iter()
+            .map(|f| match f {
+                V::Const(i) => *i,
+                _ => panic!("aggregate of a non-constant"),
+            })
+            .collect();
+        let ty = self.consts[o as usize].0;
+        let key = std::mem::replace(&mut self.consts[o as usize], (ty, Const::Aggregate(ids)));
+        if self.const_ids.get(&key) == Some(&o) {
+            self.const_ids.remove(&key);
         }
+        self.const_ids.entry(self.consts[o as usize].clone()).or_insert(o);
     }
 
     /// Looks up an already-declared `dx.op.<name>` function without allocating
