@@ -1511,11 +1511,14 @@ struct Named {
     /// A command of the list writes it, or a barrier of the title's in the
     /// list takes it to a layout the title writes it in.
     write: bool,
+    /// The title texture of the list's last use of it that is in
+    /// [`Deferred`]'s `wrote` (0: none yet).
+    wrote_noted: usize,
 }
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, write: false }
+        Named { _copy: copy.clone(), last: 0, write: false, wrote_noted: 0 }
     }
 }
 
@@ -7657,26 +7660,31 @@ impl HostList {
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
         }
-        if crate::copyback::writes(legal) {
-            self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
-        }
         // (By what the title asks: unordered access to a depth texture,
         // which its host copy's flags do not allow, writes its twin.)
         let write = wanted & WRITE_STATES != 0;
         let class = use_class(wanted);
-        // A read of a texture the list read last: the same use again.
+        // A read of a texture the list read last: the same use again. (A
+        // write for the copy back is never a read.)
         let key = std::sync::Arc::as_ptr(copy) as usize;
         let lately = &self.read_lately[place_of_64(key)];
         if class == TEXTURE_READ && lately.load(Ordering::Relaxed) == key {
             return false;
         }
-        let before = {
+        let (before, note) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             let n = named.entry(key).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
             n.write |= write;
-            before
+            let note = crate::copyback::writes(legal) && n.wrote_noted != resource as usize;
+            if note {
+                n.wrote_noted = resource as usize;
+            }
+            (before, note)
         };
+        if note {
+            self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
+        }
         if class == TEXTURE_READ {
             lately.store(key, Ordering::Relaxed);
         } else if lately.load(Ordering::Relaxed) == key {
