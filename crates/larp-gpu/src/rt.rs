@@ -1611,10 +1611,13 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
 /// then the info type). Asks of another type are not answered (the first of each
 /// type said once).
 fn post_asks(d: u64) -> Vec<u64> {
-    let (Some(n), Some(at)) = (read::<u32>(d + 0x30), read::<u64>(d + 0x38)) else { return Vec::new() };
+    // (+0x34 is padding, between the two)
+    let Some([n, _, low, high]) = read::<[u32; 4]>(d + 0x30) else { return Vec::new() };
+    let at = u64::from(low) | u64::from(high) << 32;
     let mut asks = Vec::new();
     for p in 0..u64::from(n.min(16)) {
-        let (Some(dest), Some(kind)) = (read::<u64>(at + p * 16), read::<u32>(at + p * 16 + 8)) else { continue };
+        let Some([low, high, kind]) = read::<[u32; 3]>(at + p * 16) else { continue };
+        let dest = u64::from(low) | u64::from(high) << 32;
         if dest == 0 {
             continue;
         }
@@ -1910,11 +1913,8 @@ struct Header {
 }
 
 fn header(at: u64) -> Option<Header> {
-    let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
-        (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
-    else {
-        return None;
-    };
+    let [kind, flags, count, layout, low, high] = read::<[u32; 6]>(at)?;
+    let descs = u64::from(low) | u64::from(high) << 32;
     if count > 0 && layout != 0 {
         return None;
     }
@@ -1950,17 +1950,17 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Option<Described> {
-    let r = read::<u32>;
-    let r64 = read::<u64>;
-    if r(g)? != 0 {
+    let w = read::<[u32; 14]>(g)?;
+    let r64 = |i: usize| u64::from(w[i]) | u64::from(w[i + 1]) << 32;
+    if w[0] != 0 {
         return None;
     }
-    let flags = r(g + 4)?;
-    let transform = r64(g + 8)?;
-    let (index_format, vertex_format) = (r(g + 16)?, r(g + 20)?);
-    let (indices, vertices) = (r(g + 24)?, r(g + 28)?);
-    let (ib, vb) = (r64(g + 32)?, r64(g + 40)?);
-    let stride_word = r64(g + 48)?;
+    let flags = w[1];
+    let transform = r64(2);
+    let (index_format, vertex_format) = (w[4], w[5]);
+    let (indices, vertices) = (w[6], w[7]);
+    let (ib, vb) = (r64(8), r64(10));
+    let stride_word = r64(12);
     // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
     // index buffer's triangles.
     let stride = stride_word & 0x7FFF;
