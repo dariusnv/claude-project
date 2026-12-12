@@ -443,10 +443,6 @@ pub(crate) fn quad_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
-pub(crate) fn note_frame_duration_us(us: u64) {
-    make::note_frame_duration_us(us);
-}
-
 /// The stage's container, if it has one.
 fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
     if code.code.is_null() || code.size == 0 {

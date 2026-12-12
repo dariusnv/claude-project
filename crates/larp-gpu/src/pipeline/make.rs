@@ -169,12 +169,8 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
-    /// Whether this pipeline's key has been registered in `BY_KEY_WARM`.
-    pair_registered: AtomicBool,
     /// Last frame synced to `LRU_ENTRIES` (`u64::MAX` = never / evicted).
     last_lru_frame: AtomicU64,
-    /// Last frame `note_warm_pair_and_rehydrate` ran for this pipeline.
-    last_warm_frame: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -207,9 +203,7 @@ impl Pending {
             dropped_once: AtomicBool::new(false),
             done: AtomicBool::new(false),
             base: None,
-            pair_registered: AtomicBool::new(false),
             last_lru_frame: AtomicU64::new(u64::MAX),
-            last_warm_frame: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -229,9 +223,7 @@ impl Pending {
             dropped_once: AtomicBool::new(false),
             done: AtomicBool::new(false),
             base: Some(base.clone()),
-            pair_registered: AtomicBool::new(false),
             last_lru_frame: AtomicU64::new(u64::MAX),
-            last_warm_frame: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -565,79 +557,6 @@ fn notify_done() {
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
-static WARM_PAIRS: std::sync::LazyLock<Mutex<HashMap<String, Vec<String>>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-static BY_KEY_WARM: std::sync::LazyLock<Mutex<HashMap<String, std::sync::Weak<Pending>>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-static LAST_PLAY_KEY: Mutex<Option<String>> = Mutex::new(None);
-static LAST_FRAME_US: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn note_frame_duration_us(us: u64) {
-    LAST_FRAME_US.store(us, Ordering::Relaxed);
-}
-
-fn register_pair_key(p: &Arc<Pending>) {
-    if p.computes() || p.lasting() || p.pair_registered.load(Ordering::Relaxed) {
-        return;
-    }
-    if !p.pair_registered.swap(true, Ordering::Relaxed) {
-        BY_KEY_WARM
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(p.key.clone(), Arc::downgrade(p));
-    }
-}
-
-fn note_warm_pair_and_rehydrate(p: &Arc<Pending>, frame: u64) {
-    if holding_input() || p.computes() || p.lasting() {
-        return;
-    }
-    if p.last_warm_frame.swap(frame, Ordering::Relaxed) == frame {
-        return;
-    }
-    let key = &p.key;
-    {
-        let mut prev_guard = LAST_PLAY_KEY.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = prev_guard.as_ref()
-            && prev != key
-        {
-            let mut pairs = WARM_PAIRS.lock().unwrap_or_else(|e| e.into_inner());
-            let list = pairs.entry(prev.clone()).or_default();
-            if !list.contains(key) && list.len() < 8 {
-                list.push(key.clone());
-            }
-        }
-        *prev_guard = Some(key.clone());
-    }
-    // Auto-pause background rehydration under runtime misses or > 26 ms frame pressure.
-    if IN_WAIT.load(Ordering::Relaxed) > 0
-        || HERE_NOW.load(Ordering::Relaxed) > 0
-        || LAST_FRAME_US.load(Ordering::Relaxed) > 26_000
-    {
-        return;
-    }
-    let next_keys = {
-        WARM_PAIRS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .cloned()
-    };
-    let Some(next_keys) = next_keys else { return };
-    let queue_busy = !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).requested.is_empty();
-    if queue_busy {
-        return;
-    }
-    let map = BY_KEY_WARM.lock().unwrap_or_else(|e| e.into_inner());
-    for nk in next_keys.into_iter().take(4) {
-        if let Some(target) = map.get(&nk).and_then(|w| w.upgrade())
-            && target.made.is_none()
-        {
-            start(&target, QUEUED);
-        }
-    }
-}
-
 fn effective_wait_budget(p: &Pending) -> Option<Duration> {
     if holding_input() || p.computes() || p.lasting() {
         return None;
@@ -653,7 +572,6 @@ fn effective_wait_budget(p: &Pending) -> Option<Duration> {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
     let frame = crate::frame::current();
-    register_pair_key(p);
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
@@ -666,7 +584,6 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
             super::created::note_drawn(&p.key);
         }
     }
-    note_warm_pair_and_rehydrate(p, frame);
     if let Some(cached) = p.made.get_cloned() {
         if cached.is_some() {
             lru_record(p, frame);
