@@ -185,11 +185,19 @@ fn run() {
     let mut later_until = [None::<Instant>; N];
     let mut failed_until = [None::<Instant>; N];
     let mut failures = [0u32; N];
+    let mut warmed = false;
     loop {
         let now = Instant::now();
         let asked: [u64; N] = std::array::from_fn(|i| PENDING[i].load(Acquire));
         let i = match next_job(&asked, URGENT.load(Acquire), &later_until, &failed_until, now, now_ms()) {
             Pick::Run(i) => i,
+            // Idle the first time: the pipeline of the dispatch split, made
+            // before a recording thread needs it.
+            _ if !warmed => {
+                warmed = true;
+                let _ = catch_unwind(crate::indirect::warm);
+                continue;
+            }
             Pick::SleepUntil(t) => {
                 std::thread::park_timeout(t.saturating_duration_since(now));
                 continue;

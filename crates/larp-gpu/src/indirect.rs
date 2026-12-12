@@ -74,6 +74,13 @@ fn split() -> Option<&'static Split> {
         .as_ref()
 }
 
+/// Makes the split's pipeline if it is not made yet: on the thread of
+/// `crate::ahead`, not under its start (`make` asks for the host, which
+/// starts that thread).
+pub(crate) fn warm() {
+    let _ = split();
+}
+
 /// The split's pipeline: SRV t0 and UAV u0 at the root.
 fn make() -> windows::core::Result<Split> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
