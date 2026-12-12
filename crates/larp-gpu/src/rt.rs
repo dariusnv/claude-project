@@ -600,13 +600,14 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
     })
 }
 
-/// Maps `s` at `at`.
-fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
+/// Maps `s` at `at`; the structure it replaces.
+fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Structure> {
     let new = bottom(&s);
     let old = m.insert(at, s);
     if new != old.as_ref().and_then(bottom) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
+    old
 }
 
 /// Takes the structure mapped at `at` out.
@@ -2530,12 +2531,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                 continue;
             }
             // The structure mapped there now (its level, whether it takes updates, its size,
-            // buffer and address, its range of a slab): the map is not locked over the host's
-            // calls below.
-            let mapped = map_read()
-                .as_ref()
-                .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+            // buffer and address, its range of a slab, its copy's length): the map is not
+            // locked over the host's calls below.
+            let mapped = map_read().as_ref().and_then(|m| m.get(&job.dest)).map(|s| {
+                (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.range.as_ref().map(|r| r.len))
+            });
+            let mapped_copy = mapped.as_ref().and_then(|s| Some((s.4, s.6?)));
             let mut flags = job.flags;
             let update = flags & 0x20 != 0;
             if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
@@ -2563,10 +2564,26 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                         .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
                 },
             };
+            // A bottom level's copy: its bytes and triangles. Where the structure mapped there
+            // has no copy of that length at this address, a range for it is taken here, before
+            // the map's lock ([`allocate`] may map memory), and used below only if the
+            // structure there has no such copy still.
+            let copy = (!job.top).then(|| copy_len(&job.geometries));
+            let mut early = match (&placed, copy) {
+                (Some((_, gpu, _)), Some((len, triangles)))
+                    if triangles > 0 && !mapped_copy.is_some_and(|(g, l)| g == *gpu && l >= len) =>
+                {
+                    Some(allocate(len))
+                }
+                _ => None,
+            };
+            // A structure taken out or replaced below: dropped after the map's lock, as are an
+            // unused early range and the guard.
+            let _ended: Option<Structure>;
             let mut m = map();
             let m = m.get_or_insert_with(BTreeMap::new);
             let Some((resource, gpu, lease)) = placed else {
-                gone(m, job.dest);
+                _ended = gone(m, job.dest);
                 continue;
             };
             // The structure there now: the map does not change before `put` below.
@@ -2579,7 +2596,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                 let full = info.ResultDataMaxSizeInBytes;
                 let writes = if updating { current.map_or(full, |s| s.size) } else { full };
                 if writes > *spanned {
-                    gone(m, job.dest);
+                    _ended = gone(m, job.dest);
                     continue;
                 }
             }
@@ -2588,7 +2605,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                 // (an update the layer makes a full build needs the full build's scratch, more
                 // than the title gave it)
                 Some((_, range)) if need > range => {
-                    gone(m, job.dest);
+                    _ended = gone(m, job.dest);
                     continue;
                 }
                 Some((at, _)) => scratch_at.push(Ok(at)),
@@ -2624,25 +2641,27 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             // top level built before keeps the range it was built with, so a structure built
             // in place whose copy moved is read through its old copy until the next top-level
             // build: positions of before, bounded by that copy's own counts.
-            let range = if job.top {
-                job.array.clone()
-            } else {
-                let (len, triangles) = copy_len(&job.geometries);
-                let own = current
-                    .filter(|s| s.gpu == gpu)
-                    .and_then(|s| s.range.clone())
-                    .filter(|r| r.len >= len);
-                let range = if triangles == 0 {
-                    None
-                } else if let Some(own) = own {
-                    Some(own)
-                } else {
-                    allocate(len)
-                };
-                if let Some(r) = &range {
-                    writes.push((k, r.clone()));
+            let range = match copy {
+                None => job.array.clone(),
+                Some((len, triangles)) => {
+                    let own = current
+                        .filter(|s| s.gpu == gpu)
+                        .and_then(|s| s.range.clone())
+                        .filter(|r| r.len >= len);
+                    let range = if triangles == 0 {
+                        None
+                    } else if let Some(own) = own {
+                        Some(own)
+                    } else if let Some(early) = early.take() {
+                        early
+                    } else {
+                        allocate(len)
+                    };
+                    if let Some(r) = &range {
+                        writes.push((k, r.clone()));
+                    }
+                    range
                 }
-                range
             };
             // Its compacted size's qword.
             let slot = post.as_ref().filter(|_| compactable).map(|p| {
@@ -2657,7 +2676,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             // is its newest update's, [`Structure::compacted_size`])
             let (compacted, updated) =
                 if updating { (current.and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
-            put(
+            _ended = put(
                 m,
                 job.dest,
                 Structure {
