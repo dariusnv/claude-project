@@ -418,9 +418,6 @@ impl Memo {
 struct Scratch {
     /// A stage's user-data dwords ([`State::bind`]).
     values: Vec<u32>,
-    /// The tables' user-data dwords of a stage that reads its tables
-    /// through lists, by root parameter ([`State::table_lists`]).
-    made: Vec<(u8, u32)>,
     /// [`State::memory_ready`]: the root views' addresses and the root
     /// constants.
     addresses: Vec<u64>,
@@ -440,9 +437,8 @@ struct Scratch {
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed, kinds } = self;
+        let Scratch { values, addresses, constants, rtvs, words, starts, selected, viewed, kinds } = self;
         values.reuse();
-        made.reuse();
         addresses.reuse();
         constants.reuse();
         rtvs.reuse();
@@ -2166,7 +2162,6 @@ impl State {
             + retained_map_payload_bytes(list_views)
             + retained_vec_payload_bytes(upload_blocks)
             + retained_vec_payload_bytes(&scratch.values)
-            + retained_vec_payload_bytes(&scratch.made)
             + retained_vec_payload_bytes(&scratch.addresses)
             + retained_vec_payload_bytes(&scratch.constants)
             + retained_vec_payload_bytes(&scratch.rtvs)
@@ -3031,24 +3026,14 @@ impl State {
             STORES.set(t.stores);
             // A stage that reads a view descriptor through a table reads
             // its view tables through lists (`t<SLOT_TABLES>`).
-            let mut made = std::mem::take(&mut self.scratch.made);
-            made.clear();
             let list_view = if plan.lists {
-                match self.table_lists(list, plan, compute, &mut made) {
-                    Some(view) => Some(view),
-                    None => {
-                        made.clear();
-                        made.push((0, u32::MAX));
-                        None
-                    }
-                }
+                self.table_lists(list, plan, compute)
             } else {
                 self.sampler_tables(list, &plan.table_used, compute);
                 None
             };
             STORES.set(true);
-            if made.iter().any(|m| m.1 == u32::MAX) {
-                self.scratch.made = made;
+            if plan.lists && list_view.is_none() {
                 once!(
                     "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory or \
                      no free slot)"
@@ -3065,7 +3050,6 @@ impl State {
                 // CPU).
                 let writes = writes && t.stores_by_address;
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
-                    self.scratch.made = made;
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;
                 };
@@ -3089,13 +3073,15 @@ impl State {
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
-                    let listed = if u.root == RootType::Table {
-                        made.iter().find(|m| m.0 == u.slot)
+                    // A table read through a list: the list's byte offset in
+                    // the chunk times 8, from where the bind placed it.
+                    let listed = if list_view.is_some() && u.root == RootType::Table {
+                        self.scratch.starts.iter().find(|p| p.slot == u.slot)
                     } else {
                         None
                     };
                     values[u.index as usize] = match listed {
-                        Some(&(_, offset)) => offset,
+                        Some(p) => (p.offset * 8) as u32,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
@@ -3103,7 +3089,6 @@ impl State {
                 unsafe { self.sent.constants(list, compute, param, values_buf.as_slice()) };
                 values_buf.put_back(&mut self.scratch.values);
             }
-            self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -3761,17 +3746,16 @@ impl State {
     /// The view tables the stage of `t` reads, as lists of host view slots
     /// in the host list's scratch memory ([`Built`]). Returns the handle of
     /// the raw view of the scratch chunk that holds them (`t<SLOT_TABLES>`)
-    /// and puts into `made`, by root parameter, each table's user-data
-    /// dword: its list's byte offset in the chunk times 8. None if the stage
-    /// cannot run (no view heap, a table nothing described, no scratch
-    /// memory, no single slot); `made` is then as it was. `plan`: the
-    /// stage's tables, as its host pipeline laid them out.
+    /// and leaves in `Scratch::starts`, by root parameter, where each
+    /// table's list lies: its user-data dword is the list's byte offset in
+    /// the chunk times 8. None if the stage cannot run (no view heap, a
+    /// table nothing described, no scratch memory, no single slot). `plan`:
+    /// the stage's tables, as its host pipeline laid them out.
     fn table_lists(
         &mut self,
         list: &HostList,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
-        made: &mut Vec<(u8, u32)>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
@@ -3781,7 +3765,7 @@ impl State {
         words.clear();
         starts.clear();
         let lists = (&mut words, &mut starts, &mut selected, &mut viewed, &mut kinds);
-        let handle = self.stage_lists(list, plan, compute, made, lists);
+        let handle = self.stage_lists(list, plan, compute, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
@@ -3811,7 +3795,6 @@ impl State {
         list: &HostList,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
-        made: &mut Vec<(u8, u32)>,
         (words, starts, selected, viewed, kinds): (
             &mut Vec<u32>,
             &mut Vec<Placed>,
@@ -4066,8 +4049,9 @@ impl State {
                 }
             }
         };
-        if !lone {
-            made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
+        if lone {
+            // The one word stands for the view: no table reads it.
+            starts.clear();
         }
         Some(host.gpu_handle(view))
     }
