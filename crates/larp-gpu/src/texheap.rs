@@ -62,6 +62,7 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
+    fn larp_d3d12ma_allocation_size(device: *mut c_void, desc: *const D3D12_RESOURCE_DESC) -> u64;
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -111,15 +112,25 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
         .as_ref()
 }
 
+/// What the host's device answers a texture of `desc` takes, asked once
+/// per description for the run (the shim keeps the answers); `None` if it
+/// would not say.
+pub(crate) fn allocation_size(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC) -> Option<u64> {
+    // SAFETY: a live device and a whole description.
+    let bytes = unsafe { larp_d3d12ma_allocation_size(host.device.as_raw(), desc) };
+    (bytes != u64::MAX).then_some(bytes)
+}
+
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
-/// made for it). `None`, said once, if the allocator or the host refuses
-/// it.
+/// made for it), with the bytes of its piece (what the device answers the
+/// texture takes as placed). `None`, said once, if the allocator or the
+/// host refuses it.
 pub(crate) fn texture(
     host: &crate::host::Host,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, u64)> {
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
@@ -152,7 +163,7 @@ pub(crate) fn texture(
         return None;
     }
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
 
 fn small_candidate(desc: &D3D12_RESOURCE_DESC) -> bool {

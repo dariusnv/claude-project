@@ -1564,7 +1564,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // layout (`crate::barriers`): the title's barriers of it start
         // there.
         let layout = crate::barriers::made_in(r.host.layout, r.desc.flags & 6 == 6);
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts)) else {
+        let Some((texture, casts, _)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts)) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1844,13 +1844,14 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 /// `ID3D12Device10` in host layout `state` (the title's barriers name it,
 /// `crate::barriers`), with that list where the host casts, and without it
 /// (and none) where it does not or refuses it; one made for views placed in
-/// memory is the layer's own, placed in a heap in legacy state `state`.
+/// memory is the layer's own, placed in a heap in legacy state `state`,
+/// with the bytes of its piece (`crate::texheap::texture`).
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
     title: Option<&[u32]>,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>, Option<u64>)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -1882,8 +1883,8 @@ fn host_texture(
     // own, which the title's streaming would make by the thousand a second.
     let Some(title) = title else {
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
-        let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
-        return Some((texture, Box::default()));
+        let (texture, bytes) = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+        return Some((texture, Box::default(), Some(bytes)));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -1934,7 +1935,7 @@ fn host_texture(
             if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
                 crate::residency::set_resource(&host.device, &t, priority);
             }
-            Some((t, casts.into_boxed_slice()))
+            Some((t, casts.into_boxed_slice(), None))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
@@ -2468,12 +2469,13 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 }
 
 /// A host texture for a texture the title placed in memory, with the
-/// resource description `desc` (words), made in the copy destination state.
-pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+/// resource description `desc` (words), made in the copy destination state,
+/// and the bytes it takes of the card.
+pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None).map(|(t, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None).and_then(|(t, _, bytes)| Some((t, bytes?)))
 }
 
 /// Textures the title placed in its own memory and views without a

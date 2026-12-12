@@ -727,9 +727,7 @@ impl Hosted {
     /// `None`: no host, or the host would not say.
     pub(crate) fn bytes_estimate(&self) -> Option<u64> {
         let host = crate::host::host()?;
-        // SAFETY: a plain query on a live device.
-        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[self.desc]) };
-        (info.SizeInBytes != u64::MAX).then_some(info.SizeInBytes)
+        crate::texheap::allocation_size(host, &self.desc)
     }
 
     /// It is given to be made early: `false` if it was before
@@ -758,11 +756,7 @@ impl Hosted {
     /// Makes the texture (`by`: who asks), for [`Hosted::texture`] and
     /// [`Hosted::make_early`]. `None`: the host had no memory for it.
     fn make_texture(&self) -> Option<(ID3D12Resource, u64)> {
-        let host = crate::host::host()?;
-        let texture = crate::resource::placed_host_texture(&self.title)?;
-        // SAFETY: plain queries on a live resource and device.
-        let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[texture.GetDesc()]).SizeInBytes };
-        Some((texture, bytes))
+        crate::resource::placed_host_texture(&self.title)
     }
 
     /// The texture if it was made.

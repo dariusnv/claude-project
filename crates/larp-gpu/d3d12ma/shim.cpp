@@ -248,6 +248,11 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
 }
 
+// What the device answers `desc` takes (`allocation_info`, kept); `UINT64_MAX` if it would not say.
+extern "C" UINT64 larp_d3d12ma_allocation_size(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
+    return allocation_info(device, desc).SizeInBytes;
+}
+
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
 // allocator's own counts; no pass over its heaps).
 extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
