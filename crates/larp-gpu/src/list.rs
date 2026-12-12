@@ -117,7 +117,7 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    state: ListState,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -132,6 +132,27 @@ struct List {
     /// The title's waits for earlier work (pipeline sync 0x420) recorded
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
+}
+
+/// The draw state of a title list. No lock: a list is recorded by one
+/// thread at a time and is not submitted while it records (as [`cut`] takes
+/// the whole list), and no call uses the state from inside another's use of
+/// it (the lock that stood here would not have come back from that either).
+/// Every list call of the title's took and gave back that lock.
+struct ListState(std::cell::UnsafeCell<crate::draw::State>);
+
+impl ListState {
+    /// The state, for the one call that uses it now.
+    ///
+    /// # Safety
+    /// The caller is the thread recording the list or the one submitting
+    /// it, and holds no other reference to the state.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn get(&self) -> &mut crate::draw::State {
+        // SAFETY: the caller's.
+        unsafe { &mut *self.0.get() }
+    }
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -153,13 +174,13 @@ fn with_state_raw(
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
     let Some(list) = host_list(this) else { return };
-    // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the title passes one of our lists, from the thread that
+    // records it; `f` makes no call that uses the state again.
+    let state = unsafe { (*this.cast::<List>()).state.get() };
     if mark_used {
-        guard.mark_used();
+        state.mark_used();
     }
-    f(list, &mut guard);
+    f(list, state);
 }
 
 /// Runs `f` with the host list and draw state of a title list, if there
@@ -217,9 +238,11 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
-    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: a hooked call of the title's on the thread that records the
+    // list, outside its list calls.
+    let state = unsafe { list.state.get() };
     state.mark_used();
-    Some(f(host, &mut state))
+    Some(f(host, state))
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -479,10 +502,7 @@ fn cut(this: This, wait: ValueWait) {
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.0.get_mut().replay(host);
         crate::query::take_over(host, open);
     }
 }
@@ -571,10 +591,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.0.get_mut().replay(host);
         crate::query::take_over(host, open);
     }
 }
@@ -649,7 +666,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(list.state.0.get_mut(), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -743,7 +760,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(list.state.0.get_mut(), spare);
         let mut places = Vec::with_capacity(earlier.len() + 1);
         for part in earlier {
             places.push(taken.len());
@@ -851,7 +868,7 @@ fn new_list(
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
-            std::sync::Mutex::new(state)
+            ListState(std::cell::UnsafeCell::new(state))
         },
         earlier: Vec::new(),
         gate: Vec::new(),
