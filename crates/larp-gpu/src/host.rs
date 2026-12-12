@@ -3650,7 +3650,7 @@ fn plan_card_order(runs: &[&HostList]) {
     CARD_COPIES.with(|c| c.borrow_mut().clear());
     // The card copies go in a list of the card's own work.
     let card = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    let (written, by_copy, owners) = {
+    let (snapshot, owners) = {
         let line = line();
         if line.written.is_empty() {
             return;
@@ -3677,8 +3677,9 @@ fn plan_card_order(runs: &[&HostList]) {
                 }
             }
         }
-        (line.written.clone(), line.by_copy.clone(), owners)
+        (InAir::of(&line), owners)
     };
+    let (written, by_copy) = (&snapshot.written[..], &snapshot.by_copy[..]);
     let any_written = |from: usize, to: usize| touches(&written, from, to);
     // The steps, one list after another: (list, step index, step address, kind,
     // the title bytes it touches, the copy pointer it names). Kinds: 0 copy
@@ -4023,14 +4024,45 @@ fn flying() -> bool {
 /// another host copy over the same bytes) and runs steps of ours that may
 /// read or write it anywhere; what the flights write is not there yet.
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
-    let (written, by_copy) = {
+    let snapshot = {
         let line = line();
         if line.written.is_empty() {
             return None;
         }
-        (line.written.clone(), line.by_copy.clone())
+        InAir::of(&line)
     };
-    blocked_by(&written, &by_copy, runs)
+    blocked_by(&snapshot.written, &snapshot.by_copy, runs)
+}
+
+/// The line's `written` and `by_copy` as they were under its lock, in
+/// vectors the thread keeps between snapshots ([`IN_AIR_KEPT`]).
+struct InAir {
+    written: Vec<(usize, usize)>,
+    by_copy: Vec<(usize, usize, usize)>,
+}
+
+thread_local! {
+    /// The vectors of a thread's last [`InAir`], empty.
+    #[allow(clippy::type_complexity)]
+    static IN_AIR_KEPT: std::cell::RefCell<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> = std::cell::RefCell::default();
+}
+
+impl InAir {
+    fn of(line: &Line) -> InAir {
+        let (mut written, mut by_copy) = IN_AIR_KEPT.take();
+        written.extend_from_slice(&line.written);
+        by_copy.extend_from_slice(&line.by_copy);
+        InAir { written, by_copy }
+    }
+}
+
+impl Drop for InAir {
+    fn drop(&mut self) {
+        let (mut written, mut by_copy) = (std::mem::take(&mut self.written), std::mem::take(&mut self.by_copy));
+        written.reuse();
+        by_copy.reuse();
+        IN_AIR_KEPT.set((written, by_copy));
+    }
 }
 
 /// [`blocked_by`] over one slice of steps against `written` (joined) and
