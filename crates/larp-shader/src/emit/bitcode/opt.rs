@@ -45,7 +45,10 @@
 //!   gives that one's result while no store, atomic, barrier or other call
 //!   with an effect stands between them (another thread's unsynchronised
 //!   store may fall between any two reads or before both: the title's code
-//!   cannot tell which).
+//!   cannot tell which). So does a read of a raw buffer through a view that
+//!   cannot write, of the same read in a block above it, where no way
+//!   between them passes such an instruction (a loop's header and a block
+//!   where ways meet that do begin a new stretch).
 //! - [`FIXED`]: a read of a buffer the program cannot change gives the
 //!   result of the same read in a block above it (one every path to it has
 //!   run), as a value without an effect does: in a program that stores to
@@ -1881,6 +1884,53 @@ impl Module {
         binding().unwrap_or(false)
     }
 
+    /// [`LOADS`] across blocks: per block, the stretch of memory it begins
+    /// in. A block continues the stretch its blocks before it all end in; a
+    /// loop's header (a way in not walked yet) and a block where ways from
+    /// different stretches meet begin their own (the block's number). An
+    /// instruction with an effect ends a stretch and begins the next (its
+    /// number past the blocks').
+    fn memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
+        let n = self.blocks.len();
+        let mut entry: Vec<usize> = (0..n).collect();
+        let mut exit = vec![None; n];
+        for &b in &tree.order {
+            if let Some((&p, rest)) = tree.preds[b].split_first()
+                && let Some(region) = exit[p]
+                && rest.iter().all(|&q| exit[q] == Some(region))
+            {
+                entry[b] = region;
+            }
+            let last = self.blocks[b].body.iter().rev().find(|&&i| self.class(effects, i) == Effect::Writes);
+            exit[b] = Some(last.map_or(entry[b], |&i| n + i as usize));
+        }
+        entry
+    }
+
+    /// Whether `i` is a read of a raw buffer through a view that cannot
+    /// write (a `rawBufferLoad` of a handle annotated as a raw SRV).
+    fn raw_srv_load(&self, i: u32) -> bool {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        if !self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.") {
+            return false;
+        }
+        let Some(&V::Inst(h)) = args.get(1) else { return false };
+        let Op::Call(annotate, a) = &self.insts[h as usize].op else {
+            return false;
+        };
+        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+            return false;
+        }
+        let Some(&V::Const(props)) = a.get(2) else { return false };
+        let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
+            return false;
+        };
+        // Kind 11, a raw buffer, without the UAV bit.
+        fields.first().is_some_and(|&k| self.int_k(V::Const(k)) == Some((32, 11)))
+    }
+
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
@@ -1891,6 +1941,16 @@ impl Module {
         let tree = self.dominator_tree();
         let fixed_ctx =
             (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
+        // [`LOADS`] over the blocks below a read: a raw SRV read gives the
+        // result of the same read above it in the same stretch of memory (no
+        // instruction with an effect on any way between them). Not needed
+        // where [`FIXED`] takes every buffer read.
+        let regions = (passes & LOADS != 0
+            && !fixed_ctx.as_ref().is_some_and(|(every, _)| *every)
+            && self.funcs.iter().any(|f| f.name.starts_with("dx.op.rawBufferLoad.")))
+        .then(|| self.memory_regions(&tree, &effects));
+        let mut dom_reads: FxHashMap<(usize, Vec<V>), V> = FxHashMap::default();
+        let mut dom_undo: Vec<(usize, Vec<V>)> = Vec::new();
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -1940,15 +2000,18 @@ impl Module {
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(usize, usize, usize),
+            Leave(usize, usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(known_mark, bits_mark, cmp_mark) => {
+                Step::Leave(known_mark, bits_mark, cmp_mark, dom_mark) => {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
+                    }
+                    for k in dom_undo.drain(dom_mark..) {
+                        dom_reads.remove(&k);
                     }
                     for idx in facts.bits_undo.drain(bits_mark..) {
                         facts.bits[idx as usize] = 0;
@@ -1962,6 +2025,8 @@ impl Module {
             let known_mark = known_undo.len();
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
+            let dom_mark = dom_undo.len();
+            let mut region = regions.as_ref().map_or(0, |r| r[b]);
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             if passes & FACTS != 0
@@ -2057,6 +2122,21 @@ impl Module {
                         Lookup::Inserted(hash) => known_undo.push((hash, i)),
                         Lookup::Unkeyable => {}
                     }
+                } else if regions.is_some() && class == Effect::Reads && self.raw_srv_load(i) {
+                    let Op::Call(f, args) = &self.insts[i as usize].op else {
+                        unreachable!()
+                    };
+                    let mut key = Vec::with_capacity(args.len() + 1);
+                    key.push(V::Func(*f));
+                    key.extend_from_slice(args);
+                    let key = (region, key);
+                    if let Some(&first) = dom_reads.get(&key) {
+                        repl[i as usize] = Some(first);
+                        changed = true;
+                        continue;
+                    }
+                    dom_reads.insert(key.clone(), V::Inst(i));
+                    dom_undo.push(key);
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
@@ -2070,6 +2150,7 @@ impl Module {
                 }
                 if class == Effect::Writes {
                     read.clear();
+                    region = self.blocks.len() + i as usize;
                 }
                 kept.push(i);
             }
@@ -2079,7 +2160,7 @@ impl Module {
                 let c = if has_bits { known_bit(&facts.bits, c) } else { c };
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(known_mark, bits_mark, cmp_mark));
+            steps.push(Step::Leave(known_mark, bits_mark, cmp_mark, dom_mark));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
