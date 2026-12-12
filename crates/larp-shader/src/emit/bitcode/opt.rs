@@ -10,8 +10,12 @@
 //!   value whether anything reads the new one or not).
 //! - [`FOLD`]: integer arithmetic on constants is done here, and identities
 //!   (`x + 0`, `x & -1`, a select between a value and itself, a cast there
-//!   and back, a join of one value) give their operand. Float arithmetic is
-//!   left alone: `x + 0.0` and `x * 1.0` are not `x` for every `x`.
+//!   and back, a join of one value) give their operand. So do integer
+//!   identities with more terms: constants added in a row, a value less
+//!   itself, a shift of a shift by constants, an unsigned division by a
+//!   power of two, `dx.op` integer arithmetic on constants. Float
+//!   arithmetic is left alone: `x + 0.0` and `x * 1.0` are not `x` for
+//!   every `x`.
 //! - [`REUSE`]: an instruction without an effect whose operands are those
 //!   of an earlier one that every path to it has run gives that one's
 //!   result (a descriptor handle made again in each block, an index clamped
@@ -759,9 +763,9 @@ impl Module {
                                 return Some(v);
                             }
                         }
-                        None
+                        self.fold_int_bin(i, op, a, b, bits, changed)
                     }
-                    _ => None,
+                    _ => self.fold_int_bin(i, op, a, b, bits, changed),
                 }
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
@@ -964,8 +968,119 @@ impl Module {
                     _ => None,
                 }
             }
+            Op::Call(..) => self.fold_call(i),
             _ => None,
         }
+    }
+
+    /// Gives instruction `i` the operation `op` (simpler, of the same value).
+    fn rewrite(&mut self, i: u32, op: Op, changed: &mut bool) -> Option<V> {
+        self.insts[i as usize].op = op;
+        *changed = true;
+        None
+    }
+
+    /// `(x, k)` where `v` is `x + k` or `x - (-k)`, `k` a constant of `bits`
+    /// bits.
+    fn split_add_sub_k(&self, bits: u32, v: V) -> Option<(V, u64)> {
+        let V::Inst(i) = v else { return None };
+        let k = |v: V| self.int_k(v).filter(|k| k.0 == bits).map(|k| k.1);
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Add, x, y) => match (k(x), k(y)) {
+                (_, Some(k)) => Some((x, k)),
+                (Some(k), _) => Some((y, k)),
+                _ => None,
+            },
+            Op::Bin(Bin::Sub, x, y) => Some((x, k(y)?.wrapping_neg())),
+            _ => None,
+        }
+    }
+
+    /// [`FOLD`] of an integer operation `i` (`op` of `a` and `b`, of `bits`
+    /// bits, not both constants) beyond [`Module::simplify`]'s identities.
+    fn fold_int_bin(
+        &mut self,
+        i: u32,
+        op: Bin,
+        a: V,
+        b: V,
+        bits: u32,
+        changed: &mut bool,
+    ) -> Option<V> {
+        let ty = self.insts[i as usize].ty;
+        let (ka, kb) = (self.int_k(a).map(|k| k.1), self.int_k(b).map(|k| k.1));
+        match (op, ka, kb) {
+            (Bin::Sub | Bin::Xor, _, _) if a == b => Some(self.k(ty, bits, 0)),
+            // Constants added in a row: one sum.
+            (Bin::Add | Bin::Sub, _, Some(k)) | (Bin::Add, Some(k), _) => {
+                let (x, k) = match (op, kb) {
+                    (Bin::Sub, _) => (a, k.wrapping_neg()),
+                    (_, Some(_)) => (a, k),
+                    _ => (b, k),
+                };
+                let (y, inner) = self.split_add_sub_k(bits, x)?;
+                let net = inner.wrapping_add(k) & mask(bits);
+                if net == 0 {
+                    return Some(y);
+                }
+                let net = self.k(ty, bits, net);
+                self.rewrite(i, Op::Bin(Bin::Add, y, net), changed)
+            }
+            // Unsigned division by a power of two: a shift, a mask.
+            (Bin::UDiv, _, Some(k)) if k.is_power_of_two() => {
+                let s = self.k(ty, bits, u64::from(k.trailing_zeros()));
+                self.rewrite(i, Op::Bin(Bin::LShr, a, s), changed)
+            }
+            (Bin::URem, _, Some(k)) if k.is_power_of_two() => {
+                let m = self.k(ty, bits, k - 1);
+                self.rewrite(i, Op::Bin(Bin::And, a, m), changed)
+            }
+            // A shift of a shift the same way: one shift by the sum, while
+            // the sum is below the width (no bit is left otherwise).
+            (Bin::Shl | Bin::LShr, _, Some(s2)) => {
+                let V::Inst(inner) = a else { return None };
+                let Op::Bin(op1, x, s1) = self.insts[inner as usize].op else {
+                    return None;
+                };
+                let (_, s1) = self.int_k(s1)?;
+                if op1 != op || s1 + s2 >= u64::from(bits) {
+                    return None;
+                }
+                let s = self.k(ty, bits, s1 + s2);
+                self.rewrite(i, Op::Bin(op, x, s), changed)
+            }
+            _ => None,
+        }
+    }
+
+    /// [`FOLD`] of the call `i`: `dx.op` integer arithmetic on constants.
+    fn fold_call(&mut self, i: u32) -> Option<V> {
+        let ty = self.insts[i as usize].ty;
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        let name = self.funcs[*f as usize].name.as_str();
+        let k = |v: V| self.int_k(v).filter(|k| k.0 == 32).map(|k| k.1 as u32);
+        let r = match (name, &args[..]) {
+            // Countbits, FirstbitLo (-1 for none), Bfrev.
+            ("dx.op.unaryBits.i32", &[op, x]) => match (k(op), k(x)) {
+                (Some(31), Some(x)) => Some(x.count_ones()),
+                (Some(32), Some(0)) => Some(u32::MAX),
+                (Some(32), Some(x)) => Some(x.trailing_zeros()),
+                _ => None,
+            },
+            ("dx.op.unary.i32", &[op, x]) if k(op) == Some(30) => k(x).map(u32::reverse_bits),
+            // IMax, IMin, UMax, UMin.
+            ("dx.op.binary.i32", &[op, a, b]) => match (k(op), k(a), k(b)) {
+                (Some(37), Some(a), Some(b)) => Some((a as i32).max(b as i32) as u32),
+                (Some(38), Some(a), Some(b)) => Some((a as i32).min(b as i32) as u32),
+                (Some(39), Some(a), Some(b)) => Some(a.max(b)),
+                (Some(40), Some(a), Some(b)) => Some(a.min(b)),
+                _ => None,
+            },
+            _ => None,
+        };
+        r.map(|r| self.k(ty, 32, u64::from(r)))
     }
 
     /// Whether a `dx.op.*` name and arguments represent a pure value-only math
