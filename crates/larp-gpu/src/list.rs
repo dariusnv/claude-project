@@ -448,13 +448,19 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     let mut to_idle = Vec::with_capacity(lists.len());
     let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
     let mut projected = idle_len;
+    let mut runs = vec![false; lists.len()];
+    for &i in ran {
+        if let Some(run) = runs.get_mut(i) {
+            *run = true;
+        }
+    }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         if let Some(mut state) = _state {
             state.clear_for_recycle();
             states.push(state);
         }
         drop(_uploads);
-        if !ran.contains(&i) {
+        if !runs[i] {
             continue;
         }
         if projected >= IDLE_MOST.0 {
