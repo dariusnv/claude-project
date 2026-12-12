@@ -152,6 +152,25 @@ pub struct Particles {
     pub uses: &'static [(usize, usize)],
 }
 
+/// The queue the recording threads take a frame's jobs from, a render
+/// phase each.
+#[derive(Debug, Clone, Copy)]
+pub struct JobQueue {
+    /// Its ring of 128 job pointers (a null one ends a run of jobs), the
+    /// index of the one taken last and the count queued, all under its lock.
+    pub ring: usize,
+    pub read: usize,
+    pub count: usize,
+    /// In `frame_subrender_worker_main`: the call that locks the queue
+    /// before a thread takes its next job, and the call that records the
+    /// job taken (rcx). A job has its phase at +0 and the phase's number
+    /// at +8; a phase has at +0 the address of the count it waits on for
+    /// what it draws to be gathered, or null (below 0: gathered), and its
+    /// function at +8.
+    pub take_lock: CallSite,
+    pub record: CallSite,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Subrender {
     pub tables: &'static [Table],
@@ -207,6 +226,7 @@ pub struct Subrender {
     /// In `tex_alloc_state_track`, the call that clears a record just
     /// allocated (rcx).
     pub track_made: crate::mips::CallSite,
+    pub job_queue: JobQueue,
     pub built: &'static [Built],
     pub slot_viewports: SlotViewports,
     /// Sizes of objects that end, or are made to end, with an array by
@@ -259,6 +279,13 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
         Site { rva: 0x106_5347, old: &[0x48, 0x8B, 0x04, 0x10, 0x4C, 0x8B, 0x3C, 0xC8] },
     ],
     track_made: CallSite { rva: 0x48_D881, bytes: [0xE8, 0xFA, 0x2C, 0xAB, 0x05] },
+    job_queue: JobQueue {
+        ring: 0x9C3_BA30,
+        read: 0x9C3_BE4C,
+        count: 0x9C3_BE50,
+        take_lock: CallSite { rva: 0x43C_42AC, bytes: [0xE8, 0x8F, 0x73, 0xAD, 0x00] },
+        record: CallSite { rva: 0x43C_430F, bytes: [0xE8, 0x5C, 0x00, 0x00, 0x00] },
+    },
     async_queue: AsyncQueue {
         alloc: Site { rva: 0x247_89AC, old: &[0xB9, 0x60, 0x08, 0x00, 0x00] },
         free: Site { rva: 0x248_B607, old: &[0xBA, 0x60, 0x08, 0x00, 0x00] },
