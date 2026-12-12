@@ -1426,6 +1426,9 @@ pub(crate) struct HostList {
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
+    /// The twin `twins` took last, 0 for none: [`HostList::holds_twin`] of
+    /// it returns with no lock. Written and emptied with `twins` locked.
+    twin_lately: std::sync::atomic::AtomicUsize,
     /// The pass that draws a depth plane's twin into the plane was
     /// recorded and left the list with its own heap, graphics root
     /// signature, pipeline, target, viewport, scissor and topology
@@ -4654,6 +4657,7 @@ impl Host {
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
             twins: Mutex::default(),
+            twin_lately: std::sync::atomic::AtomicUsize::new(0),
             pass_state: std::sync::atomic::AtomicBool::new(false),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -7713,7 +7717,11 @@ impl HostList {
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        {
+            let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+            twins.clear();
+            self.twin_lately.store(0, Ordering::Relaxed);
+        }
         self.pass_state.store(false, Ordering::Relaxed);
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
@@ -7901,7 +7909,13 @@ impl HostList {
     /// The list's commands name the twin of a depth texture (a view of it,
     /// a copy): held until the list is reset, whatever the title releases.
     pub(crate) fn holds_twin(&self, twin: &std::sync::Arc<crate::resource::Twin>) {
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).entry(std::sync::Arc::as_ptr(twin) as usize).or_insert_with(|| twin.clone());
+        let key = std::sync::Arc::as_ptr(twin) as usize;
+        if self.twin_lately.load(Ordering::Relaxed) == key {
+            return;
+        }
+        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        twins.entry(key).or_insert_with(|| twin.clone());
+        self.twin_lately.store(key, Ordering::Relaxed);
     }
 
     /// Records the copy of the subresources `sub` of depth texture `depth`
