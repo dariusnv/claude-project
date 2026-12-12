@@ -2691,8 +2691,9 @@ struct Entry {
 }
 
 /// Title buffers by (start address, resource), with their copy once made,
-/// plus a lazy max-end segment tree (`BufferIndex`) for O(log n) containment
-/// queries without the `.take(64)` truncation bug on deeply nested buffers.
+/// plus a max-end segment tree (`BufferIndex`), patched with every key added
+/// or removed, for O(log n) containment queries without the `.take(64)`
+/// truncation bug on deeply nested buffers.
 /// Read by every lookup ([`find`]) of every recording thread; written where
 /// an entry is registered, removed or reclassed, or its copy is made or let
 /// go.
@@ -2700,26 +2701,49 @@ static BUFFERS: RwLock<Buffers> = RwLock::new(Buffers::new());
 
 struct Buffers {
     map: BTreeMap<(u64, usize), Entry>,
-    index: std::sync::OnceLock<BufferIndex>,
+    index: BufferIndex,
 }
 
 impl Buffers {
     const fn new() -> Self {
         Self {
             map: BTreeMap::new(),
-            index: std::sync::OnceLock::new(),
+            index: BufferIndex { keys: Vec::new(), ends: Vec::new(), size: 0 },
         }
     }
 
     fn index(&self) -> &BufferIndex {
-        let idx = self.index.get_or_init(|| BufferIndex::of(&self.map));
-        idx
+        &self.index
     }
 
-    /// Invalidates the lazy segment-tree index after a structural map change
-    /// (key insertion/removal or `Entry::end` change).
-    fn invalidate_index(&mut self) {
-        self.index = std::sync::OnceLock::new();
+    /// `map.insert`, with the index patched to match.
+    fn insert(&mut self, key: (u64, usize), entry: Entry) -> Option<Entry> {
+        self.index.insert(key, entry.end);
+        let old = self.map.insert(key, entry);
+        debug_assert!(self.index.matches(&self.map));
+        old
+    }
+
+    /// `map.remove`, with the index patched to match.
+    fn remove(&mut self, key: &(u64, usize)) -> Option<Entry> {
+        let old = self.map.remove(key);
+        if old.is_some() {
+            self.index.remove(*key);
+            debug_assert!(self.index.matches(&self.map));
+        }
+        old
+    }
+
+    /// An entry, to set its copy or its upload: never its `end`, which the
+    /// index holds.
+    fn get_mut(&mut self, key: &(u64, usize)) -> Option<&mut Entry> {
+        self.map.get_mut(key)
+    }
+
+    /// The entries in `range`, to set their copy or their upload: never
+    /// their `end`, which the index holds.
+    fn range_mut(&mut self, range: std::ops::RangeInclusive<(u64, usize)>) -> impl Iterator<Item = &mut Entry> {
+        self.map.range_mut(range).map(|(_, e)| e)
     }
 }
 
@@ -2731,15 +2755,14 @@ impl std::ops::Deref for Buffers {
     }
 }
 
-impl std::ops::DerefMut for Buffers {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.map
-    }
-}
-
 /// Power-of-two max-end segment tree over `Buffers::map` in sorted key order.
 /// Answers "rightmost buffer starting at or below `address` with `end >= end_req`"
 /// and range-maximum `end` queries in O(log n).
+///
+/// Patched in place as keys come and go ([`BufferIndex::insert`],
+/// [`BufferIndex::remove`]); it never shrinks. No query reads past the
+/// leaves of `keys`, so all that `size` must give is room (`size >=
+/// keys.len()`, a power of two or 0 when empty) with the unused leaves 0.
 struct BufferIndex {
     keys: Vec<(u64, usize)>,
     ends: Vec<u64>,
@@ -2747,6 +2770,77 @@ struct BufferIndex {
 }
 
 impl BufferIndex {
+    /// The key `key` with the end `end`: a new leaf in its place, the leaves
+    /// after it moved up by one, or the leaf of a key already there set.
+    fn insert(&mut self, key: (u64, usize), end: u64) {
+        let at = self.keys.partition_point(|k| *k < key);
+        if self.keys.get(at) == Some(&key) {
+            self.ends[self.size + at] = end;
+            self.lift(at, at + 1);
+            return;
+        }
+        let len = self.keys.len();
+        if len == self.size {
+            self.grow();
+        }
+        let size = self.size;
+        self.keys.insert(at, key);
+        self.ends.copy_within(size + at..size + len, size + at + 1);
+        self.ends[size + at] = end;
+        self.lift(at, len + 1);
+    }
+
+    /// The key `key`, which is there, out: the leaves after it moved down
+    /// by one and the last one left 0.
+    fn remove(&mut self, key: (u64, usize)) {
+        let at = self.keys.partition_point(|k| *k < key);
+        let len = self.keys.len();
+        let size = self.size;
+        self.keys.remove(at);
+        self.ends.copy_within(size + at + 1..size + len, size + at);
+        self.ends[size + len - 1] = 0;
+        self.lift(at, len);
+    }
+
+    /// Twice the leaves (one for an empty tree), the leaves laid out again
+    /// and every inner node recomputed.
+    fn grow(&mut self) {
+        let len = self.keys.len();
+        let size = (self.size * 2).max(1);
+        let mut ends = vec![0u64; 2 * size];
+        ends[size..size + len].copy_from_slice(&self.ends[self.size..self.size + len]);
+        for node in (1..size).rev() {
+            ends[node] = ends[2 * node].max(ends[2 * node + 1]);
+        }
+        self.ends = ends;
+        self.size = size;
+    }
+
+    /// Recomputes the inner nodes above the leaves `[from, to)`.
+    fn lift(&mut self, from: usize, to: usize) {
+        let (mut l, mut r) = (self.size + from, self.size + to - 1);
+        while l > 1 {
+            l >>= 1;
+            r >>= 1;
+            for node in l..=r {
+                self.ends[node] = self.ends[2 * node].max(self.ends[2 * node + 1]);
+            }
+        }
+    }
+
+    /// Whether this is the index [`BufferIndex::of`] builds for `map`,
+    /// apart from `size`: the same keys and leaves, the unused leaves 0,
+    /// and each inner node the larger of its two children.
+    fn matches(&self, map: &BTreeMap<(u64, usize), Entry>) -> bool {
+        let built = Self::of(map);
+        let len = self.keys.len();
+        self.keys == built.keys
+            && self.size >= len
+            && self.ends.len() == 2 * self.size
+            && (0..self.size).all(|at| self.ends[self.size + at] == if at < len { built.ends[built.size + at] } else { 0 })
+            && (1..self.size).all(|node| self.ends[node] == self.ends[2 * node].max(self.ends[2 * node + 1]))
+    }
+
     fn of(map: &BTreeMap<(u64, usize), Entry>) -> Self {
         let size = map.len().next_power_of_two().max(1);
         let mut ends = vec![0u64; 2 * size];
@@ -2837,25 +2931,13 @@ fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Write lock for structural changes (key insert/remove or `Entry::end`
-/// change): bumps [`OPENED`] and invalidates the segment-tree index so the
-/// next read rebuilds it.
+/// Write lock for a change of the table: bumps [`OPENED`]. The segment-tree
+/// index is patched by the change itself ([`Buffers::insert`],
+/// [`Buffers::remove`]).
 fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
-    let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
-    // Under the lock, before anything changes: an answer a thread kept
-    // ([`Kept`]) is given no more, and the segment tree index is rebuilt on
-    // the next read.
-    OPENED.fetch_add(1, Ordering::Release);
-    map.invalidate_index();
-    map
-}
-
-/// Write lock for metadata-only updates (`Entry::shadow` / `Entry::upload`)
-/// that never add/remove keys or alter `Entry::end`: bumps [`OPENED`] so
-/// thread-local [`Kept`] caches refresh, while preserving [`BufferIndex`]
-/// without forcing an O(n) rebuild under the write lock.
-fn buffers_mut_entries() -> std::sync::RwLockWriteGuard<'static, Buffers> {
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    // Under the lock, before anything changes: an answer a thread kept
+    // ([`Kept`]) is given no more.
     OPENED.fetch_add(1, Ordering::Release);
     map
 }
@@ -3133,8 +3215,8 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
         return Some(true);
     }
     let shadow = {
-        let mut map = buffers_mut_entries();
-        let entry = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken)?;
+        let mut map = buffers_mut();
+        let entry = map.range_mut((start, 0)..=(start, usize::MAX)).find(|e| e.taken)?;
         match &entry.shadow {
             Some(shadow) if shadow.taken => shadow.clone(),
             _ => {
@@ -3153,8 +3235,8 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
 /// not yet. True if it went up now.
 pub(crate) fn readback_written(start: u64) -> bool {
     let shadow = {
-        let mut map = buffers_mut_entries();
-        let Some(entry) = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken) else {
+        let mut map = buffers_mut();
+        let Some(entry) = map.range_mut((start, 0)..=(start, usize::MAX)).find(|e| e.taken) else {
             return false;
         };
         match &entry.shadow {
@@ -3726,11 +3808,9 @@ fn lookup(address: u64, end: u64) -> Option<Arc<Shadow>> {
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
         let mut no_memory = false;
-        // Stored under the write lock, the entry found again. Keys and
-        // `Entry::end` are unchanged here, so `BufferIndex` stays valid and
-        // `holding(&map, ...)` avoids an O(n) rebuild under the write lock.
+        // Stored under the write lock, the entry found again.
         loop {
-            let mut map = buffers_mut_entries();
+            let mut map = buffers_mut();
             let entry = match holding(&map, address, end) {
                 Some(k) if k == key => map.get_mut(&key).filter(|e| seen.holds(e)),
                 _ => None,
