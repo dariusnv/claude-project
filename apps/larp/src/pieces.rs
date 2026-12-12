@@ -312,7 +312,6 @@ extern "system" fn bvh_geometry(out: usize, geometry: usize, opaque: u64, own_fo
             put::<u64>(out + 0x10, get::<u64>(ib + 0x38));
             put::<u8>(out + 0x19, if get::<u16>(ib + 0xC) & 0xFFF == 2 { 0x39 } else { 0x2A });
         }
-        put::<u64>(out + 0x28, 0);
         if own_format as u8 != 0 {
             put::<u8>(out + 0x18, get::<u8>(format + 0x104));
             put::<u16>(out + 0x1A, u16::from(get::<u8>(format + 0xD0)));
