@@ -203,7 +203,15 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
 /// through `Host::execute_late` as soon as it is prepared.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     let n = lists.len();
-    let dup = (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i]));
+    // Whether the submission names a list twice: by a scan for a few lists,
+    // by a sorted copy for many (up to hundreds a submission).
+    let dup = if n <= 32 {
+        (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i]))
+    } else {
+        let mut named: Vec<This> = lists.iter().copied().filter(|l| !l.is_null()).collect();
+        named.sort_unstable();
+        named.windows(2).any(|pair| pair[0] == pair[1])
+    };
     let bounds = if n < 2 || dup {
         vec![0, n]
     } else {
