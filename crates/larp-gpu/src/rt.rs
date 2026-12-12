@@ -1210,7 +1210,8 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)
 /// be had for the span (said by `crate::sparse`). `what`: the kind of call, for the line.
 fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>)> {
     let refuse = || {
-        map().as_mut().and_then(|m| gone(m, dest));
+        let old = map().as_mut().and_then(|m| gone(m, dest));
+        drop(old);
         None
     };
     match range_at(dest) {
@@ -1653,7 +1654,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// is in no memory the card owns, or its host address is not on 256 bytes.
 fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
     let refuse = || {
-        map().as_mut().and_then(|m| gone(m, dest));
+        let old = map().as_mut().and_then(|m| gone(m, dest));
+        drop(old);
         None
     };
     if at == 0 {
@@ -1752,7 +1754,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         (compact, compact.unwrap_or(from.size))
     });
     let Some((compact, size)) = sized else {
-        map().as_mut().and_then(|m| gone(m, dest));
+        let old = map().as_mut().and_then(|m| gone(m, dest));
+        drop(old);
         return;
     };
     // At the destination, in its block, when it fits the range the title gave it.
@@ -1882,7 +1885,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
 /// structure at `dest`; `None` (the structure loses any host structure it had) when refused.
 fn job(dest: u64, inputs: u64) -> Option<Job> {
     let refuse = || -> Option<Job> {
-        map().as_mut().and_then(|m| gone(m, dest));
+        let old = map().as_mut().and_then(|m| gone(m, dest));
+        drop(old);
         None
     };
     let Some(Header { top, flags, count, descs: at }) = header(inputs) else {
@@ -2338,12 +2342,14 @@ fn place_transforms(l: &HostList, jobs: &mut Vec<Job>) {
         return;
     }
     let Some((gpu, data)) = l.scratch(48 * n as u64) else {
+        // (dropped after the map's lock)
+        let mut ended = Vec::new();
         let mut m = map();
         jobs.retain(|j| {
             if j.transforms.is_empty() {
                 return true;
             }
-            m.as_mut().and_then(|m| gone(m, j.dest));
+            ended.extend(m.as_mut().and_then(|m| gone(m, j.dest)));
             false
         });
         return;
@@ -2461,7 +2467,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             if j.decodes.is_empty() && j.positions.is_empty() {
                 return true;
             }
-            map().as_mut().and_then(|m| gone(m, j.dest));
+            let old = map().as_mut().and_then(|m| gone(m, j.dest));
+            drop(old);
             false
         });
     }
@@ -2572,11 +2579,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             let instances = next_indexed(&tables, &mut table_cursor, k);
             if job.top && job.count > 0 && job.array.is_none() {
                 // No room for its instance array.
-                map().as_mut().and_then(|m| gone(m, job.dest));
+                let old = map().as_mut().and_then(|m| gone(m, job.dest));
+                drop(old);
                 continue;
             }
             if job.top && job.count > 0 && instances.is_none() {
-                map().as_mut().and_then(|m| gone(m, job.dest));
+                let old = map().as_mut().and_then(|m| gone(m, job.dest));
+                drop(old);
                 continue;
             }
             // The structure mapped there now (its level, whether it takes updates, its size,
@@ -2763,10 +2772,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
         None
     } else {
         let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) else {
-            // The structures stay mapped but unbuilt this time: they are taken out.
+            // The structures stay mapped but unbuilt this time: they are taken out (and dropped
+            // after the map's lock).
+            let mut ended = Vec::new();
             let mut m = map();
             for (_, k, _) in &descs {
-                m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
+                ended.extend(m.as_mut().and_then(|m| gone(m, jobs[*k].dest)));
             }
             return passes;
         };
@@ -2949,7 +2960,8 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
             arrays().insert(job.dest, r.clone());
         }
         None => {
-            map().as_mut().and_then(|m| gone(m, job.dest));
+            let old = map().as_mut().and_then(|m| gone(m, job.dest));
+            drop(old);
         }
     }
     made
