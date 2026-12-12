@@ -1707,6 +1707,7 @@ extern "system" fn release(texture: u64) -> u64 {
         if layer::is_loaded(memory) {
             layer::field_names(memory, false);
             RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner()).remove(&memory);
+            VIEW_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(handle, _), _| handle != memory);
             ROWS_MEMORY.write().unwrap_or_else(|e| e.into_inner()).remove(&memory);
         }
     }
@@ -1952,8 +1953,14 @@ pub unsafe fn plain_layout(block: usize) -> usize {
 
 /// The plain images given to the views, kept for the process's life (as
 /// the title keeps the address it put in a view; a fill after the title's
-/// teardown cleared a view adds one).
+/// teardown cleared a view gets its handle's image again while the texture
+/// lives, and adds one after).
 static VIEW_IMAGES: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
+
+/// The layout object and texels' address [`loaded_view`] gave for a loaded
+/// handle's level, from its first fill to the texture's release
+/// ([`release`]): a refill of a view gets the same ones.
+static VIEW_LEVELS: LazyLock<Mutex<HashMap<(u64, u32), (usize, u64)>>> = LazyLock::new(Default::default);
 
 /// The fill of view `index` (`larp_game::mips::Mips::fills`), the
 /// title's lines: once (the view's address 0 until then), the texture
@@ -2024,7 +2031,8 @@ fn fill(index: usize) {
 /// A view's layout object and texels for a loaded texture: the level the
 /// title's layout names (+20; the title makes them all for level 0), the
 /// layer's layout of the texture's own description at that level, and the
-/// level's plain image laid out by it.
+/// level's plain image laid out by it; those of the fill before for the
+/// same handle and level ([`VIEW_LEVELS`]).
 ///
 /// # Safety
 /// The title's texture and its layout object (or 0).
@@ -2036,6 +2044,9 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
         } else {
             0
         };
+        if let Some(&kept) = VIEW_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).get(&(handle, level)) {
+            return kept;
+        }
         // The description block as `xmem_readback_item_alloc_dest_q` makes
         // one: 14 bytes of the description, the CPU kind, level, slice 0,
         // the bind.
@@ -2053,6 +2064,7 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
         lay_out(&image, l.measures(), plain.as_mut_ptr(), plain.len());
         let texels = plain.as_ptr() as u64;
         VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner()).push(plain);
+        VIEW_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).insert((handle, level), (layout, texels));
         (layout, texels)
     }
 }
