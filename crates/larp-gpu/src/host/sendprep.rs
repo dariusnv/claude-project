@@ -40,8 +40,8 @@ struct Summary {
     title_writes: Vec<(usize, usize)>,
 }
 
-fn summary(
-    hosts: &[&super::HostList],
+fn summary<'a>(
+    hosts: impl IntoIterator<Item = &'a super::HostList>,
     line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
 ) -> Summary {
     use super::Step;
@@ -136,12 +136,12 @@ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
     true
 }
 
-/// Whether the weight [`summary`] gives `hosts` reaches [`MIN_WEIGHT`]:
-/// the same sum, stopped as soon as it does.
-fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
+/// Whether the weight [`summary`] gives the host lists of `lists` reaches
+/// [`MIN_WEIGHT`]: the same sum, stopped as soon as it does.
+fn reaches_min_weight(lists: &[This]) -> bool {
     use super::Step;
     let mut weight = 0u64;
-    for h in hosts.iter().flatten() {
+    for h in lists.iter().flat_map(|&l| crate::list::host_lists_of(l)) {
         let d = h.deferred();
         weight += 1 + d.copies.len() as u64;
         if weight >= MIN_WEIGHT {
@@ -223,15 +223,15 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     let bounds = if n < 2 || dup {
         vec![0, n]
     } else {
-        let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-        if !reaches_min_weight(&hosts) {
+        if !reaches_min_weight(lists) {
             vec![0, n]
         } else {
             let (written, by_copy) = {
                 let line = super::line();
                 (line.written.clone(), line.by_copy.clone())
             };
-            let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
+            let sums: Vec<Summary> =
+                lists.iter().map(|&l| summary(crate::list::host_lists_of(l), Some((&written, &by_copy)))).collect();
             plan_bounds(&sums)
         }
     };
