@@ -478,7 +478,7 @@ impl Ctx<'_> {
             }
             pattern.insert(u);
         }
-        if cur != r && !self.joins(cur).is_empty() {
+        if !self.joins(cur).is_empty() {
             return Err((head, USED));
         }
         let (Some(idx), Some((nx, bit))) = (idx, next) else {
