@@ -104,9 +104,11 @@ impl Heap {
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
+        let step = increment(self.desc.kind)?;
         let at = handle.checked_sub(self.start)?;
-        let index = at / step;
+        // (A shift: the steps are powers of two, and the division by one
+        // read from the table was a divide at every table of every bind.)
+        let index = at >> step.trailing_zeros();
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
 
@@ -317,7 +319,10 @@ impl Drop for Heap {
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
 /// depth).
 fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
+    const STEPS: [u32; 4] = [32, 16, 128, 128];
+    // ([`Heap::index`] shifts by them.)
+    const _: () = assert!(STEPS[0].is_power_of_two() && STEPS[1].is_power_of_two() && STEPS[2].is_power_of_two() && STEPS[3].is_power_of_two());
+    STEPS.get(kind as usize).copied()
 }
 
 /// Device method.
