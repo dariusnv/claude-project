@@ -1056,7 +1056,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize) -> Result<(), String> {
             starved: base + p.starved,
             peak: base + p.peak,
         },
-        larp_hle::modules::dstorage::destination_in_flight,
+        larp_hle::modules::dstorage::destinations_in_flight,
     );
     for (name, f, hook) in replacements {
         // SAFETY: the table is for this exact image (its hash), mapped at

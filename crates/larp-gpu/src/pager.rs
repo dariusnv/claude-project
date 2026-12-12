@@ -118,9 +118,10 @@ pub struct Title {
 
 /// Where the title keeps the allocator's lock and counters ([`install`]).
 static TITLE: OnceLock<Title> = OnceLock::new();
-/// Whether a storage read the layer serves, not finished, writes `[at, at +
-/// len)` (`larp_hle` dstorage `destination_in_flight`).
-static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
+/// Whether a storage read the layer serves, not finished, writes each `[at,
+/// at + len)` of a list, an answer each (`larp_hle` dstorage
+/// `destinations_in_flight`).
+static IN_FLIGHT: OnceLock<fn(&[(usize, usize)], &mut [bool])> = OnceLock::new();
 /// The arena's start and length, from [`open`].
 static ARENA: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// The length of the reservation [`open`] was given, which the title is told as its windows'
@@ -146,8 +147,8 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
 
 /// The front end replaced the pager's entry points; `title` is where the
 /// title keeps its lock and counters, `in_flight` whether a storage read
-/// still writes a range. Call before the title runs.
-pub fn install(title: Title, in_flight: fn(usize, usize) -> bool) {
+/// still writes each of a list of ranges. Call before the title runs.
+pub fn install(title: Title, in_flight: fn(&[(usize, usize)], &mut [bool])) {
     let _ = TITLE.set(title);
     let _ = IN_FLIGHT.set(in_flight);
 }
@@ -354,20 +355,22 @@ struct State {
     kept: u32,
 }
 
-/// Settles resting blocks in place, keeping the vector's allocation for later waits.
+/// Settles resting blocks in place, keeping the vector's allocation for later waits;
+/// `written` is whether a read still writes each, in the same order.
 fn settle_resting(
     resting: &mut Vec<(u32, usize, u32)>,
-    mut written: impl FnMut(u32, usize) -> bool,
+    written: &mut Vec<bool>,
     mut release: impl FnMut(u32, usize, u32),
 ) {
     let mut i = 0;
     while i < resting.len() {
         let (page, order, committed) = resting[i];
-        if written(page, order) {
+        if written[i] {
             i += 1;
         } else {
             // Resting ranges are independent; their order does not affect release.
             resting.swap_remove(i);
+            written.swap_remove(i);
             release(page, order, committed);
         }
     }
@@ -418,7 +421,9 @@ impl State {
 
     fn written_at(base: usize, page: u32, order: usize) -> bool {
         let Some(f) = IN_FLIGHT.get() else { return false };
-        f(base + page as usize * PAGE, PAGE << order)
+        let mut written = [false];
+        f(&[(base + page as usize * PAGE, PAGE << order)], &mut written);
+        written[0]
     }
 
     /// A block nothing holds any more, its first `committed` pages
@@ -470,15 +475,21 @@ impl State {
     }
 
     /// The resting blocks whose reads are done go back to the free ones, as
-    /// a block given back unwritten does ([`State::give`]).
+    /// a block given back unwritten does ([`State::give`]). The scheduler's
+    /// destination index is asked once for all of them.
     fn settle(&mut self) {
+        if self.resting.is_empty() {
+            return;
+        }
         let base = self.base;
+        let ranges: Vec<(usize, usize)> =
+            self.resting.iter().map(|&(page, order, _)| (base + page as usize * PAGE, PAGE << order)).collect();
+        let mut written = vec![false; ranges.len()];
+        if let Some(f) = IN_FLIGHT.get() {
+            f(&ranges, &mut written);
+        }
         let mut done = Vec::new();
-        settle_resting(
-            &mut self.resting,
-            |page, order| Self::written_at(base, page, order),
-            |page, order, committed| done.push((page, order, committed)),
-        );
+        settle_resting(&mut self.resting, &mut written, |page, order, committed| done.push((page, order, committed)));
         for (page, order, committed) in done {
             self.let_go(page, committed);
             self.buddy.give(page, order);
@@ -521,10 +532,13 @@ impl State {
     }
 
     /// A block that holds `bytes` (a multiple of 64 KiB), handed out as
-    /// `kind`.
-    fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
+    /// `kind`. The resting blocks are settled first unless `settled` (once
+    /// per map: [`alloc_map`]).
+    fn block(&mut self, bytes: u64, kind: Kind, settled: &mut bool) -> Option<usize> {
         let order = order_for(bytes);
-        self.settle();
+        if !std::mem::replace(settled, true) {
+            self.settle();
+        }
         let Some(page) = self.buddy.take(order) else {
             return None;
         };
@@ -576,8 +590,9 @@ impl State {
 
     /// `n` slots (1 to 16) in a small page of the class, from an existing
     /// page if one has them; a new page adds 64 KiB to the title's count,
-    /// unless it stands at the budget.
-    fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
+    /// unless it stands at the budget (the resting blocks settled first, as
+    /// for [`State::block`]).
+    fn slots(&mut self, t: &Locked, n: u32, gpu: bool, settled: &mut bool) -> Option<usize> {
         if n <= 15 {
             let found = (n as usize..=16)
                 .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
@@ -593,7 +608,9 @@ impl State {
         if t.used() == t.budget() {
             return None;
         }
-        self.settle();
+        if !std::mem::replace(settled, true) {
+            self.settle();
+        }
         let Some(page) = self.buddy.take(0) else {
             return None;
         };
@@ -795,13 +812,16 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         return false;
     };
     let mut done = 0;
+    // The resting blocks are settled at the first hand-out that takes free
+    // pages, not again for this map.
+    let mut settled = false;
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
-            st.slots(&t, slots_for(s), gpu)
+            st.slots(&t, slots_for(s), gpu, &mut settled)
         } else {
-            st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
+            st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu }, &mut settled)
         };
         let Some(at) = at else { break };
         // SAFETY: as above.

@@ -888,14 +888,19 @@ impl std::ops::Deref for QueuedRequest {
 }
 
 /// Whether a read the layer serves, enqueued and not finished or dropped,
-/// writes title memory in `[at, at + len)` by address: the streaming
-/// allocator's question before it hands a released block out again
-/// (`larp_gpu::pager` `install`).
-pub fn destination_in_flight(at: usize, len: usize) -> bool {
+/// writes title memory in each `[at, at + len)` of `ranges` by address,
+/// into `written` (an answer each), under one lock of the scheduler: the
+/// streaming allocator's question before it hands a released block out
+/// again (`larp_gpu::pager` `install`).
+pub fn destinations_in_flight(ranges: &[(usize, usize)], written: &mut [bool]) {
     let Some(scheduler) = scheduler() else {
-        return false;
+        written.fill(false);
+        return;
     };
-    scheduler.lock().destinations.meets(at, len)
+    let lanes = scheduler.lock();
+    for (w, &(at, len)) in written.iter_mut().zip(ranges) {
+        *w = lanes.destinations.meets(at, len);
+    }
 }
 
 // Request options.
