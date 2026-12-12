@@ -328,7 +328,8 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
     let Some(entry) = buffers.get_mut(&id) else { return };
     let now = crate::host::now_us();
     for c in first..=last {
-        let Some(k) = entry.chunks.get_mut(&c) else { continue };
+        let std::collections::btree_map::Entry::Occupied(mut o) = entry.chunks.entry(c) else { continue };
+        let k = o.get_mut();
         k.users = k.users.saturating_sub(1);
         if k.users > 0 {
             continue;
@@ -341,7 +342,7 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
                 NEXT_SEND_US.fetch_min(now.saturating_add(IDLE_US), Ordering::Release);
             }
         } else {
-            entry.chunks.remove(&c);
+            o.remove();
             to_map.remove(&(id, c));
         }
     }
