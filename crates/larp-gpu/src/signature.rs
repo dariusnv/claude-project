@@ -29,10 +29,15 @@ pub(crate) struct Desc {
 }
 
 #[repr(C)]
-struct Signature {
+pub(crate) struct Signature {
     object: Object,
-    stride: u32,
-    arguments: Vec<[u32; 4]>,
+    pub(crate) stride: u32,
+    pub(crate) arguments: Vec<[u32; 4]>,
+    /// The host command signature that executes it, made with it: for one
+    /// argument of a draw, indexed draw, dispatch, mesh dispatch or the
+    /// console's single-pass dispatch (105, run as a dispatch); none for
+    /// anything else.
+    pub(crate) host: Option<&'static windows::Win32::Graphics::Direct3D12::ID3D12CommandSignature>,
 }
 
 /// Device method.
@@ -56,23 +61,32 @@ pub(crate) extern "system" fn create(
         // SAFETY: the title passes `count` argument descriptions.
         unsafe { std::slice::from_raw_parts(desc.arguments, desc.count as usize) }.to_vec()
     };
+    const DISPATCH: u32 = 2;
+    const DISPATCH_SINGLE: u32 = 105;
+    let host = match arguments.as_slice() {
+        [[kind @ (0 | 1 | DISPATCH | 10 | DISPATCH_SINGLE), ..]] => {
+            let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+            crate::draw::host_signature_made(kind, desc.stride)
+        }
+        _ => None,
+    };
     let signature = Box::new(Signature {
         object: Object::new(&FUNCTIONS),
         stride: desc.stride,
         arguments,
+        host,
     });
     object::hand_out(signature, iid, &SIGNATURE_IIDS, out)
 }
 
-/// A signature's record stride and arguments (type, then up to three
-/// fields each).
-pub(crate) fn layout<'a>(this: This) -> Option<(u32, &'a [[u32; 4]])> {
+/// A signature: its record stride, its arguments (type, then up to three
+/// fields each) and its host command signature.
+pub(crate) fn layout<'a>(this: This) -> Option<&'a Signature> {
     if this.is_null() {
         return None;
     }
     // SAFETY: the title passes one of our signatures.
-    let s = unsafe { &*this.cast::<Signature>() };
-    Some((s.stride, &s.arguments))
+    Some(unsafe { &*this.cast::<Signature>() })
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {

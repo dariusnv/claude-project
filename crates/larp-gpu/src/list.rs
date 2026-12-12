@@ -2648,9 +2648,10 @@ extern "system" fn execute_indirect(
     if max == 0 {
         return;
     }
-    let Some((stride, args)) = crate::signature::layout(signature) else {
+    let Some(layout) = crate::signature::layout(signature) else {
         return;
     };
+    let (stride, args) = (layout.stride, layout.arguments.as_slice());
     let address = indirect_record_bytes(args, stride, max).and_then(|bytes| {
         crate::resource::buffer_bytes(arguments)
             .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
@@ -2665,7 +2666,7 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state_raw(this, true, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            ran = s.execute_indirect(list, (kind, layout, max), address, counter);
             if kind != DISPATCH {
                 s.queried(list, ran);
             }

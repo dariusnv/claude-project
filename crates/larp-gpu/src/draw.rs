@@ -5135,14 +5135,14 @@ impl State {
 impl State {
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
-    /// records `stride` bytes apart at title address `arguments`, and the
-    /// record count at `count` if the title gives one: the GPU reads them
-    /// from the buffer's host copy, where earlier dispatches may have
-    /// written them. False if it cannot run on the host.
+    /// the title signature's records (`stride` bytes apart) at title address
+    /// `arguments`, and the record count at `count` if the title gives one:
+    /// the GPU reads them from the buffer's host copy, where earlier
+    /// dispatches may have written them. False if it cannot run on the host.
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
-        signature: (u32, u32, u32),
+        signature: (u32, &crate::signature::Signature, u32),
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
@@ -5162,10 +5162,11 @@ impl State {
         &mut self,
         list: &HostList,
         p: &HostPipeline,
-        (kind, stride, max): (u32, u32, u32),
+        (kind, layout, max): (u32, &crate::signature::Signature, u32),
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        let stride = layout.stride;
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
@@ -5211,10 +5212,7 @@ impl State {
             },
             None => None,
         };
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
-            .flatten()
-        else {
+        let Some(signature) = layout.host else {
             return false;
         };
         let offset = args.offset(arguments);
@@ -5330,8 +5328,9 @@ fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignat
     Some(signature)
 }
 
-/// [`host_signature`], from the signatures every thread shares.
-fn host_signature_made(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+/// [`host_signature`], from the signatures every thread shares; also made
+/// with a title signature (`crate::signature::create`).
+pub(crate) fn host_signature_made(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
     static MADE: std::sync::Mutex<Signatures> = std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&(_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
