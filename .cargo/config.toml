@@ -3,3 +3,12 @@
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+# The C++ the build compiles (mimalloc) for the same CPU as the Rust code:
+# cc does not pass `target-cpu` on to cl. mimalloc then uses BMI and LZCNT.
+CXXFLAGS_x86_64_pc_windows_msvc = "/arch:AVX2"
+
+# Built for the one supported CPU (Ryzen 7 7800X3D, Zen 4: AVX-512, AVX2,
+# BMI2). Not `RUSTFLAGS`: that variable replaces this list. The linker for
+# this target comes from the global cargo config and merges with this table.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=znver4"]
