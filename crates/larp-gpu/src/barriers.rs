@@ -477,7 +477,8 @@ impl Global {
 /// What a title call states, read.
 #[derive(Default)]
 pub(crate) struct Read {
-    /// Entries kept, as global barriers, in the title's order.
+    /// Entries kept, as global barriers, in the title's order, each as it
+    /// is recorded and once ([`Read::keep`]).
     pub(crate) kept: Vec<Global>,
     /// The call's texture entries as barriers on the host textures, in the
     /// title's order ([`Read::texture`]), and the host textures they
@@ -508,13 +509,13 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     if groups.is_null() || count > MOST_GROUPS {
-        read.kept.push(FULL);
+        read.keep(FULL);
     } else {
         // SAFETY: the title passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
         for group in groups {
             if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
-                read.kept.push(FULL);
+                read.keep(FULL);
                 continue;
             }
             match group.kind {
@@ -538,7 +539,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     }
                 }
                 _ => {
-                    read.kept.push(FULL);
+                    read.keep(FULL);
                 }
             }
         }
@@ -546,45 +547,30 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
 }
 
 impl Read {
-    /// The kept entries that order execute-indirect after them also order
-    /// the clamp's read of the record, a compute shader's (`crate::indirect`)
-    /// that stands between them and the fetch: SyncAfter EXECUTE_INDIRECT gets
-    /// COMPUTE_SHADING, AccessAfter INDIRECT_ARGUMENT gets SHADER_RESOURCE.
-    fn widen(&mut self) {
-        for g in &mut self.kept {
-            if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
-                g.sync[1] |= SYNC_COMPUTE_SHADING;
-            }
-            if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
-                g.access[1] |= ACCESS_SHADER_RESOURCE;
-            }
+    /// Keeps global barrier `g` as it is recorded, unless an identical one
+    /// is kept already (all barriers of one `Barrier` call execute
+    /// together; the first seen keeps its place):
+    /// - One that orders execute-indirect after it also orders the clamp's
+    ///   read of the record, a compute shader's (`crate::indirect`) that
+    ///   stands between it and the fetch: SyncAfter EXECUTE_INDIRECT gets
+    ///   COMPUTE_SHADING, AccessAfter INDIRECT_ARGUMENT gets SHADER_RESOURCE.
+    /// - One whose access pair D3D12 refuses in a global barrier
+    ///   ([`Global::global_takes`]: the title states it of one buffer)
+    ///   keeps its syncs, which order, and names any access before and
+    ///   after.
+    fn keep(&mut self, mut g: Global) {
+        if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
+            g.sync[1] |= SYNC_COMPUTE_SHADING;
         }
-    }
-
-    /// The kept entries whose access pair D3D12 refuses in a global barrier
-    /// ([`Global::global_takes`]: the title states them of one buffer)
-    /// keep their syncs, which order, and name any access before and
-    /// after.
-    fn host_access(&mut self) {
-        for g in &mut self.kept {
-            if !g.global_takes() {
-                g.access = [ACCESS_COMMON, ACCESS_COMMON];
-            }
+        if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
+            g.access[1] |= ACCESS_SHADER_RESOURCE;
         }
-    }
-
-    /// Deduplicates identical global barriers within a single `Barrier` call,
-    /// preserving first-seen order (all barriers in one batch execute together).
-    fn dedup_kept(&mut self) {
-        let mut out = 0;
-        for i in 0..self.kept.len() {
-            let g = self.kept[i];
-            if !self.kept[..out].contains(&g) {
-                self.kept[out] = g;
-                out += 1;
-            }
+        if !g.global_takes() {
+            g.access = [ACCESS_COMMON, ACCESS_COMMON];
         }
-        self.kept.truncate(out);
+        if !self.kept.contains(&g) {
+            self.kept.push(g);
+        }
     }
 
     /// One texture entry of a group, as a barrier on the texture's host
@@ -641,9 +627,9 @@ impl Read {
     /// or made [`FULL`].
     fn take(&mut self, g: Global) {
         if !g.known() {
-            self.kept.push(FULL);
+            self.keep(FULL);
         } else if g.sync[0] != SYNC_NONE && g.sync[1] != SYNC_NONE {
-            self.kept.push(g);
+            self.keep(g);
         }
     }
 }
@@ -788,7 +774,7 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
-/// [`Read::widen`]) and its texture entries as texture barriers (nothing
+/// [`Read::keep`]) and its texture entries as texture barriers (nothing
 /// when no entry is left), with the copies of depth textures' twins ahead
 /// of and behind it ([`Read::twins`]). The list is told what the entries
 /// say of each texture (`HostList::stated_all`).
@@ -798,9 +784,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) {
     }
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
-        read.widen();
-        read.host_access();
-        read.dedup_kept();
         if !read.textures.is_empty() {
             let copies = &read.copies;
             list.stated_all(
