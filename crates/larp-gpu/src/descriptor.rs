@@ -1053,12 +1053,16 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// misses, or names another view.
 ///
 /// So every write of a record the layer makes is counted in a stripe of
-/// record addresses ([`writing`]): the low bits of the stripe's word count
-/// the writes under way, the bits above ([`STRIPE_DONE`]) the writes done.
-/// A reader reads the stripe's word, the record, and the word again, and
-/// keeps what it read only if no write was under way and none finished
-/// meanwhile; else it reads again. The reader pays two loads and takes no
-/// lock; writers in a stripe count with no lock either.
+/// record addresses ([`writing`]): the low bits of the stripe's word
+/// ([`STRIPE_WRITERS`]) count the writes under way, the next bit
+/// ([`STRIPE_PARKED`]) says a reader waits for the last of them, the bits
+/// above ([`STRIPE_DONE`]) count the writes done. A reader reads the
+/// stripe's word, the record, and the word again, and keeps what it read
+/// only if no write was under way and none finished meanwhile; else it
+/// reads again. The reader pays two loads and takes no lock; writers in a
+/// stripe count with no lock either. A reader that has spun a while
+/// against a write under way parks on the word ([`wait_for_writer`]), and
+/// the stripe's last writer to finish wakes it.
 ///
 /// A stripe is the records of a page of descriptor memory (128 slots), the
 /// pages spread over the stripes, and each stripe is a line of memory of
@@ -1085,9 +1089,13 @@ struct Stripe(std::sync::atomic::AtomicU64);
 const STRIPES: usize = 256;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 const _: () = assert!(STRIPES == 1 << 8);
-/// A stripe's word: the writes under way below this, the writes done in
-/// units of it.
-const STRIPE_DONE: u64 = 1 << 16;
+/// A stripe's word: a reader is parked on it (cleared, and the readers
+/// woken, by the last writer to finish).
+const STRIPE_PARKED: u64 = 1 << 16;
+/// A stripe's word: the writes under way.
+const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
+/// A stripe's word: the writes done, in units of this.
+const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 
 /// The stripe of the record at `handle`: by the page its slot begins in.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
@@ -1099,8 +1107,14 @@ pub(crate) struct Writing(&'static std::sync::atomic::AtomicU64);
 
 impl Drop for Writing {
     fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
         // The record's words are stored before the write counts done.
-        self.0.fetch_add(STRIPE_DONE - 1, std::sync::atomic::Ordering::Release);
+        let old = self.0.fetch_add(STRIPE_DONE - 1, Ordering::Release);
+        if old & (STRIPE_PARKED | STRIPE_WRITERS) == (STRIPE_PARKED | 1) {
+            self.0.fetch_and(!STRIPE_PARKED, Ordering::Release);
+            // SAFETY: a static word.
+            unsafe { windows_sys::Win32::System::Threading::WakeByAddressAll(self.0.as_ptr().cast()) };
+        }
     }
 }
 
@@ -1117,26 +1131,50 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
-/// Spin iterations in [`read_record`] before sleeping 1 ms.
+/// Spin iterations in [`read_record`] before parking on the stripe's word
+/// while a write is under way ([`wait_for_writer`]).
 ///
 /// 32 spins (~1 µs) caused command-list recording threads to hit 1 ms sleeps
 /// on ordinary, unpreempted writes to other slots in the same stripe, producing
 /// periodic 50–100 ms frame-time spikes on Windows (first measured in #923).
-/// 2048 spins (~tens of µs) lets normal writers finish without sleeping while
-/// still backing off to 1 ms when a writer is genuinely preempted.
+/// 2048 spins (~tens of µs) lets normal writers finish without waiting while
+/// still backing off when a writer is genuinely preempted.
 const READ_SPINS: u32 = 2048;
+
+/// Parks the reader on `stripe` until its last writer finishes (at most
+/// 1 ms; the reader then reads again). It marks the word it saw,
+/// `observed`, which shows a write under way, [`STRIPE_PARKED`], and waits
+/// only while the word is still that: a write that finished or began
+/// meanwhile changed it, and the wait returns at once.
+#[cold]
+fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
+    use std::sync::atomic::Ordering;
+    let expected = observed | STRIPE_PARKED;
+    if expected != observed && stripe.compare_exchange(observed, expected, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    // SAFETY: both addresses are live, aligned 8-byte words for the call.
+    unsafe {
+        windows_sys::Win32::System::Threading::WaitOnAddress(
+            stripe.as_ptr().cast(),
+            std::ptr::from_ref(&expected).cast(),
+            8,
+            1,
+        )
+    };
+}
 
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
-    use std::{hint::spin_loop, thread::sleep};
+    use std::hint::spin_loop;
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
     let mut spins_left = READ_SPINS;
     loop {
         let before = stripe.load(Ordering::Acquire);
-        if before.is_multiple_of(STRIPE_DONE) {
+        if before & STRIPE_WRITERS == 0 {
             let words = read_words::<N>(handle);
             // The words are read before the stripe is read again.
             fence(Ordering::Acquire);
@@ -1149,8 +1187,12 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         if spins_left > 0 {
             spins_left -= 1;
             spin_loop();
+        } else if before & STRIPE_WRITERS != 0 {
+            wait_for_writer(stripe, before);
         } else {
-            sleep(std::time::Duration::from_millis(1));
+            // The word showed no write under way and changed during the
+            // read: no writer would wake a parked reader; read again.
+            spin_loop();
         }
     }
 }
