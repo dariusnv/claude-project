@@ -333,10 +333,9 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
-    // SAFETY: as in `host_resource`: the twin lives as long as the host
-    // copy, which a depth texture keeps until the title releases it.
-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+    // The twin lives as long as the host copy ([`hosted_ref`]).
+    let (_, twin) = hosted_ref(this)?;
+    twin.as_ref().map(|t| &t.colour.texture)
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
@@ -347,12 +346,8 @@ pub(crate) fn twin_plane_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
-    let twin = twin?;
-    // SAFETY: as in `twin_resource`.
-    twin.plane
-        .as_ref()
-        .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+    let (_, twin) = hosted_ref(this)?;
+    twin.as_ref()?.plane.as_ref().map(|p| &p.texture)
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -1591,6 +1586,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     r.host.made.get().cloned()
 }
 
+/// The host side of title texture `this` as [`hosted`] gives it (made now
+/// if it is not there), borrowed: the resource holds it until the title
+/// releases it (lists and slots that name the texture hold it past that).
+fn hosted_ref<'a>(this: This) -> Option<&'a Made> {
+    let r = resource(this);
+    if r.host.made.get().is_none() {
+        hosted(this, true)?;
+    }
+    r.host.made.get()
+}
+
 /// A statement of the title's said the memory of texture `resource` written
 /// while it had no host copy (`crate::texevents` `feed`), or a slot made
 /// inside a submission's drain found it so (`crate::descriptor`
@@ -1753,10 +1759,8 @@ pub(crate) fn host_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, true)?;
-    // SAFETY: the resource holds the host copy until the title releases it
-    // (lists and slots that name the texture hold it past that).
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    let (host, _) = hosted_ref(this)?;
+    Some(&host.texture)
 }
 
 /// A title texture's host copy, shared, for a list to hold.
