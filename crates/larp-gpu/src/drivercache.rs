@@ -134,11 +134,22 @@ fn view_len(base: usize) -> usize {
 }
 
 /// Takes `[base, base + len)` out of the working set, [`PIECE`] bytes at a
-/// time with `pause` between.
+/// time with `pause` between. Each piece is asked first whether it is still
+/// of the view at `base`: one the driver unmapped meanwhile, and memory
+/// mapped or allocated in its place, is left alone.
 fn take_out(base: usize, len: usize, pause: Duration) {
-    use windows_sys::Win32::System::Memory::VirtualUnlock;
+    use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery, VirtualUnlock};
     let mut at = base;
     while at < base + len {
+        // SAFETY: plain data filled in by the query.
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0
+            || m.AllocationBase as usize != base
+            || m.Type != MEM_MAPPED
+        {
+            return;
+        }
         let n = PIECE.min(base + len - at);
         // SAFETY: a view of the process's own; on memory that is not locked the call
         // fails with ERROR_NOT_LOCKED and has taken the pages out of the working set.
