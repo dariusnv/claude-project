@@ -340,9 +340,7 @@ pub fn buffer_releasing(resource: Resource) {
 
 /// Whether `resource` is a taken buffer (its range is the GPU's).
 fn is_taken(resource: &Resource) -> bool {
-    resource.len > 0
-        && crate::regions::touches_taken(resource.memory, resource.len)
-        && crate::regions::in_taken(resource.memory, resource.len)
+    resource.len > 0 && crate::regions::in_taken(resource.memory, resource.len)
 }
 
 // ----- The title's buffers -----
