@@ -8,6 +8,7 @@
 //! the option takes it), Escape closes without applying. The d-pad, A and B
 //! do the same on a pad.
 
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -102,13 +103,27 @@ pub fn input(held: u32, buttons: u32) -> bool {
         MENU_OPEN.store(false, Ordering::Relaxed);
         overlay::hide();
     } else if act != 0 {
-        act_on(s, act);
+        let write = act_on(s, act);
         show(s);
+        // The file is written with the state let go: the title's thread
+        // takes the state on its next frame to fetch what was applied.
+        if let Some((path, text)) = write {
+            drop(guard);
+            if let Err(e) = save(&path, &text)
+                && let Some(s) = state().as_mut()
+                && s.menu.open
+            {
+                s.menu.note.push_str(&format!("; {} not written ({e})", path.display()));
+                show(s);
+            }
+        }
     }
     true
 }
 
-fn act_on(s: &mut State, act: u32) {
+/// Acts on the menu's keys; the settings file's path and text to write
+/// when values were applied.
+fn act_on(s: &mut State, act: u32) -> Option<(PathBuf, String)> {
     let (n, o) = (s.opts.len(), s.menu.cursor);
     if act & (UP | DOWN) != 0 {
         let m = &mut s.menu;
@@ -128,8 +143,9 @@ fn act_on(s: &mut State, act: u32) {
         }
         m.note.clear();
     } else if act & APPLY != 0 {
-        apply(s);
+        return apply(s);
     }
+    None
 }
 
 /// The value picked for option `o` and not applied yet.
@@ -137,24 +153,22 @@ fn picked(m: &Menu, o: usize) -> Option<Pick> {
     m.picked.iter().find(|p| p.0 == o).map(|p| p.1)
 }
 
-/// Every value picked becomes the file's: written to the file, and given
-/// to the title at once or at the next start.
-fn apply(s: &mut State) {
+/// Every value picked becomes the file's: given to the title at once or at
+/// the next start. Returns the file's path and text for the caller to
+/// write.
+fn apply(s: &mut State) -> Option<(PathBuf, String)> {
     let picked = std::mem::take(&mut s.menu.picked);
     if picked.is_empty() {
         s.menu.note = "Nothing picked: Left/Right pick a value first".to_owned();
-        return;
+        return None;
     }
     let later = picked.iter().filter(|&&(o, to)| matches!(change(s, o, to), When::Start(_))).count();
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => String::new(),
-        Err(e) => format!("; {} not written ({e})", s.path.display()),
-    };
     s.menu.note = match (picked.len() - later, later) {
-        (now, 0) => format!("Applied {now}{saved}"),
-        (0, later) => format!("Saved {later} for the next start{saved}"),
-        (now, later) => format!("Applied {now}, saved {later} for the next start{saved}"),
+        (now, 0) => format!("Applied {now}"),
+        (0, later) => format!("Saved {later} for the next start"),
+        (now, later) => format!("Applied {now}, saved {later} for the next start"),
     };
+    Some((s.path.clone(), s.file.text()))
 }
 
 /// The file's value of option `o` becomes `to`, and goes to the title at
