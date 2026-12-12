@@ -697,7 +697,9 @@ pub(crate) fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 
             _ => 10, // Unknown dimension: keep all 10 view words
         }
     };
-    out[..used].copy_from_slice(&desc[..used]);
+    for k in 0..10 {
+        out[k] = if k < used { desc[k] } else { 0 };
+    }
     if !unordered {
         // Alignment padding between Shader4ComponentMapping (offset 8) and the 8-byte-aligned union (offset 16).
         out[3] = 0;
