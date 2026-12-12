@@ -42,13 +42,75 @@ const IDLE_MS: u64 = 5_000;
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
 pub(crate) struct Piece {
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) buffer: UploadBuffer,
     /// Where the piece begins in `buffer`.
     pub(crate) offset: u64,
     /// Where the CPU writes it (`buffer`'s mapping at `offset`).
     pub(crate) data: *mut u8,
     /// The arena it was cut from; none for a buffer of its own.
     pub(crate) arena: Option<usize>,
+}
+
+/// The upload buffer a [`Piece`] is cut from. A buffer of its own is
+/// owned. An arena's is the arena's, borrowed with no reference of its
+/// own: every use of a piece (its bytes written, its copy recorded) ends
+/// before the submission that takes it has finished, and an arena is let
+/// go ([`Staging::trim`]) only once nothing waits in it and the highest
+/// submission that took a piece of it has finished, the same gate behind
+/// which its bytes are written again. A borrowed one that lives on past
+/// that is not used.
+pub(crate) struct UploadBuffer {
+    buffer: std::mem::ManuallyDrop<ID3D12Resource>,
+    owned: bool,
+}
+
+impl UploadBuffer {
+    fn owned(buffer: ID3D12Resource) -> UploadBuffer {
+        UploadBuffer { buffer: std::mem::ManuallyDrop::new(buffer), owned: true }
+    }
+
+    fn borrowed(buffer: &ID3D12Resource) -> UploadBuffer {
+        // SAFETY: the same interface pointer with no reference taken, never
+        // released (`owned` is false; above).
+        UploadBuffer { buffer: unsafe { std::mem::transmute_copy(buffer) }, owned: false }
+    }
+
+    /// The buffer of its own, for the caller to retire; none for an
+    /// arena's.
+    pub(crate) fn into_owned(self) -> Option<ID3D12Resource> {
+        let mut this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: taken once, from a value that is not dropped.
+        this.owned.then(|| unsafe { std::mem::ManuallyDrop::take(&mut this.buffer) })
+    }
+}
+
+impl std::ops::Deref for UploadBuffer {
+    type Target = ID3D12Resource;
+
+    fn deref(&self) -> &ID3D12Resource {
+        &self.buffer
+    }
+}
+
+impl Clone for UploadBuffer {
+    fn clone(&self) -> UploadBuffer {
+        if self.owned { UploadBuffer::owned((*self.buffer).clone()) } else { UploadBuffer::borrowed(&self.buffer) }
+    }
+}
+
+impl PartialEq for UploadBuffer {
+    fn eq(&self, other: &UploadBuffer) -> bool {
+        *self.buffer == *other.buffer
+    }
+}
+
+impl Drop for UploadBuffer {
+    fn drop(&mut self) {
+        if self.owned {
+            // SAFETY: dropped once, here.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.buffer) };
+        }
+    }
 }
 
 /// One arena of upload memory.
@@ -150,7 +212,7 @@ impl Staging {
             if made.len < len {
                 return Err(made);
             }
-            return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
+            return Ok(Piece { buffer: UploadBuffer::owned(made.buffer), offset: 0, data: made.data, arena: None });
         }
         if len > ARENA_PIECE_MOST {
             return Err(made);
@@ -197,7 +259,7 @@ impl Staging {
         a.usage.waiting += 1;
         a.usage.idle_since = None;
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
-        Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
+        Piece { buffer: UploadBuffer::borrowed(&a.buffer), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
 
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by

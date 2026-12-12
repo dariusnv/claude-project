@@ -4898,7 +4898,7 @@ impl Host {
             for send in up {
                 if send.own_buffer() {
                     retired_bytes = retired_bytes.saturating_add(send.len as usize);
-                    retired_up.push(send.upload);
+                    retired_up.extend(send.upload.into_owned());
                 }
                 retired_shadows.push(send.copy);
             }
@@ -4906,7 +4906,7 @@ impl Host {
                 for q in queued {
                     if q.arena.is_none() {
                         retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                        retired_up.push(q.buffer);
+                        retired_up.extend(q.buffer.into_owned());
                     }
                 }
             }
@@ -4927,7 +4927,7 @@ impl Host {
             (|| -> windows::core::Result<()> {
                 scoped_uav_barriers(&list, owned.iter().map(|send| &send.copy.buffer));
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, 0, &*send.upload, send.offset, send.len);
                 }
                 (|| -> windows::core::Result<()> {
                     list.Close()?;
@@ -4946,7 +4946,7 @@ impl Host {
         for send in owned {
             if send.own_buffer() {
                 retired_bytes = retired_bytes.saturating_add(send.len as usize);
-                retired_up.push(send.upload);
+                retired_up.extend(send.upload.into_owned());
             }
             held.push(send.copy);
         }

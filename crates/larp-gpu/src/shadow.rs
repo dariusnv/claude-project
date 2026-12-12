@@ -3316,7 +3316,7 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
 /// submission's lists.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
-    pub(crate) upload: ID3D12Resource,
+    pub(crate) upload: crate::staging::UploadBuffer,
     pub(crate) offset: u64,
     pub(crate) len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
