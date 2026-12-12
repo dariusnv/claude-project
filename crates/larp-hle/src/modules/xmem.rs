@@ -348,10 +348,10 @@ const PAGE: usize = 64 << 10;
 /// A section, and which of its pages are committed (a bit each, in order;
 /// `commit`; all of them from the start in a section committed whole): once
 /// committed through any view, a page is committed for all.
-/// Then its bytes, which of its places hold a page, and whether it is the
-/// alias pool's ([`alias_pool_pages`]): a view of such a section is not
-/// committed when it is mapped.
-struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
+/// Then its bytes, the index of its [`Places`] in [`Physical::places`], and
+/// whether it is the alias pool's ([`alias_pool_pages`]): a view of such a
+/// section is not committed when it is mapped.
+struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, usize, bool);
 
 /// The count of pages the title asks for its alias pool, 0 when not known
 /// ([`alias_pool_pages`]).
@@ -434,27 +434,25 @@ struct Places {
     next: usize,
 }
 
-impl Section {
-    /// Takes a place for a page: `wanted` if it is in the section and
-    /// free, else the first free one. There is one for every page of the
-    /// allocation, and none is given back.
-    fn take(&self, wanted: Option<usize>) -> usize {
-        let n = self.2 / PAGE;
-        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
-        if places.taken.is_empty() {
-            places.taken = vec![0; n.div_ceil(64)];
+impl Places {
+    /// Takes a place for a page of a section of `n` pages: `wanted` if it is
+    /// in the section and free, else the first free one. There is one for
+    /// every page of the allocation, and none is given back.
+    fn take(&mut self, n: usize, wanted: Option<usize>) -> usize {
+        if self.taken.is_empty() {
+            self.taken = vec![0; n.div_ceil(64)];
         }
         let free = |places: &Places, i: usize| places.taken[i / 64] >> (i % 64) & 1 == 0;
-        let at = match wanted.filter(|&i| i < n && free(&places, i)) {
+        let at = match wanted.filter(|&i| i < n && free(self, i)) {
             Some(i) => i,
             None => {
-                while places.next < n && !free(&places, places.next) {
-                    places.next += 1;
+                while self.next < n && !free(self, self.next) {
+                    self.next += 1;
                 }
-                places.next.min(n.saturating_sub(1))
+                self.next.min(n.saturating_sub(1))
             }
         };
-        places.taken[at / 64] |= 1 << (at % 64);
+        self.taken[at / 64] |= 1 << (at % 64);
         at
     }
 }
@@ -518,6 +516,8 @@ struct Physical {
     /// The placeholders known to cover exactly a range (`map` needs no
     /// split there).
     placeholders: Placeholders,
+    /// Each section's places, by the index the section keeps.
+    places: Vec<Places>,
 }
 
 /// Placeholders known to cover exactly `[start, start + len)`, by start:
@@ -603,7 +603,7 @@ impl Physical {
         let index = match p.place {
             Some(index) => index,
             None => {
-                let index = p.section.take(wanted);
+                let index = self.places[p.section.3].take(p.section.2 / PAGE, wanted);
                 p.place = Some(index);
                 index
             }
@@ -692,8 +692,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
     let mut physical = physical();
+    physical.places.push(Places::default());
+    let section = Arc::new(Section(handle, committed, size, physical.places.len() - 1, pool));
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
     physical.pages.reserve(n);
