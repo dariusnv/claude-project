@@ -172,7 +172,17 @@ fn create(device: &ID3D12Device, kind: Kind, latch: bool) -> Option<ID3D12Heap> 
             },
         },
         Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        // What is cut from these heaps is written before it is read, and a
+        // piece taken again holds what the buffer before it held: a new
+        // heap in the card's memory need not start zeroed either, and the
+        // 128 MiB clear stays off the driver's paging queue, ahead of the
+        // lists sent next (Nerr b463df7). Memory the CPU maps stays as it
+        // was.
+        Flags: if kind == Kind::Card {
+            D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+        } else {
+            D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS
+        },
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
