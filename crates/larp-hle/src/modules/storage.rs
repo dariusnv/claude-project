@@ -5,6 +5,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::path::Path;
+use std::sync::OnceLock;
 
 use super::xasync::{self, AsyncBlock, E_ABORT};
 use super::xgameruntime::{
@@ -46,13 +47,20 @@ type This = *const Object;
 /// console storage is a drive of its own, and titles rely on it: Minecraft
 /// keeps only what precedes the path's last `:\` and mounts that as a
 /// drive, so a host folder such as `C:\Users\..` would make it write to the
-/// root of `C:`. None (the path calls fail) before the title is set.
+/// root of `C:`. None (the path calls fail) before the title is set. The
+/// title is set once and a drive letter stays mounted, so the first path
+/// found is kept.
 fn folder() -> Option<String> {
+    static FOLDER: OnceLock<String> = OnceLock::new();
+    if let Some(folder) = FOLDER.get() {
+        return Some(folder.clone());
+    }
     let storage = runtime::title().storage;
     if storage.as_os_str().is_empty() {
         return None;
     }
-    super::files::mount(&storage).map(|letter| format!("{letter}:\\"))
+    let folder = super::files::mount(&storage).map(|letter| format!("{letter}:\\"))?;
+    Some(FOLDER.get_or_init(|| folder).clone())
 }
 
 extern "system" fn path_size(_: This, out: *mut usize) -> HRESULT {
