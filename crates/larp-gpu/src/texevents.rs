@@ -1501,30 +1501,34 @@ pub(crate) fn placed(view: &View) {
         told(address);
         return;
     }
-    // (Its bytes are read after this call: `Late`.)
-    with_registry(|r| {
-        if !refilled {
-            hosted.enter();
-            let replaced = r.entries.insert(
-                address,
-                Entry {
-                    key,
-                    first,
-                    shape: shape.clone(),
-                    hosted: hosted.clone(),
-                },
-            );
-            if let Some(old) = replaced {
+    // (Its bytes are read after this call: `Late`.) The entry and the
+    // upload are made before the registry's lock; neither is seen before
+    // it is in the registry or the queue.
+    let entry = (!refilled).then(|| Entry {
+        key,
+        first,
+        shape: shape.clone(),
+        hosted: hosted.clone(),
+    });
+    let late = Late::new(hosted, shape, address);
+    let replaced = with_registry(|r| {
+        let mut replaced = None;
+        if let Some(entry) = entry {
+            late.hosted.enter();
+            replaced = r.entries.insert(address, entry);
+            if let Some(old) = &replaced {
                 old.hosted.leave();
             }
             told(address);
         }
         // Under the registry's lock: the queue's order is the registry's.
-        hosted.queued.fetch_add(1, Relaxed);
-        let late = Late::new(hosted, shape, address);
+        late.hosted.queued.fetch_add(1, Relaxed);
         with_queue(|q| q.uploads.push(Pending { late: late.clone(), address }));
         send_late(&late);
+        replaced
     });
+    // (The entry it replaced lets its texture go with the lock let go.)
+    drop(replaced);
 }
 
 /// The record of an event, of key `key` (as `crate::descriptor::host`
