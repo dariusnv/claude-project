@@ -6677,6 +6677,9 @@ impl Host {
     /// so far ([`Host::order`]). `None` if there are none.
     fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
+        if latest <= floor {
+            return None;
+        }
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
         // SAFETY: a plain query.
         let done = unsafe { self.fences[of].GetCompletedValue() };
@@ -6685,18 +6688,27 @@ impl Host {
             return None;
         }
         let line = line();
-        let flights: Vec<(u64, Option<&Touch>)> = line
-            .line
-            .iter()
-            .filter_map(|item| match item {
-                Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touch_ref())),
-                _ => None,
-            })
-            .collect();
-        if flights.is_empty() {
+        let mut flights = line.line.iter().filter_map(|item| match item {
+            Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touch_ref())),
+            _ => None,
+        });
+        // A queue has a handful of flights in the air: up to 8 on the stack.
+        let mut inline = [(0u64, None); 8];
+        let mut n = 0;
+        for flight in flights.by_ref().take(inline.len()) {
+            inline[n] = flight;
+            n += 1;
+        }
+        if n == 0 {
             return None;
         }
-        Some(f(&flights, waited))
+        let Some(next) = flights.next() else {
+            return Some(f(&inline[..n], waited));
+        };
+        let mut all = inline.to_vec();
+        all.push(next);
+        all.extend(flights);
+        Some(f(&all, waited))
     }
 
     /// The fence value of the newest of [`Host::flights`]' flights of host
