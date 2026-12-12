@@ -27,8 +27,8 @@
 //! of a program in `sites::TABLE` declares when its walk is substituted, for
 //! a program whose walk is not. [`apply`] adds them to the translation's
 //! interface. A view declared with `positions` also has its top level's
-//! instance array and the pool of the triangles' positions (`crate::rt`) and
-//! the counters (`u252`) bound, for the replacement's position reads. A
+//! instance array and the pool of the triangles' positions (`crate::rt`)
+//! bound, for the replacement's position reads. A
 //! `heap` line says the replacement also traces structures it picks from the
 //! view heap by index, which the layer shows in their slots (`crate::rt`
 //! "heap slots").
@@ -42,7 +42,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
+use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
     USER_GROUP_BASE, UserData,
@@ -83,11 +83,9 @@ const KIND_STRUCTURE: u32 = 16;
 /// table and dword, which the shader does not read).
 ///
 /// With `positions` (the word after the dword): also the root UAVs
-/// `u<SLOT_INSTANCES + k> space1`, the instance array of that top level,
+/// `u<SLOT_INSTANCES + k> space1`, the instance array of that top level, and
 /// `u<SLOT_POOL> space1`, the pool of the bottom levels' copies of their
-/// triangles' positions, and `u<SLOT_RT_COUNTS> space1`, the counters the
-/// replacement adds to (`crate::rt::POSITION_COUNTS_AT`), all read only but
-/// the counters.
+/// triangles' positions, both read only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct View {
     k: u8,
@@ -667,7 +665,7 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
             with.root_srvs.push(slot);
         }
         if v.positions {
-            for slot in [crate::rt::SLOT_INSTANCES + v.k, crate::rt::SLOT_POOL, SLOT_RT_COUNTS] {
+            for slot in [crate::rt::SLOT_INSTANCES + v.k, crate::rt::SLOT_POOL] {
                 if !with.root_uavs.contains(&slot) {
                     with.root_uavs.push(slot);
                 }

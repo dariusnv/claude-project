@@ -3195,13 +3195,6 @@ impl State {
                     unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
                     continue;
                 }
-                if slot == larp_shader::emit::sites::SLOT_RT_COUNTS {
-                    // Ours: comparison mode's counters (`crate::rt`).
-                    let Some(gpu) = crate::rt::counters() else { return false };
-                    // SAFETY: an open list; the buffer lives as long as the process.
-                    unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
-                    continue;
-                }
                 if slot == larp_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {

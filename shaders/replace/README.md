@@ -129,7 +129,6 @@ The layer's own registers in `space1`, bound only when the translation declares 
 | `t254`, `u253` | title memory by address: the directory of 64 KiB pages and the fault notes (`SLOT_MEMORY`, `SLOT_FAULTS`; `emit/shader.rs`) |
 | `t252` | the lists of host view slots view tables are read through (`SLOT_TABLES`; "Descriptors") |
 | `t248`..`t251` | `RaytracingAccelerationStructure`: the host structure for the program's structure view k (`emit::sites::SLOT_RTAS`) |
-| `u252` | diagnostics builds: the ray-query comparison counters (`emit::sites::SLOT_RT_COUNTS`); a replacement that declares positions: its counters ("Ray tracing") |
 | `u248`..`u251` | a replacement that declares positions: the instance array of the top level at `t<248+k>` (`crate::rt::SLOT_INSTANCES`) |
 | `u254` | a replacement that declares positions: the pool of the triangles' positions (`crate::rt::SLOT_POOL`) |
 
@@ -212,13 +211,9 @@ A view declared with `positions` adds to the interface:
   of each geometry, dword G + 1 the triangles; from byte 4 (G + 2) 36 bytes a triangle, for primitive p of
   geometry g at `4 (G + 2) + 36 (first[g] + p)`: its three vertices' `float3` in the order of the triangle's
   indices, after the geometry's Transform3x4 (the bottom level's space, as `ObjectToWorld3x4` takes it). The
-  vertices are decoded as D3D12 reads the build's format (a two-component format's z 0);
-- `u252 space1`, the counters: the replacement may add to the 16 dwords from byte 34000
-  (`crate::rt::POSITION_COUNTS_AT`): per block b (0 to 3) at dword 3b lanes at its position test, 3b + 1 lanes
-  with positions, 3b + 2 normals of length 0; at 12 lanes at the facing test, at 13 lanes passing it. The
-  host does not read them.
+  vertices are decoded as D3D12 reads the build's format (a two-component format's z 0).
 
-All three are root UAVs (`RWByteAddressBuffer`), read only but the counters: the pool is written on one list
+Both are root UAVs (`RWByteAddressBuffer`), read only: the pool is written on one list
 and read on others, on both queues, so it stays in unordered access. Root views have no bounds: read an
 instance array only at an index a committed hit of its own top level gives, and a copy only through its
 header (G, and first[g + 1] - first[g] triangles in geometry g). The arrays and copies stay as the top level

@@ -139,8 +139,8 @@ pub(crate) fn is_positions_slot(slot: u8) -> bool {
 /// An instance array's dword for an instance whose bottom level has no copy.
 const NONE: u32 = u32::MAX;
 
-/// What the host side needs, made once: the device's ray-tracing interface, our passes,
-/// the empty top level and the counters' buffer.
+/// What the host side needs, made once: the device's ray-tracing interface, our passes
+/// and the empty top level.
 struct Ready {
     device: ID3D12Device5,
     decode: Pass,
@@ -149,10 +149,6 @@ struct Ready {
     /// and its cached GPU virtual address.
     empty: ID3D12Resource,
     empty_gpu: u64,
-    /// The sites' counters (`larp_shader::emit::sites::RT_COUNTS` dwords), then the
-    /// instance misses: written by shaders, plus its cached GPU address.
-    counts: ID3D12Resource,
-    counts_gpu: u64,
     copies: Copies,
 }
 
@@ -216,22 +212,15 @@ fn make_ready() -> Option<Ready> {
         );
         return None;
     };
-    let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(u64::from(dwords) * 4)?;
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
-    // SAFETY: live buffers owned by `Ready` for the process lifetime.
+    // SAFETY: a live buffer owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
-    let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
     Some(Ready {
         device,
         decode,
         positions,
         empty,
         empty_gpu,
-        counts,
-        counts_gpu,
         copies,
     })
 }
@@ -260,23 +249,6 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     *ranges() = Some(Pool::new(size, sparse));
     Some(Copies { _pool: pool, gpu, triangles, copy, instances })
 }
-
-/// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
-/// samples of the committed hits (`larp_shader::emit::sites::SAMPLES_AT`).
-const COUNT_DWORDS: u32 = larp_shader::emit::sites::SAMPLES_AT + larp_shader::emit::sites::SAMPLES;
-
-/// The counts buffer has [`POSITION_COUNTS`] dwords from here: what a
-/// replacement that reads positions counts (`shaders/replace/README.md`, "Ray tracing"): per
-/// block b (0 to 3) at 3b lanes at the block's position test, lanes with positions, normals of
-/// length 0; at 12 lanes at the facing test, lanes passing it. The replacement writes them at
-/// byte 4 x this (34000), which its sources state (`RT_COUNTS_AT`); the dwords between
-/// [`COUNT_DWORDS`] and it are unused.
-pub(crate) const POSITION_COUNTS_AT: u32 = 34000 / 4;
-const POSITION_COUNTS: u32 = 16;
-const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
-
-/// Dwords of the counts buffer.
-const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
 
 // ---- the pool ----
 
@@ -1468,11 +1440,6 @@ pub(crate) fn pool() -> Option<u64> {
     Some(made()?.copies.gpu)
 }
 
-/// The host address of the sites' counters (`larp_shader::emit::sites::SLOT_RT_COUNTS`).
-pub(crate) fn counters() -> Option<u64> {
-    made().map(|r| r.counts_gpu)
-}
-
 /// A program that reads title memory by address and traces no host structure is bound for a
 /// dispatch: one of the title's programs with a node test that is neither in the site table
 /// nor replaced, whose walks read title memory where nothing
@@ -2373,24 +2340,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             l.list.SetComputeRootShaderResourceView(2, table_gpu);
             l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
             l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
-            l.list.SetComputeRootUnorderedAccessView(
-                5,
-                ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
-            );
-            l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
+            l.list.SetComputeRootUnorderedAccessView(5, array_gpu);
             // The array may be written again in place: after any dispatch on this list that
             // read it.
             l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
-        l.keep(&ready.counts);
         passes = true;
         tables.push((k, (out.clone(), holds, ranges)));
         written.push(out);
     }
     if !written.is_empty() {
-        let mut barriers = Vec::with_capacity(written.len() + 2);
-        barriers.push(uav_barrier_for(&ready.counts));
+        let mut barriers = Vec::with_capacity(written.len() + 1);
         barriers.push(uav_barrier_for(&ready.copies._pool));
         barriers.extend(written.iter().map(|w| {
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
@@ -2899,8 +2860,8 @@ struct RootShape {
 }
 
 const DECODE_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
-/// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
-const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
+/// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u1).
+const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 2 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
@@ -3003,19 +2964,18 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// that address replaced by its host structure's, found in the table of (title, host) pairs
 /// sorted by title address, and with the flags byte (+55) cut to the four D3D12 instance flags
 /// (the title's `rt_instance_flags_to_d3d12` can set 0xC0 there, which is no D3D12 flag). An instance whose structure is not there gets mask 0 and no
-/// structure (it stays in its place, so instance indices do not move), and is counted.
+/// structure (it stays in its place, so instance indices do not move).
 ///
 /// Beside the table, a dword an entry (t2), the pool
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
-/// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
+/// (u1), [`NONE`] for an instance that names no bottom level or one with no host structure.
 const INSTANCES: &str = r"
 cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer outb : register(u0);
-RWByteAddressBuffer misses : register(u1);
 ByteAddressBuffer copies : register(t2);
-RWByteAddressBuffer arrayb : register(u2);
+RWByteAddressBuffer arrayb : register(u1);
 bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -3048,8 +3008,6 @@ void main(uint3 id : SV_DispatchThreadID) {
         } else {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
-            uint was;
-            misses.InterlockedAdd(0, 1u, was);
         }
     }
     outb.Store4(64u * i, d0);

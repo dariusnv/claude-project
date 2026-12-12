@@ -706,9 +706,7 @@ impl HostPipeline {
                     // of raw view shifts, the directory of title memory by
                     // address and its fault notes, ray tracing's).
                     let tabled = if uav {
-                        !(slot == larp_shader::emit::SLOT_FAULTS
-                            || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
-                            || crate::rt::is_positions_slot(slot))
+                        !(slot == larp_shader::emit::SLOT_FAULTS || crate::rt::is_positions_slot(slot))
                     } else {
                         kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
                     };
