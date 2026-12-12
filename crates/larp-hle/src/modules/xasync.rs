@@ -427,7 +427,11 @@ struct TermState {
 /// handle add and drop a reference.
 pub struct Queue {
     ports: [Arc<Port>; 2],
-    monitors: Mutex<Vec<(u64, usize, usize)>>,
+    /// Token, context and callback of each monitor; replaced, not changed,
+    /// while a delivery holds it.
+    monitors: Mutex<Arc<Vec<(u64, usize, usize)>>>,
+    /// Whether `monitors` is not empty, set under its lock.
+    has_monitors: AtomicBool,
     accounting: Arc<QueueAccounting>,
 }
 
@@ -436,6 +440,7 @@ impl Queue {
         Arc::new(Queue {
             ports,
             monitors: Mutex::default(),
+            has_monitors: AtomicBool::new(false),
             accounting: QueueAccounting::new(),
         })
     }
@@ -474,9 +479,12 @@ impl Queue {
     /// Delivers `task` unless the queue was terminated; returns `Err(task)` if terminated.
     fn deliver(self: &Arc<Self>, port: u32, task: ScheduledTask) -> Result<(), ScheduledTask> {
         self.ports[port as usize].submit(task)?;
-        // Copied out: a monitor may unregister itself.
+        if !self.has_monitors.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Held apart from the lock: a monitor may unregister itself.
         let monitors = lock(&self.monitors).clone();
-        for (_, context, callback) in monitors {
+        for &(_, context, callback) in monitors.iter() {
             // SAFETY: stored from a `MonitorCallback` in `register_monitor`.
             let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
             callback(context as *mut c_void, Arc::as_ptr(self), port);
@@ -714,7 +722,10 @@ pub fn XTaskQueueRegisterMonitor(
         return E_INVALIDARG;
     }
     let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    lock(&queue.monitors).push((id, context as usize, callback as usize));
+    let mut monitors = lock(&queue.monitors);
+    Arc::make_mut(&mut monitors).push((id, context as usize, callback as usize));
+    queue.has_monitors.store(true, Ordering::Release);
+    drop(monitors);
     // SAFETY: checked non-null.
     unsafe { token.write(id) };
     S_OK
@@ -722,7 +733,9 @@ pub fn XTaskQueueRegisterMonitor(
 
 pub fn XTaskQueueUnregisterMonitor(handle: *const Queue, token: u64) {
     if let Some(queue) = queue(handle) {
-        lock(&queue.monitors).retain(|m| m.0 != token);
+        let mut monitors = lock(&queue.monitors);
+        Arc::make_mut(&mut monitors).retain(|m| m.0 != token);
+        queue.has_monitors.store(!monitors.is_empty(), Ordering::Release);
     }
 }
 
