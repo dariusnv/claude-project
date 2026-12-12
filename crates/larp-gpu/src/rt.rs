@@ -1235,8 +1235,48 @@ struct Shown {
 #[derive(Default)]
 struct Slots {
     by_handle: HashMap<u64, (u64, Option<Shown>)>,
+    /// The handles of [`by_handle`](Slots::by_handle) by the title address their view names.
+    by_title: HashMap<u64, Vec<u64>>,
     /// By title address, the newest top level whose build has finished: what a slot shows.
     built: HashMap<u64, Shown>,
+}
+
+impl Slots {
+    /// Puts the slot `handle` in [`by_handle`](Slots::by_handle); what it had there.
+    fn insert(&mut self, handle: u64, slot: (u64, Option<Shown>)) -> Option<(u64, Option<Shown>)> {
+        let title = slot.0;
+        let old = self.by_handle.insert(handle, slot);
+        match &old {
+            Some((t, _)) if *t == title => {}
+            other => {
+                if let Some((t, _)) = other {
+                    self.unlist(handle, *t);
+                }
+                self.by_title.entry(title).or_default().push(handle);
+            }
+        }
+        old
+    }
+
+    /// Takes the slot `handle` out of [`by_handle`](Slots::by_handle).
+    fn remove(&mut self, handle: u64) -> Option<(u64, Option<Shown>)> {
+        let old = self.by_handle.remove(&handle);
+        if let Some((t, _)) = &old {
+            self.unlist(handle, *t);
+        }
+        old
+    }
+
+    fn unlist(&mut self, handle: u64, title: u64) {
+        if let Some(handles) = self.by_title.get_mut(&title) {
+            if let Some(i) = handles.iter().position(|&h| h == handle) {
+                handles.swap_remove(i);
+            }
+            if handles.is_empty() {
+                self.by_title.remove(&title);
+            }
+        }
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -1265,7 +1305,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
         })
     });
     let Some(shown) = shown else {
-        s.by_handle.insert(handle, (title, None));
+        s.insert(handle, (title, None));
         return None;
     };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1281,7 +1321,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
     let resource = shown.resource.clone();
     // What it showed before goes once the submissions running now have finished.
-    if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
+    if let Some((_, Some(old))) = s.insert(handle, (title, Some(shown))) {
         crate::host::retire(old);
     }
     Some(resource)
@@ -1307,15 +1347,23 @@ fn shown_built(
             // Built in place: the slots show this buffer already, and keep what it holds now
             // (the bottom levels of before go once the submissions running now have finished;
             // a list that binds the slots keeps them too, `heap_structures`).
-            let shown = s.built.get_mut(&dest).into_iter().chain(
-                s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
-            );
-            for now in shown.filter(|n| n.gpu == gpu) {
+            let keep = |now: &mut Shown| {
+                if now.gpu != gpu {
+                    return;
+                }
                 if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
                     crate::host::retire(old);
                 }
                 if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
                     crate::host::retire(old);
+                }
+            };
+            if let Some(now) = s.built.get_mut(&dest) {
+                keep(now);
+            }
+            for h in s.by_title.get(&dest).into_iter().flatten() {
+                if let Some((_, Some(now))) = s.by_handle.get_mut(h) {
+                    keep(now);
                 }
             }
             return;
@@ -1356,8 +1404,8 @@ impl Drop for Remake {
         if !stale.is_empty() {
             let mut s = heap_slots();
             if let Some(s) = s.as_mut() {
-                for h in &stale {
-                    if let Some((_, Some(old))) = s.by_handle.remove(h) {
+                for &h in &stale {
+                    if let Some((_, Some(old))) = s.remove(h) {
                         crate::host::retire(old);
                     }
                 }
@@ -1391,8 +1439,8 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     let unmade: Vec<u64> = {
         let mut s = heap_slots();
         let s = s.get_or_insert_with(Slots::default);
-        for h in &stale {
-            if let Some((_, Some(old))) = s.by_handle.remove(h) {
+        for &h in &stale {
+            if let Some((_, Some(old))) = s.remove(h) {
                 crate::host::retire(old);
             }
         }
