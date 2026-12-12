@@ -4766,29 +4766,13 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
-    /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
-    /// the compare and select DXIL specifies gives either zero.
+    /// The hardware's maximum (`max`) or minimum of two floats (RDNA2 ISA,
+    /// `v_max_f32`), which orders -0 below +0 and passes the other operand
+    /// for a NaN: the host's FMax/FMin. DXIL lets a host give either zero;
+    /// the RTX card gives the hardware's (run on it with both operands read
+    /// at run time, and with one a constant zero of either sign).
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
-        let c = self.cur;
-        let r = self.binary(if max { 35 } else { 36 }, a, b);
-        let nonzero = |m: &crate::emit::bitcode::Module, v: V| {
-            m.float_k(v).is_some_and(|k| k.to_bits() & 0x7FFF_FFFF != 0)
-        };
-        if nonzero(&self.s.m, a) || nonzero(&self.s.m, b) {
-            return r;
-        }
-        let (ia, ib) = (self.as_int(a), self.as_int(b));
-        let either = self.s.m.bin(c, Bin::Or, ia, ib);
-        let magnitude = self.s.m.i32(0x7FFF_FFFF);
-        let either = self.s.m.bin(c, Bin::And, either, magnitude);
-        let zero = self.s.m.i32(0);
-        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
-        // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
-        let op = if max { Bin::And } else { Bin::Or };
-        let sign = self.s.m.bin(c, op, ia, ib);
-        let signed = self.as_float(sign);
-        self.s.m.select(c, zeros, signed, r)
+        self.binary(if max { 35 } else { 36 }, a, b)
     }
 
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
@@ -5092,6 +5076,24 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        // Between two constants that are numbers, a clamp: the maximum with the lower,
+        // then the minimum with the upper. A NaN gives the lower constant here as below
+        // (the least of the three: FMax and FMin pass the operand that is a number).
+        let k = [a, b, third].map(|x| self.s.m.float_k(x));
+        let bounds = match k {
+            [None, Some(x), Some(y)] => Some((a, (b, x), (third, y))),
+            [Some(x), None, Some(y)] => Some((b, (a, x), (third, y))),
+            [Some(x), Some(y), None] => Some((third, (a, x), (b, y))),
+            _ => None,
+        };
+        if let Some((v, (k1, x), (k2, y))) = bounds
+            && !x.is_nan()
+            && !y.is_nan()
+        {
+            let (lower, upper) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
+            let raised = self.binary(35, v, lower);
+            return self.binary(36, raised, upper);
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
