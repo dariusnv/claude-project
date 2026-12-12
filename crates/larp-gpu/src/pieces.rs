@@ -54,7 +54,8 @@
 //!   ([`MOST`]): a making past the bound waits for a submission to take
 //!   them, at most a second. The table's lock protects the table: upload
 //!   memory is made with no lock held and installed under the lock
-//!   afterwards ([`upload`]).
+//!   afterwards ([`upload`]), and a new piece's chunks are taken with the
+//!   lock let go ([`make`]).
 //! - **A piece lives as long as its buffer object.** It is made where the
 //!   title makes the object's resource (`gbuf_create_resource`) and
 //!   released where the title ends it: `gbuf_release`, which every buffer
@@ -567,10 +568,10 @@ impl State {
         Some(slot)
     }
 
-    /// Room for a piece of `len` bytes: its slot and offset, and the chunks
-    /// it holds of a reserved buffer. `None` too where the card has no
-    /// memory for a chunk it needs.
-    fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
+    /// Room for a piece of `len` bytes: its slot and offset, and the
+    /// reserved buffer it lies in, whose chunks it takes once `STATE` is let
+    /// go ([`make`]).
+    fn room(&mut self, len: u64) -> Option<(u32, u64, Option<Arc<crate::sparse::Sparse>>)> {
         if len > OWN {
             let size = (len + TAIL).next_multiple_of(1 << 16);
             let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, false)?;
@@ -598,20 +599,8 @@ impl State {
             }
         };
         let offset = u64::from(first) * UNIT;
-        let b = self.buffers.get_mut(&slot)?;
-        let span = match &b.sparse {
-            Some(sparse) => match sparse.span(offset, len) {
-                Some(span) => Some(span),
-                None => {
-                    if let Some(free) = b.free.as_mut() {
-                        give(free, &mut b.max_free, first, n);
-                    }
-                    return None;
-                }
-            },
-            None => None,
-        };
-        Some((slot, offset, span))
+        let sparse = self.buffers.get(&slot)?.sparse.clone();
+        Some((slot, offset, sparse))
     }
 
     /// The piece at `address` is released: its space rests until the
@@ -819,7 +808,7 @@ pub fn make(object: usize, system: usize, len: usize) -> Option<u64> {
         if let Some(&old) = s.by_object.get(&object) {
             gone = s.release(old);
         }
-        let Some((slot, offset, span)) = s.room(plen) else {
+        let Some((slot, offset, sparse)) = s.room(plen) else {
             break 'made None;
         };
         let address = slot_address(slot) + offset;
@@ -836,20 +825,46 @@ pub fn make(object: usize, system: usize, len: usize) -> Option<u64> {
                 used: len,
                 object,
                 written: false,
-                span,
+                span: None,
             },
         );
         for part in system / REACH..=(system + len.max(1) - 1) / REACH {
             s.by_system.entry(part).or_default().push(address);
         }
         by_object_publish(&mut s.by_object, &OBJECT_FILTER, object, address);
-        Some((address, id))
+        Some((address, id, offset, sparse))
     };
     views_left(gone);
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
     }
-    let (address, id) = made?;
+    let (address, id, offset, sparse) = made?;
+    // The chunks of a reserved buffer the piece lies on, taken with `STATE`
+    // let go (a chunk with no memory may take a new heap). Its units are
+    // the piece's meanwhile; a release of it in between rests them with no
+    // span, and the span taken late goes. Where the card has no memory for
+    // a chunk, the piece is released and the buffer served from title
+    // memory.
+    if let Some(sparse) = sparse {
+        let span = sparse.span(offset, plen);
+        let mut g = state();
+        let s = g.as_mut()?;
+        let failed = span.is_none();
+        let (late, gone) = match s.pieces.get_mut(&address).filter(|p| p.id == id) {
+            Some(_) if failed => (None, s.release(address)),
+            Some(p) => {
+                p.span = span;
+                (None, None)
+            }
+            None => (span, None),
+        };
+        drop(g);
+        drop(late);
+        views_left(gone);
+        if failed {
+            return None;
+        }
+    }
     go_up(address, id, system, len, 0);
     Some(address)
 }

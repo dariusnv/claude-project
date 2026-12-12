@@ -58,7 +58,7 @@
 //! Lock order: [`SPARSE`] is taken under any of `crate::rt`'s locks (a span dropped with a
 //! structure's record, a range of the positions' pool, what a top level holds or what a heap
 //! slot shows, under the lock of what held it) and under `crate::pieces`' state (a piece's
-//! span taken and dropped), never before one; under it only the heaps'
+//! span dropped), never before one; under it only the heaps'
 //! lock is taken (a chunk's piece taken or given back), and under that the list of what was
 //! made (`crate::made`, a new heap). The submission lock is held around
 //! [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
@@ -220,10 +220,27 @@ impl Sparse {
     /// A span of the `len` bytes at `at` (from its start): every chunk they touch counts a user
     /// more, and one with no memory takes a piece of a heap now. `None` (said once)
     /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not
-    /// reached: its users' ranges lie in it).
+    /// reached: its users' ranges lie in it). The pieces for the chunks found with no memory
+    /// are taken with the registry's lock let go (a piece may be a new heap, a driver call);
+    /// one another span gave its chunk meanwhile goes back.
     pub(crate) fn span(self: &Arc<Self>, at: u64, len: u64) -> Option<Span> {
         let (first, last) = span_chunks(self.width, self.chunk, at, len)?;
         let host = crate::host::host()?;
+        let missing = {
+            let r = registry();
+            let entry = r.buffers.get(&self.id)?;
+            (first..=last).filter(|c| !entry.chunks.contains_key(c)).count()
+        };
+        let mut taken = Vec::with_capacity(missing);
+        for _ in 0..missing {
+            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.chunk) {
+                Some(tiles) => taken.push(tiles),
+                None => {
+                    no_piece(self.chunk);
+                    return None;
+                }
+            }
+        }
         let mut r = registry();
         let Registry { buffers, to_map, .. } = &mut *r;
         let entry = buffers.get_mut(&self.id)?;
@@ -233,7 +250,8 @@ impl Sparse {
                 k.idle_at = None;
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.chunk) {
+            // (a chunk that had memory at the look and has none now takes its piece here)
+            match taken.pop().or_else(|| crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.chunk)) {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));
@@ -242,13 +260,7 @@ impl Sparse {
                     if c > first {
                         release(&mut r, self.id, first, c - 1);
                     }
-                    static SAID: std::sync::Once = std::sync::Once::new();
-                    SAID.call_once(|| {
-                        tracing::warn!(
-                            bytes = self.chunk,
-                            "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once)"
-                        );
-                    });
+                    no_piece(self.chunk);
                     return None;
                 }
             }
@@ -256,8 +268,18 @@ impl Sparse {
         if !r.to_map.is_empty() {
             NEXT_SEND_US.store(0, Ordering::Release);
         }
+        drop(r);
+        drop(taken);
         Some(Span { sparse: self.clone(), first, last })
     }
+}
+
+/// No piece of a heap could be had for a chunk of `bytes` (said once).
+fn no_piece(bytes: u64) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(bytes, "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once)");
+    });
 }
 
 impl Drop for Sparse {
