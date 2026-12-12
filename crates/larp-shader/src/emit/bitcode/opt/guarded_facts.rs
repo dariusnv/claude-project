@@ -1,5 +1,5 @@
 //! [`FOLD`](super::FOLD): monotone guarded-demand simplification of `select`
-//! chains and `and` guards (`Module::simplify_guarded_uses`).
+//! chains and `and`/`or` guards (`Module::simplify_guarded_uses`).
 //!
 //! A value's demand is two small sets of `i1` values: those known `true` and
 //! those known `false` in every lane where the value is read. Using a monotone
@@ -12,7 +12,9 @@
 //!   `disj` an `or` tree. When `d` already says which way `c` goes, only that
 //!   arm is read, with `d`, and `c` gets nothing known.
 //! - `and(a, b)` (`i1`): `a` gets `d`, `b` gets `(T + conj(a), F)` (operands
-//!   in id order) when `b` passes the bounded poison-free cone check.
+//!   in id order) when `b` passes the bounded poison-free cone check; `or(a,
+//!   b)` the same with `(T, F + disj(a))`, since `b` matters only where `a`
+//!   is false.
 //! - a phi: the facts whose definition strictly dominates the phi's block
 //!   (`gb != b`), on every incoming value.
 //! - a pure per-lane operation that cannot trap or touch neighbor lanes: `d` on
@@ -232,14 +234,25 @@ fn arm_false(insts: &Insts, d: Facts, c: V) -> Facts {
     }
 }
 
-fn is_i1_and(m: &Module, i: u32) -> Option<(V, V)> {
+/// An `i1` `and` or `or`: the operation and its operands.
+fn is_i1_and_or(m: &Module, i: u32) -> Option<(Bin, V, V)> {
     match m.insts[i as usize].op {
-        Op::Bin(Bin::And, a, b)
+        Op::Bin(bin @ (Bin::And | Bin::Or), a, b)
             if matches!(m.types[m.insts[i as usize].ty.0 as usize], TypeDef::Int(1)) =>
         {
-            Some((a, b))
+            Some((bin, a, b))
         }
         _ => None,
+    }
+}
+
+/// What the second operand of `bin(first, second)` may assume: `first` is
+/// true where an `and`'s second operand matters, false where an `or`'s does.
+fn second_arm(insts: &Insts, bin: Bin, d: Facts, first: V) -> Facts {
+    if bin == Bin::And {
+        arm_true(insts, d, first)
+    } else {
+        arm_false(insts, d, first)
     }
 }
 
@@ -302,7 +315,7 @@ fn is_poison_free_cone(m: &Module, effects: &[Effect], v: V, depth: u8) -> bool 
 }
 
 impl Module {
-    /// Monotone guarded-demand simplification over `select` chains and `and` guards.
+    /// Monotone guarded-demand simplification over `select` chains and `and`/`or` guards.
     pub(super) fn simplify_guarded_uses(&mut self) -> bool {
         if self.blocks.is_empty() || self.insts.is_empty() {
             return false;
@@ -353,15 +366,24 @@ impl Module {
         while let Some(i) = work.pop() {
             in_work[i as usize] = false;
             let Some(d) = demand[i as usize] else { continue };
-            if let Some((a, b)) = is_i1_and(self, i) {
+            if let Some((bin, a, b)) = is_i1_and_or(self, i) {
                 let (first, second) = if a <= b { (a, b) } else { (b, a) };
-                push(&mut demand, &mut in_work, &mut work, first, d);
                 let sd = if is_poison_free_cone(self, &effects, second, 8) {
-                    arm_true(&self.insts, d, first)
+                    second_arm(&self.insts, bin, d, first)
                 } else {
                     d
                 };
-                push(&mut demand, &mut in_work, &mut work, second, sd);
+                // Once a fact set is full the queue order decides which facts
+                // survive: `and` queues its operands by id, `or` in operand
+                // order as every other operation does.
+                let (da, db) = if a == first { (d, sd) } else { (sd, d) };
+                if bin == Bin::And {
+                    push(&mut demand, &mut in_work, &mut work, first, d);
+                    push(&mut demand, &mut in_work, &mut work, second, sd);
+                } else {
+                    push(&mut demand, &mut in_work, &mut work, a, da);
+                    push(&mut demand, &mut in_work, &mut work, b, db);
+                }
                 continue;
             }
             match &self.insts[i as usize].op {
@@ -454,11 +476,11 @@ impl Module {
             for n in (0..self.blocks[b].body.len()).rev() {
                 let i = self.blocks[b].body[n];
                 let Some(d) = demand[i as usize] else { continue };
-                if let Some((a, b2)) = is_i1_and(self, i) {
+                if let Some((bin, a, b2)) = is_i1_and_or(self, i) {
                     let (a_first, first, second) =
                         if a <= b2 { (true, a, b2) } else { (false, b2, a) };
                     let sd = if is_poison_free_cone(self, &effects, second, 8) {
-                        arm_true(&self.insts, d, first)
+                        second_arm(&self.insts, bin, d, first)
                     } else {
                         d
                     };
@@ -470,7 +492,7 @@ impl Module {
                         (nsecond, nfirst)
                     };
                     if (na, nb) != (a, b2) {
-                        self.insts[i as usize].op = Op::Bin(Bin::And, na, nb);
+                        self.insts[i as usize].op = Op::Bin(bin, na, nb);
                         changed = true;
                     }
                     continue;
