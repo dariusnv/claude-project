@@ -139,7 +139,7 @@ struct List {
 /// the whole list), and no call uses the state from inside another's use of
 /// it (the lock that stood here would not have come back from that either).
 /// Every list call of the title's took and gave back that lock.
-struct ListState(std::cell::UnsafeCell<crate::draw::State>);
+struct ListState(std::cell::UnsafeCell<Box<crate::draw::State>>);
 
 impl ListState {
     /// The state, for the one call that uses it now.
@@ -151,7 +151,7 @@ impl ListState {
     #[allow(clippy::mut_from_ref)]
     unsafe fn get(&self) -> &mut crate::draw::State {
         // SAFETY: the caller's.
-        unsafe { &mut *self.0.get() }
+        unsafe { &mut **self.0.get() }
     }
 }
 
@@ -254,7 +254,7 @@ pub(crate) struct Detached {
     _uploads: Vec<Vec<u8>>,
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
-    _state: Option<crate::draw::State>,
+    _state: Option<Box<crate::draw::State>>,
 }
 
 impl Detached {
@@ -303,18 +303,18 @@ const SPARE_STATES_PAYLOAD_BYTES_MOST: usize = 64 << 20;
 
 #[derive(Default)]
 struct SpareStates {
-    states: Vec<(crate::draw::State, usize)>,
+    states: Vec<(Box<crate::draw::State>, usize)>,
     payload_bytes: usize,
 }
 
 impl SpareStates {
-    fn take(&mut self) -> Option<crate::draw::State> {
+    fn take(&mut self) -> Option<Box<crate::draw::State>> {
         let (state, bytes) = self.states.pop()?;
         self.payload_bytes -= bytes;
         Some(state)
     }
 
-    fn keep(&mut self, state: crate::draw::State, bytes: usize) -> Result<(), crate::draw::State> {
+    fn keep(&mut self, state: Box<crate::draw::State>, bytes: usize) -> Result<(), Box<crate::draw::State>> {
         if bytes > SPARE_STATE_PAYLOAD_BYTES_MOST
             || self.states.len() >= IDLE_MOST.0
             || self.payload_bytes.saturating_add(bytes) > SPARE_STATES_PAYLOAD_BYTES_MOST
@@ -333,7 +333,7 @@ static SPARE_STATES: std::sync::Mutex<SpareStates> = std::sync::Mutex::new(Spare
 });
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
-fn spare_state() -> crate::draw::State {
+fn spare_state() -> Box<crate::draw::State> {
     SPARE_STATES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -344,7 +344,7 @@ fn spare_state() -> crate::draw::State {
 /// Keeps only states within the pool's count and estimated payload bounds,
 /// sizing outside `SPARE_STATES` and locking once per batch. Rejected states are
 /// dropped after releasing the mutex so heap freeing never extends the critical section.
-fn keep_spare_states(states: impl IntoIterator<Item = crate::draw::State>) {
+fn keep_spare_states(states: impl IntoIterator<Item = Box<crate::draw::State>>) {
     let sized: Vec<_> = states
         .into_iter()
         .map(|state| {
@@ -868,7 +868,7 @@ fn new_list(
             }
         }),
         state: {
-            let mut state = crate::draw::State::default();
+            let mut state = Box::<crate::draw::State>::default();
             state.set_pipeline(pipeline);
             ListState(std::cell::UnsafeCell::new(state))
         },
