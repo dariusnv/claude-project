@@ -25,7 +25,7 @@
 //! On the console a freed range stays readable. A read or write of the
 //! heap outside a live allocation (the title's after a free, or one of
 //! ours of a buffer just released) faults here; the handler commits the
-//! page and has the instruction run again.
+//! 64 KiB around it and has the instruction run again.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -35,6 +35,8 @@ use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, VirtualAlloc,
 
 /// The host's page.
 const PAGE: usize = 4096;
+/// What an access outside a live allocation commits: the 64 KiB around it.
+const WINDOW: usize = 64 << 10;
 
 /// The title's allocator object for the heap, 0 until [`arm`].
 static ALLOCATOR: AtomicUsize = AtomicUsize::new(0);
@@ -136,11 +138,15 @@ fn install() {
         if what > 1 || !in_range(at) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        let page = at & !(PAGE - 1);
-        // SAFETY: a page of the heap's reservation. No lock is taken: a
-        // free giving the same page back at this moment leaves it to fault
-        // once more.
-        if unsafe { VirtualAlloc(page as *const _, PAGE, MEM_COMMIT, PROTECT.load(Relaxed) as u32) }.is_null() {
+        // The 64 KiB around the page: a read of a freed range goes on into
+        // the pages after it, and each would fault on its own.
+        let from = at & !(WINDOW - 1);
+        let to = (from + WINDOW).min(RANGE[1].load(Relaxed));
+        // SAFETY: pages of the heap's reservation (a reservation starts at
+        // a multiple of 64 KiB); committing a committed page leaves it as it
+        // is. No lock is taken: a free giving the same pages back at this
+        // moment leaves them to fault once more.
+        if unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) }.is_null() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         EXCEPTION_CONTINUE_EXECUTION
