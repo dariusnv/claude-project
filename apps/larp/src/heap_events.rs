@@ -72,7 +72,8 @@ unsafe fn global<T: Copy>(address: usize) -> T {
 const WALK_GUARD: usize = 1 << 16;
 
 /// The transient pool as `transient_pool_init` made it, and per page the
-/// cursor its holder had at its last kick (0: none since its last release).
+/// cursor its holder had at its last kick (0: none since its last release;
+/// the page's start once its retired bytes went up at an enqueue).
 struct Pool {
     base: usize,
     page: usize,
@@ -330,7 +331,8 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 /// knows by its mark. Each that is neither freed nor kept goes up, whole,
 /// or below its mark: nothing but the CPU writes a page of the pool, and
 /// below a retired page's last cursor lie bytes no list of this lifetime
-/// reads. Its release later sends it again.
+/// reads. Its release later sends it again, except the page sent below its
+/// mark, whose mark moves to its start.
 ///
 /// # Safety
 /// As [`walk_freed`].
@@ -350,11 +352,12 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
         });
     }
     // The page kept at the keep-enqueue before, left since and not released
-    // with this batch (its mark is still that cursor).
+    // with this batch (its mark is still that cursor). Its mark moves to the
+    // page's start, so that its release sends none of it again.
     if let Some((memory, cursor)) = held.left
         && cursor > memory
         && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
-        && mark.load(Ordering::Acquire) == cursor
+        && mark.compare_exchange(cursor, memory, Ordering::AcqRel, Ordering::Acquire).is_ok()
     {
         heapfeed::written(memory, cursor - memory);
     }
