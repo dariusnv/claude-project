@@ -951,6 +951,70 @@ impl Module {
         live
     }
 
+    /// Leaves out every block with no phi and no instruction that only jumps on and has one
+    /// way in: the block before it goes straight to the target, and the target's phis name
+    /// that block. The lowering gives every forward edge into a join a block of its own, for
+    /// what it computes on that edge, and most stay empty; a loop whose exits all lead to one
+    /// join then has one exit block, as DXC's code has, not one empty block per exit. Not
+    /// where the block before already reaches the target (its two edges would be one, with
+    /// two values for a phi), nor the entry. Exact: no instruction moves and every phi takes
+    /// the value it took. A block left out keeps no way in, and [`Self::write`] lays out
+    /// only the blocks reached from the entry. Before [`Self::single_latches`], which gives
+    /// a block that now jumps back to two loops its latch again.
+    pub fn skip_empty_edges(&mut self) {
+        let n = self.blocks.len();
+        let succs = |blocks: &[Block], b: usize| successors(blocks[b].term);
+        let mut reached = vec![false; n];
+        let mut stack = Vec::new();
+        if n > 0 {
+            reached[0] = true;
+            stack.push(0usize);
+        }
+        while let Some(b) = stack.pop() {
+            for &s in succs(&self.blocks, b).iter() {
+                if !reached[s] {
+                    reached[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for b in (0..n).filter(|&b| reached[b]) {
+            for &s in succs(&self.blocks, b).iter() {
+                preds[s].push(b);
+            }
+        }
+        for t in 1..n {
+            if !reached[t] || !self.blocks[t].phis.is_empty() || !self.blocks[t].body.is_empty() {
+                continue;
+            }
+            let Some(Term::Br(target)) = self.blocks[t].term else { continue };
+            let [p] = preds[t][..] else { continue };
+            if target == t || p == t || succs(&self.blocks, p).contains(&target) {
+                continue;
+            }
+            let to = |x: usize| if x == t { target } else { x };
+            self.blocks[p].term = match self.blocks[p].term {
+                Some(Term::Br(x)) => Some(Term::Br(to(x))),
+                Some(Term::CondBr(c, x, y)) => Some(Term::CondBr(c, to(x), to(y))),
+                other => other,
+            };
+            for &id in &self.blocks[target].phis {
+                if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
+                    for (_, from) in incoming.iter_mut().filter(|(_, from)| *from == t) {
+                        *from = p;
+                    }
+                }
+            }
+            preds[t].clear();
+            if let Some(k) = preds[target].iter().position(|&q| q == t) {
+                preds[target][k] = p;
+            }
+            // (no way in: not written)
+            self.blocks[t].term = Some(Term::Ret);
+        }
+    }
+
     /// Gives every loop one latch ([`Self::split_shared_latches`],
     /// [`Self::unify_latches`]) and changes nothing else: no value is
     /// rerouted or left undefined. dxil-spirv's structurizer (vkd3d-proton
