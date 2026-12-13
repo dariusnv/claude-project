@@ -2135,13 +2135,15 @@ impl Drop for Resource {
                 }
             }
         }
+        // The views of it first: their kept views hold its host copy, which
+        // then goes with the lists that hold it alone.
+        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self.host.made.take();
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some(made) = made {
             crate::host::retire(made);
         }
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
