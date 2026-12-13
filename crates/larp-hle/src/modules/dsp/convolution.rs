@@ -29,6 +29,10 @@ const _: () = assert!(cfg!(target_feature = "avx2") && cfg!(target_feature = "fm
 /// instead of a read of up to 16 GiB past the response.
 const MAX_IR_FLOATS: u32 = 0x8_0000;
 
+/// A block whose loudest sample is under this (-80 dBFS) is quiet. A
+/// title's silent emitters carry a noise floor, not exact zeros.
+const QUIET: f32 = 1e-4;
+
 /// Circular ring index `delay` partitions behind `head` (`0 <= delay < len`).
 #[inline(always)]
 fn ring_slot(head: usize, len: usize, delay: usize) -> usize {
@@ -55,6 +59,8 @@ pub(super) struct ConvolutionState {
     fft_buf: Box<Spectrum>,
     /// The last block processed: the first half of the next transform.
     previous: Box<[f32; BLOCK_SIZE]>,
+    /// Quiet blocks in a row, this one included.
+    quiet_blocks: usize,
 }
 
 impl ConvolutionState {
@@ -114,6 +120,7 @@ impl ConvolutionState {
             ring_head: 0,
             fft_buf: Box::new(Spectrum::ZERO),
             previous: Box::new([0.0; BLOCK_SIZE]),
+            quiet_blocks: 0,
         })
     }
 
@@ -137,8 +144,28 @@ impl ConvolutionState {
         // it would turn every output sample to NaN for as many blocks as the
         // response has partitions.
         let mut clean = [0.0f32; BLOCK_SIZE];
+        let mut peak = 0.0f32;
         for (c, &s) in clean.iter_mut().zip(input) {
             *c = if s.is_finite() { s } else { 0.0 };
+            peak = peak.max(c.abs());
+        }
+        // Once every block the output reaches (this one, the one before it,
+        // and one per further partition) is quiet, the output is silence
+        // and the transforms and sums are not run. The ring slot and the
+        // block before take zeros, so a later sound convolves nothing older.
+        if peak < QUIET {
+            self.quiet_blocks += 1;
+            if self.quiet_blocks > self.num_partitions + 1 {
+                let slot = &mut self.ring[self.ring_head];
+                slot.re.fill(0.0);
+                slot.im.fill(0.0);
+                self.ring_head = ring_next(self.ring_head, self.num_partitions);
+                self.previous.fill(0.0);
+                output.fill(0.0);
+                return;
+            }
+        } else {
+            self.quiet_blocks = 0;
         }
         pack_input(&self.previous, &clean, &mut self.fft_buf, plan);
         *self.previous = clean;
