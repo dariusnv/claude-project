@@ -446,7 +446,7 @@ impl Stream {
         };
 
         let deinterleaved = connection.options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
-        let ready = converter.output.len() / channels;
+        let ready = converter.output_frames();
         let flush = command.id.options & FLUSH != 0;
         let mut give = if ready >= chunk { chunk } else if flush { ready } else { 0 };
         // Room: a deinterleaved output has its second channel at `chunk`.
@@ -456,30 +456,24 @@ impl Stream {
         // (checked against `room` above), written as bytes: it need not be
         // aligned.
         let write = |at: usize, v: f32| unsafe { output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes()) };
+        // `give` is at most `ready`: that many frames are kept.
+        let n = give * channels;
+        let given = &converter.output[converter.output_head..][..n];
         if deinterleaved {
-            let mut out = converter.output.drain(..give * 2);
-            for i in 0..give {
-                if let (Some(l), Some(r)) = (out.next(), out.next()) {
-                    write(i, l);
-                    write(chunk + i, r);
-                }
+            for (i, pair) in given.chunks_exact(2).enumerate() {
+                write(i, pair[0]);
+                write(chunk + i, pair[1]);
             }
         } else {
             // The kept samples' bytes in order: on this little-endian
             // machine `to_le_bytes` of an `f32` is its bytes in memory.
-            let n = give * channels;
-            let (a, b) = converter.output.as_slices();
-            let n0 = n.min(a.len());
-            // SAFETY: `n` samples are kept (`give` is at most `ready`), the
-            // first `n0` in `a` and the rest in `b`; the title's output has
-            // room for them (checked against `room` above), as bytes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(a.as_ptr().cast::<u8>(), output, n0 * 4);
-                std::ptr::copy_nonoverlapping(b.as_ptr().cast::<u8>(), output.add(n0 * 4), (n - n0) * 4);
-            }
-            converter.output.drain(..n);
+            // SAFETY: the title's output has room for `n` samples (checked
+            // against `room` above), as bytes.
+            unsafe { std::ptr::copy_nonoverlapping(given.as_ptr().cast::<u8>(), output, n * 4) };
         }
-        let left = converter.output.len() / channels;
+        converter.output_head += n;
+        compact(&mut converter.output, &mut converter.output_head);
+        let left = converter.output_frames();
         result.frames = give as u32;
         result.output_length = match (give, deinterleaved) {
             (0, _) => 0,
@@ -531,8 +525,10 @@ struct Converter {
     input: Vec<f32>,
     input_head: usize,
     pos: f64,
-    /// Converted frames not given out yet (interleaved).
-    output: VecDeque<f32>,
+    /// Converted frames not given out yet (interleaved, starting at
+    /// `output_head`).
+    output: Vec<f32>,
+    output_head: usize,
 }
 
 impl Converter {
@@ -545,7 +541,8 @@ impl Converter {
             input: Vec::new(),
             input_head: 0,
             pos: 0.0,
-            output: VecDeque::new(),
+            output: Vec::new(),
+            output_head: 0,
         }
     }
 
@@ -555,10 +552,15 @@ impl Converter {
         self.input_head = 0;
         self.pos = 0.0;
         self.output.clear();
+        self.output_head = 0;
     }
 
     fn input_frames(&self) -> usize {
         (self.input.len() - self.input_head) / self.channels
+    }
+
+    fn output_frames(&self) -> usize {
+        (self.output.len() - self.output_head) / self.channels
     }
 
     /// Takes a command's `count` input frames (`frames` appends a range of
@@ -606,60 +608,83 @@ impl Converter {
         // the input frame at its position: the loop's arithmetic over the
         // span at once, the position and pitch left as the loop leaves them.
         if self.pitch == 1.0 && target == 1.0 && ramp == 0.0 && self.pos.to_bits() == 0 && frames > 1 {
-            let used = (frames - 1).min(max_samples.saturating_sub(self.output.len()).div_ceil(channels));
+            let held = self.output.len() - self.output_head;
+            let used = (frames - 1).min(max_samples.saturating_sub(held).div_ceil(channels));
             Self::append_unity(&mut self.output, active, used * channels, channels);
             self.input_head += used * channels;
-            self.compact_input();
+            compact(&mut self.input, &mut self.input_head);
             return used;
         }
-        while (self.pos as usize) + 1 < frames && self.output.len() < max_samples {
-            let i = self.pos as usize;
-            let t = (self.pos - i as f64) as f32;
-            for c in 0..channels {
-                let (a, b) = (active[i * channels + c], active[(i + 1) * channels + c]);
-                self.output.push_back(a + (b - a) * t);
-            }
-            self.pos += f64::from(self.pitch);
-            // No ramp: straight to the target.
-            self.pitch = if ramp == 0.0 {
-                target
-            } else if self.pitch < target {
-                (self.pitch + ramp).min(target)
-            } else {
-                (self.pitch - ramp).max(target)
-            };
+        // The loop with the channel count a constant for mono and stereo.
+        match channels {
+            1 => self.interpolate(1, frames, target, ramp, max_samples),
+            2 => self.interpolate(2, frames, target, ramp, max_samples),
+            n => self.interpolate(n, frames, target, ramp, max_samples),
         }
         let used = (self.pos as usize).min(frames);
         self.input_head += used * channels;
         self.pos -= used as f64;
-        self.compact_input();
+        compact(&mut self.input, &mut self.input_head);
         used
+    }
+
+    /// [`Converter::run`]'s loop: an output frame read between the input
+    /// frames either side of the position, which moves on by the pitch,
+    /// while the input reaches and fewer than `max_samples` wait. The
+    /// output has room reserved first for every frame the input reaches at
+    /// the slowest pitch the ramp passes, so a push does not grow it.
+    #[inline(always)]
+    fn interpolate(&mut self, channels: usize, frames: usize, target: f32, ramp: f32, max_samples: usize) {
+        let active = &self.input[self.input_head..];
+        let (mut pos, mut pitch) = (self.pos, self.pitch);
+        let max_len = self.output_head.saturating_add(max_samples);
+        let slowest = f64::from(pitch.min(target).max(*PITCHES.start()));
+        let ahead = (((frames as f64 - 1.0 - pos) / slowest).max(0.0) as usize).saturating_add(2);
+        self.output.reserve(ahead.saturating_mul(channels).min(max_len.saturating_sub(self.output.len())));
+        while (pos as usize) + 1 < frames && self.output.len() < max_len {
+            let i = pos as usize;
+            let t = (pos - i as f64) as f32;
+            for c in 0..channels {
+                let (a, b) = (active[i * channels + c], active[(i + 1) * channels + c]);
+                self.output.push(a + (b - a) * t);
+            }
+            pos += f64::from(pitch);
+            // No ramp: straight to the target.
+            pitch = if ramp == 0.0 {
+                target
+            } else if pitch < target {
+                (pitch + ramp).min(target)
+            } else {
+                (pitch - ramp).max(target)
+            };
+        }
+        (self.pos, self.pitch) = (pos, pitch);
     }
 
     /// [`Converter::run`]'s output for `samples` samples of `active` at
     /// whole positions: its expression with a step of 0, so a NaN or a
     /// signed zero comes out as it does there.
     #[inline(never)]
-    fn append_unity(output: &mut VecDeque<f32>, active: &[f32], samples: usize, channels: usize) {
+    fn append_unity(output: &mut Vec<f32>, active: &[f32], samples: usize, channels: usize) {
         output.extend(active[..samples].iter().zip(&active[channels..]).map(|(&a, &b)| a + (b - a) * 0.0));
     }
+}
 
-    /// Reclaims consumed prefix without shifting on every command: clears
-    /// immediately when empty, or compacts once at least half of `input` has
-    /// been consumed.
-    fn compact_input(&mut self) {
-        if self.input_head == 0 {
-            return;
-        }
-        let remaining = self.input.len() - self.input_head;
-        if remaining == 0 {
-            self.input.clear();
-            self.input_head = 0;
-        } else if self.input_head * 2 >= self.input.len() {
-            self.input.copy_within(self.input_head.., 0);
-            self.input.truncate(remaining);
-            self.input_head = 0;
-        }
+/// Reclaims the used-up prefix of `buf` (before `head`) without shifting on
+/// every command: clears it when all is used up, or moves the rest down
+/// once at least half is.
+fn compact(buf: &mut Vec<f32>, head: &mut usize) {
+    if *head == 0 {
+        return;
+    }
+    let remaining = buf.len() - *head;
+    if remaining == 0 {
+        buf.clear();
+        *head = 0;
+    } else if *head * 2 >= buf.len() {
+        buf.copy_within(*head.., 0);
+        buf.truncate(remaining);
+        *head = 0;
     }
 }
 
