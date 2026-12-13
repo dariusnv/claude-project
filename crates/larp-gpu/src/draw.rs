@@ -4515,11 +4515,9 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
-            const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
             let from_before = from_before
                 && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+                && entries_shape_match(&built.entries, &built.before);
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -5723,17 +5721,102 @@ fn walked(entry: u32, found: &Entry) -> u32 {
         | (found.lasts as u32) << LASTS_SHIFT
 }
 
+/// Whether two descriptor-table entry lists match in slot index and class
+/// (`tablefill::INDEX | (3 << tablefill::CLASS_SHIFT)`), 16 entries at a time.
+#[inline]
+fn entries_shape_match(a: &[u32], b: &[u32]) -> bool {
+    use std::arch::x86_64::{
+        _mm512_loadu_si512, _mm512_mask_test_epi32_mask, _mm512_maskz_loadu_epi32,
+        _mm512_set1_epi32, _mm512_test_epi32_mask, _mm512_xor_si512,
+    };
+    const _: () = assert!(cfg!(target_feature = "avx512f"));
+    const SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
+    if a.len() != b.len() {
+        return false;
+    }
+    let n = a.len();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: `a.len() == b.len() == n`, AVX-512F is asserted above, and
+    // masked tail loads suppress faults on inactive lanes for `rem in 1..16`.
+    unsafe {
+        let shape = _mm512_set1_epi32(SHAPE as i32);
+        while i + 16 <= n {
+            let x = _mm512_xor_si512(
+                _mm512_loadu_si512(ap.add(i).cast()),
+                _mm512_loadu_si512(bp.add(i).cast()),
+            );
+            if _mm512_test_epi32_mask(x, shape) != 0 {
+                return false;
+            }
+            i += 16;
+        }
+        let rem = n - i;
+        if rem != 0 {
+            let k = ((1u32 << rem) - 1) as u16;
+            let x = _mm512_xor_si512(
+                _mm512_maskz_loadu_epi32(k, ap.add(i).cast()),
+                _mm512_maskz_loadu_epi32(k, bp.add(i).cast()),
+            );
+            if _mm512_mask_test_epi32_mask(k, x, shape) != 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 impl Built {
     /// Sets `owed` and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
+        use std::arch::x86_64::{
+            _mm512_loadu_si512, _mm512_mask_test_epi32_mask, _mm512_maskz_loadu_epi32,
+            _mm512_set1_epi32, _mm512_test_epi32_mask,
+        };
+        const _: () = assert!(
+            cfg!(target_feature = "avx512f")
+                && cfg!(target_feature = "bmi1")
+                && cfg!(target_feature = "popcnt")
+        );
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
-        for &e in &self.entries {
-            if e & OWED != 0 {
-                let k = (e & crate::tablefill::INDEX) as usize;
-                self.owing[k / 64] |= 1 << (k % 64);
-                self.owed += 1;
+        let n = self.entries.len();
+        let ptr = self.entries.as_ptr();
+        let mut i = 0usize;
+        // SAFETY: loads stay within `self.entries` (`n` elements), AVX-512F is
+        // asserted above, and masked tail loads suppress faults for `rem in 1..16`.
+        unsafe {
+            let v_owed = _mm512_set1_epi32(OWED as i32);
+            while i + 16 <= n {
+                let v = _mm512_loadu_si512(ptr.add(i).cast());
+                let mut m = _mm512_test_epi32_mask(v, v_owed);
+                if m != 0 {
+                    self.owed += m.count_ones();
+                    while m != 0 {
+                        let lane = m.trailing_zeros() as usize;
+                        let k = (*ptr.add(i + lane) & crate::tablefill::INDEX) as usize;
+                        self.owing[k / 64] |= 1 << (k % 64);
+                        m &= m - 1;
+                    }
+                }
+                i += 16;
+            }
+            let rem = n - i;
+            if rem != 0 {
+                let k_mask = ((1u32 << rem) - 1) as u16;
+                let v = _mm512_maskz_loadu_epi32(k_mask, ptr.add(i).cast());
+                let mut m = _mm512_mask_test_epi32_mask(k_mask, v, v_owed);
+                if m != 0 {
+                    self.owed += m.count_ones();
+                    while m != 0 {
+                        let lane = m.trailing_zeros() as usize;
+                        let k = (*ptr.add(i + lane) & crate::tablefill::INDEX) as usize;
+                        self.owing[k / 64] |= 1 << (k % 64);
+                        m &= m - 1;
+                    }
+                }
             }
         }
     }
