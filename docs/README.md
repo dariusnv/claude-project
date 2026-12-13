@@ -10,7 +10,7 @@ This is a cut-down fork of larp, a translation layer that runs the Xbox Series X
 - **The game's Xbox Series executable.** At start larp prints `build Xbox Series master (<hash>)`. Any other executable prints `build unknown` and is not supported.
 - **Series X profile.** The game always sees an Xbox Series X. `--console series-x` is still accepted, and there is no other profile.
 - **An Xbox controller over XInput**, with rumble. There are no keyboard or mouse controls for the game. The keyboard is only for the F10 settings menu, the F9 performance panel and the mod menu key (F4 in Kerosene).
-- **DLSS** in place of the game's own upscaler. The settings menu offers its modes, and `native` is DLAA. The menu also has NVIDIA Reflex, a frame-rate cap (30, 40 or 60) and the output resolution.
+- **DLSS** in place of the game's own upscaler. The settings menu offers its modes, and `native` is DLAA. The menu also has NVIDIA Reflex, a frame-rate cap (30, 40, 60 or 90) and the output resolution.
 - **A borderless window** that covers the monitor it opens on.
 - **Mods** from `mods\`, such as Kerosene.
 - **Owned DLC**, which you list yourself (see [Owned DLC](#owned-dlc)).

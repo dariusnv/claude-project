@@ -31,7 +31,7 @@ The menu shows the options of `settings.ini` in two groups. The header shows the
 | Option (file key) | Values | Takes effect |
 |---|---|---|
 | Resolution (`resolution`) | 3840x2160, 2560x1440, 1920x1080, 1664x936, 1280x720 | next start |
-| Frame-rate cap (`frame_rate`) | 30, 40, 60 | at once |
+| Frame-rate cap (`frame_rate`) | 30, 40, 60, 90 | at once |
 | Upscaler (`upscaler`) | `off` (the game's own), `dlss`; default `dlss` | at once |
 | DLSS mode (`upscaler_mode`) | native (DLAA), ultra quality, quality, balanced, performance, ultra performance; default `performance` | at once |
 | NVIDIA Reflex (`reflex`) | off, on, boost; default `off` (on costs 3 to 6 fps while the card is the limit) | at once |
