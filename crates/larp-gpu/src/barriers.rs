@@ -487,6 +487,17 @@ impl Global {
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
     }
 
+    /// Whether it orders all that `other` orders, so that `other` beside it
+    /// in one `Barrier` call adds nothing: each of its syncs holds every
+    /// stage of `other`'s (ALL holds all), and each of its accesses every
+    /// access of `other`'s (COMMON is any access, and is held only by
+    /// COMMON).
+    fn covers(&self, other: &Global) -> bool {
+        let sync = |wide: u32, narrow: u32| wide & SYNC_ALL != 0 || (narrow & SYNC_ALL == 0 && narrow & !wide == 0);
+        let access = |wide: u32, narrow: u32| wide == ACCESS_COMMON || (narrow != ACCESS_COMMON && narrow & !wide == 0);
+        (0..2).all(|i| sync(self.sync[i], other.sync[i]) && access(self.access[i], other.access[i]))
+    }
+
     /// Whether its values are in the image of the title's mappings.
     fn known(&self) -> bool {
         let access = |a: u32| a == ACCESS_NO_ACCESS || a & !ACCESS_IMAGE == 0;
@@ -516,6 +527,13 @@ pub(crate) struct Read {
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    /// The texture of the last entry passed in this call: the title's
+    /// resource, its place in `copies`, its host texture, whether it is a
+    /// depth texture the title also writes as unordered access, and its
+    /// twin. A title texture's host side does not change once made
+    /// (`crate::resource::host_side`), so the entries that follow on the
+    /// same texture (one a subresource) take these as they are.
+    last: Option<(usize, usize, *mut std::ffi::c_void, bool, Option<std::sync::Arc<crate::resource::Twin>>)>,
 }
 
 /// The groups of a title call `(count, groups)`, read into `read` (emptied
@@ -528,6 +546,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.copies.clear();
     read.says.clear();
     read.twins.clear();
+    read.last = None;
     if groups.is_null() || count > MOST_GROUPS {
         read.keep(FULL);
     } else {
@@ -567,9 +586,10 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
 }
 
 impl Read {
-    /// Keeps global barrier `g` as it is recorded, unless an identical one
-    /// is kept already (all barriers of one `Barrier` call execute
-    /// together; the first seen keeps its place):
+    /// Keeps global barrier `g` as it is recorded, unless one kept already
+    /// orders all it orders ([`Global::covers`]), and drops those kept that
+    /// it orders all of (all barriers of one `Barrier` call execute
+    /// together):
     /// - One that orders execute-indirect after it also orders the clamp's
     ///   read of the record, a compute shader's (`crate::indirect`) that
     ///   stands between it and the fetch: SyncAfter EXECUTE_INDIRECT gets
@@ -588,9 +608,11 @@ impl Read {
         if !g.global_takes() {
             g.access = [ACCESS_COMMON, ACCESS_COMMON];
         }
-        if !self.kept.contains(&g) {
-            self.kept.push(g);
+        if self.kept.iter().any(|k| k.covers(&g)) {
+            return;
         }
+        self.kept.retain(|k| !g.covers(k));
+        self.kept.push(g);
     }
 
     /// One texture entry of a group, as a barrier on the texture's host
@@ -598,26 +620,36 @@ impl Read {
     /// says to the list and to the texture's twin.
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
-        let resource = r.resource as crate::object::This;
-        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
-            return;
-        };
-        // A texture of the layer's own (an object at a loaded handle,
-        // `crate::resource::HostTexture::rest`): its uses move it.
-        if copy.rest().is_some() {
-            return;
-        }
-        let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
-        let after = after_side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
-        let host = copy.texture.as_raw();
-        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
-            Some(at) => at,
-            None => {
-                self.copies.push(copy);
-                self.copies.len() - 1
+        let (at, host, depth_unordered, twin) = match &self.last {
+            Some((resource, at, host, depth_unordered, twin)) if *resource == r.resource => {
+                (*at, *host, *depth_unordered, twin.clone())
+            }
+            _ => {
+                let resource = r.resource as crate::object::This;
+                let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten()
+                else {
+                    return;
+                };
+                // A texture of the layer's own (an object at a loaded handle,
+                // `crate::resource::HostTexture::rest`): its uses move it.
+                if copy.rest().is_some() {
+                    return;
+                }
+                let depth_unordered = crate::resource::depth_and_unordered(resource);
+                let host = copy.texture.as_raw();
+                let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
+                    Some(at) => at,
+                    None => {
+                        self.copies.push(copy);
+                        self.copies.len() - 1
+                    }
+                };
+                self.last = Some((r.resource, at, host, depth_unordered, twin.clone()));
+                (at, host, depth_unordered, twin)
             }
         };
+        let before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
+        let after = after_side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
         if let Some(twin) = twin {
             let [from, to] = r.layout;
             // The twin is only read/written in UNORDERED_ACCESS (and its
@@ -827,6 +859,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) {
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
+        read.last = None;
     })
 }
 
