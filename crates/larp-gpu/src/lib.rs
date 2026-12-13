@@ -84,7 +84,7 @@ mod watch;
 pub mod wcheap;
 pub mod wcdemand;
 
-pub use host::{hide_cursor, on_failure, window_message};
+pub use host::{hide_cursor, on_failure, renderer_resetting, window_message};
 pub use output_mode::set_present_size;
 pub use titleviews::title_memory_view;
 pub use watch::{

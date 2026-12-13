@@ -2,7 +2,7 @@
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
@@ -1622,6 +1622,10 @@ pub(crate) fn title_tls_block() -> usize {
 /// The FidelityFX object's render size as it was.
 static FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 
+/// The render size last given to the title, high half the width; 0 before
+/// the first.
+static LAST_RENDER: AtomicU64 = AtomicU64::new(0);
+
 /// The frame reset's callback that sets the sizes, as it was.
 static RESET_SIZES: AtomicUsize = AtomicUsize::new(0);
 
@@ -1653,6 +1657,14 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     let original: Original = unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
     original(fsr, width, height, out_width, out_height);
     let (w, h) = larp_hle::dlss::render_size(out_width, out_height);
+    // A new render size while the title runs: it makes its renderer's
+    // targets again, and none of the old size may still be held in flight
+    // (a shadow mask left at the old size draws nothing).
+    let size = (w as u32 as u64) << 32 | h as u32 as u64;
+    let last = LAST_RENDER.swap(size, Ordering::AcqRel);
+    if last != 0 && last != size {
+        larp_hle::renderer_resetting();
+    }
     // SAFETY: the two results the title's function has just written.
     unsafe {
         width.write(w);

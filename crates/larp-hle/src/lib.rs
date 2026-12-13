@@ -21,6 +21,7 @@ pub mod settings;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use larp_gpu::bvh;
+pub use larp_gpu::renderer_resetting;
 pub use larp_gpu::cardmem;
 pub use larp_gpu::dlss;
 pub use larp_gpu::console;

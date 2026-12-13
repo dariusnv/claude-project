@@ -4405,6 +4405,14 @@ pub(crate) fn settle_now() {
     host.settle();
 }
 
+/// The title makes its renderer's resources again for a new render size:
+/// the flights in the air are settled first, so that nothing of ours still
+/// holds, or holds in flight, targets of the old size (as before a swap
+/// chain's resize).
+pub fn renderer_resetting() {
+    settle_now();
+}
+
 /// The lander ([`Host::execute_late`]): resets the host lists of landed flights and keeps
 /// them for reuse, as a queue does for the lists it ran
 /// (`crate::list::recycle`: descriptor slots, scratch chunks, allocator
