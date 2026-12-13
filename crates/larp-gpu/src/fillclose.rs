@@ -38,9 +38,49 @@ impl AtClose {
         if self.fills.is_empty() {
             return;
         }
-        for &(dst, src, len) in &self.fills {
-            // Its source in place where views the runtime mapped show it
-            // (`crate::safecopy::read`), as the step at submission reads it.
+        // The sources are read in place as `crate::safecopy::read` reads
+        // one, with its questions asked once of the span from the lowest
+        // source byte to the highest: what holds for all of it holds for
+        // each source in it. A fill whose copy faulted, or all of them
+        // when the span is not known readable, go through the kernel's
+        // read as the step at submission does (`crate::host::copy_mapped`),
+        // once the hold on the mapping is given back.
+        let (mut at, mut end) = (usize::MAX, 0);
+        for &(_, src, len) in &self.fills {
+            if len > 0 {
+                at = at.min(src);
+                end = end.max(src.saturating_add(len));
+            }
+        }
+        let mut failed = Vec::new();
+        let mut copy = |fills: &[(usize, usize, usize)]| {
+            for (i, &(dst, src, len)) in fills.iter().enumerate() {
+                if len > 0 && !crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len) {
+                    failed.push(i);
+                }
+            }
+        };
+        let read = if end <= at {
+            true
+        } else if crate::regions::in_committed_heap(at, end - at) {
+            copy(&self.fills);
+            true
+        } else if let Some(_held) = crate::watch::title_memory_reading_now(at, end - at) {
+            let shown = crate::titleviews::shown(at, end - at);
+            if shown {
+                copy(&self.fills);
+            }
+            shown
+        } else {
+            false
+        };
+        if !read {
+            for &(dst, src, len) in &self.fills {
+                crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            }
+        }
+        for i in failed {
+            let (dst, src, len) = self.fills[i];
             crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
         }
         self.fills.clear();
