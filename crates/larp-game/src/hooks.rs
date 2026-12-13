@@ -1133,6 +1133,24 @@ pub struct Hooks {
     /// draws things twice and breaks up what the camera follows. Made nops
     /// of its length: the way of a slow turn.
     pub turn_limit: Option<Load>,
+    /// From larp frontier RC9 (cuddlyblanket, GPL-3.0-or-later, its pull request 13), as
+    /// GimzzyLarp 159e75f ships it: where the strand hair's submit (title+0x3B_0180) makes bit
+    /// 28 of the hair's draw flags from three bytes that the title sets once, at its start,
+    /// only with the `rt_local_shadows` setting above low (`cmp byte [rip+..], 0; je; mov cl,
+    /// [rip+..]`, then `or cl, [rip+..]; mov eax, [rbp-10h]; movzx ecx, cl; and ecx, 1; shl
+    /// ecx, 1Ch; jmp +5`, which meets the other way at title+0x3B_10CD: `and eax, 0EFFFFFFFh`
+    /// and later `or eax, ecx`). With the bit the submit adds a box around a character's
+    /// hair (title+0x3B_14B9), the one box of type 4 in the list the sun's tile classifier
+    /// (9991e29feaa26e3e) reads; a tile in such a box goes to the four hair programs
+    /// (CS_ShadowRenderTiledMiscHair*). At low, the title's own setting, no box is made, the
+    /// hair's tiles go to CS_ShadowRenderTiledMiscAlpha, and hair with the sun behind or
+    /// beside it glows through its whole volume. `new` sets the bit whatever the bytes say
+    /// (`mov eax, [rbp-10h]; mov ecx, 10000000h; jmp title+0x3B_10CD` and a no-op never
+    /// reached) over the first three instructions; the rest of the block is no longer
+    /// reached, and nothing else in the image branches into it. The three bytes stay the
+    /// title's, so the local lights' ray-traced shadows, which they also turn on, do not
+    /// change. The box list is bounded (title+0x516_E2D0 drops a box when it is full).
+    pub hair_box: Option<Load>,
     /// From PengVIn 16fff0c: `(view) -> byte`, whether the view's heat haze (the shimmer of
     /// hot air) is active: three of the view's parts asked in turn (at +0x44, +0x90 and
     /// +0xDC). Its two callers are the one that decides whether the HeatHaze pass renders
@@ -1785,6 +1803,11 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // ja +326h becomes nops.
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    hair_box: Some(Load {
+        rva: 0x3B_10A5,
+        old: &[0x80, 0x3D, 0x34, 0x9A, 0x9C, 0x08, 0x00, 0x74, 0x1A, 0x8A, 0x0D, 0x75, 0x8B, 0x9A, 0x08],
+        new: &[0x8B, 0x45, 0xF0, 0xB9, 0x00, 0x00, 0x00, 0x10, 0xEB, 0x1E, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+    }),
     // `push rsi`, `sub rsp, 20h`; `mov rsi, rcx`, `add rcx, 44h` and a call follow.
     heat_haze: Some(Function { rva: 0xAA_1290, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] }),
     // `cmp byte [rip+...], 1; jne +27h` and `test al, 40h; sete cl; or cl, bl; test cl, 1;

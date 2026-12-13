@@ -116,6 +116,7 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     crate::hooks::tex_job_limits(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
+    crate::hooks::hair_box(&hash, image.base());
     crate::hooks::heat_haze(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());

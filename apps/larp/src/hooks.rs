@@ -2014,6 +2014,21 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Has the title make the box around a character's hair that sends the hair's tiles to
+/// the sun's hair shadow programs, at any `rt_local_shadows` setting
+/// (`larp_game::hooks::Hooks::hair_box`). Call before the title runs.
+pub fn hair_box(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.hair_box) else {
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed.
+    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => (),
+        Err(e) => tracing::warn!("hook: the hair's box at title+{:#x} not patched: {e}; hair in the sun glows through", l.rva),
+    }
+}
+
 /// The title's heat haze question as it was (`larp_game::hooks::Hooks::heat_haze`).
 static HEAT_HAZE_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
