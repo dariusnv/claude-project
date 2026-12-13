@@ -1,7 +1,8 @@
-//! Safe 2048-point real-to-complex and complex-to-real transforms built on a
-//! 1024-point radix-2 decimation-in-time complex FFT over split SoA arrays.
-#![forbid(unsafe_code)]
+//! 2048-point real-to-complex and complex-to-real transforms built on a
+//! 1024-point radix-2 decimation-in-time complex FFT over split SoA arrays,
+//! in AVX2 and FMA (the build targets Zen 4, which has both).
 
+use std::arch::x86_64::*;
 use std::sync::OnceLock;
 
 pub(super) const FFT_SIZE: usize = 2048;
@@ -134,96 +135,158 @@ pub(super) fn bit_reverse_swap(buf: &mut Spectrum, plan: &FftPlan) {
     }
 }
 
-#[inline(always)]
-fn butterfly_block(
-    ur: &mut [f32],
-    ui: &mut [f32],
-    vr: &mut [f32],
-    vi: &mut [f32],
-    wr: &[f32],
-    wi: &[f32],
-) {
-    let len = ur
-        .len()
-        .min(ui.len())
-        .min(vr.len())
-        .min(vi.len())
-        .min(wr.len())
-        .min(wi.len());
-    let ur = &mut ur[..len];
-    let ui = &mut ui[..len];
-    let vr = &mut vr[..len];
-    let vi = &mut vi[..len];
-    let wr = &wr[..len];
-    let wi = &wi[..len];
-    for k in 0..len {
-        let (ar, ai) = (ur[k], ui[k]);
-        let (br, bi) = (vr[k], vi[k]);
-        let (cr, ci) = (wr[k], wi[k]);
-        let tr = br * cr - bi * ci;
-        let ti = br * ci + bi * cr;
-        ur[k] = ar + tr;
-        ui[k] = ai + ti;
-        vr[k] = ar - tr;
-        vi[k] = ai - ti;
-    }
-}
-
 /// In-place 1024-point radix-2 DIT FFT on bit-reversed SoA buffers (unnormalized).
 /// When `SKIP_STAGE0` is true, the caller already folded stage 0 during input
-/// packing.
+/// packing. Stages 0 to 2 work inside one 8-float lane (shuffles), the rest
+/// on whole lanes.
+#[target_feature(enable = "avx2,fma")]
 pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
     buf: &mut Spectrum,
     plan: &FftPlan,
 ) {
-    if !SKIP_STAGE0 {
-        for (rc, ic) in buf.re.chunks_exact_mut(2).zip(buf.im.chunks_exact_mut(2)) {
-            let (ur, tr) = (rc[0], rc[1]);
-            let (ui, ti) = (ic[0], ic[1]);
-            rc[0] = ur + tr;
-            ic[0] = ui + ti;
-            rc[1] = ur - tr;
-            ic[1] = ui - ti;
-        }
-    }
-
-    // Stage 1: half = 2, twiddles = [1, ∓i].
-    for (rc, ic) in buf.re.chunks_exact_mut(4).zip(buf.im.chunks_exact_mut(4)) {
-        let (u0r, u0i) = (rc[0], ic[0]);
-        let (t0r, t0i) = (rc[2], ic[2]);
-        rc[0] = u0r + t0r;
-        ic[0] = u0i + t0i;
-        rc[2] = u0r - t0r;
-        ic[2] = u0i - t0i;
-
-        let (u1r, u1i) = (rc[1], ic[1]);
-        let (v1r, v1i) = (rc[3], ic[3]);
-        let (t1r, t1i) = if INVERSE { (-v1i, v1r) } else { (v1i, -v1r) };
-        rc[1] = u1r + t1r;
-        ic[1] = u1i + t1i;
-        rc[3] = u1r - t1r;
-        ic[3] = u1i - t1i;
-    }
-
+    let re = buf.re.as_mut_ptr();
+    let im = buf.im.as_mut_ptr();
     let tw = if INVERSE {
         &plan.inv_twiddles
     } else {
         &plan.fwd_twiddles
     };
-    for stage in 2..CFFT_LOG2 {
-        let half = 1usize << stage;
-        let step = half << 1;
-        let wr = &tw.re[half..step];
-        let wi = &tw.im[half..step];
-        for (rc, ic) in buf
-            .re
-            .chunks_exact_mut(step)
-            .zip(buf.im.chunks_exact_mut(step))
-        {
-            let (ur, vr) = rc.split_at_mut(half);
-            let (ui, vi) = ic.split_at_mut(half);
-            butterfly_block(ur, ui, vr, vi, wr, wi);
+    // SAFETY: every load and store is 8 floats at an offset that is a
+    // multiple of 8 below CFFT_SIZE, into 32-byte aligned arrays of CFFT_SIZE
+    // floats (`Spectrum` is `align(32)`); the 4-float twiddle load at 4 is
+    // 16-byte aligned.
+    unsafe {
+        // Stage 0: half = 1, twiddle 1.
+        if !SKIP_STAGE0 {
+            let sign_odd = _mm256_setr_ps(0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0);
+            for i in (0..CFFT_SIZE).step_by(8) {
+                let r = _mm256_load_ps(re.add(i));
+                let v = _mm256_xor_ps(_mm256_movehdup_ps(r), sign_odd);
+                _mm256_store_ps(re.add(i), _mm256_add_ps(_mm256_moveldup_ps(r), v));
+                let x = _mm256_load_ps(im.add(i));
+                let v = _mm256_xor_ps(_mm256_movehdup_ps(x), sign_odd);
+                _mm256_store_ps(im.add(i), _mm256_add_ps(_mm256_moveldup_ps(x), v));
+            }
         }
+
+        // Stage 1: half = 2, twiddles 1 and -i (i inverse): in each group of
+        // four, `[u0 + v0, u1 + t, u0 - v0, u1 - t]` with `t = ∓i * v1`.
+        {
+            let (sign_re, sign_im) = if INVERSE {
+                (
+                    _mm256_setr_ps(0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0, 0.0),
+                    _mm256_setr_ps(0.0, 0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0),
+                )
+            } else {
+                (
+                    _mm256_setr_ps(0.0, 0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0),
+                    _mm256_setr_ps(0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0, 0.0),
+                )
+            };
+            for i in (0..CFFT_SIZE).step_by(8) {
+                let r = _mm256_load_ps(re.add(i));
+                let x = _mm256_load_ps(im.add(i));
+                let ur = _mm256_shuffle_ps::<0x44>(r, r);
+                let ui = _mm256_shuffle_ps::<0x44>(x, x);
+                let r_mix = _mm256_blend_ps::<0x88>(r, x);
+                let i_mix = _mm256_blend_ps::<0x88>(x, r);
+                let tr = _mm256_xor_ps(_mm256_shuffle_ps::<0xEE>(r_mix, r_mix), sign_re);
+                let ti = _mm256_xor_ps(_mm256_shuffle_ps::<0xEE>(i_mix, i_mix), sign_im);
+                _mm256_store_ps(re.add(i), _mm256_add_ps(ur, tr));
+                _mm256_store_ps(im.add(i), _mm256_add_ps(ui, ti));
+            }
+        }
+
+        // Stage 2: half = 4; two groups of eight at a time, their halves
+        // gathered into whole lanes.
+        {
+            let wr = _mm_load_ps(tw.re.as_ptr().add(4));
+            let wi = _mm_load_ps(tw.im.as_ptr().add(4));
+            let wr = _mm256_set_m128(wr, wr);
+            let wi = _mm256_set_m128(wi, wi);
+            for i in (0..CFFT_SIZE).step_by(16) {
+                let r0 = _mm256_load_ps(re.add(i));
+                let r1 = _mm256_load_ps(re.add(i + 8));
+                let i0 = _mm256_load_ps(im.add(i));
+                let i1 = _mm256_load_ps(im.add(i + 8));
+                let ur = _mm256_permute2f128_ps::<0x20>(r0, r1);
+                let vr = _mm256_permute2f128_ps::<0x31>(r0, r1);
+                let ui = _mm256_permute2f128_ps::<0x20>(i0, i1);
+                let vi = _mm256_permute2f128_ps::<0x31>(i0, i1);
+                let tr = _mm256_fmsub_ps(vr, wr, _mm256_mul_ps(vi, wi));
+                let ti = _mm256_fmadd_ps(vr, wi, _mm256_mul_ps(vi, wr));
+                let (nr_u, nr_v) = (_mm256_add_ps(ur, tr), _mm256_sub_ps(ur, tr));
+                let (ni_u, ni_v) = (_mm256_add_ps(ui, ti), _mm256_sub_ps(ui, ti));
+                _mm256_store_ps(re.add(i), _mm256_permute2f128_ps::<0x20>(nr_u, nr_v));
+                _mm256_store_ps(re.add(i + 8), _mm256_permute2f128_ps::<0x31>(nr_u, nr_v));
+                _mm256_store_ps(im.add(i), _mm256_permute2f128_ps::<0x20>(ni_u, ni_v));
+                _mm256_store_ps(im.add(i + 8), _mm256_permute2f128_ps::<0x31>(ni_u, ni_v));
+            }
+        }
+
+        // Stages 3 on: `half` is 8 to 512, whole lanes.
+        for stage in 3..CFFT_LOG2 {
+            let half = 1usize << stage;
+            let tw_re = tw.re.as_ptr().add(half);
+            let tw_im = tw.im.as_ptr().add(half);
+            for base in (0..CFFT_SIZE).step_by(half << 1) {
+                for k in (0..half).step_by(8) {
+                    let (a, b) = (base + k, base + k + half);
+                    let ur = _mm256_load_ps(re.add(a));
+                    let ui = _mm256_load_ps(im.add(a));
+                    let vr = _mm256_load_ps(re.add(b));
+                    let vi = _mm256_load_ps(im.add(b));
+                    let wr = _mm256_load_ps(tw_re.add(k));
+                    let wi = _mm256_load_ps(tw_im.add(k));
+                    let tr = _mm256_fmsub_ps(vr, wr, _mm256_mul_ps(vi, wi));
+                    let ti = _mm256_fmadd_ps(vr, wi, _mm256_mul_ps(vi, wr));
+                    _mm256_store_ps(re.add(a), _mm256_add_ps(ur, tr));
+                    _mm256_store_ps(im.add(a), _mm256_add_ps(ui, ti));
+                    _mm256_store_ps(re.add(b), _mm256_sub_ps(ur, tr));
+                    _mm256_store_ps(im.add(b), _mm256_sub_ps(ui, ti));
+                }
+            }
+        }
+    }
+}
+
+/// Bins `k..k + 8` and their mirrors `CFFT_SIZE - k - 7..=CFFT_SIZE - k`
+/// (reversed into lane order) of a split spectrum.
+///
+/// # Safety
+/// `1 <= k` and `k + 8 <= CFFT_HALF`.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn load_pair(re: *const f32, im: *const f32, k: usize) -> [__m256; 4] {
+    let rev = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    let nk = CFFT_SIZE - k - 7;
+    // SAFETY: both ranges lie inside 0..CFFT_SIZE, per the contract.
+    unsafe {
+        [
+            _mm256_loadu_ps(re.add(k)),
+            _mm256_loadu_ps(im.add(k)),
+            _mm256_permutevar8x32_ps(_mm256_loadu_ps(re.add(nk)), rev),
+            _mm256_permutevar8x32_ps(_mm256_loadu_ps(im.add(nk)), rev),
+        ]
+    }
+}
+
+/// Stores `(r, i)` to bins `k..k + 8` and `(mr, mi)` to their mirrors, the
+/// inverse of [`load_pair`].
+///
+/// # Safety
+/// As [`load_pair`].
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn store_pair(re: *mut f32, im: *mut f32, k: usize, [r, i, mr, mi]: [__m256; 4]) {
+    let rev = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    let nk = CFFT_SIZE - k - 7;
+    // SAFETY: both ranges lie inside 0..CFFT_SIZE, per the contract.
+    unsafe {
+        _mm256_storeu_ps(re.add(k), r);
+        _mm256_storeu_ps(im.add(k), i);
+        _mm256_storeu_ps(re.add(nk), _mm256_permutevar8x32_ps(mr, rev));
+        _mm256_storeu_ps(im.add(nk), _mm256_permutevar8x32_ps(mi, rev));
     }
 }
 
@@ -231,12 +294,41 @@ pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
 /// `0..HALF_BINS` of the 2048-point real DFT, packed as the title's IR
 /// partitions are read: bin 0's imaginary slot holds the real Nyquist bin
 /// (`HALF_BINS`), as a real signal's DC has no imaginary part.
+#[target_feature(enable = "avx2,fma")]
 pub(super) fn r2c_unpack(src: &Spectrum, dst: &mut Spectrum, plan: &FftPlan) {
     dst.re[0] = src.re[0] + src.im[0];
     dst.im[0] = src.re[0] - src.im[0];
     dst.re[CFFT_HALF] = src.re[CFFT_HALF];
     dst.im[CFFT_HALF] = -src.im[CFFT_HALF];
-    for k in 1..CFFT_HALF {
+    let half = _mm256_set1_ps(0.5);
+    let mut k = 1;
+    while k + 8 <= CFFT_HALF {
+        // SAFETY: 1 <= k and k + 8 <= CFFT_HALF.
+        let [ar, ai, br, bi] = unsafe { load_pair(src.re.as_ptr(), src.im.as_ptr(), k) };
+        let er = _mm256_mul_ps(half, _mm256_add_ps(ar, br));
+        let ei = _mm256_mul_ps(half, _mm256_sub_ps(ai, bi));
+        let dr = _mm256_mul_ps(half, _mm256_sub_ps(ar, br));
+        let di = _mm256_mul_ps(half, _mm256_add_ps(ai, bi));
+        // SAFETY: k + 8 <= CFFT_HALF floats of each table.
+        let (tr, ti) = unsafe {
+            (
+                _mm256_loadu_ps(plan.r2c_re.as_ptr().add(k)),
+                _mm256_loadu_ps(plan.r2c_im.as_ptr().add(k)),
+            )
+        };
+        let pr = _mm256_fmsub_ps(tr, dr, _mm256_mul_ps(ti, di));
+        let pi = _mm256_fmadd_ps(tr, di, _mm256_mul_ps(ti, dr));
+        let out = [
+            _mm256_add_ps(er, pr),
+            _mm256_add_ps(ei, pi),
+            _mm256_sub_ps(er, pr),
+            _mm256_sub_ps(pi, ei),
+        ];
+        // SAFETY: as the load.
+        unsafe { store_pair(dst.re.as_mut_ptr(), dst.im.as_mut_ptr(), k, out) };
+        k += 8;
+    }
+    for k in k..CFFT_HALF {
         let nk = CFFT_SIZE - k;
         let (ar, ai) = (src.re[k], src.im[k]);
         let (br, bi) = (src.re[nk], src.im[nk]);
@@ -258,13 +350,42 @@ pub(super) fn r2c_unpack(src: &Spectrum, dst: &mut Spectrum, plan: &FftPlan) {
 /// real Nyquist bin, as [`r2c_unpack`] leaves it) in-place into `2 * Z[k]` so
 /// an unnormalized 1024-point inverse FFT yields `2 * x[2n]` in `re` and
 /// `2 * x[2n + 1]` in `im`, matching `IFFT_SCALE = 2.0 / FFT_SIZE`.
+#[target_feature(enable = "avx2,fma")]
 pub(super) fn c2r_pack(buf: &mut Spectrum, plan: &FftPlan) {
     let (dc, nyquist) = (buf.re[0], buf.im[0]);
     buf.re[0] = dc + nyquist;
     buf.im[0] = dc - nyquist;
     buf.re[CFFT_HALF] *= 2.0;
     buf.im[CFFT_HALF] *= -2.0;
-    for k in 1..CFFT_HALF {
+    let mut k = 1;
+    while k + 8 <= CFFT_HALF {
+        // SAFETY: 1 <= k and k + 8 <= CFFT_HALF; bins k..k + 8 and their
+        // mirrors do not overlap, and both are read before either is written.
+        let [ar, ai, br, bi] = unsafe { load_pair(buf.re.as_ptr(), buf.im.as_ptr(), k) };
+        let er = _mm256_add_ps(ar, br);
+        let ei = _mm256_sub_ps(ai, bi);
+        let dr = _mm256_sub_ps(ar, br);
+        let di = _mm256_add_ps(ai, bi);
+        // SAFETY: k + 8 <= CFFT_HALF floats of each table.
+        let (tr, ti) = unsafe {
+            (
+                _mm256_loadu_ps(plan.r2c_re.as_ptr().add(k)),
+                _mm256_loadu_ps(plan.r2c_im.as_ptr().add(k)),
+            )
+        };
+        let pr = _mm256_fmadd_ps(tr, dr, _mm256_mul_ps(ti, di));
+        let pi = _mm256_fmsub_ps(tr, di, _mm256_mul_ps(ti, dr));
+        let out = [
+            _mm256_add_ps(er, pr),
+            _mm256_add_ps(ei, pi),
+            _mm256_sub_ps(er, pr),
+            _mm256_sub_ps(pi, ei),
+        ];
+        // SAFETY: as the load.
+        unsafe { store_pair(buf.re.as_mut_ptr(), buf.im.as_mut_ptr(), k, out) };
+        k += 8;
+    }
+    for k in k..CFFT_HALF {
         let nk = CFFT_SIZE - k;
         let (ar, ai) = (buf.re[k], buf.im[k]);
         let (br, bi) = (buf.re[nk], buf.im[nk]);

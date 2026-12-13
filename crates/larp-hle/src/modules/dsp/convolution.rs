@@ -15,8 +15,13 @@ use super::fft::{
     fft1024, pack_input, r2c_unpack,
 };
 use super::{BLOCK_SIZE, CONVOLUTION, StreamDesc};
+use std::arch::x86_64::*;
 
 const IR_SENTINEL: u32 = 0xFFFF_ACE1;
+
+// The transforms and sums are AVX2 and FMA, which the build's processor
+// (Zen 4) has.
+const _: () = assert!(cfg!(target_feature = "avx2") && cfg!(target_feature = "fma"));
 
 /// The longest impulse response read, in floats (2 MiB: 256 partitions,
 /// 5.4 s at 48 kHz; the title's longest is 243,712 floats, 2.5 s). A
@@ -41,6 +46,9 @@ fn ring_next(head: usize, len: usize) -> usize {
 
 pub(super) struct ConvolutionState {
     ir_partitions: Vec<Spectrum>,
+    /// The partitions with a bin that is not zero, in order: the others add
+    /// nothing to the sum and are not multiplied.
+    active: Vec<usize>,
     num_partitions: usize,
     ring: Vec<Spectrum>,
     ring_head: usize,
@@ -81,6 +89,7 @@ impl ConvolutionState {
             return None;
         }
         let mut ir_partitions = Vec::with_capacity(num_partitions);
+        let mut active = Vec::with_capacity(num_partitions);
         for p in 0..num_partitions {
             let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
             let mut spec = Spectrum::ZERO;
@@ -88,10 +97,18 @@ impl ConvolutionState {
                 spec.re[b] = part[2 * b];
                 spec.im[b] = part[2 * b + 1];
             }
+            if part.iter().any(|&f| f != 0.0) {
+                active.push(p);
+            }
             ir_partitions.push(spec);
+        }
+        // An all-zero response still multiplies one partition, giving zeros.
+        if active.is_empty() {
+            active.push(0);
         }
         Some(Self {
             ir_partitions,
+            active,
             num_partitions,
             ring: vec![Spectrum::ZERO; num_partitions],
             ring_head: 0,
@@ -103,7 +120,18 @@ impl ConvolutionState {
     pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
         let input: &[f32; BLOCK_SIZE] = input[..BLOCK_SIZE].try_into().unwrap();
         let output: &mut [f32; BLOCK_SIZE] = (&mut output[..BLOCK_SIZE]).try_into().unwrap();
+        // SAFETY: the build targets a processor with AVX2 and FMA (asserted
+        // above).
+        unsafe { self.block(input, output, gains) }
+    }
 
+    #[target_feature(enable = "avx2,fma")]
+    fn block(
+        &mut self,
+        input: &[f32; BLOCK_SIZE],
+        output: &mut [f32; BLOCK_SIZE],
+        gains: [f32; 2],
+    ) {
         let plan = fft_plan();
         // A sample that is not finite is silence: once in the spectra ring
         // it would turn every output sample to NaN for as many blocks as the
@@ -119,45 +147,96 @@ impl ConvolutionState {
 
         let n = self.num_partitions;
         let head = self.ring_head;
+        // Partitions two at a time, so the 8 KiB sum is read and written
+        // once per pair while the ring and the response stream past it.
+        let slots = |k: usize| (&self.ring[ring_slot(head, n, k)], &self.ir_partitions[k]);
+        let sum = &mut *self.fft_buf;
+        let mut pairs = self.active.chunks_exact(2);
+        for (i, pair) in pairs.by_ref().enumerate() {
+            let (a, b) = (slots(pair[0]), slots(pair[1]));
+            if i == 0 {
+                multiply_add::<false>(sum, a, Some(b));
+            } else {
+                multiply_add::<true>(sum, a, Some(b));
+            }
+        }
+        if let &[k] = pairs.remainder() {
+            if self.active.len() == 1 {
+                multiply_add::<false>(sum, slots(k), None);
+            } else {
+                multiply_add::<true>(sum, slots(k), None);
+            }
+        }
         // Bin 0 holds two real bins (DC, and Nyquist in its imaginary
         // slot): each is multiplied on its own, not as one complex bin.
-        let (mut dc, mut nyquist);
-        {
-            let x0 = &self.ring[head];
-            let h0 = &self.ir_partitions[0];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
-                self.fft_buf.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
-            }
-            (dc, nyquist) = (x0.re[0] * h0.re[0], x0.im[0] * h0.im[0]);
+        let (mut dc, mut nyquist) = (0.0f32, 0.0f32);
+        for &k in &self.active {
+            let (x, h) = slots(k);
+            dc = x.re[0].mul_add(h.re[0], dc);
+            nyquist = x.im[0].mul_add(h.im[0], nyquist);
         }
-        for k in 1..n {
-            let x_part = &self.ring[ring_slot(head, n, k)];
-            let ir_part = &self.ir_partitions[k];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
-                self.fft_buf.im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
-            }
-            dc += x_part.re[0] * ir_part.re[0];
-            nyquist += x_part.im[0] * ir_part.im[0];
-        }
-        (self.fft_buf.re[0], self.fft_buf.im[0]) = (dc, nyquist);
+        (sum.re[0], sum.im[0]) = (dc, nyquist);
         self.ring_head = ring_next(head, n);
 
         c2r_pack(&mut self.fft_buf, plan);
         bit_reverse_swap(&mut self.fft_buf, plan);
         fft1024::<true, false>(&mut self.fft_buf, plan);
 
-        let gain_start = gains[0];
-        let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
-        for j in 0..CFFT_HALF {
-            let i0 = 2 * j;
-            let i1 = i0 + 1;
-            let g0 = gain_start + gain_step * (i0 as f32);
-            let g1 = gain_start + gain_step * (i1 as f32);
-            output[i0] = self.fft_buf.re[CFFT_HALF + j] * IFFT_SCALE * g0;
-            output[i1] = self.fft_buf.im[CFFT_HALF + j] * IFFT_SCALE * g1;
+        // Sample `i` is the second half's `i`th real sample times the gain
+        // ramped from `gains[0]` by `(gains[1] - gains[0]) / BLOCK_SIZE` per
+        // sample: even samples are in `re`, odd ones in `im`.
+        let start = _mm256_set1_ps(gains[0]);
+        let step = _mm256_set1_ps((gains[1] - gains[0]) / (BLOCK_SIZE as f32));
+        let scale = _mm256_set1_ps(IFFT_SCALE);
+        let sixteen = _mm256_set1_ps(16.0);
+        let mut even = _mm256_setr_ps(0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0);
+        let mut odd = _mm256_add_ps(even, _mm256_set1_ps(1.0));
+        let (re, im) = (&self.fft_buf.re[CFFT_HALF..], &self.fft_buf.im[CFFT_HALF..]);
+        for (j, out) in (0..CFFT_HALF).step_by(8).zip(output.chunks_exact_mut(16)) {
+            // SAFETY: j + 8 <= CFFT_HALF floats of `re` and `im`, and 16 of `out`.
+            unsafe {
+                let r = _mm256_mul_ps(_mm256_loadu_ps(re.as_ptr().add(j)), scale);
+                let i = _mm256_mul_ps(_mm256_loadu_ps(im.as_ptr().add(j)), scale);
+                let r = _mm256_mul_ps(r, _mm256_fmadd_ps(step, even, start));
+                let i = _mm256_mul_ps(i, _mm256_fmadd_ps(step, odd, start));
+                let (lo, hi) = (_mm256_unpacklo_ps(r, i), _mm256_unpackhi_ps(r, i));
+                let out = out.as_mut_ptr();
+                _mm256_storeu_ps(out, _mm256_permute2f128_ps::<0x20>(lo, hi));
+                _mm256_storeu_ps(out.add(8), _mm256_permute2f128_ps::<0x31>(lo, hi));
+            }
+            even = _mm256_add_ps(even, sixteen);
+            odd = _mm256_add_ps(odd, sixteen);
         }
+    }
+}
+
+/// `sum = x * h` over every complex bin (`sum += x * h` when `ADD`), plus
+/// a second pair's product in the same pass when there is one.
+#[inline(always)]
+fn multiply_add<const ADD: bool>(
+    sum: &mut Spectrum,
+    (x, h): (&Spectrum, &Spectrum),
+    second: Option<(&Spectrum, &Spectrum)>,
+) {
+    for b in 0..HALF_BINS {
+        let (mut re, mut im) = if ADD {
+            (
+                x.re[b].mul_add(h.re[b], sum.re[b]),
+                x.re[b].mul_add(h.im[b], sum.im[b]),
+            )
+        } else {
+            (x.re[b] * h.re[b], x.re[b] * h.im[b])
+        };
+        re = (-x.im[b]).mul_add(h.im[b], re);
+        im = x.im[b].mul_add(h.re[b], im);
+        if let Some((y, g)) = second {
+            re = y.re[b].mul_add(g.re[b], re);
+            re = (-y.im[b]).mul_add(g.im[b], re);
+            im = y.re[b].mul_add(g.im[b], im);
+            im = y.im[b].mul_add(g.re[b], im);
+        }
+        sum.re[b] = re;
+        sum.im[b] = im;
     }
 }
 
