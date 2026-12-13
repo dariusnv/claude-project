@@ -9399,13 +9399,13 @@ impl Batch {
 
     /// Brings what was gathered for a copy up to date.
     fn update(gathered: Gathered) {
-        let Gathered { shadow, from, to, .. } = &gathered;
+        let Gathered { shadow, from, to, exact, .. } = gathered;
         // (Plain refreshes there were: `from` is their lowest address.)
         if from <= to {
-            shadow.update(*from, to - from);
+            shadow.update(from, to - from);
         }
-        if !gathered.exact.is_empty() {
-            shadow.take_exact(&gathered.exact);
+        if !exact.is_empty() {
+            shadow.take_exact(exact);
         }
     }
 

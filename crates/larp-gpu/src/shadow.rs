@@ -433,17 +433,41 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
     out
 }
 
-/// Ranges in order, those that overlap or touch as one.
+/// Ranges in order, those that overlap or touch as one (in the list given).
 pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut write = 0;
+    for read in 0..ranges.len() {
+        let (from, to) = ranges[read];
+        if write > 0 && from <= ranges[write - 1].1 {
+            ranges[write - 1].1 = ranges[write - 1].1.max(to);
+        } else {
+            ranges[write] = (from, to);
+            write += 1;
         }
     }
-    out
+    ranges.truncate(write);
+    ranges
+}
+
+/// `busy` (ranges that meet `[from, to)`) made the parts of `[from, to)`
+/// outside them, in order, in its place: [`outside`] of them.
+fn gaps_between(from: usize, to: usize, busy: &mut Vec<(usize, usize)>) {
+    busy.sort_unstable();
+    let (mut at, mut write) = (from, 0);
+    for read in 0..busy.len() {
+        let (a, e) = busy[read];
+        // (At most one gap for each range read: `write` is not past `read`.)
+        if a > at {
+            busy[write] = (at, a);
+            write += 1;
+        }
+        at = at.max(e);
+    }
+    busy.truncate(write);
+    if at < to {
+        busy.push((at, to));
+    }
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
@@ -1022,7 +1046,22 @@ pub(crate) fn take_snapshots() {
     if snaps.is_empty() {
         return;
     }
+    // One piece of work ([`copy_jobs`] would make one job of them, run
+    // here): copied as they stand, with no job made.
+    if one_job(snaps.iter().map(|s| s.2)) {
+        for (src, dst, len) in snaps.into_iter().filter(|s| s.2 > 0) {
+            // SAFETY: as in `copy_jobs`.
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+        }
+        return;
+    }
     wide(copy_jobs(snaps));
+}
+
+/// Whether work of these sizes is one piece of work for [`wide`]: no more
+/// than [`WIDE_JOB`] bytes together.
+fn one_job(mut sizes: impl Iterator<Item = usize>) -> bool {
+    sizes.try_fold(WIDE_JOB, usize::checked_sub).is_some()
 }
 
 /// `m` locked.
@@ -1129,6 +1168,34 @@ fn find_pieces<T: Clone + Send + 'static>(
     type Found<T> = Vec<(usize, usize, Vec<(usize, T)>)>;
     // A job's part of a scan: the scan, then which and place.
     type Part = (usize, usize, usize, usize, usize, usize, usize);
+    // The pieces of offsets `[from, to)` of a scan.
+    fn pieces<T>(look: fn(&[u8], &[u8]) -> Option<T>, data: usize, before: usize, start: usize, from: usize, to: usize) -> Vec<(usize, T)> {
+        let mut pieces = Vec::new();
+        let mut at = from;
+        while at < to {
+            let n = (PIECE - (start + at) % PIECE).min(to - at);
+            // SAFETY: inside the copy's mapping and its snapshot
+            // (which holds the copy's bytes at the copy's offsets);
+            // nothing writes either while a submission's results
+            // are compared.
+            let (now, old) = unsafe {
+                (
+                    std::slice::from_raw_parts((data + at) as *const u8, n),
+                    std::slice::from_raw_parts((before + at) as *const u8, n),
+                )
+            };
+            if let Some(t) = look(now, old) {
+                pieces.push((at, t));
+            }
+            at += n;
+        }
+        pieces
+    }
+    // One piece of work (below it would be one job with each scan whole,
+    // run here): each scan as it stands, with no job made.
+    if one_job(scans.iter().map(|s| s.4.saturating_sub(s.3))) {
+        return scans.into_iter().map(|(data, before, start, from, to)| pieces(look, data, before, start, from, to)).collect();
+    }
     let found: Arc<Mutex<Found<T>>> = Arc::default();
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<Part> = Vec::new();
@@ -1142,26 +1209,7 @@ fn find_pieces<T: Clone + Send + 'static>(
         jobs.push(Box::new(move || {
             let mut mine: Found<T> = Vec::with_capacity(group.len());
             for (data, before, start, from, to, which, place) in group {
-                let mut pieces = Vec::new();
-                let mut at = from;
-                while at < to {
-                    let n = (PIECE - (start + at) % PIECE).min(to - at);
-                    // SAFETY: inside the copy's mapping and its snapshot
-                    // (which holds the copy's bytes at the copy's offsets);
-                    // nothing writes either while a submission's results
-                    // are compared.
-                    let (now, old) = unsafe {
-                        (
-                            std::slice::from_raw_parts((data + at) as *const u8, n),
-                            std::slice::from_raw_parts((before + at) as *const u8, n),
-                        )
-                    };
-                    if let Some(t) = look(now, old) {
-                        pieces.push((at, t));
-                    }
-                    at += n;
-                }
-                mine.push((which, place, pieces));
+                mine.push((which, place, pieces(look, data, before, start, from, to)));
             }
             found.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
         }));
@@ -1195,7 +1243,11 @@ fn find_pieces<T: Clone + Send + 'static>(
     found.sort_unstable_by_key(|f| (f.0, f.1));
     let mut out = vec![Vec::new(); count];
     for (which, _, pieces) in found {
-        out[which].extend(pieces);
+        if out[which].is_empty() {
+            out[which] = pieces;
+        } else {
+            out[which].extend(pieces);
+        }
     }
     out
 }
@@ -2376,30 +2428,25 @@ impl Shadow {
             .copied()
             .filter(|&(a, e)| a < to && e > from)
             .collect();
+        // Around ranges shaders are writing: the gaps between them, found
+        // once, in the list's place.
+        let writes = !busy.is_empty();
+        if writes {
+            gaps_between(from, to, &mut busy);
+        }
+        let whole = [(from, to)];
+        let gaps: &[(usize, usize)] = if writes { &busy } else { &whole };
         // Final ranges there (`crate::finals`): taken once per generation,
         // never asked about; the rest as below.
         if crate::finals::touches(from, to) {
-            if let Some(bytes) = self.update_final(&outside(from, to, busy.clone())) {
+            if let Some(bytes) = self.update_final(gaps) {
                 return bytes;
             }
         }
-        if !busy.is_empty() {
-            // Around ranges shaders are writing: the gaps, each as below
-            // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame).
-            busy.sort_unstable();
-            let mut gaps = Vec::new();
-            let mut at = from;
-            for (a, e) in busy {
-                if a > at {
-                    gaps.push((at, a));
-                }
-                at = at.max(e);
-            }
-            if at < to {
-                gaps.push((at, to));
-            }
-            return gaps.into_iter().map(|(a, e)| self.update_free(a, e)).sum();
+        if writes {
+            // The gaps, each as below (in the world most submissions have
+            // such ranges; copying the gaps whole cost ~1 s per frame).
+            return gaps.iter().map(|&(a, e)| self.update_free(a, e)).sum();
         }
         self.update_free(from, to)
     }
@@ -2628,7 +2675,7 @@ impl Shadow {
     /// ranges the copy holds lie (`crate::finals`).
     /// Returns the ranges after joining, the bytes copied and the bytes
     /// left alone under shader writes.
-    pub(crate) fn take_exact(&self, ranges: &[(usize, usize)]) -> (usize, usize, usize) {
+    pub(crate) fn take_exact(&self, ranges: Vec<(usize, usize)>) -> (usize, usize, usize) {
         if self.owned {
             return (0, 0, 0);
         }
@@ -2661,10 +2708,14 @@ impl Shadow {
     }
 
     /// `ranges` of title memory cut to the buffer, in order, those that
-    /// overlap or touch as one.
-    fn cut(&self, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    /// overlap or touch as one (in the list given).
+    fn cut(&self, mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        joined(ranges.iter().map(|&(a, b)| (a.max(start), b.min(end))).filter(|r| r.0 < r.1).collect())
+        ranges.retain_mut(|r| {
+            *r = (r.0.max(start), r.1.min(end));
+            r.0 < r.1
+        });
+        joined(ranges)
     }
 
     /// The ranges shaders of a submission not yet copied back may be
