@@ -213,7 +213,7 @@ impl Pack {
         if loc.hash16 != blake3::hash(&buf).as_bytes()[..16] {
             return Some(Found::Damaged);
         }
-        Some(Found::Blob(Arc::from(buf)))
+        Some(Found::Blob(Payload::Disk(buf)))
     }
 
     fn append(&self, name: &str, blob: &[u8], replace: bool) -> bool {
@@ -466,10 +466,27 @@ fn skip_if_all_on_disk_in(store: Option<&Store>, names: &[&str]) -> bool {
     false
 }
 
+/// A blob [`read`] found: one still in the writer's queue, shared with
+/// it, or the bytes read from disk, which only the one creation reads.
+enum Payload {
+    Queued(Arc<[u8]>),
+    Disk(Vec<u8>),
+}
+
+impl std::ops::Deref for Payload {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Queued(blob) => blob,
+            Self::Disk(bytes) => bytes,
+        }
+    }
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>),
+    Blob(Payload),
     /// No entry.
     Absent,
     /// An entry that cannot be read whole or whose hash does not match.
@@ -479,7 +496,7 @@ enum Found {
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(store: &Store, name: &str) -> Found {
     if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
-        return Found::Blob(blob.clone());
+        return Found::Blob(Payload::Queued(blob.clone()));
     }
     store.pack.read_blob(name).unwrap_or(Found::Absent)
 }
