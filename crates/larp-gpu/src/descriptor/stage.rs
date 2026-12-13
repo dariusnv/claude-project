@@ -796,31 +796,57 @@ pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
 
 /// Hashes a record's two words; and the keys of the per-list maps
 /// (`crate::host::FastMap`): pointers, addresses and small numbers, each
-/// word mixed once (no SipHash).
+/// word mixed once via a widening 64x64->128 multiply fold (`mulx`, no SipHash).
 #[derive(Default)]
 pub(crate) struct KeyHasher(u64);
 
+impl KeyHasher {
+    #[inline(always)]
+    fn mix(&mut self, x: u64) {
+        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        let p = u128::from(self.0 ^ x).wrapping_mul(u128::from(K));
+        self.0 = (p as u64) ^ ((p >> 64) as u64);
+    }
+}
+
 impl Hasher for KeyHasher {
+    #[inline(always)]
     fn finish(&self) -> u64 {
         self.0
     }
-    fn write(&mut self, bytes: &[u8]) {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.mix(u64::from_ne_bytes(bytes[..8].try_into().unwrap()));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            self.mix(u64::from(u32::from_ne_bytes(bytes[..4].try_into().unwrap())));
+            bytes = &bytes[4..];
+        }
         for &b in bytes {
-            self.write_u64(u64::from(b));
+            self.mix(u64::from(b));
         }
     }
+    #[inline(always)]
     fn write_u64(&mut self, x: u64) {
-        let h = (self.0 ^ x ^ (x >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        self.0 = h ^ (h >> 29);
+        self.mix(x);
     }
+    #[inline(always)]
     fn write_usize(&mut self, x: usize) {
-        self.write_u64(x as u64);
+        self.mix(x as u64);
     }
+    #[inline(always)]
     fn write_u32(&mut self, x: u32) {
-        self.write_u64(u64::from(x));
+        self.mix(u64::from(x));
     }
+    #[inline(always)]
+    fn write_u16(&mut self, x: u16) {
+        self.mix(u64::from(x));
+    }
+    #[inline(always)]
     fn write_u8(&mut self, x: u8) {
-        self.write_u64(u64::from(x));
+        self.mix(u64::from(x));
     }
 }
 
