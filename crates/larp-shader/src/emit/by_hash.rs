@@ -11,7 +11,8 @@
 //!   consulted from [`crate::native::NativeProgram::patched_code`], which every translation
 //!   path builds its IR from). What follows – IR, structurisation, lowering – then treats the
 //!   program like any other. The key is the length and FNV-1a of the code, the only bytes
-//!   that path holds.
+//!   that path holds. Code replaced to keep more in LDS than the title's build of the program
+//!   allocates gets its LDS by the same key ([`LDS_BYTES`]).
 //! - Lowering rules ([`Rules`], [`TABLE`]): what the lowering does differently for the
 //!   program ([`rules`], entered in `emit` for every form tried). The key is the first 8
 //!   bytes of the BLAKE3 hash of the container's `DXIL` part (the console code and its stage
@@ -82,6 +83,31 @@ fn code_key(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })
+}
+
+/// Compute programs that get more LDS than their header allocates
+/// (`native::ComputeIo::lds_bytes`): (the length and the FNV-1a of the program's code as
+/// stored, the bytes of thread-group shared memory the program has on the host). For code that
+/// [`CODE`] changes to keep more in LDS than the title's build of the program does, and keyed
+/// as those rules are so that the two cannot part: the lowering takes an LDS address to be
+/// inside the program's LDS (the shortcut at `lower`'s `ds_*` instructions). What each program
+/// keeps there: with the entries.
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+/// [`LDS_BYTES`]' entry for a program's code as stored.
+fn lds_rule(code: &[u8]) -> Option<u32> {
+    // (the code's FNV only where an entry has its length)
+    let (len, mut fnv) = (code.len(), None);
+    LDS_BYTES
+        .iter()
+        .find(|e| e.0 == len && e.1 == *fnv.get_or_insert_with(|| code_key(code)))
+        .map(|e| e.2)
+}
+
+/// The LDS of a compute program, in bytes: [`LDS_BYTES`]' for its code (as stored), or what
+/// its header allocates.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    lds_rule(code).unwrap_or_else(|| cs.lds_bytes())
 }
 
 /// What is overridden for one program. The default overrides nothing.
@@ -466,6 +492,11 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
         f.usize(*from);
         f.usize(*to);
         f.list(words, |f, &w| f.u32(w));
+    }
+    // [`LDS_BYTES`], by the same code
+    if let Some(bytes) = program.and_then(|p| lds_rule(&p.code)) {
+        f.u64(9);
+        f.u32(bytes);
     }
     // [`TABLE`], by the code's key
     let r = rules(&c);
