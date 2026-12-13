@@ -396,7 +396,9 @@ impl Stream {
             result.error = E_INVALIDARG;
             return;
         }
-        if input_length > 0 {
+        let chunk = connection.chunk;
+        let (target, ramp, max_held) = (command.target_pitch, command.pitch_ramp, chunk.max(1).saturating_mul(HELD_OUTPUTS));
+        let used_here = if input_length > 0 {
             // SAFETY: non-null `input` in the title's connection memory with `input_length > 0`.
             let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
             match &mut self.decoder {
@@ -411,32 +413,38 @@ impl Stream {
                         result.error = BAD_PACKET;
                         return;
                     };
-                    converter.input.extend_from_slice(kept);
+                    let frames = |r: std::ops::Range<usize>, input: &mut Vec<f32>| {
+                        input.extend_from_slice(&kept[r.start * channels..r.end * channels]);
+                    };
+                    converter.feed(kept.len() / channels, frames, target, ramp, max_held)
                 }
                 None => {
                     let chunks = bytes.as_chunks::<4>().0;
                     let count = chunks.len() / channels;
-                    converter.input.reserve(count * channels);
                     if connection.options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
-                        for i in 0..count {
-                            converter.input.push(f32::from_le_bytes(chunks[i]));
-                            converter.input.push(f32::from_le_bytes(chunks[count + i]));
-                        }
+                        let frames = |r: std::ops::Range<usize>, input: &mut Vec<f32>| {
+                            for i in r {
+                                input.push(f32::from_le_bytes(chunks[i]));
+                                input.push(f32::from_le_bytes(chunks[count + i]));
+                            }
+                        };
+                        converter.feed(count, frames, target, ramp, max_held)
                     } else {
-                        converter.input.extend(
-                            chunks[..count * channels]
-                                .iter()
-                                .map(|b| f32::from_le_bytes(*b)),
-                        );
+                        let frames = |r: std::ops::Range<usize>, input: &mut Vec<f32>| {
+                            input.extend(
+                                chunks[r.start * channels..r.end * channels]
+                                    .iter()
+                                    .map(|b| f32::from_le_bytes(*b)),
+                            );
+                        };
+                        converter.feed(count, frames, target, ramp, max_held)
                     }
                 }
             }
-        }
-        let total_input_frames = converter.input_frames();
-        let used = converter.run(command.target_pitch, command.pitch_ramp);
-        let used_here = used.min(total_input_frames);
+        } else {
+            converter.run(target, ramp, max_held)
+        };
 
-        let chunk = connection.chunk;
         let deinterleaved = connection.options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
         let ready = converter.output.len() / channels;
         let flush = command.id.options & FLUSH != 0;
@@ -495,10 +503,25 @@ const MORE_OUTPUT_AVAILABLE: u32 = 4;
 
 /// The pitches the converter takes (1/8 to 8/1).
 const PITCHES: std::ops::RangeInclusive<f32> = 0.125..=8.0;
+/// Whole outputs a stream converts ahead of the title; past them its input
+/// waits unconverted.
+const HELD_OUTPUTS: usize = 8;
+/// Input frames a stream holds unconverted (a second at 48 kHz); a
+/// command's frames past them are dropped ([`Converter::feed`]).
+const HELD_INPUT_FRAMES: usize = 48_000;
 
 /// A stream's sample-rate converter: `pitch` input frames per output frame,
 /// read between neighbouring input frames (linear), the pitch moving toward
 /// each command's target by its ramp rate per output frame.
+///
+/// What it holds is bounded: converted frames up to [`HELD_OUTPUTS`]
+/// outputs (`run` stops there; the rest of the input waits), input up to
+/// [`HELD_INPUT_FRAMES`]. A title that sends input faster than it takes
+/// outputs out (or at a pitch that makes more frames than it takes) fills
+/// both; then a command's input frames that do not fit are dropped, the
+/// newest. A command's input is converted as it is taken, so only what is
+/// left with both full is dropped. The dropped frames count as taken (the
+/// command succeeds); none of them is converted or kept.
 struct Converter {
     channels: usize,
     start_pitch: f32,
@@ -538,26 +561,58 @@ impl Converter {
         (self.input.len() - self.input_head) / self.channels
     }
 
+    /// Takes a command's `count` input frames (`frames` appends a range of
+    /// them to the held input) and converts ([`Converter::run`]) as it goes:
+    /// as many frames as the held input has room for, a run, and again,
+    /// until all are taken or a run leaves the held input full (the
+    /// converted frames are at `max_held`). The frames left then are
+    /// dropped. The input frames used up.
+    fn feed(
+        &mut self,
+        count: usize,
+        mut frames: impl FnMut(std::ops::Range<usize>, &mut Vec<f32>),
+        target: f32,
+        ramp: f32,
+        max_held: usize,
+    ) -> usize {
+        let (mut next, mut used) = (0, 0);
+        loop {
+            let fit = HELD_INPUT_FRAMES.saturating_sub(self.input_frames()).min(count - next);
+            self.input.reserve(fit * self.channels);
+            frames(next..next + fit, &mut self.input);
+            next += fit;
+            used += self.run(target, ramp, max_held);
+            // All taken, or no room made by the run: nothing more will be.
+            if next == count || self.input_frames() >= HELD_INPUT_FRAMES {
+                return used;
+            }
+        }
+    }
+
     /// Converts as far as the input reaches (an output frame needs the
-    /// input frame after its position); the input frames used up.
+    /// input frame after its position) while fewer than `max_held` frames
+    /// wait to be given out; the input frames used up. A target that is no
+    /// finite number keeps the pitch; such a ramp is none (the pitch goes
+    /// straight to the target).
     // shortcut: linear interpolation, not the hardware's filter.
-    fn run(&mut self, target: f32, ramp: f32) -> usize {
+    fn run(&mut self, target: f32, ramp: f32, max_held: usize) -> usize {
         let channels = self.channels;
         let active = &self.input[self.input_head..];
         let frames = active.len() / channels;
         let target = if target.is_finite() { target.clamp(*PITCHES.start(), *PITCHES.end()) } else { self.pitch };
-        let ramp = ramp.abs();
+        let ramp = if ramp.is_finite() { ramp.abs() } else { 0.0 };
+        let max_samples = max_held.saturating_mul(channels);
         // At pitch 1 from a whole frame, with no ramp, every output frame is
         // the input frame at its position: the loop's arithmetic over the
         // span at once, the position and pitch left as the loop leaves them.
         if self.pitch == 1.0 && target == 1.0 && ramp == 0.0 && self.pos.to_bits() == 0 && frames > 1 {
-            let used = frames - 1;
+            let used = (frames - 1).min(max_samples.saturating_sub(self.output.len()).div_ceil(channels));
             Self::append_unity(&mut self.output, active, used * channels, channels);
             self.input_head += used * channels;
             self.compact_input();
             return used;
         }
-        while (self.pos as usize) + 1 < frames {
+        while (self.pos as usize) + 1 < frames && self.output.len() < max_samples {
             let i = self.pos as usize;
             let t = (self.pos - i as f64) as f32;
             for c in 0..channels {
