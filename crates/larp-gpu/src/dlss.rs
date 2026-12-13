@@ -590,16 +590,27 @@ struct Feature {
 struct History {
     /// Context dispatches start at one. Zero means the feature has no history.
     next_dispatch: AtomicU64,
+    /// When the last successful evaluation was recorded
+    /// (`crate::host::now_ms`).
+    last_ms: AtomicU64,
 }
+
+/// How long without an evaluation makes a feature's history old: longer
+/// than any hitch in play, shorter than a pause or a loading screen, whose
+/// last frame the next one would otherwise be blended with.
+const HISTORY_KEPT_MS: u64 = 1000;
 
 impl History {
     /// Called under the NGX lock, together with the evaluation.
     fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
-        title_reset || self.next_dispatch.load(Relaxed) != dispatch
+        title_reset
+            || self.next_dispatch.load(Relaxed) != dispatch
+            || crate::host::now_ms().saturating_sub(self.last_ms.load(Relaxed)) > HISTORY_KEPT_MS
     }
 
     fn evaluated(&self, dispatch: u64, result: u32) {
         self.next_dispatch.store(if succeeded(result) { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
+        self.last_ms.store(crate::host::now_ms(), Relaxed);
     }
 }
 
