@@ -212,7 +212,7 @@
 //! up at the end of the place ([`placed_pages`], `crate::streamed::placed`):
 //! the ranges handed out on the placing thread are noted until then.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::mpsc;
@@ -1485,7 +1485,7 @@ struct Stored<T = Arc<Hosted>> {
 /// `first` mip levels present in [`Store`] indexed by `(path, index)` for
 /// `O(1)` lookup of finer or coarser variants of the same texture.
 #[derive(Default)]
-struct ContentIndex(HashMap<(u32, u32), Vec<u32>>);
+struct ContentIndex(crate::host::FastMap<(u32, u32), Vec<u32>>);
 
 impl ContentIndex {
     fn insert(&mut self, name: Name) {
@@ -1521,7 +1521,7 @@ impl ContentIndex {
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
 struct Store<T = Arc<Hosted>> {
-    by_name: HashMap<Name, Stored<T>>,
+    by_name: crate::host::FastMap<Name, Stored<T>>,
     by_content: ContentIndex,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
@@ -1539,7 +1539,7 @@ struct Store<T = Arc<Hosted>> {
 impl<T> Default for Store<T> {
     fn default() -> Self {
         Self {
-            by_name: HashMap::new(),
+            by_name: crate::host::FastMap::default(),
             by_content: ContentIndex::default(),
             kept: BTreeMap::new(),
             tick: 0,

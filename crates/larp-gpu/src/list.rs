@@ -558,7 +558,7 @@ fn cut(this: This, wait: ValueWait) {
 /// has named yet counts when its flight has run, later than its place,
 /// never earlier. Words are never taken out, so a copy of the set is
 /// what it held then; [`WAITED_VERSION`] counts its changes.
-static WAITED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+static WAITED: std::sync::Mutex<Option<crate::host::FastSet<u64>>> = std::sync::Mutex::new(None);
 
 /// Raised, under [`WAITED`]'s lock, each time a word is added to it.
 static WAITED_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -585,7 +585,7 @@ fn waited_at(wait: &ValueWait) {
 /// under the lock when [`WAITED_VERSION`] has moved since.
 fn waited(address: u64, bytes: usize) -> bool {
     thread_local! {
-        static SEEN: std::cell::RefCell<(u64, std::collections::HashSet<u64>)> = Default::default();
+        static SEEN: std::cell::RefCell<(u64, crate::host::FastSet<u64>)> = Default::default();
     }
     let version = WAITED_VERSION.load(std::sync::atomic::Ordering::Acquire);
     SEEN.with_borrow_mut(|(seen, words)| {

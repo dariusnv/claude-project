@@ -95,7 +95,7 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1275,11 +1275,11 @@ struct Shown {
 /// and what it shows (`None`: a null view, made before [`Ready`]).
 #[derive(Default)]
 struct Slots {
-    by_handle: HashMap<u64, (u64, Option<Shown>)>,
+    by_handle: crate::host::FastMap<u64, (u64, Option<Shown>)>,
     /// The handles of [`by_handle`](Slots::by_handle) by the title address their view names.
-    by_title: HashMap<u64, Vec<u64>>,
+    by_title: crate::host::FastMap<u64, Vec<u64>>,
     /// By title address, the newest top level whose build has finished: what a slot shows.
-    built: HashMap<u64, Shown>,
+    built: crate::host::FastMap<u64, Shown>,
 }
 
 impl Slots {
@@ -2153,9 +2153,9 @@ fn prebuild_info(
     device: &ID3D12Device5,
     inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
 ) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
-    type Known = (Vec<u32>, HashMap<Vec<u32>, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO>);
+    type Known = (Vec<u32>, crate::host::FastMap<Vec<u32>, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO>);
     thread_local! {
-        static KNOWN: std::cell::RefCell<Known> = std::cell::RefCell::new((Vec::new(), HashMap::new()));
+        static KNOWN: std::cell::RefCell<Known> = std::cell::RefCell::new((Vec::new(), crate::host::FastMap::default()));
     }
     KNOWN.with(|k| {
         let (key, known) = &mut *k.borrow_mut();

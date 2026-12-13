@@ -138,7 +138,7 @@ pub(crate) struct HostHeap {
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    changed: Mutex<crate::host::FastSet<u32>>,
 }
 
 /// The key in `made` of a slot that shows a view made from its record while

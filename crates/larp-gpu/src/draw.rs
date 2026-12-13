@@ -1578,7 +1578,7 @@ struct Picks {
     /// #5071, for #3064): mirroring them would make a stale window of title
     /// memory over memory the card holds. Outside `slots`, so the skip
     /// outlives the entry a full pass drops.
-    stale_taken_skipped: std::collections::HashSet<u32>,
+    stale_taken_skipped: crate::host::FastSet<u32>,
 }
 
 /// The views of [`Picks`]' slots that read one host copy: where they begin
@@ -1613,7 +1613,7 @@ fn should_skip_stale_taken_slot(
 /// `skipped`, so a slot the pass drops from `picks.slots` stays skipped until
 /// the title writes it again.
 fn resolve_stale_taken_skip(
-    skipped: &mut std::collections::HashSet<u32>,
+    skipped: &mut crate::host::FastSet<u32>,
     index: u32,
     was_written: bool,
     prev_watch: Option<(u64, u64)>,
@@ -1648,7 +1648,7 @@ fn resolve_stale_taken_skip(
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
 /// for the run, and a recycled `HostHeap` address would reuse stale passes,
 /// slots, spans and copies — the stale state is the worse half of the bug.
-static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
+static HEAP_PICKS: std::sync::Mutex<Option<crate::host::FastMap<usize, Picks>>> =
     std::sync::Mutex::new(None);
 
 /// Drops the per-heap buffer-view cache when a title descriptor heap's
@@ -3878,7 +3878,7 @@ impl State {
         // thread, because the decision keeps state (`Picks`'s
         // `stale_taken_skipped`) and the lookups it makes read the registry
         // maps; the pass itself below runs in parallel.
-        let mut stale_taken = std::collections::HashSet::new();
+        let mut stale_taken = crate::host::FastSet::default();
         for &index in &slots {
             let was_written = written_slots.binary_search(&index).is_ok();
             let prev_watch = picks.slots.get(&index).map(|p| p.watch);
@@ -3932,7 +3932,7 @@ impl State {
             let slots_addr = slots.as_ptr() as usize;
             // The slots this pass leaves out (`stale_taken`), read-only from
             // the jobs, as `slots` is. It outlives `wide_run` below.
-            let stale_taken_addr = &stale_taken as *const std::collections::HashSet<u32> as usize;
+            let stale_taken_addr = &stale_taken as *const crate::host::FastSet<u32> as usize;
             let jobs: Vec<Box<dyn FnOnce() + Send>> = (0..parts)
                 .map(|part| {
                     let start = part * CHUNK;
@@ -3952,7 +3952,7 @@ impl State {
                         };
                         // SAFETY: as above: `stale_taken` is not written while
                         // the jobs run.
-                        let stale_taken = unsafe { &*(stale_taken_addr as *const std::collections::HashSet<u32>) };
+                        let stale_taken = unsafe { &*(stale_taken_addr as *const crate::host::FastSet<u32>) };
                         let out: Vec<_> = slice
                             .iter()
                             .map(|&index| {

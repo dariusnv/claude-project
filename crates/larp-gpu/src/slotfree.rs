@@ -59,7 +59,7 @@
 //! this module's, off the submitting thread: the slots go back a little
 //! later, each still after its holds are ended.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
@@ -148,7 +148,7 @@ static PUSH: AtomicUsize = AtomicUsize::new(0);
 /// The slots in [`QUEUE`], by their record's address, so host descriptor
 /// mirroring keeps showing a freed slot's view (including buffer views) until
 /// [`send`] finishes waiting for in-flight GPU submissions.
-static WAITING: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+static WAITING: Mutex<Option<crate::host::FastSet<u64>>> = Mutex::new(None);
 /// Fast-path count of entries in [`WAITING`] to avoid locking when empty.
 static WAITING_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// The entries of [`WAITING`] by [`bucket`], raised and lowered with
