@@ -76,6 +76,7 @@ mod safecopy;
 mod staging;
 pub mod signature;
 pub mod texevents;
+pub mod texjobs;
 mod texture;
 mod titleviews;
 pub mod planes;

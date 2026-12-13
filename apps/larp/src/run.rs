@@ -113,6 +113,7 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
+    crate::hooks::tex_job_limits(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;

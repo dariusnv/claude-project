@@ -1987,6 +1987,16 @@ pub fn lod_scale(blake3_hex: &str, base: usize) {
     larp_hle::settings::lod_scale_at(base + r.scale);
 }
 
+/// Tells the layer where the title keeps its mip job limits
+/// (`larp_game::hooks::Hooks::tex_job_limits`): they then follow the
+/// frame rate (`larp_gpu::texjobs`). Call before the title runs.
+pub fn tex_job_limits(blake3_hex: &str, base: usize) {
+    let Some(limits) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.tex_job_limits) else {
+        return;
+    };
+    larp_hle::texjobs::install(base + limits);
+}
+
 /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03):
 /// takes out the title's limit on the camera's turn between two frames,
 /// which made the motion vectors of fast turns far too short

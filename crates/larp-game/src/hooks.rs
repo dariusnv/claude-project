@@ -1112,6 +1112,13 @@ pub struct Hooks {
     /// the layer's `lod_scale` option holds (`apps/larp` `hooks.rs`
     /// `lod_scale`).
     pub lod_scale: Option<LodScale>,
+    /// The title's mip job limits, three u32 4 apart in the image: fresh
+    /// loads, entries and pages a job may hold. A texture's request is
+    /// refused once the frame's job holds the first two
+    /// (`tex_mip_request_eligible_q`, title+0xFCF00, compares the job
+    /// against all three); the title sets them when it starts. The layer
+    /// keeps the first two in step with the frame rate (`larp_gpu::texjobs`).
+    pub tex_job_limits: Option<usize>,
     pub copy_back: Option<CopyBack>,
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
@@ -1555,6 +1562,7 @@ const HOOKS: &[Hooks] = &[Hooks {
     // +0x5c7c855) and the metres global it is made into. The latter is
     // never clobbered: the hold does not write it.
     lod_scale: Some(LodScale { scale: 0x0A15_E200, metres: 0x06B5_20B0 }),
+    tex_job_limits: Some(0x9C3_E1C0),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
         view_init: Function { rva: 0x1FE_2E30, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },

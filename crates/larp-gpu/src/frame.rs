@@ -78,6 +78,12 @@ pub(crate) extern "system" fn schedule(
     S_OK
 }
 
+/// The interval the title runs at, in microseconds (a sixtieth before it
+/// set one).
+pub(crate) fn interval_us() -> u64 {
+    clock().as_ref().map_or(SIXTIETH, |c| c.interval).as_micros() as u64
+}
+
 /// Frames begun so far (frame waits that ended).
 pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
@@ -154,6 +160,7 @@ pub(crate) extern "system" fn wait(
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         crate::host::tick();
+        crate::texjobs::frame();
         crate::reflex::submit_begin();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
