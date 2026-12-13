@@ -140,6 +140,11 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// A 1x1 mid-grey texture in the shader-read state, made with the
+    /// device: what a plain 2D texture slot with no texture to show yet
+    /// reads (`crate::descriptor::host` `neutral_for`). None if it could
+    /// not be made: such slots read null.
+    pub(crate) neutral: Option<ID3D12Resource>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1351,6 +1356,7 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter)));
+        let neutral = make_neutral_texture(&device, &queue).ok();
         Ok(Host {
             device,
             queues: [queue, compute],
@@ -1372,7 +1378,101 @@ fn create() -> windows::core::Result<Host> {
             rtv_size,
             presenter: Mutex::new(None),
             adapter,
+            neutral,
         })
+    }
+}
+
+/// [`Host::neutral`]: a 1x1 `R8G8B8A8_UNORM` texture of mid-grey (0x80),
+/// its texel copied on `queue` (the graphics queue, before anything else is
+/// sent to it) and taken to the shader-read state there; waited for.
+unsafe fn make_neutral_texture(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> windows::core::Result<ID3D12Resource> {
+    const READ: D3D12_RESOURCE_STATES =
+        D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
+    let buffer = |heap, state, len: u64| -> windows::core::Result<ID3D12Resource> {
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: a plain buffer.
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: len,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                state,
+                None,
+                &mut made,
+            )
+        }?;
+        made.ok_or_else(windows::core::Error::empty)
+    };
+    // SAFETY: objects made here, alive until the fence is reached.
+    unsafe {
+        let mut made: Option<ID3D12Resource> = None;
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 1,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            },
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut made,
+        )?;
+        let made = made.ok_or_else(windows::core::Error::empty)?;
+        let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, 256)?;
+        let mut data = std::ptr::null_mut();
+        from.Map(0, None, Some(&mut data))?;
+        std::ptr::write_bytes(data.cast::<u8>(), 0x80, 4);
+        from.Unmap(0, None);
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(made.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let source = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(from.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: 1,
+                        Height: 1,
+                        Depth: 1,
+                        RowPitch: 256,
+                    },
+                },
+            },
+        };
+        list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+        drop(std::mem::ManuallyDrop::into_inner(to.pResource));
+        drop(std::mem::ManuallyDrop::into_inner(source.pResource));
+        list.ResourceBarrier(&[transition(&made, D3D12_RESOURCE_STATE_COPY_DEST, READ)]);
+        list.Close()?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+        queue.Signal(&fence, 1)?;
+        // (No event: returns once the fence is reached.)
+        fence.SetEventOnCompletion(1, HANDLE::default())?;
+        Ok(made)
     }
 }
 

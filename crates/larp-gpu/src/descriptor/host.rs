@@ -692,19 +692,23 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
+        let stand_in = match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => {
-                null_for(&view, self.cpu(index));
                 self.null_kind[index as usize]
                     .store(null_kind_for(&view), std::sync::atomic::Ordering::Relaxed);
+                neutral_for(&view, self.cpu(index))
             }
             None => {
                 null_view(self.cpu(index));
                 self.null_kind[index as usize]
                     .store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
+                None
             }
+        };
+        match stand_in {
+            Some(texture) => self.keep_shown(index, texture),
+            None => self.keep(index, None),
         }
-        self.keep(index, None);
     }
 
     /// The title slots that hold buffer views.
@@ -910,7 +914,9 @@ impl HostHeap {
             make(view, self.cpu(index))
         };
         if kept.is_none() {
-            null_for(view, self.cpu(index));
+            // (The host holds a stand-in for as long as it lives: the list
+            // need not.)
+            let _ = neutral_for(view, self.cpu(index));
         }
         self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
         let kept = kept.map(|k| k.0);
@@ -1306,6 +1312,7 @@ impl HostHeap {
                         make(&view, self.cpu(index))
                     };
                     let mut skip_keep_none = false;
+                    let mut stand_in = None;
                     if kept.is_none() && !self.sampler {
                         let wanted = null_kind_for(&view);
                         if prev_made == 0
@@ -1314,7 +1321,7 @@ impl HostHeap {
                         {
                             skip_keep_none = true;
                         } else {
-                            null_for(&view, self.cpu(index));
+                            stand_in = neutral_for(&view, self.cpu(index));
                             self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Relaxed);
                         }
                     } else if kept.is_some() {
@@ -1323,7 +1330,10 @@ impl HostHeap {
                     self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
                     let kept = kept.map(|k| k.0);
                     if !skip_keep_none {
-                        self.keep(index, kept.flatten());
+                        match (kept.flatten(), stand_in) {
+                            (None, Some(texture)) => self.keep_shown(index, texture),
+                            (kept, _) => self.keep(index, kept),
+                        }
                     }
                 },
             );
@@ -2617,6 +2627,58 @@ pub(crate) fn texture_use(view: &View) -> Option<TextureUse> {
     }
     let side = TextureSide::of(shown, placed.is_some());
     Some(TextureUse { placed, side })
+}
+
+/// For a slot whose view the host cannot make (yet: a texture waiting for
+/// its upload, a mip handle before its first texture, one whose memory
+/// went): a plain 2D texture view of a format whose channels hold linear
+/// colour or normals reads the host's 1x1 mid-grey texture
+/// ([`Host::neutral`](crate::host::Host)), returned for the slot to keep;
+/// every other view is made null ([`null_for`]). Zeros read through the
+/// title's YCoCg colour and two-channel normals are bright green, and a
+/// car first drawn while its textures stream in stayed green until they
+/// came; grey is no colour and a flat normal there. sRGB colour (albedo,
+/// emissive: zeros are black, and no light) and every other format (depth,
+/// masks, float and integer data) keep zeros.
+fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static ID3D12Resource> {
+    const TEXTURE2D: u32 = 4;
+    let words = match view {
+        View::Shader(_, Some(desc)) => Some(&desc[..]),
+        View::Placed(false, resource, desc) if resource[0] != 1 => Some(&desc[..]),
+        _ => None,
+    };
+    let grey = words.is_some_and(|w| {
+        w.len() >= 2
+            && w[1] == TEXTURE2D
+            && matches!(
+                DXGI_FORMAT(crate::resource::pc_format(w[0]) as i32),
+                DXGI_FORMAT_R8G8B8A8_UNORM
+                    | DXGI_FORMAT_B8G8R8A8_UNORM
+                    | DXGI_FORMAT_B8G8R8X8_UNORM
+                    | DXGI_FORMAT_R8G8_UNORM
+                    | DXGI_FORMAT_BC1_UNORM
+                    | DXGI_FORMAT_BC2_UNORM
+                    | DXGI_FORMAT_BC3_UNORM
+                    | DXGI_FORMAT_BC5_UNORM
+                    | DXGI_FORMAT_BC7_UNORM
+            )
+    });
+    let host = host();
+    let Some((host, texture)) = host.and_then(|h| h.neutral.as_ref().map(|t| (h, t))).filter(|_| grey) else {
+        null_for(view, at);
+        return None;
+    };
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+        },
+    };
+    // SAFETY: a slot of our heap; a live texture in the shader-read state.
+    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    Some(texture)
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host
