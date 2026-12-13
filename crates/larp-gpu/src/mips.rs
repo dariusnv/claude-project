@@ -2497,7 +2497,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                     }
                     // SAFETY: the upload memory's mapping holds each footprint
                     // (the buffer is kept under the lock held here).
-                    let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
+                    let bytes = unsafe { tight_upload(u.base, &at, plan.rows, plan.row_bytes) };
                     Ok(Some(Got::Image(plan.image(bytes))))
                 }
                 None if l.sent => Ok(Some(Got::Card(hosted, plan))),
@@ -2660,6 +2660,51 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
             let from = unsafe { std::slice::from_raw_parts(base.add(f.Offset as usize + row * pitch), row_bytes) };
             out.extend_from_slice(from);
         }
+    }
+    out
+}
+
+/// [`tight`] of unsent upload memory. Its mapping is write-combined, which
+/// ordinary loads read very slowly: rows that begin on 32 bytes are read 32
+/// bytes at a time by streaming loads (MOVNTDQA), and what is left of a row
+/// plainly. Rows narrower than that, or not on 32 bytes: [`tight`].
+///
+/// # Safety
+/// `base` holds every footprint, and the writes to it came before this call
+/// (the handles' lock).
+unsafe fn tight_upload(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)], rows: u32, row_bytes: u32) -> Vec<u8> {
+    use std::arch::x86_64::{_mm_mfence, _mm256_storeu_si256, _mm256_stream_load_si256};
+    const _: () = assert!(cfg!(target_feature = "avx2"));
+
+    let on_32 = |(_, f): &(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)| {
+        (base.wrapping_add(f.Offset as usize).addr() | f.Footprint.RowPitch as usize) % 32 == 0
+    };
+    if row_bytes < 32 || !parts.iter().all(on_32) {
+        // SAFETY: the caller's.
+        return unsafe { tight(base, parts, rows, row_bytes) };
+    }
+    let (rows, row_bytes) = (rows as usize, row_bytes as usize);
+    let whole = row_bytes - row_bytes % 32;
+    let mut out: Vec<u8> = Vec::with_capacity(parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum());
+    // SAFETY: the caller's; each row begins on 32 bytes (checked above), each
+    // load lies inside its row, and `out` has room for every row (its
+    // capacity is their sum). The fence puts the write-combined stores
+    // still pending before the streaming loads.
+    unsafe {
+        _mm_mfence();
+        for (_, f) in parts {
+            let pitch = f.Footprint.RowPitch as usize;
+            for row in 0..f.Footprint.Depth as usize * rows {
+                let from = base.add(f.Offset as usize + row * pitch);
+                let to = out.as_mut_ptr().add(out.len());
+                for at in (0..whole).step_by(32) {
+                    _mm256_storeu_si256(to.add(at).cast(), _mm256_stream_load_si256(from.add(at).cast()));
+                }
+                std::ptr::copy_nonoverlapping(from.add(whole), to.add(whole), row_bytes - whole);
+                out.set_len(out.len() + row_bytes);
+            }
+        }
+        _mm_mfence();
     }
     out
 }
