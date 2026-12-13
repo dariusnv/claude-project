@@ -1626,7 +1626,7 @@ pub(crate) fn copy_into_block(
             .then(|| crate::barriers::around(&copy.texture, [subresource, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
     };
     match &around {
-        Some([to, _]) => crate::barriers::record_textures(&list.list, std::slice::from_ref(to)),
+        Some([to, _]) => crate::barriers::record_textures7(&list.list7, std::slice::from_ref(to)),
         None if copy.rest().is_none() => crate::barriers::wait(list, Wait::CopyBefore),
         None => {}
     }
@@ -1646,7 +1646,7 @@ pub(crate) fn copy_into_block(
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
     match &around {
-        Some([_, back]) => crate::barriers::record_textures(&list.list, std::slice::from_ref(back)),
+        Some([_, back]) => crate::barriers::record_textures7(&list.list7, std::slice::from_ref(back)),
         None if copy.rest().is_none() => crate::barriers::wait(list, Wait::CopyAfter),
         None => {}
     }

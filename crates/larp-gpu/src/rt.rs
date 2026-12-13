@@ -423,7 +423,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     let scratch =
         buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
     let list = host.new_list().ok()?;
-    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+    let l4 = &list.list7;
     // SAFETY: an open list of ours and live buffers.
     unsafe {
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -1776,11 +1776,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     crate::list::with_recording(list as crate::object::This, |l, state| {
-        let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
-            let old = map().as_mut().and_then(|m| gone(m, dest));
-            drop(old);
-            return;
-        };
+        let l4 = &l.list7;
         // What the copy takes of the map, under its lock; the copy is recorded with the lock let
         // go and mapped under it again (as in [`record_jobs`]: the title orders a free of `dest`
         // or `source` after its own use of them). A structure taken out drops with no lock held.
@@ -2416,7 +2412,7 @@ fn next_indexed<'a, T>(items: &'a [(usize, T)], cursor: &mut usize, index: usize
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
-    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    let l4 = &l.list7;
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;

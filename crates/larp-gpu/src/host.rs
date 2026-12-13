@@ -9807,7 +9807,7 @@ impl Host {
             for plane in &over {
                 crate::barriers::bracket_into(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE, &mut read, &mut unread);
             }
-            crate::barriers::record_textures(list, &read);
+            crate::barriers::record_textures7(&copy.list7, &read);
             // The picture: the first plane, then the others over it.
             let drawn = !whole || !over.is_empty();
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
@@ -9837,7 +9837,7 @@ impl Host {
             if overlay_shown {
                 crate::overlay::record(self, list, &back, format, width, height);
             }
-            crate::barriers::record_textures(list, &unread);
+            crate::barriers::record_textures7(&copy.list7, &unread);
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
