@@ -13,6 +13,7 @@
 
 mod tables;
 
+use std::arch::x86_64::*;
 use std::sync::OnceLock;
 
 use tables::*;
@@ -1076,18 +1077,13 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
-        out.reserve(FRAME_SAMPLES * self.channels);
-        if self.channels == 2 {
-            for (&l, &r) in self.ch[0].out[..FRAME_SAMPLES]
-                .iter()
-                .zip(&self.ch[1].out[..FRAME_SAMPLES])
-            {
-                out.push(to_i16(l));
-                out.push(to_i16(r));
-            }
-        } else {
-            for &s in &self.ch[0].out[..FRAME_SAMPLES] {
-                out.push(to_i16(s));
+        // SAFETY: the build targets a processor with AVX2 (asserted at
+        // `push_pcm`).
+        unsafe {
+            if self.channels == 2 {
+                push_pcm_stereo(&self.ch[0].out[..FRAME_SAMPLES], &self.ch[1].out[..FRAME_SAMPLES], out);
+            } else {
+                push_pcm(&self.ch[0].out[..FRAME_SAMPLES], out);
             }
         }
         for c in 0..self.channels {
@@ -1585,7 +1581,11 @@ impl Decoder {
                 start += (winlen - subframe_len) / 2;
                 winlen = subframe_len;
             }
-            window_overlap(&mut ch.out[start..start + winlen], &windows()[log2(winlen) as usize - 7]);
+            // SAFETY: the build targets a processor with AVX2 (asserted at
+            // `push_pcm`).
+            unsafe {
+                window_overlap(&mut ch.out[start..start + winlen], &windows()[log2(winlen) as usize - 7]);
+            }
             ch.prev_block_len = subframe_len;
         }
 
@@ -1633,23 +1633,103 @@ fn windows() -> &'static [Vec<f32>; 3] {
 
 /// FFmpeg's `vector_fmul_window` in place: the first half of `block` holds
 /// the previous block's tail, the second half the current block's head.
+/// Eight samples at a time from each end, the second half's in reverse
+/// lane order; separate multiplies and adds, as one at a time.
+#[target_feature(enable = "avx2")]
 fn window_overlap(block: &mut [f32], window: &[f32]) {
     let len = block.len() / 2;
     let (b0, b1) = block[..len * 2].split_at_mut(len);
     let (w0, w1) = window[..len * 2].split_at(len);
-    for (((s0, s1), &wi), &wj) in b0
-        .iter_mut()
-        .zip(b1.iter_mut().rev())
-        .zip(w0.iter())
-        .zip(w1.iter().rev())
-    {
-        let (a, b) = (*s0, *s1);
-        *s0 = a * wj - b * wi;
-        *s1 = a * wi + b * wj;
+    let rev = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    let mut i = 0;
+    while i + 8 <= len {
+        let j = len - 8 - i;
+        // SAFETY: i + 8 <= len and j + 8 <= len, the length of each half.
+        unsafe {
+            let a = _mm256_loadu_ps(b0.as_ptr().add(i));
+            let b = _mm256_permutevar8x32_ps(_mm256_loadu_ps(b1.as_ptr().add(j)), rev);
+            let wi = _mm256_loadu_ps(w0.as_ptr().add(i));
+            let wj = _mm256_permutevar8x32_ps(_mm256_loadu_ps(w1.as_ptr().add(j)), rev);
+            let s0 = _mm256_sub_ps(_mm256_mul_ps(a, wj), _mm256_mul_ps(b, wi));
+            let s1 = _mm256_add_ps(_mm256_mul_ps(a, wi), _mm256_mul_ps(b, wj));
+            _mm256_storeu_ps(b0.as_mut_ptr().add(i), s0);
+            _mm256_storeu_ps(b1.as_mut_ptr().add(j), _mm256_permutevar8x32_ps(s1, rev));
+        }
+        i += 8;
+    }
+    for k in i..len {
+        let j = len - 1 - k;
+        let (a, b) = (b0[k], b1[j]);
+        let (wi, wj) = (w0[k], w1[j]);
+        b0[k] = a * wj - b * wi;
+        b1[j] = a * wi + b * wj;
     }
 }
 
 fn to_i16(v: f32) -> i16 {
     (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+}
+
+// The output is packed with AVX2, which the build's processor (Zen 4) has.
+const _: () = assert!(cfg!(target_feature = "avx2"));
+
+/// Eight samples to 16-bit exactly as [`to_i16`]: scaled, clamped, rounded
+/// half away from zero (adding the largest float under one half, with the
+/// sample's sign, then truncating), NaN to 0.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn pcm8(v: __m256) -> __m256i {
+    let scaled = _mm256_mul_ps(v, _mm256_set1_ps(32768.0));
+    let clamped = _mm256_min_ps(scaled, _mm256_set1_ps(32767.0));
+    let clamped = _mm256_max_ps(clamped, _mm256_set1_ps(-32768.0));
+    let sign = _mm256_and_ps(clamped, _mm256_set1_ps(-0.0));
+    let half = _mm256_or_ps(sign, _mm256_set1_ps(f32::from_bits(0x3eff_ffff)));
+    let not_nan = _mm256_cmp_ps::<_CMP_ORD_Q>(v, v);
+    _mm256_cvttps_epi32(_mm256_and_ps(_mm256_add_ps(clamped, half), not_nan))
+}
+
+/// Appends `src` as 16-bit samples ([`to_i16`]).
+#[target_feature(enable = "avx2")]
+fn push_pcm(src: &[f32], out: &mut Vec<i16>) {
+    let base = out.len();
+    out.resize(base + src.len(), 0);
+    let dst = &mut out[base..];
+    let mut i = 0;
+    while i + 16 <= src.len() {
+        // SAFETY: i + 16 <= src.len() == dst.len().
+        unsafe {
+            let a = pcm8(_mm256_loadu_ps(src.as_ptr().add(i)));
+            let b = pcm8(_mm256_loadu_ps(src.as_ptr().add(i + 8)));
+            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(a, b));
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), packed);
+        }
+        i += 16;
+    }
+    for (d, &s) in dst[i..].iter_mut().zip(&src[i..]) {
+        *d = to_i16(s);
+    }
+}
+
+/// Appends `left` and `right` interleaved as 16-bit samples ([`to_i16`]).
+#[target_feature(enable = "avx2")]
+fn push_pcm_stereo(left: &[f32], right: &[f32], out: &mut Vec<i16>) {
+    let n = left.len().min(right.len());
+    let base = out.len();
+    out.resize(base + 2 * n, 0);
+    let dst = &mut out[base..];
+    let mut i = 0;
+    while i + 8 <= n {
+        // SAFETY: i + 8 <= n, and 2 * (i + 8) <= dst.len().
+        unsafe {
+            let l = pcm8(_mm256_loadu_ps(left.as_ptr().add(i)));
+            let r = pcm8(_mm256_loadu_ps(right.as_ptr().add(i)));
+            let pairs = _mm256_packs_epi32(_mm256_unpacklo_epi32(l, r), _mm256_unpackhi_epi32(l, r));
+            _mm256_storeu_si256(dst.as_mut_ptr().add(2 * i).cast(), pairs);
+        }
+        i += 8;
+    }
+    for k in i..n {
+        (dst[2 * k], dst[2 * k + 1]) = (to_i16(left[k]), to_i16(right[k]));
+    }
 }
 
