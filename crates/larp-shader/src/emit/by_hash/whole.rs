@@ -258,4 +258,15 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // CS_RayPrePass_Opaque_SSR and CS_RayPrePass_Alpha, the screen-space reflections' ray
+    // pre-passes (car paint and glass). Both ran in their stripped forms on a host of 32-lane
+    // waves ([`STRIPPED_GONE`]: 54 and 20 skips left out), and their masks came out in 4 x 4
+    // stair-steps that showed as small square blocks in the reflections on paint and glass
+    // (RTX 4080, 1968 x 1104 drawn, DLSS to 2560 x 1440). Run as the console runs them, every
+    // skip kept and the two host waves exchanging, the squares were gone in every capture; with
+    // both passes left out the squares went too and so did nearly every reflection, and with
+    // the ray-traced reflection traces left out instead the squares stayed. Both stay in
+    // `STRIPPED_GONE` and `IDLE_LDS_READS` for the forms tried after this one.
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
 ]
