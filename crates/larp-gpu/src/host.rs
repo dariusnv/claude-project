@@ -1557,6 +1557,11 @@ pub(crate) struct HostList {
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
     has_barrier: std::sync::atomic::AtomicBool,
+    /// The list's last ray-tracing builds are owed their closing wait
+    /// (`crate::rt::Owed`, in `rt_run`): recorded before anything else the
+    /// list records ([`HostList::rt_settle`]). Only while the list records.
+    pub(crate) rt_owed: std::sync::atomic::AtomicBool,
+    pub(crate) rt_run: Mutex<crate::rt::Owed>,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`), which
     /// record commands directly onto the host list without touching `deferred`.
@@ -4985,6 +4990,8 @@ impl Host {
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
+            rt_owed: std::sync::atomic::AtomicBool::new(false),
+            rt_run: Mutex::default(),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
             twins: Mutex::default(),
@@ -7997,6 +8004,8 @@ impl Host {
 
 impl HostList {
     pub(crate) fn close(&self) {
+        // Before anything the close itself records.
+        self.rt_settle();
         crate::query::close(self);
         // The fills held for the close (`crate::fillclose`), on the thread
         // that closes the list, followed by refresh compaction for submission.
@@ -8102,6 +8111,7 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
+        self.rt_owed.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         {
             let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
@@ -8464,6 +8474,15 @@ impl HostList {
     }
 
     /// Notes that a buffer or global barrier was recorded on this list.
+    /// Before the list records anything but ray-tracing builds: the wait
+    /// its last builds are owed, if any (`crate::rt::settle`).
+    #[inline]
+    pub(crate) fn rt_settle(&self) {
+        if self.rt_owed.load(Ordering::Relaxed) {
+            crate::rt::settle(self);
+        }
+    }
+
     pub(crate) fn noted_barrier(&self) {
         self.has_barrier.store(true, Ordering::Relaxed);
     }

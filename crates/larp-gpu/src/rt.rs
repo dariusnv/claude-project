@@ -1777,6 +1777,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     };
     crate::list::with_recording(list as crate::object::This, |l, state| {
         let l4 = &l.list7;
+        // (the source may be one of the builds the list still owes a wait, [`Owed`])
+        settle(l);
         // What the copy takes of the map, under its lock; the copy is recorded with the lock let
         // go and mapped under it again (as in [`record_jobs`]: the title orders a free of `dest`
         // or `source` after its own use of them). A structure taken out drops with no lock held.
@@ -2558,7 +2560,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     }
     if !written.is_empty() {
         let mut barriers = Vec::with_capacity(written.len() + 1);
-        barriers.push(uav_barrier_for(&ready.copies._pool));
+        // (the pool: the instance arrays written above; a call of bottom levels alone wrote
+        // none of it)
+        if !tables.is_empty() {
+            barriers.push(uav_barrier_for(&ready.copies._pool));
+        }
         barriers.extend(written.iter().map(|w| {
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
@@ -2569,9 +2575,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     // The builds.
     let mut descs = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
-    // offset in it, for a rehydrate).
-    let mut scratch_at: Vec<Result<u64, u64>> = Vec::new();
+    // offset in it, for a rehydrate), and the bytes the build needs of it.
+    let mut scratch_at: Vec<Result<(u64, u64), (u64, u64)>> = Vec::new();
     let mut scratch_len = 0u64;
+    // The bytes each build may write at its destination.
+    let mut sizes: Vec<u64> = Vec::new();
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
     // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
@@ -2678,10 +2686,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                     _ended = gone(m, job.dest);
                     continue;
                 }
-                Some((at, _)) => scratch_at.push(Ok(at)),
+                Some((at, _)) => scratch_at.push(Ok((at, need.max(1)))),
                 None => {
-                    scratch_at.push(Err(scratch_len));
-                    scratch_len += need.max(1).next_multiple_of(256);
+                    let len = need.max(1).next_multiple_of(256);
+                    scratch_at.push(Err((scratch_len, len)));
+                    scratch_len += len;
                 }
             }
             // (a range of a slab keeps its size; an update keeps the structure's)
@@ -2742,6 +2751,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             if job.top {
                 tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
             }
+            sizes.push(size.max(1));
             // (an update keeps the full build's qword of the structure it updates, and its own
             // is its newest update's, [`Structure::compacted_size`])
             let (compacted, updated) =
@@ -2797,15 +2807,34 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
+    // A call of one level alone, whose builds read nothing another of them writes: the memory
+    // they write (destination and scratch), for the calls that follow it on the list
+    // ([`Owed`]).
+    let top = !tops.is_empty();
+    let apart = (!top || tops.len() == descs.len()).then(|| {
+        let mut ranges = Vec::with_capacity(descs.len() * 2);
+        for (((desc, _, _), at), &size) in descs.iter().zip(&scratch_at).zip(&sizes) {
+            let (scratch, len) = match *at {
+                Ok((title, len)) => (title, len),
+                Err((offset, len)) => (base + offset, len),
+            };
+            ranges.push((scratch, scratch.saturating_add(len)));
+            ranges.push((desc.DestAccelerationStructureData, desc.DestAccelerationStructureData.saturating_add(size)));
+        }
+        merged(&mut ranges);
+        ranges
+    });
+    let joined = apart.as_ref().is_some_and(|ranges| joins(l, top, ranges));
     // One barrier for the builds and the copies of the positions: both read what shaders
     // wrote earlier on this list (skinned vertices), and a copy written again in place may
-    // have been read by a dispatch before it.
-    let mut before = vec![uav_barrier()];
-    if let Some(p) = &post {
-        before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    // have been read by a dispatch before it. Not for a call that joins the one before it:
+    // nothing but that call's work was recorded since its barrier. The wait owed for
+    // earlier builds that this call does not join is that barrier too. (The post-build
+    // buffer is new, in the common state, and written from there as any buffer may be.)
+    if !joined && !settle(l) {
+        // SAFETY: an open list.
+        unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
     }
-    // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
         write_copies(&ready.copies, l, &jobs, &writes);
@@ -2818,8 +2847,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
         for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
             desc.ScratchAccelerationStructureData = match *at {
-                Ok(title) => title,
-                Err(offset) => base + offset,
+                Ok((title, _)) => title,
+                Err((offset, _)) => base + offset,
             };
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
@@ -2827,7 +2856,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        // What reads the builds waits for them: at once, or, after a call of one level
+        // alone, where the list next records anything else ([`Owed`]).
+        match apart {
+            Some(ranges) => owe(l, top, ranges, joined),
+            None => l4.ResourceBarrier(&[uav_barrier()]),
+        }
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -2867,15 +2901,12 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; the buffer was written by this list's builds.
-        unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
-        }
         l.keep(&post.resource);
     }
+    // Whether a size was copied on the card: only then is the buffer moved to the copy's
+    // state behind the builds (and the wait they may still be owed made first), and the
+    // copies waited for. A size stored by the CPU once the list has run needs neither.
+    let mut copied = false;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -2903,6 +2934,17 @@ fn give_sizes(
             else {
                 continue;
             };
+            if !copied {
+                copied = true;
+                settle(l);
+                // SAFETY: an open list; the buffer was written by this list's builds.
+                unsafe {
+                    l.list.ResourceBarrier(&[
+                        transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        uav_barrier(),
+                    ]);
+                }
+            }
             copy.refresh(l, dest, 8);
             copy.gpu_writes(l, dest, 8);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
@@ -2910,8 +2952,80 @@ fn give_sizes(
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
         }
     }
-    // SAFETY: an open list.
+    if copied {
+        // SAFETY: an open list.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    }
+}
+
+/// The builds a list recorded last, of one level alone, whose closing wait is still owed
+/// (`HostList::rt_owed`): the level, and the memory they write (destinations and scratch),
+/// in order and apart. The title sends its builds in calls of a few structures one after the
+/// other, with a barrier of its own only where it uses its scratch again; a wait of ours
+/// around each call made the card finish one call's builds before it began the next's. A
+/// call of the same level that follows with nothing recorded between, and that writes none
+/// of that memory, joins them: no wait before it, and one wait for all of them where the
+/// list next records anything else ([`settle`]: at its next title call, at a copy of a
+/// structure, at a size copied on the card, or at its close).
+#[derive(Default)]
+pub(crate) struct Owed {
+    top: bool,
+    ranges: Vec<(u64, u64)>,
+}
+
+/// `ranges` in order, those that meet made one.
+fn merged(ranges: &mut Vec<(u64, u64)>) {
+    ranges.sort_unstable();
+    let mut kept = 0;
+    for i in 1..ranges.len() {
+        if ranges[i].0 <= ranges[kept].1 {
+            ranges[kept].1 = ranges[kept].1.max(ranges[i].1);
+        } else {
+            kept += 1;
+            ranges[kept] = ranges[i];
+        }
+    }
+    ranges.truncate(kept + 1);
+}
+
+/// Whether a call of level `top` that writes `ranges` ([`merged`]) joins the builds `l` owes
+/// a wait for ([`Owed`]): then its ranges are theirs too.
+fn joins(l: &HostList, top: bool, ranges: &[(u64, u64)]) -> bool {
+    if !l.rt_owed.load(Ordering::Relaxed) {
+        return false;
+    }
+    let mut owed = l.rt_run.lock().unwrap_or_else(|e| e.into_inner());
+    let meets = |&(from, to): &(u64, u64)| {
+        let i = owed.ranges.partition_point(|r| r.1 <= from);
+        owed.ranges.get(i).is_some_and(|r| r.0 < to)
+    };
+    if owed.top != top || ranges.iter().any(meets) {
+        return false;
+    }
+    owed.ranges.extend_from_slice(ranges);
+    merged(&mut owed.ranges);
+    true
+}
+
+/// The builds just recorded on `l`, of level `top`, writing `ranges`, are owed their wait
+/// (`joined`: with those owed already, [`joins`]).
+fn owe(l: &HostList, top: bool, ranges: Vec<(u64, u64)>, joined: bool) {
+    if joined {
+        return;
+    }
+    *l.rt_run.lock().unwrap_or_else(|e| e.into_inner()) = Owed { top, ranges };
+    l.rt_owed.store(true, Ordering::Relaxed);
+}
+
+/// The wait `l` owes its last builds ([`Owed`]) is recorded, if it owes one (whether): what
+/// follows reads what they wrote, or may.
+pub(crate) fn settle(l: &HostList) -> bool {
+    if !l.rt_owed.swap(false, Ordering::Relaxed) {
+        return false;
+    }
+    // SAFETY: an open list (the wait is owed only while it records, `HostList::close`).
     unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    true
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads

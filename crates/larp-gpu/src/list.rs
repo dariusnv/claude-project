@@ -196,13 +196,20 @@ fn with_draw(this: This, what: Count, f: impl FnOnce(&crate::host::HostList, &mu
     with_state_raw(this, true, f);
 }
 
-/// The host list behind a title list, if there is a host GPU.
+/// The host list behind a title list, if there is a host GPU: for a list
+/// call of the title's, so the wait the list's last ray-tracing builds are
+/// owed is recorded first (`crate::rt::Owed`; the builds themselves come by
+/// [`with_recording`], which leaves it owed).
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
     // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).host.as_ref() }
+    let host: Option<&'a crate::host::HostList> = unsafe { (*this.cast::<List>()).host.as_ref() };
+    if let Some(host) = host {
+        host.rt_settle();
+    }
+    host
 }
 
 /// All the host lists a closed title list was recorded into, in order: its
