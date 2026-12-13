@@ -234,21 +234,102 @@ impl Bools {
     /// `x`, a node of `other`, as a node here: its Shannon expansion rebuilt in this
     /// table's order, so the same function. `memo` holds the nodes of `other` this
     /// made before. Every atom of `other` has a variable here.
-    fn import(&mut self, other: &Bools, x: Bool, memo: &mut Map<Bool, Bool>) -> Bool {
+    /// Gives up (`None`) once the table would grow past `limit` nodes, without marking it
+    /// full (unless that is [`MAX_NODES`]); `memo` then holds only finished nodes.
+    fn import(
+        &mut self,
+        other: &Bools,
+        x: Bool,
+        memo: &mut Map<Bool, Bool>,
+        limit: usize,
+    ) -> Option<Bool> {
         if x == Bool::TRUE || x == Bool::FALSE {
-            return x;
+            return Some(x);
         }
         if let Some(&r) = memo.get(&x) {
-            return r;
+            return Some(r);
         }
         let (v, lo, hi) = other.nodes[x.0 as usize];
-        let lo = self.import(other, lo, memo);
-        let hi = self.import(other, hi, memo);
+        let lo = self.import(other, lo, memo, limit)?;
+        let hi = self.import(other, hi, memo, limit)?;
         let var = self.ids[&other.atoms[v as usize]];
-        let var = self.mk(var, Bool::FALSE, Bool::TRUE);
-        let r = self.ite(var, hi, lo);
+        let var = self.mk_bounded(var, Bool::FALSE, Bool::TRUE, limit)?;
+        let r = self.ite_bounded(var, hi, lo, limit)?;
         memo.insert(x, r);
-        r
+        Some(r)
+    }
+
+    /// The number of nodes of `b` (not the constants) above those where `is_cached`
+    /// holds, up to `cap`.
+    pub(crate) fn uncached_ops(
+        &self,
+        b: Bool,
+        cap: usize,
+        mut is_cached: impl FnMut(Bool) -> bool,
+    ) -> usize {
+        let mut seen: Set<Bool> = Set::default();
+        let mut stack = vec![b];
+        while let Some(cur) = stack.pop() {
+            if cur == Bool::FALSE || cur == Bool::TRUE || is_cached(cur) || !seen.insert(cur) {
+                continue;
+            }
+            if seen.len() >= cap {
+                return cap;
+            }
+            let (_, lo, hi) = self.nodes[cur.0 as usize];
+            stack.push(lo);
+            stack.push(hi);
+        }
+        seen.len()
+    }
+
+    /// The node of `(v, lo, hi)` if the table has it, without making one.
+    fn lookup_mk(&self, v: u32, lo: Bool, hi: Bool) -> Option<Bool> {
+        if lo == hi {
+            return Some(lo);
+        }
+        let h = unique_hash(v, lo, hi);
+        let tag = unique_slot(h, Bool::FALSE);
+        let mask = self.unique.len() - 1;
+        let mut at = h as usize & mask;
+        loop {
+            let slot = self.unique[at];
+            if slot == 0 {
+                return None;
+            }
+            let b = Bool(slot & ((1 << NODE_BITS) - 1));
+            if slot ^ b.0 == tag && self.nodes[b.0 as usize] == (v, lo, hi) {
+                return Some(b);
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    /// The node of `!b` if the table has it already (looked for through at most 256
+    /// nodes), without making one.
+    pub(crate) fn lookup_not(&self, b: Bool) -> Option<Bool> {
+        fn go(s: &Bools, b: Bool, memo: &mut Map<Bool, Bool>, budget: &mut usize) -> Option<Bool> {
+            if b == Bool::FALSE {
+                return Some(Bool::TRUE);
+            }
+            if b == Bool::TRUE {
+                return Some(Bool::FALSE);
+            }
+            if let Some(&r) = memo.get(&b) {
+                return Some(r);
+            }
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            let (v, lo, hi) = s.nodes[b.0 as usize];
+            let nlo = go(s, lo, memo, budget)?;
+            let nhi = go(s, hi, memo, budget)?;
+            let r = s.lookup_mk(v, nlo, nhi)?;
+            memo.insert(b, r);
+            Some(r)
+        }
+        go(self, b, &mut Map::default(), &mut 256)
     }
 
     /// The atom tested at the top of `b` and the results when it is false
@@ -292,8 +373,13 @@ impl Bools {
     }
 
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
+        self.mk_bounded(v, lo, hi, MAX_NODES).unwrap_or(Bool::FALSE)
+    }
+
+    /// [`Self::mk`] that gives up (`None`) rather than grow the table past `limit` nodes.
+    fn mk_bounded(&mut self, v: u32, lo: Bool, hi: Bool, limit: usize) -> Option<Bool> {
         if lo == hi {
-            return lo;
+            return Some(lo);
         }
         let h = unique_hash(v, lo, hi);
         let tag = unique_slot(h, Bool::FALSE);
@@ -306,14 +392,17 @@ impl Bools {
             }
             let b = Bool(slot & ((1 << NODE_BITS) - 1));
             if slot ^ b.0 == tag && self.nodes[b.0 as usize] == (v, lo, hi) {
-                return b;
+                return Some(b);
             }
             at = (at + 1) & mask;
         }
         if self.nodes.len() >= MAX_NODES {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
-            return Bool::FALSE;
+            return None;
+        }
+        if self.nodes.len() >= limit {
+            return None;
         }
         let b = Bool(self.nodes.len() as u32);
         self.nodes.push((v, lo, hi));
@@ -322,7 +411,7 @@ impl Bools {
         } else {
             self.unique[at] = unique_slot(h, b);
         }
-        b
+        Some(b)
     }
 
     /// `unique` made again, with `slots` slots, from `nodes`.
@@ -349,26 +438,31 @@ impl Bools {
     }
 
     fn ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
+        self.ite_bounded(f, g, h, MAX_NODES).unwrap_or(Bool::FALSE)
+    }
+
+    /// [`Self::ite`] that gives up (`None`) rather than grow the table past `limit` nodes.
+    fn ite_bounded(&mut self, f: Bool, g: Bool, h: Bool, limit: usize) -> Option<Bool> {
         if f == Bool::TRUE || g == h {
-            return g;
+            return Some(g);
         }
         if f == Bool::FALSE {
-            return h;
+            return Some(h);
         }
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
-            return f;
+            return Some(f);
         }
         let slot = memo_slot(f, g, h, self.memo.len());
         let e = self.memo[slot];
         if e[0] == f.0 && e[1] == g.0 && e[2] == h.0 {
-            return Bool(e[3]);
+            return Some(Bool(e[3]));
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
         let v = top(f).min(top(g)).min(top(h));
         let ((f0, f1), (g0, g1), (h0, h1)) = (self.split(f, v), self.split(g, v), self.split(h, v));
-        let lo = self.ite(f0, g0, h0);
-        let hi = self.ite(f1, g1, h1);
-        let r = self.mk(v, lo, hi);
+        let lo = self.ite_bounded(f0, g0, h0, limit)?;
+        let hi = self.ite_bounded(f1, g1, h1, limit)?;
+        let r = self.mk_bounded(v, lo, hi, limit)?;
         // (the table grows, keeping its results, while it is an eighth full, up to its cap: a
         // larger one forgets less)
         self.memo_stored += 1;
@@ -383,7 +477,7 @@ impl Bools {
         }
         let slot = memo_slot(f, g, h, self.memo.len());
         self.memo[slot] = [f.0, g.0, h.0, r.0];
-        r
+        Some(r)
     }
 
     pub(crate) fn and(&mut self, a: Bool, b: Bool) -> Bool {
@@ -620,6 +714,9 @@ pub(crate) struct Reordered {
     b: Bools,
     /// The nodes of the structurisation's table imported so far, and theirs here.
     from: Map<Bool, Bool>,
+    /// Nodes of the structurisation's table whose import ran past its node budget, and
+    /// that budget: asked again with no larger one, they give up at once.
+    rejected: Map<Bool, usize>,
 }
 
 impl Reordered {
@@ -628,17 +725,47 @@ impl Reordered {
         Reordered {
             b: of.reversed(),
             from: Map::default(),
+            rejected: Map::default(),
         }
     }
 
     /// `x`, a node of `of` (the table this was made for), as a node here; `None` once
-    /// this table is full.
+    /// this table is full, or when `x` here would take more than four times its nodes
+    /// there (at least 64): a nested guard's form here is its parent's and one node, so
+    /// one that grows instead is better lowered as the structurisation has it.
     pub(crate) fn import(&mut self, of: &Bools, x: Bool) -> Option<Bool> {
-        let r = self.b.import(of, x, &mut self.from);
+        if x == Bool::TRUE || x == Bool::FALSE {
+            return Some(x);
+        }
+        if let Some(&r) = self.from.get(&x) {
+            return Some(r);
+        }
         if self.b.overflowed() {
             return None;
         }
-        Some(r)
+        let budget = 64usize.max(of.uncached_ops(x, 512, |_| false).saturating_mul(4));
+        if self.rejected.get(&x).is_some_and(|&tried| budget <= tried) {
+            return None;
+        }
+        let limit = self.b.nodes.len().saturating_add(budget).min(MAX_NODES);
+        let r = self.b.import(of, x, &mut self.from, limit);
+        if self.b.overflowed() {
+            return None;
+        }
+        if r.is_none() {
+            self.rejected.insert(x, budget);
+        }
+        r
+    }
+
+    /// [`Bools::uncached_ops`] of a node of this table.
+    pub(crate) fn uncached_ops(
+        &self,
+        b: Bool,
+        cap: usize,
+        is_cached: impl FnMut(Bool) -> bool,
+    ) -> usize {
+        self.b.uncached_ops(b, cap, is_cached)
     }
 
     /// [`Bools::node`] of a node of this table.

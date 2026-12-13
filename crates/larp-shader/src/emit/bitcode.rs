@@ -466,6 +466,69 @@ impl Module {
         }
     }
 
+    /// The alignment in bytes `v` is known to have (a power of two, at most 16), looking
+    /// `depth` instructions deep.
+    pub(crate) fn known_align(&self, v: V, depth: u32) -> u32 {
+        self.known_align_in(v, depth, &mut Vec::new())
+    }
+
+    fn known_align_in(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> u32 {
+        if let Some((_, k)) = self.int_k(v) {
+            return if k == 0 { 16 } else { 1u32 << k.trailing_zeros().min(4) };
+        }
+        let (V::Inst(idx), Some(next)) = (v, depth.checked_sub(1)) else {
+            return 1;
+        };
+        let mut of = |x: V| self.known_align_in(x, next, visiting);
+        match &self.insts[idx as usize].op {
+            Op::Bin(Bin::Shl, x, y) => {
+                let (x, y) = (*x, *y);
+                match self.int_k(y) {
+                    Some((_, s)) => (of(x) << s.min(4)).min(16),
+                    None => of(x),
+                }
+            }
+            Op::Bin(Bin::And, x, y) => {
+                let (x, y) = (*x, *y);
+                of(x).max(of(y))
+            }
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, x, y) | Op::Select(_, x, y) => {
+                let (x, y) = (*x, *y);
+                of(x).min(of(y))
+            }
+            Op::Bin(Bin::Mul, x, y) => {
+                let (x, y) = (*x, *y);
+                (of(x) * of(y)).min(16)
+            }
+            // UMax, UMin: one of the two.
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3
+                    && matches!(self.int_value(args[0]), Some(39 | 40)) =>
+            {
+                let (x, y) = (args[1], args[2]);
+                of(x).min(of(y))
+            }
+            Op::Phi(incoming) => {
+                if incoming.is_empty() || visiting.contains(&idx) {
+                    return 1;
+                }
+                let values: Vec<V> = incoming.iter().map(|&(x, _)| x).collect();
+                visiting.push(idx);
+                let mut best = 16;
+                for x in values {
+                    best = best.min(self.known_align_in(x, next, visiting));
+                    if best == 1 {
+                        break;
+                    }
+                }
+                visiting.pop();
+                best
+            }
+            _ => 1,
+        }
+    }
+
     /// A bound the unsigned value of the integer `v` (of at most 32 bits)
     /// does not pass, looking `depth` instructions deep; `u32::MAX` when
     /// none is known.
