@@ -67,6 +67,32 @@ impl Fields {
     }
 }
 
+/// The host's level bias for the console description's two, its LOD bias
+/// (word 11) and its secondary LOD bias (word 12): their sum, within what
+/// the host takes.
+///
+/// The console's sampler has both: `LOD_BIAS` (bits 0-13 of word 2, signed
+/// 5.8) and `LOD_BIAS_SEC` (bits 14-19, signed 1.4), each added to the
+/// computed level. The second holds no more than -2 to 1.9375, so a larger
+/// one stops there as the hardware's field does. A word that is no number
+/// is no bias.
+///
+/// The second is where the title puts the bias of its upscaler. When that
+/// bias changes (`log2` of the render size over the output's, less one:
+/// -1.58 at the console's own two thirds, -2 at half), the title makes its
+/// samplers again, those it marks for the bias with the value in this word
+/// and nothing in the first (read in its code: +0x12B96B0 stores its one
+/// bias at +0x30 of the description). Left out, every texture is sampled
+/// as the render size would sample it, not the output's, and the upscaler
+/// has a level or two less to work with.
+fn level_bias(first: f32, second: f32) -> f32 {
+    /// `LOD_BIAS_SEC`'s range: six bits, four of them fraction.
+    const SECOND: (f32, f32) = (-2.0, 31.0 / 16.0);
+    let number = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let sum = number(first) + number(second).clamp(SECOND.0, SECOND.1);
+    sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -81,7 +107,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: level_bias(f(11), f(12)),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
