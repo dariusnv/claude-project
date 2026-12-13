@@ -19,8 +19,8 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
@@ -36,10 +36,31 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // The APU heap.
 
+/// A heap block's host memory, freed when the last holder lets go: an
+/// `ApuFree` while the decoder or a command still reads or writes the block
+/// leaves it allocated until they are done.
+struct Backing {
+    ptr: *mut u8,
+    layout: Layout,
+}
+
+// SAFETY: `Backing` owns its allocation until it drops; the title and the
+// audio threads share the bytes like the console's memory.
+unsafe impl Send for Backing {}
+// SAFETY: as above.
+unsafe impl Sync for Backing {}
+
+impl Drop for Backing {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `heap_alloc` with this layout.
+        unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+    }
+}
+
 struct Block {
     size: usize,
     apu: u32,
-    layout: Layout,
+    backing: Arc<Backing>,
 }
 
 struct Heap {
@@ -144,7 +165,7 @@ fn heap_alloc(size: usize, align: usize) -> Result<(*mut u8, u32), HeapRefusal> 
         });
     }
     heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
+        .insert(ptr as usize, Block { size, apu, backing: Arc::new(Backing { ptr, layout }) });
     heap.by_apu.insert(apu, ptr as usize);
     HEAP_GEN.fetch_add(1, Ordering::Release);
     Ok((ptr, apu))
@@ -157,10 +178,10 @@ fn heap_free(ptr: *mut u8) {
     };
     heap.by_apu.remove(&block.apu);
     HEAP_GEN.fetch_add(1, Ordering::Release);
-    heap.give_back(block.apu, block.apu + block.layout.size() as u32);
+    heap.give_back(block.apu, block.apu + block.backing.layout.size() as u32);
     drop(heap);
-    // SAFETY: allocated by `heap_alloc` with this layout.
-    unsafe { std::alloc::dealloc(ptr, block.layout) };
+    // The memory goes once no `HeapBytes` holds it.
+    drop(block);
 }
 
 
@@ -218,53 +239,84 @@ fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
 static HEAP_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// A heap block [`heap_bytes`] found: the heap's change count then, its
-/// device address, size and host address.
-#[derive(Clone, Copy)]
+/// device address, size and memory.
+#[derive(Clone)]
 struct FoundBlock {
     changes: u64,
     apu: u32,
     size: usize,
-    host: usize,
+    backing: Arc<Backing>,
 }
 
 thread_local! {
     /// The blocks this thread's [`heap_bytes`] found last (the decoder
     /// thread asks for each voice's output ring and input buffers in turn),
-    /// replaced in turn.
-    static FOUND_BLOCKS: std::cell::Cell<([Option<FoundBlock>; 4], usize)> =
-        const { std::cell::Cell::new(([None; 4], 0)) };
+    /// replaced in turn. Ones from before the heap last changed are dropped
+    /// at the next lookup, so they keep no freed block for long.
+    static FOUND_BLOCKS: std::cell::RefCell<([Option<FoundBlock>; 4], usize)> =
+        const { std::cell::RefCell::new(([None, None, None, None], 0)) };
+}
+
+/// Title memory in a heap block, which stays allocated while this lives.
+struct HeapBytes {
+    _backing: Arc<Backing>,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl std::ops::Deref for HeapBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: inside the block `_backing` keeps allocated, which the
+        // title and the audio hardware share like on the console.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl std::ops::DerefMut for HeapBytes {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
 }
 
 /// `len` bytes of title memory at a device address, if one heap block holds
 /// them all.
-fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
+fn heap_bytes(apu: u32, len: usize) -> Option<HeapBytes> {
     // Device ranges of blocks do not overlap, so a block that holds `apu`
     // is the one the lookup below finds, as long as no block came or went.
-    let (mut found, next) = FOUND_BLOCKS.get();
-    let changes = HEAP_GEN.load(Ordering::Acquire);
-    let hit = found.iter().flatten().find(|b| b.changes == changes && apu >= b.apu && ((apu - b.apu) as usize) < b.size);
-    let block = match hit {
-        Some(&b) => b,
-        None => {
-            let heap = lock(&HEAP);
-            let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
-            let block = FoundBlock {
-                changes: HEAP_GEN.load(Ordering::Relaxed),
-                apu: start,
-                size: heap.blocks[&host].size,
-                host,
-            };
-            drop(heap);
-            found[next] = Some(block);
-            FOUND_BLOCKS.set((found, (next + 1) % found.len()));
-            block
+    let block = FOUND_BLOCKS.with_borrow_mut(|(found, next)| {
+        let changes = HEAP_GEN.load(Ordering::Acquire);
+        let hit = found.iter().flatten().find(|b| b.changes == changes && apu >= b.apu && ((apu - b.apu) as usize) < b.size);
+        if let Some(b) = hit {
+            return Some(b.clone());
         }
-    };
+        for b in found.iter_mut() {
+            if b.as_ref().is_some_and(|b| b.changes != changes) {
+                *b = None;
+            }
+        }
+        let heap = lock(&HEAP);
+        let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
+        let held = &heap.blocks[&host];
+        let block = FoundBlock {
+            changes: HEAP_GEN.load(Ordering::Relaxed),
+            apu: start,
+            size: held.size,
+            backing: Arc::clone(&held.backing),
+        };
+        drop(heap);
+        found[*next] = Some(block.clone());
+        *next = (*next + 1) % found.len();
+        Some(block)
+    })?;
     let offset = (apu - block.apu) as usize;
-    heap_range_fits(block.size, offset, len)
-        // SAFETY: inside a live heap block, which the title and the audio
-        // hardware share like on the console.
-        .then(|| unsafe { std::slice::from_raw_parts_mut((block.host + offset) as *mut u8, len) })
+    heap_range_fits(block.size, offset, len).then(|| HeapBytes {
+        // SAFETY: `offset` is inside the block.
+        ptr: unsafe { block.backing.ptr.add(offset) },
+        _backing: block.backing,
+        len,
+    })
 }
 
 pub extern "system" fn ApuAlloc(
@@ -456,12 +508,12 @@ fn save_carry(context: ContextWords, decoder: &xma::Decoder) -> bool {
     if address == 0 {
         return false;
     }
-    let Some(out) = heap_bytes(address, CARRY_MARK_BYTES) else {
+    let Some(mut out) = heap_bytes(address, CARRY_MARK_BYTES) else {
         return false;
     };
     let mut carries = lock(&CARRIES);
     // A marker already there names a carry nobody went on from: replaced.
-    if let Some(old) = carry_mark(out, channels) {
+    if let Some(old) = carry_mark(&out, channels) {
         carries.kept.remove(&old);
     }
     let key = carries.next;
@@ -485,8 +537,8 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
     if address == 0 {
         return None;
     }
-    let bytes = heap_bytes(address, CARRY_MARK_BYTES)?;
-    let key = carry_mark(bytes, channels)?;
+    let mut bytes = heap_bytes(address, CARRY_MARK_BYTES)?;
+    let key = carry_mark(&bytes, channels)?;
     bytes[..4].fill(0);
     let carry = lock(&CARRIES).kept.remove(&key)?;
     let mut decoder = xma::Decoder::new(channels, rate);
@@ -799,8 +851,10 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<()>) -> bool {
     // Keep our out-of-range ring-offset fix. Only the decoder moves this
     // write position; samples are ready before the ring lock is taken.
     let write = decoding.field(0, 27, 5) % size;
-    let address = decoding.get(7) as usize + write as usize * BLOCK_BYTES;
-    let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
+    let Some(address) = decoding.get(7).checked_add(write * BLOCK_BYTES as u32) else {
+        return false;
+    };
+    let Some(mut out) = heap_bytes(address, BLOCK_BYTES) else {
         return false;
     };
     let take = voice.pcm.len().min(SAMPLES_PER_BLOCK);
@@ -892,9 +946,9 @@ fn decode_frame(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     };
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
-        at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
+        at = 32 + xma::packet(&data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame_into(data, at, &mut voice.frame_buf) else {
+    let Some(frame) = xma::read_frame_into(&data, at, &mut voice.frame_buf) else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
@@ -1188,11 +1242,13 @@ extern "system" fn submit(
         done[12..].copy_from_slice(&state.frame().to_le_bytes());
         state.post(COMMAND_COMPLETED, &done);
     }
-    if notification != 0
-        && let Some(word) = heap_unmap(notification)
+    // The word is set if it is aligned and all of it lies in one heap block.
+    if notification.is_multiple_of(4)
+        && let Some(word) = heap_bytes(notification, 4)
     {
-        // SAFETY: a u32 in a heap block, which the title reads as volatile.
-        unsafe { word.cast::<u32>().write_volatile(1) };
+        // SAFETY: an aligned u32 in a heap block that `word` keeps
+        // allocated, which the title reads as volatile.
+        unsafe { &*word.ptr.cast::<AtomicU32>() }.store(1, Ordering::Release);
     }
     S_OK
 }
