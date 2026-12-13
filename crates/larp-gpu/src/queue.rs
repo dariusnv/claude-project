@@ -315,8 +315,9 @@ fn drain_held(all: bool) {
                             let hq = crate::queues::for_kind(kind);
                             let other = 1 - hq;
                             // Coalesce consecutive `Held::Run` parts separated only by already-met
-                            // `Held::Wait` / `Held::Value` gates (never across `Held::Signal`
-                            // or a higher cross-queue fence dependency).
+                            // `Held::Wait` / `Held::Value` gates (never across `Held::Signal`,
+                            // a higher cross-queue fence dependency, or a write on the card
+                            // that the next part reads on the CPU, `crate::host::sent_apart`).
                             loop {
                                 let mut peek = 0usize;
                                 let mut gate_after = [0u64; 2];
@@ -339,9 +340,18 @@ fn drain_held(all: bool) {
                                             }
                                             None => break false,
                                         },
-                                        Some(Held::Run(_, _, next_after)) => {
+                                        Some(Held::Run(next_lists, next_order, next_after)) => {
                                             let combined_other = gate_after[other].max(next_after[other]);
-                                            break combined_other <= after[other];
+                                            // Nor where preparing it reads what the
+                                            // lists so far write on the card: sent
+                                            // apart, that waits for them to land.
+                                            break combined_other <= after[other] && {
+                                                let earlier: Vec<&crate::host::HostList> =
+                                                    order.iter().map(|&i| lists[i].host()).collect();
+                                                let next: Vec<&crate::host::HostList> =
+                                                    next_order.iter().map(|&i| next_lists[i].host()).collect();
+                                                !crate::host::sent_apart(&earlier, &next)
+                                            };
                                         }
                                         _ => break false,
                                     }

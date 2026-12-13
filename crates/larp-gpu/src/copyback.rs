@@ -168,6 +168,13 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
+/// Whether the lists of `runs` wrote a texture read through a buffer or a
+/// readback object: what [`behind`] copies behind their submission. Nothing
+/// is taken or made (`crate::host::sent_apart`).
+pub(crate) fn wrote(runs: &[&HostList]) -> bool {
+    buffers::any_written(runs) || readbacks::any_written(runs)
+}
+
 /// The list behind submission `number` of `runs` that copies each texture
 /// read through a readback buffer that their lists wrote (and each asked
 /// for since the last submission) into its buffer (`buffers`), and the

@@ -299,6 +299,20 @@ pub(crate) fn forget(resource: usize) {
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
 }
 
+/// Whether a list of `runs` moved a texture read through a buffer into a
+/// write state ([`written`] would copy it behind them); nothing is taken.
+pub(super) fn any_written(runs: &[&HostList]) -> bool {
+    let kepts = kept();
+    if kepts.by_resource.is_empty() {
+        return false;
+    }
+    let mut any = false;
+    for run in runs {
+        run.for_each_wrote(|resource, _| any |= kepts.by_resource.contains_key(&resource));
+    }
+    any
+}
+
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.

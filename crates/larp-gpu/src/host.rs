@@ -4497,6 +4497,66 @@ fn blocked_by(
     None
 }
 
+/// Whether the title's submission `next` is sent apart from `earlier`, one
+/// its queue holds right before it (`crate::queue` sends those it holds one
+/// behind the other as one submission): where preparing `next` reads title
+/// memory on the CPU that `earlier`'s lists write on the card, or runs a
+/// step of ours that may. Sent apart, `earlier` is in the air when `next`
+/// is prepared, and the read waits for its landing or is done on the card
+/// behind it ([`late_blocked`], [`plan_card_order`]). In one submission
+/// every list's steps are done before any of its lists runs
+/// (`HostList::run_deferred`): the read would take the bytes from before
+/// the write. Also where `earlier` wrote a texture read through a buffer or
+/// a readback object: the copies of those go behind the submission that
+/// wrote them (`crate::copyback::behind`).
+pub(crate) fn sent_apart(earlier: &[&HostList], next: &[&HostList]) -> bool {
+    if crate::copyback::wrote(earlier) {
+        return true;
+    }
+    // What `earlier` would have in the air: the ranges its shaders write,
+    // by copy, and the title memory its read-backs of textures write.
+    let mut written: Vec<(usize, usize)> = Vec::new();
+    let mut by_copy: Vec<(usize, usize, usize)> = Vec::new();
+    for list in earlier {
+        let deferred = list.deferred();
+        for step in &deferred.copies {
+            if let Step::GpuWrite(shadow, address, len) = step
+                && *len > 0
+            {
+                written.push((*address, address.saturating_add(*len)));
+                by_copy.push((std::sync::Arc::as_ptr(shadow) as usize, *address, address.saturating_add(*len)));
+            }
+        }
+        for &(_, at, [row, rows, pitch]) in &deferred.backs {
+            if row > 0 && rows > 0 {
+                let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+                written.push((at, at.saturating_add(span)));
+                by_copy.push((0, at, at.saturating_add(span)));
+            }
+        }
+    }
+    if written.is_empty() {
+        return false;
+    }
+    join_ranges(&mut written, std::iter::empty());
+    join_copy_ranges(&mut by_copy, std::iter::empty());
+    // As [`blocked_by_steps`], with no plan: a step the plan would take to
+    // the card behind `earlier` is one to send apart too.
+    let any_written = |from: usize, len: usize| touches(&written, from, from.saturating_add(len));
+    next.iter().any(|list| {
+        list.deferred().copies.iter().any(|step| match step {
+            &Step::Copy(dst, src, len) => any_written(src, len) || any_written(dst, len),
+            &Step::Fill(_, src, len) | &Step::HostRead(src, len, _) => any_written(src, len),
+            Step::Refresh(shadow, address, len) | Step::Exact(shadow, address, len) => {
+                let copy = std::sync::Arc::as_ptr(shadow) as usize;
+                touches_other(&written, &by_copy, copy, *address, address.saturating_add(*len))
+            }
+            Step::Run(_) => true,
+            Step::GpuWrite(..) | Step::Host(_) => false,
+        })
+    })
+}
+
 /// With flights in the air, after the submission's write-watch asking:
 /// whether `runs` refresh a range of a host copy that a flight's shaders
 /// may write and that the title wrote since it was last copied. The

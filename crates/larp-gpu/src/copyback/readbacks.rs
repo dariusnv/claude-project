@@ -274,6 +274,17 @@ pub(crate) struct Back {
     copy: Copy,
 }
 
+/// Whether a list of `runs` declared a range of a readback object written
+/// ([`copies`] would copy it behind them); nothing is taken.
+pub(super) fn any_written(runs: &[&HostList]) -> bool {
+    ANY.load(Ordering::Acquire)
+        && runs.iter().any(|run| {
+            let mut any = false;
+            run.for_each_readback_write(|_| any = true);
+            any
+        })
+}
+
 /// The ranges of readback objects the lists of `runs` declared written
 /// (`HostList::readback_writes`), joined per object generation, with one
 /// read-back buffer per object.
