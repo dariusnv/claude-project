@@ -1621,7 +1621,29 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let count = u64::from(count.min(4096));
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
-    let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    // (Up to 16 of them in place, as most calls have.)
+    let scratch = |i: u64| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0);
+    let (mut few, mut many) = ([0u64; 16], Vec::new());
+    let scratches: &[u64] = match few.get_mut(..count as usize) {
+        Some(few) => {
+            few.iter_mut().zip(0..).for_each(|(s, i)| *s = scratch(i));
+            few
+        }
+        None => {
+            many.extend((0..count).map(scratch));
+            &many
+        }
+    };
+    // In address order, for each build's search of the next (the title hands them out upwards:
+    // most calls' are in order as they stand).
+    let mut sorted = Vec::new();
+    let ordered: &[u64] = if scratches.is_sorted() {
+        scratches
+    } else {
+        sorted.extend_from_slice(scratches);
+        sorted.sort_unstable();
+        &sorted
+    };
     let mut jobs = Vec::new();
     for i in 0..count {
         let d = descs as u64 + i * 80;
@@ -1644,7 +1666,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let Some((block, span)) = placed(dest, need, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
+            let Some(scratch) = title_scratch(dest, scratches[i as usize], ordered) else { continue };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
             job.scratch = Some(scratch);
@@ -1658,7 +1680,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// title's scratch buffer (`rt_BuildBvhBatch_dup` hands each build of a batch the next range
 /// of it, on 256 bytes, of the size its prebuild returned, the host's), as the host address
 /// of the buffer's copy, and the bytes to the next build's range in the same call (`all`, the
-/// call's scratch addresses) or to the buffer's end. The title's buffer is memory the card
+/// call's scratch addresses in address order) or to the buffer's end. The title's buffer is memory the card
 /// owns (`gbuf_new_rw_transient`: the alias pool or the write-combined heap), whose copy is a
 /// buffer in the card's memory with unordered access that nothing copies in or out
 /// (`crate::shadow`, `owned_copy`), kept by the list it is used on; between batches that
@@ -1685,7 +1707,7 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
         return refuse();
     };
     let left = copy.left(at);
-    let range = all.iter().filter(|&&s| s > at).min().map_or(left, |&next| (next - at).min(left));
+    let range = all.get(all.partition_point(|&s| s <= at)).map_or(left, |&next| (next - at).min(left));
     let gpu = copy.gpu(at);
     // D3D12 wants a build's scratch on 256 bytes; the title's are (its cursor steps by 256 from
     // its buffer's start), so the host's are when the copy begins where the title's buffer does.
