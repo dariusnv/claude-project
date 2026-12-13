@@ -667,7 +667,10 @@ fn imdct_half_inner(
         im[to] = a.mul_add(s, b * c);
     }
     rotations.butterflies(re, im);
-    if m.is_multiple_of(2) {
+    if m >= 16 && m.is_multiple_of(16) {
+        // SAFETY: the build targets Zen 4 (AVX2 + FMA, asserted below).
+        unsafe { imdct_post_avx2(out, re, im, &rotations.post_re[..m], &rotations.post_im[..m], scale) };
+    } else if m.is_multiple_of(2) {
         let half = m / 2;
         let (out_lo, out_hi) = out.split_at_mut(m);
         let (re0, re1) = re.split_at(half);
@@ -704,6 +707,60 @@ fn imdct_half_inner(
             out[n - 1 - 2 * k] = wr * scale;
             out[2 * k] = -wi * scale;
         }
+    }
+}
+
+/// Vectorized IMDCT post-rotation for `m >= 16` a multiple of 16: pairs
+/// `k` in `0..m/2` with `m/2 - 1 - k` so both `out[..m]` and `out[m..]`
+/// receive contiguous 8-float interleaved stores.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn imdct_post_avx2(out: &mut [f32], re: &[f32], im: &[f32], pr: &[f32], pi: &[f32], scale: f32) {
+    let m = re.len();
+    let half = m / 2;
+    let rev = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    let vscale = _mm256_set1_ps(scale);
+    let sign = _mm256_set1_ps(-0.0);
+    let op = out.as_mut_ptr();
+    let rp = re.as_ptr();
+    let ip = im.as_ptr();
+    let prp = pr.as_ptr();
+    let pip = pi.as_ptr();
+    let mut k = 0usize;
+    while k + 8 <= half {
+        let rk = half - 8 - k;
+        // SAFETY: `m` is a multiple of 16 (`half` is a multiple of 8),
+        // `re`/`im`/`pr`/`pi` have `m` elements, and `out` has `2 * m` elements.
+        unsafe {
+            let r0 = _mm256_loadu_ps(rp.add(k));
+            let i0 = _mm256_loadu_ps(ip.add(k));
+            let c0 = _mm256_loadu_ps(prp.add(k));
+            let s0 = _mm256_loadu_ps(pip.add(k));
+            let wr0 = _mm256_fmsub_ps(r0, c0, _mm256_mul_ps(i0, s0));
+            let wi0 = _mm256_fmadd_ps(r0, s0, _mm256_mul_ps(i0, c0));
+
+            let r1 = _mm256_permutevar8x32_ps(_mm256_loadu_ps(rp.add(half + rk)), rev);
+            let i1 = _mm256_permutevar8x32_ps(_mm256_loadu_ps(ip.add(half + rk)), rev);
+            let c1 = _mm256_permutevar8x32_ps(_mm256_loadu_ps(prp.add(half + rk)), rev);
+            let s1 = _mm256_permutevar8x32_ps(_mm256_loadu_ps(pip.add(half + rk)), rev);
+            let wr1 = _mm256_fmsub_ps(r1, c1, _mm256_mul_ps(i1, s1));
+            let wi1 = _mm256_fmadd_ps(r1, s1, _mm256_mul_ps(i1, c1));
+
+            let lo_even = _mm256_mul_ps(_mm256_xor_ps(wi0, sign), vscale);
+            let lo_odd = _mm256_mul_ps(wr1, vscale);
+            let lo_u0 = _mm256_unpacklo_ps(lo_even, lo_odd);
+            let lo_u1 = _mm256_unpackhi_ps(lo_even, lo_odd);
+            _mm256_storeu_ps(op.add(2 * k), _mm256_permute2f128_ps::<0x20>(lo_u0, lo_u1));
+            _mm256_storeu_ps(op.add(2 * k + 8), _mm256_permute2f128_ps::<0x31>(lo_u0, lo_u1));
+
+            let hi_even = _mm256_permutevar8x32_ps(_mm256_mul_ps(_mm256_xor_ps(wi1, sign), vscale), rev);
+            let hi_odd = _mm256_permutevar8x32_ps(_mm256_mul_ps(wr0, vscale), rev);
+            let hi_u0 = _mm256_unpacklo_ps(hi_even, hi_odd);
+            let hi_u1 = _mm256_unpackhi_ps(hi_even, hi_odd);
+            _mm256_storeu_ps(op.add(m + 2 * rk), _mm256_permute2f128_ps::<0x20>(hi_u0, hi_u1));
+            _mm256_storeu_ps(op.add(m + 2 * rk + 8), _mm256_permute2f128_ps::<0x31>(hi_u0, hi_u1));
+        }
+        k += 8;
     }
 }
 
@@ -788,6 +845,11 @@ impl Rotations {
         }
         let re = &mut re[..m];
         let im = &mut im[..m];
+        if m >= 16 && m.is_power_of_two() && self.twiddle_re.len() >= m - 1 && self.twiddle_im.len() >= m - 1 {
+            // SAFETY: the build targets Zen 4 (AVX2 + FMA, asserted below).
+            unsafe { self.butterflies_avx2(re, im) };
+            return;
+        }
         // Stage len = 2 (half = 1): twiddle is (1.0, 0.0).
         for (rc, ic) in re.chunks_exact_mut(2).zip(im.chunks_exact_mut(2)) {
             let (ar, br) = (rc[0], rc[1]);
@@ -828,6 +890,96 @@ impl Rotations {
                 butterfly_block(are, aim, bre, bim, wr, wi);
             }
             len <<= 1;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    fn butterflies_avx2(&self, re: &mut [f32], im: &mut [f32]) {
+        let m = re.len();
+        let rp = re.as_mut_ptr();
+        let ip = im.as_mut_ptr();
+        let tw_re = self.twiddle_re.as_ptr();
+        let tw_im = self.twiddle_im.as_ptr();
+        // SAFETY: `m >= 16` is a power of two, `re` and `im` have length `m`,
+        // and `twiddle_re`/`twiddle_im` have at least `m - 1` elements.
+        unsafe {
+            // Stage len = 2 (half = 1): twiddle (1, 0).
+            let sign_odd = _mm256_setr_ps(0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0);
+            for i in (0..m).step_by(8) {
+                let r = _mm256_loadu_ps(rp.add(i));
+                let x = _mm256_loadu_ps(ip.add(i));
+                let vr = _mm256_xor_ps(_mm256_movehdup_ps(r), sign_odd);
+                let vx = _mm256_xor_ps(_mm256_movehdup_ps(x), sign_odd);
+                _mm256_storeu_ps(rp.add(i), _mm256_add_ps(_mm256_moveldup_ps(r), vr));
+                _mm256_storeu_ps(ip.add(i), _mm256_add_ps(_mm256_moveldup_ps(x), vx));
+            }
+            // Stage len = 4 (half = 2): twiddles at indices 1 and 2.
+            let (cr0, cr1) = (*tw_re.add(1), *tw_re.add(2));
+            let (ci0, ci1) = (*tw_im.add(1), *tw_im.add(2));
+            let cr = _mm256_setr_ps(cr0, cr1, cr0, cr1, cr0, cr1, cr0, cr1);
+            let ci = _mm256_setr_ps(ci0, ci1, ci0, ci1, ci0, ci1, ci0, ci1);
+            let sign_hi = _mm256_setr_ps(0.0, 0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0);
+            for i in (0..m).step_by(8) {
+                let r = _mm256_loadu_ps(rp.add(i));
+                let x = _mm256_loadu_ps(ip.add(i));
+                let ar = _mm256_shuffle_ps::<0x44>(r, r);
+                let ai = _mm256_shuffle_ps::<0x44>(x, x);
+                let br = _mm256_shuffle_ps::<0xEE>(r, r);
+                let bi = _mm256_shuffle_ps::<0xEE>(x, x);
+                let tr = _mm256_fmsub_ps(br, cr, _mm256_mul_ps(bi, ci));
+                let ti = _mm256_fmadd_ps(br, ci, _mm256_mul_ps(bi, cr));
+                _mm256_storeu_ps(rp.add(i), _mm256_add_ps(ar, _mm256_xor_ps(tr, sign_hi)));
+                _mm256_storeu_ps(ip.add(i), _mm256_add_ps(ai, _mm256_xor_ps(ti, sign_hi)));
+            }
+            // Stage len = 8 (half = 4): two 8-float groups at a time.
+            let wr4 = _mm_loadu_ps(tw_re.add(3));
+            let wi4 = _mm_loadu_ps(tw_im.add(3));
+            let wr = _mm256_set_m128(wr4, wr4);
+            let wi = _mm256_set_m128(wi4, wi4);
+            for i in (0..m).step_by(16) {
+                let r0 = _mm256_loadu_ps(rp.add(i));
+                let r1 = _mm256_loadu_ps(rp.add(i + 8));
+                let i0 = _mm256_loadu_ps(ip.add(i));
+                let i1 = _mm256_loadu_ps(ip.add(i + 8));
+                let ar = _mm256_permute2f128_ps::<0x20>(r0, r1);
+                let br = _mm256_permute2f128_ps::<0x31>(r0, r1);
+                let ai = _mm256_permute2f128_ps::<0x20>(i0, i1);
+                let bi = _mm256_permute2f128_ps::<0x31>(i0, i1);
+                let tr = _mm256_fmsub_ps(br, wr, _mm256_mul_ps(bi, wi));
+                let ti = _mm256_fmadd_ps(br, wi, _mm256_mul_ps(bi, wr));
+                let (nr_a, nr_b) = (_mm256_add_ps(ar, tr), _mm256_sub_ps(ar, tr));
+                let (ni_a, ni_b) = (_mm256_add_ps(ai, ti), _mm256_sub_ps(ai, ti));
+                _mm256_storeu_ps(rp.add(i), _mm256_permute2f128_ps::<0x20>(nr_a, nr_b));
+                _mm256_storeu_ps(rp.add(i + 8), _mm256_permute2f128_ps::<0x31>(nr_a, nr_b));
+                _mm256_storeu_ps(ip.add(i), _mm256_permute2f128_ps::<0x20>(ni_a, ni_b));
+                _mm256_storeu_ps(ip.add(i + 8), _mm256_permute2f128_ps::<0x31>(ni_a, ni_b));
+            }
+            // Stages len >= 16 (half >= 8): whole 8-float lanes.
+            let mut len = 16usize;
+            while len <= m {
+                let half = len / 2;
+                let wrp = tw_re.add(half - 1);
+                let wip = tw_im.add(half - 1);
+                for base in (0..m).step_by(len) {
+                    for k in (0..half).step_by(8) {
+                        let a = base + k;
+                        let b = a + half;
+                        let ar = _mm256_loadu_ps(rp.add(a));
+                        let ai = _mm256_loadu_ps(ip.add(a));
+                        let br = _mm256_loadu_ps(rp.add(b));
+                        let bi = _mm256_loadu_ps(ip.add(b));
+                        let wr = _mm256_loadu_ps(wrp.add(k));
+                        let wi = _mm256_loadu_ps(wip.add(k));
+                        let tr = _mm256_fmsub_ps(br, wr, _mm256_mul_ps(bi, wi));
+                        let ti = _mm256_fmadd_ps(br, wi, _mm256_mul_ps(bi, wr));
+                        _mm256_storeu_ps(rp.add(a), _mm256_add_ps(ar, tr));
+                        _mm256_storeu_ps(ip.add(a), _mm256_add_ps(ai, ti));
+                        _mm256_storeu_ps(rp.add(b), _mm256_sub_ps(ar, tr));
+                        _mm256_storeu_ps(ip.add(b), _mm256_sub_ps(ai, ti));
+                    }
+                }
+                len <<= 1;
+            }
         }
     }
 }
