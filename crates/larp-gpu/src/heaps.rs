@@ -201,16 +201,23 @@ static POOLS: [Mutex<Pool>; 4] = [const { Mutex::new(Pool { heaps: Vec::new(), r
 static MAKE_LOCK: [Mutex<()>; 4] = [Mutex::new(()), Mutex::new(()), Mutex::new(()), Mutex::new(())];
 
 fn try_take_locked<H: Clone>(pool: &mut Pool<H>, len: u64) -> Option<(H, usize, u64)> {
-    let fullest = pool
-        .heaps
-        .iter()
-        .enumerate()
-        .filter_map(|(i, h)| {
-            let h = h.as_ref()?;
-            let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-            Some((h.free_bytes, i, at, n))
-        })
-        .min_by_key(|&(free, ..)| free);
+    // The fullest heap with a free piece that long, the first of equals. A
+    // heap's pieces are looked through only if it has the bytes and fewer
+    // free than the one found so far, and no heap after one whose free
+    // bytes are just the piece's.
+    let mut fullest: Option<(u64, usize, u64, u64)> = None;
+    for (i, h) in pool.heaps.iter().enumerate() {
+        let Some(h) = h else { continue };
+        if h.free_bytes < len || fullest.is_some_and(|(free, ..)| free <= h.free_bytes) {
+            continue;
+        }
+        if let Some((&at, &n)) = h.free.iter().find(|&(_, &n)| n >= len) {
+            fullest = Some((h.free_bytes, i, at, n));
+            if h.free_bytes == len {
+                break;
+            }
+        }
+    }
     let (_, i, at, n) = fullest?;
     let h = pool.heaps[i].as_mut()?;
     h.free.remove(&at);
