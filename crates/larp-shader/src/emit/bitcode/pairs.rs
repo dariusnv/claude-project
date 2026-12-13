@@ -534,6 +534,16 @@ impl Pairing<'_> {
         }
     }
 
+    /// A dword of a 64-lane ballot, as the read of the half that holds it: dword 0 is the first
+    /// lanes' ballot, dword 1 the second lanes'. Also inside a region each lane runs for itself:
+    /// the ballot was taken where all lanes are, so both lanes read the same halves (left as it
+    /// came there, dword 1 would read the first lanes' ballot past its 32 lanes: zero).
+    fn ballot_half(&self, op: &Op) -> Option<Op> {
+        let &Op::Extract(V::Inst(agg), k) = op else { return None };
+        let half = *self.ballots.get(&agg)?.get(k as usize)?;
+        Some(Op::Extract(half, 0))
+    }
+
     /// One block all 64 lanes run together, starting with `out`; and, when its branch is one
     /// each lane takes for itself, the region behind it.
     fn block(&mut self, b: usize, mut out: Vec<u32>) -> Result<(), Why> {
@@ -602,10 +612,14 @@ impl Pairing<'_> {
             let cx = copy[&x];
             for i in self.m.blocks[cx].phis.iter().chain(&self.m.blocks[cx].body).copied().collect::<Vec<_>>() {
                 let mut op = self.m.insts[i as usize].op.clone();
-                map_operands(&mut op, |v| *v = second(self, *v));
-                if let Op::Phi(inc) = &mut op {
-                    for e in inc.iter_mut() {
-                        e.1 = if e.1 == h { first_join } else { to_copy(e.1) };
+                if let Some(half) = self.ballot_half(&op) {
+                    op = half;
+                } else {
+                    map_operands(&mut op, |v| *v = second(self, *v));
+                    if let Op::Phi(inc) = &mut op {
+                        for e in inc.iter_mut() {
+                            e.1 = if e.1 == h { first_join } else { to_copy(e.1) };
+                        }
                     }
                 }
                 self.m.insts[i as usize].op = op;
@@ -622,7 +636,10 @@ impl Pairing<'_> {
             let body: Vec<u32> = self.m.blocks[x].body.iter().copied().filter(|&i| !own(self.m, i)).collect();
             for &i in self.m.blocks[x].phis.iter().chain(&body) {
                 let mut op = self.m.insts[i as usize].op.clone();
-                map_operands(&mut op, |v| *v = self.at(*v, 0));
+                match self.ballot_half(&op) {
+                    Some(half) => op = half,
+                    None => map_operands(&mut op, |v| *v = self.at(*v, 0)),
+                }
                 self.m.insts[i as usize].op = op;
             }
             self.m.blocks[x].body = body;
@@ -657,11 +674,8 @@ impl Pairing<'_> {
         if let (Some(WAVE_LANE_INDEX | FLAT_THREAD_ID), _) = (code, &inst.op) {
             return Ok(()); // named before (`map`)
         }
-        if let Op::Extract(V::Inst(agg), k) = inst.op
-            && let Some(&halves) = self.ballots.get(&agg)
-        {
-            // dword 0 is the first lanes' ballot, dword 1 the second lanes'
-            self.m.insts[i as usize].op = Op::Extract(halves[k as usize], 0);
+        if let Some(half) = self.ballot_half(&inst.op) {
+            self.m.insts[i as usize].op = half;
             out.push(i);
             return Ok(());
         }
@@ -739,12 +753,14 @@ impl Pairing<'_> {
                     return Ok(());
                 }
                 let (i1t, i32t) = (self.m.int(1), self.m.int(32));
-                let (k31, k32) = (self.m.i32(31), self.m.i32(32));
+                let (k0, k31, k32) = (self.m.i32(0), self.m.i32(31), self.m.i32(32));
                 let mut read = |p: &mut Self, lane: V| {
                     let within = p.m.make(out, i32t, Op::Bin(Bin::And, lane, k31));
                     let a = p.m.make(out, ty, Op::Call(f, vec![args[0], xa, within]));
                     let b = p.m.make(out, ty, Op::Call(f, vec![args[0], xb, within]));
-                    let low = p.m.make(out, i1t, Op::Cmp(pred::IULT, lane, k32));
+                    // v_readlane_b32 takes the low 6 bits of the lane number: bit 5 names the half
+                    let hi = p.m.make(out, i32t, Op::Bin(Bin::And, lane, k32));
+                    let low = p.m.make(out, i1t, Op::Cmp(pred::EQ, hi, k0));
                     p.m.make(out, ty, Op::Select(low, a, b))
                 };
                 let (la, lb) = (self.at(lane, 0), self.at(lane, 1));
