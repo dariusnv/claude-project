@@ -591,13 +591,14 @@ fn log2(v: usize) -> u32 {
 /// Half-length inverse MDCT as FFmpeg defines it (`av_tx` MDCT, inverse):
 /// `n` coefficients to the middle `n` samples of the 2n-sample window,
 /// negated and scaled by `scale`. Computed as a DCT-IV through an
-/// n/2-point complex FFT.
+/// n/2-point complex FFT, in `f32` with fused multiply-adds as FFmpeg's
+/// own transform is.
 ///
 /// The rotations come from [`Rotations`], built once per subframe size, so
 /// a subframe costs no sines or cosines and no allocation. `re` and `im`
 /// are working memory ([`Scratch`]): every point is written before it is
 /// read.
-fn imdct_half(input: &[f32], out: &mut [f32], scale: f32, re: &mut [f64; 256], im: &mut [f64; 256]) {
+fn imdct_half(input: &[f32], out: &mut [f32], scale: f32, re: &mut [f32; 256], im: &mut [f32; 256]) {
     let n = input.len();
     if n < 2 {
         return;
@@ -628,8 +629,8 @@ fn imdct_half_heap(
     rotations: &Rotations,
     m: usize,
 ) {
-    let mut re = vec![0f64; m];
-    let mut im = vec![0f64; m];
+    let mut re = vec![0f32; m];
+    let mut im = vec![0f32; m];
     imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
 }
 
@@ -639,8 +640,8 @@ fn imdct_half_inner(
     out: &mut [f32],
     scale: f32,
     rotations: &Rotations,
-    re: &mut [f64],
-    im: &mut [f64],
+    re: &mut [f32],
+    im: &mut [f32],
 ) {
     let m = re.len();
     let n = m * 2;
@@ -659,10 +660,10 @@ fn imdct_half_inner(
         .zip(input.chunks_exact(2).rev())
         .zip(pre)
     {
-        let (a, b) = (front[0] as f64, back[1] as f64);
+        let (a, b) = (front[0], back[1]);
         let to = to as usize;
-        re[to] = a * c - b * s;
-        im[to] = a * s + b * c;
+        re[to] = a.mul_add(c, -(b * s));
+        im[to] = a.mul_add(s, b * c);
     }
     rotations.butterflies(re, im);
     if m.is_multiple_of(2) {
@@ -679,10 +680,10 @@ fn imdct_half_inner(
             .zip(pr0)
             .zip(pi0)
         {
-            let (wr, wi) = (re_k * c - im_k * s, re_k * s + im_k * c);
+            let (wr, wi) = (re_k.mul_add(c, -(im_k * s)), re_k.mul_add(s, im_k * c));
             // DCT-IV: c[2k] = Re, c[n-1-2k] = -Im; output j is c[n-1-j].
-            hi[1] = (wr as f32) * scale;
-            lo[0] = -(wi as f32) * scale;
+            hi[1] = wr * scale;
+            lo[0] = -wi * scale;
         }
         for ((((hi, lo), (&re_k, &im_k)), &c), &s) in out_hi
             .chunks_exact_mut(2)
@@ -691,16 +692,16 @@ fn imdct_half_inner(
             .zip(pr1)
             .zip(pi1)
         {
-            let (wr, wi) = (re_k * c - im_k * s, re_k * s + im_k * c);
-            lo[1] = (wr as f32) * scale;
-            hi[0] = -(wi as f32) * scale;
+            let (wr, wi) = (re_k.mul_add(c, -(im_k * s)), re_k.mul_add(s, im_k * c));
+            lo[1] = wr * scale;
+            hi[0] = -wi * scale;
         }
     } else {
         let post = rotations.post_re.iter().zip(&rotations.post_im);
         for (k, ((&re_k, &im_k), (&c, &s))) in re.iter().zip(im.iter()).zip(post).enumerate() {
-            let (wr, wi) = (re_k * c - im_k * s, re_k * s + im_k * c);
-            out[n - 1 - 2 * k] = (wr as f32) * scale;
-            out[2 * k] = -(wi as f32) * scale;
+            let (wr, wi) = (re_k.mul_add(c, -(im_k * s)), re_k.mul_add(s, im_k * c));
+            out[n - 1 - 2 * k] = wr * scale;
+            out[2 * k] = -wi * scale;
         }
     }
 }
@@ -708,20 +709,19 @@ fn imdct_half_inner(
 /// Everything [`imdct_half`] needs for one size `n` that does not depend on
 /// the coefficients: the pre-rotation `exp(-iπk/n)` and post-rotation
 /// `exp(-iπ(4k+1)/4n)` of each of the n/2 FFT points, the FFT's bit-reversed
-/// order and its butterfly rotations. Each value is computed with the same
-/// expression (for the butterflies the same running product) the transform
-/// used to work out on every call, so it gives the same bits.
+/// order and its butterfly rotations. Each is worked out in `f64` (the
+/// butterflies' as a running product) and rounded to `f32` once.
 struct Rotations {
-    pre_re: Vec<f64>,
-    pre_im: Vec<f64>,
-    post_re: Vec<f64>,
-    post_im: Vec<f64>,
+    pre_re: Vec<f32>,
+    pre_im: Vec<f32>,
+    post_re: Vec<f32>,
+    post_im: Vec<f32>,
     /// Where the bit-reversal permutation puts each point.
     reversed: Vec<u16>,
     /// The butterfly rotations of every stage, the stage of length `len`
     /// starting at `len / 2 - 1`.
-    twiddle_re: Vec<f64>,
-    twiddle_im: Vec<f64>,
+    twiddle_re: Vec<f32>,
+    twiddle_im: Vec<f32>,
 }
 
 impl Rotations {
@@ -730,14 +730,14 @@ impl Rotations {
         let (pre_re, pre_im) = (0..m)
             .map(|k| {
                 let (s, c) = (-std::f64::consts::PI * k as f64 / n as f64).sin_cos();
-                (c, s)
+                (c as f32, s as f32)
             })
             .unzip();
         let (post_re, post_im) = (0..m)
             .map(|k| {
                 let (s, c) =
                     (-std::f64::consts::PI * (4 * k + 1) as f64 / (4 * n) as f64).sin_cos();
-                (c, s)
+                (c as f32, s as f32)
             })
             .unzip();
         // The swaps of the in-place bit-reversal, applied to the identity.
@@ -759,10 +759,10 @@ impl Rotations {
         let mut len = 2;
         while len <= m {
             let (ws, wc) = (-2.0 * std::f64::consts::PI / len as f64).sin_cos();
-            let (mut cr, mut ci) = (1.0, 0.0);
+            let (mut cr, mut ci) = (1.0f64, 0.0f64);
             for _ in 0..len / 2 {
-                twiddle_re.push(cr);
-                twiddle_im.push(ci);
+                twiddle_re.push(cr as f32);
+                twiddle_im.push(ci as f32);
                 (cr, ci) = (cr * wc - ci * ws, cr * ws + ci * wc);
             }
             len <<= 1;
@@ -780,7 +780,7 @@ impl Rotations {
 
     /// The butterfly stages of an in-place radix-2 forward DFT
     /// (`exp(-2πi nk/N)`) on points already in bit-reversed order.
-    fn butterflies(&self, re: &mut [f64], im: &mut [f64]) {
+    fn butterflies(&self, re: &mut [f32], im: &mut [f32]) {
         let m = re.len().min(im.len());
         if m < 2 {
             return;
@@ -802,8 +802,8 @@ impl Rotations {
             let (cr0, ci0) = (self.twiddle_re[1], self.twiddle_im[1]);
             let (cr1, ci1) = (self.twiddle_re[2], self.twiddle_im[2]);
             for (rc, ic) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
-                let (tr0, ti0) = (rc[2] * cr0 - ic[2] * ci0, rc[2] * ci0 + ic[2] * cr0);
-                let (tr1, ti1) = (rc[3] * cr1 - ic[3] * ci1, rc[3] * ci1 + ic[3] * cr1);
+                let (tr0, ti0) = (rc[2].mul_add(cr0, -(ic[2] * ci0)), rc[2].mul_add(ci0, ic[2] * cr0));
+                let (tr1, ti1) = (rc[3].mul_add(cr1, -(ic[3] * ci1)), rc[3].mul_add(ci1, ic[3] * cr1));
                 let (ar0, ai0) = (rc[0], ic[0]);
                 let (ar1, ai1) = (rc[1], ic[1]);
                 rc[0] = ar0 + tr0;
@@ -834,12 +834,12 @@ impl Rotations {
 /// One block of butterflies: `a + w·b` into `a`, `a − w·b` into `b`.
 #[inline(always)]
 fn butterfly_block(
-    are: &mut [f64],
-    aim: &mut [f64],
-    bre: &mut [f64],
-    bim: &mut [f64],
-    wr: &[f64],
-    wi: &[f64],
+    are: &mut [f32],
+    aim: &mut [f32],
+    bre: &mut [f32],
+    bim: &mut [f32],
+    wr: &[f32],
+    wi: &[f32],
 ) {
     let len = are
         .len()
@@ -858,7 +858,7 @@ fn butterfly_block(
         let (ar, ai) = (are[k], aim[k]);
         let (br, bi) = (bre[k], bim[k]);
         let (cr, ci) = (wr[k], wi[k]);
-        let (tr, ti) = (br * cr - bi * ci, br * ci + bi * cr);
+        let (tr, ti) = (br.mul_add(cr, -(bi * ci)), br.mul_add(ci, bi * cr));
         bre[k] = ar - tr;
         bim[k] = ai - ti;
         are[k] = ar + tr;
@@ -981,8 +981,8 @@ pub struct Decoder {
 /// every element it reads first, so nothing flows from one use to the next.
 #[derive(Clone)]
 struct Scratch {
-    re: [f64; 256],
-    im: [f64; 256],
+    re: [f32; 256],
+    im: [f32; 256],
     tmp: [f32; FRAME_SAMPLES],
 }
 
