@@ -32,4 +32,4 @@ This fork of larp is cut down to one supported setup. Keep it that way unless th
 ## Code notes
 - The translator's sources are hashed verbatim into the translated-shader cache key (`.gitattributes` keeps them LF). Editing `crates/larp-shader/src` makes players' caches translate again; a new module there must be listed in `larp_shader::sources()` (`crates/larp-shader/src/lib.rs`).
 - Hooks into the game are per build (`crates/larp-game`, `apps/larp/src/hooks.rs`); check the build hash before patching anything.
-- Keep the docs (`docs/`, whose `README.md` was the front page) in line with the code when you change behaviour. The root `README.md` is the owner's: an emoji and the benchmark's FPS numbers, nothing else.
+- Keep the docs (`docs/`, whose `README.md` was the front page) in line with the code when you change behaviour. The root `README.md` is the owner's: an emoji, the benchmark's FPS numbers and the warning for people who try to build this fork; keep that warning true when the setup changes.
