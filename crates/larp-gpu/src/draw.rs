@@ -1903,16 +1903,17 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
     shadow.refresh(list, address, len);
 }
 
-/// Binds host address `gpu` as the root SRV at `param`, or with none the
-/// buffer of zeros (`crate::shadow::zeros`): what a null view reads. False
-/// if there is nothing to bind.
-fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
+/// Binds host address `gpu` as the root view of `kind` (`Arg::Srv` or
+/// `Arg::Cbv`) at `param`, or with none the buffer of zeros
+/// (`crate::shadow::zeros`, 64 KiB: the most a constant buffer view reads):
+/// what a null view reads. False if there is nothing to bind.
+fn root_at(sent: &mut Sent, list: &HostList, kind: Arg, gpu: Option<u64>, param: u32, compute: bool) -> bool {
     let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
         return false;
     };
     // SAFETY: an open list; the address is in a buffer the list holds, or
     // in the buffer of zeros, which lives as long as the process.
-    unsafe { sent.set(list, compute, param, Arg::Srv, gpu) };
+    unsafe { sent.set(list, compute, param, kind, gpu) };
     true
 }
 
@@ -3392,7 +3393,8 @@ impl State {
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
+                        let kind = if srv { Arg::Srv } else { Arg::Cbv };
+                        if !root_at(&mut self.sent, list, kind, None, param, compute) {
                             return false;
                         }
                         continue;
@@ -3402,13 +3404,9 @@ impl State {
                     let kind = if srv { 1 + u8::from(plan.biased(slot)) } else { 0 };
                     let seen = if shares { looked.find(list.refresh_key(), kind, slot) } else { None };
                     if let Some(gpu) = seen {
-                        if srv {
-                            if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
-                                return false;
-                            }
-                        } else if let Some(gpu) = gpu {
-                            // SAFETY: an open list; the address is in live memory.
-                            unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                        let kind = if srv { Arg::Srv } else { Arg::Cbv };
+                        if !root_at(&mut self.sent, list, kind, gpu, param, compute) {
+                            return false;
                         }
                         continue;
                     }
@@ -3418,7 +3416,7 @@ impl State {
                         if shares {
                             looked.note(list.refresh_key(), kind, slot, gpu);
                         }
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                        if !root_at(&mut self.sent, list, Arg::Srv, gpu, param, compute) {
                             return false;
                         }
                         continue;
@@ -3435,11 +3433,10 @@ impl State {
                     if shares && found.is_none_or(|(_, again)| again) {
                         looked.note(list.refresh_key(), kind, slot, found.map(|(gpu, _)| gpu));
                     }
-                    let Some((gpu, _)) = found else {
-                        continue;
-                    };
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                    // None: no host copy of the address, read as zeros.
+                    if !root_at(&mut self.sent, list, Arg::Cbv, found.map(|(gpu, _)| gpu), param, compute) {
+                        return false;
+                    }
                 }
             }
             for &(slot, param) in &stage.root_uavs {
@@ -3554,7 +3551,7 @@ impl State {
     }
 
     /// The host address a root SRV at `address` is bound at
-    /// ([`root_srv_at`]): of its bytes in a block the list handed out
+    /// ([`root_at`]): of its bytes in a block the list handed out
     /// (`UploadBlock`: the block's bytes in this host list's upload memory,
     /// no copy of title memory, nothing to bring up to date), or in the
     /// title buffer's host copy, brought up to date and held by the list
