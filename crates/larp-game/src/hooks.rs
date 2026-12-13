@@ -1146,6 +1146,9 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    /// The title's population density getters, which the crowd and traffic
+    /// density options scale (`apps/larp` `hooks.rs` `population`).
+    pub population: Option<Population>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -1767,7 +1770,44 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // ja +326h becomes nops.
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    // vodka (skuza-oss) 225e47f8, from larpcity/larp PR #2563. Read in this
+    // image: four leaves that load a global and multiply it by others
+    // (`vmovss xmm0, [rip+disp32]` first), and one with a frame that reads
+    // no argument; all return the f32 in xmm0.
+    population: Some(Population {
+        // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
+        ped_desired_scale: Function {
+            rva: 0x4_0580,
+            entry: &[0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30],
+            rip_relative: &[],
+        },
+        ped_density: Function { rva: 0x4ED_4F00, entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x09, 0xF0, 0x01], rip_relative: &[4] },
+        ped_scenario_density: Function { rva: 0xE_9F40, entry: &[0xC5, 0xFA, 0x10, 0x05, 0x3C, 0xB9, 0xCE, 0x06], rip_relative: &[4] },
+        vehicle_density: Function { rva: 0x513_F300, entry: &[0xC5, 0xFA, 0x10, 0x05, 0x0C, 0x8A, 0x36, 0x05], rip_relative: &[4] },
+        vehicle_parked_density: Function {
+            rva: 0x4F5_66A0,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
+            rip_relative: &[4],
+        },
+    }),
 }];
+
+/// The title's population density getters (vodka's names): each returns a
+/// multiplier in xmm0 that the title's people or vehicle population takes
+/// for how many to have around, which the layer scales on its way back.
+#[derive(Debug, Clone, Copy)]
+pub struct Population {
+    /// The share of the people pool to fill, at most 1.
+    pub ped_desired_scale: Function,
+    /// People walking about.
+    pub ped_density: Function,
+    /// People at scenario points.
+    pub ped_scenario_density: Function,
+    /// Vehicles on the roads.
+    pub vehicle_density: Function,
+    /// Parked vehicles.
+    pub vehicle_parked_density: Function,
+}
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {

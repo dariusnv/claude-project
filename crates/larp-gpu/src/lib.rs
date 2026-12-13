@@ -37,6 +37,7 @@ pub mod bvh;
 pub mod dlss;
 pub mod console;
 pub mod copyback;
+pub mod density;
 pub mod descriptor;
 pub mod device;
 mod draw;

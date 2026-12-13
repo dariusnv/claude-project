@@ -40,10 +40,13 @@ The menu shows the options of `settings.ini` in two groups. The header shows the
 | Motion blur (`motion_blur`), its limit and scale | off/on; 4 to 32; 0.25 to 2 | at once |
 | Gamma (`gamma`) | 0 to 30 (the game's default 15 is gamma 2.4) | at once |
 | Sync interval (`sync_interval`) | 1 to 4 | at once; only matters while the frame-rate cap is 0 |
+| Crowd density (`crowd_density`), traffic density (`traffic_density`) | 0% to 150% (0, 10, 25, 40, 50, 65, 75, 85, 100, 125, 150); default 100% | at once if a density other than 100% was set at the start, else next start |
 
 DLSS mode sets the render size as a part of the output size: native 1 (DLAA, anti-aliasing only), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333.
 
 For the upscaler, the DLSS mode, the render scale, anti-aliasing, the motion blur switch and the sync interval, "at once" means the game makes its renderer's resources again. If DLSS is not available, a change to the upscaler or the DLSS mode waits for the next start, and the menu says so.
+
+Crowd density scales the people walking about and at scenario points, traffic density the vehicles on the roads and parked, as a part of the game's own; fewer cost less CPU. larp multiplies what the game's population density getters return, so the game spawns fewer (or more) of them; it removes none itself, and the ones already there go the game's usual way. The getters are hooked only when a density other than 100% is set at the start; at 100% the game's code is left as it was.
 
 **Untested** (about 80 options): the game's own graphics settings, such as shadow, reflection, water and texture-distance settings, whose effect on a PC is not known. Change one at a time and set it back to `default` if the picture or the frame rate gets worse.
 
@@ -69,6 +72,7 @@ F9 shows and hides a small panel of numbers over the game, to see what a setting
 - `GPU`: the card's busy time per frame, measured with the card's timestamps around every list larp sends while the panel shows, and how much of the time the card was busy; `bound` says what limits the frame rate: `GPU` (busy 90% of the time or more), `cap` (the game sleeps a millisecond or more a frame), else `CPU`; the Reflex mode;
 - the render size, the output size and the DLSS mode, and the frame-rate cap;
 - the card's memory in use and the budget Windows gives the game (in GiB), and draws and dispatches per frame;
+- while the crowd or traffic density applied is not 100%, a `density` line with both;
 - a graph of the last 120 frames' times (green up to 16.7 ms, yellow up to 21 ms, orange up to 25 ms, red above; top 33.3 ms), with lines at 16.7 ms (60 fps) and 20.8 ms (48 fps);
 - under `ABOVE SERIES X`, one a line, the settings `settings.ini` sets above the game's own Series X values, the name in grey and the value in green (`DLSS NATIVE`, `REFLECTIONS ULTRA`, ...). `DLSS NATIVE` shows while `upscaler_mode` is `native` and the upscaler is not off: the game's own upscaler renders below the output size. Another option shows when its value is better for the picture than the game's own, the value the menu shows as `title (...)`: a higher quality level, a switch on, a longer distance, a larger size or a higher cap; for decoration texture shift, lens flare resolution shift, small object cull size and variable-rate shading lower is better. Options that are not about picture quality are never listed (upscaler and its mode but for DLAA, Reflex, the game's render scale, TAA, motion blur, gamma, sync interval, desired frame rate, preset, asynchronous compute, transfer queues, damage models, texture upgrades a frame, sharpening, texture level bias). Options at `default` are never listed. An option that takes effect at the next start counts with its value in the file. Until the game's first settings apply, when its values are not known yet, an option shows unless its value is the lowest the menu offers. The list is made again when the settings change, not while the panel draws.
 

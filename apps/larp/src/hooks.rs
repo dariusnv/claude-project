@@ -2014,6 +2014,78 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The population getters as they were (`larp_game::hooks::Population`).
+static PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
+static PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static PED_SCENARIO_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static VEHICLE_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static VEHICLE_PARKED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of a population getter (vodka's, skuza-oss 225e47f8): the
+/// getter as it was, then its f32 in xmm0 times the scale
+/// (`larp_hle::density`; 1.0, the title's own, unless asked). The getters
+/// take no argument and touch no register but xmm0 (and the flags, kept
+/// here); the stack is on 16 bytes with shadow space at the call.
+macro_rules! density_hook {
+    ($name:ident, $original:ident, $scale:path) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "pushfq",
+                "sub rsp, 0x20",
+                "call qword ptr [rip + {original}]",
+                "vmulss xmm0, xmm0, dword ptr [rip + {scale}]",
+                "add rsp, 0x20",
+                "popfq",
+                "ret",
+                original = sym $original,
+                scale = sym $scale,
+            )
+        }
+    };
+}
+
+density_hook!(ped_desired_scale_hook, PED_DESIRED_SCALE, larp_hle::density::CROWD_POOL);
+density_hook!(ped_density_hook, PED_DENSITY, larp_hle::density::CROWD);
+density_hook!(ped_scenario_density_hook, PED_SCENARIO_DENSITY, larp_hle::density::CROWD);
+density_hook!(vehicle_density_hook, VEHICLE_DENSITY, larp_hle::density::TRAFFIC);
+density_hook!(vehicle_parked_density_hook, VEHICLE_PARKED_DENSITY, larp_hle::density::TRAFFIC);
+
+/// Detours the title's population density getters in the image at `base`
+/// so the crowd and traffic density options scale its people and vehicles
+/// (`larp_hle::density`), when a density other than 100% is set at the
+/// start: at 100% nothing is placed, the title's code as it was. A group
+/// (people, vehicles) whose getters are not all placed stays at the
+/// title's own. vodka (skuza-oss) 225e47f8, from larpcity/larp PR #2563.
+/// Call before the title runs, after the settings are loaded.
+pub fn population(blake3_hex: &str, base: usize) {
+    if !larp_hle::density::placing() {
+        return;
+    }
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
+        tracing::warn!("hook: none for this build (population): crowd and traffic density stay the title's own");
+        return;
+    };
+    let place = |name: &str, f: &larp_game::hooks::Function, hook: usize, original: &AtomicUsize| {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+        // code runs yet; `detour` compares the entry's bytes before it writes anything.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; its group stays the title's own", f.rva);
+                false
+            }
+        }
+    };
+    // A group stops at its first getter not placed: scaled all or not at all.
+    let crowd = place("people pool share", &p.ped_desired_scale, ped_desired_scale_hook as *const () as usize, &PED_DESIRED_SCALE)
+        && place("people density", &p.ped_density, ped_density_hook as *const () as usize, &PED_DENSITY)
+        && place("scenario people density", &p.ped_scenario_density, ped_scenario_density_hook as *const () as usize, &PED_SCENARIO_DENSITY);
+    let traffic = place("vehicle density", &p.vehicle_density, vehicle_density_hook as *const () as usize, &VEHICLE_DENSITY)
+        && place("parked vehicle density", &p.vehicle_parked_density, vehicle_parked_density_hook as *const () as usize, &VEHICLE_PARKED_DENSITY);
+    larp_hle::density::hooked(crowd, traffic);
+}
+
 /// `tex_bink_writeback_frame_planes` as it was, and where its player's
 /// fields are (`larp_game::hooks::VideoPlanes`).
 static WRITEBACK: AtomicUsize = AtomicUsize::new(0);

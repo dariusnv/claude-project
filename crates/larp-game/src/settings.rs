@@ -40,6 +40,10 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// The title's people and vehicles as a part of its own
+    /// (`larp_gpu::density`), as a scale.
+    CrowdDensity,
+    TrafficDensity,
 }
 
 impl Target {
@@ -52,6 +56,7 @@ impl Target {
             Target::Upscaler => Some("dlss"),
             Target::UpscalerScale => Some("performance"),
             Target::Reflex => Some("off"),
+            Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
         }
     }
 
@@ -60,7 +65,9 @@ impl Target {
     pub const fn in_block(self) -> bool {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => true,
-            Target::UpscalerScale | Target::Reflex | Target::Upscaler => false,
+            Target::UpscalerScale | Target::Reflex | Target::Upscaler | Target::CrowdDensity | Target::TrafficDensity => {
+                false
+            }
         }
     }
 }
@@ -149,7 +156,7 @@ impl Setting {
             "upscaler" | "upscaler_mode" | "reflex" | "scaling_mode" | "taa" | "motion_blur" | "motion_blur_limit"
             | "motion_blur_scale" | "gamma" | "sync_interval" | "desired_fps" | "graphics_quality_preset"
             | "async_compute_enabled" | "damage_models_enabled" | "texture_upgrades_a_frame" | "sharpen_intensity"
-            | "transfer_queues_enabled" | "texture_level_bias" => None,
+            | "transfer_queues_enabled" | "texture_level_bias" | "crowd_density" | "traffic_density" => None,
             // Lower is more detail.
             "decoration_texture_shift" | "lens_flares_screen_res_div_exponent" | "small_cull_threshold" | "vrs_enabled" => {
                 Some(-v)
@@ -193,6 +200,20 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+/// The crowd and traffic densities offered (vodka's).
+const DENSITY: &[Choice] = &[
+    c("0%", 0.0),
+    c("10%", 0.1),
+    c("25%", 0.25),
+    c("40%", 0.4),
+    c("50%", 0.5),
+    c("65%", 0.65),
+    c("75%", 0.75),
+    c("85%", 0.85),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.5),
+];
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -373,6 +394,24 @@ pub const SETTINGS: &[Setting] = &[
         target: field(0x664, Kind::U32),
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
         when: When::Reset,
+    },
+    Setting {
+        key: "crowd_density",
+        page: Page::Picture,
+        label: "Crowd density",
+        about: "People walking about and at scenario points, as a part of the title's own (fewer cost less CPU). Changes go at once, but a density other than 100% at the start places its hooks.",
+        target: Target::CrowdDensity,
+        choices: DENSITY,
+        when: When::Now,
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Picture,
+        label: "Traffic density",
+        about: "Vehicles on the roads and parked, as a part of the title's own (fewer cost less CPU). Changes go at once, but a density other than 100% at the start places its hooks.",
+        target: Target::TrafficDensity,
+        choices: DENSITY,
+        when: When::Now,
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),

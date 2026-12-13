@@ -348,6 +348,15 @@ fn make(st: &mut Stats, now: Instant) -> Panel {
             .put((dispatches / u64::from(n.max(1))).to_string(), v)
             .row(),
     );
+    // The crowd and traffic density applied, when not the title's own.
+    let density = crate::density::now();
+    if density.iter().any(|&scale| scale != 1.0) {
+        let mut line = Line::new().put("density", d);
+        for (scale, what) in density.into_iter().zip(["  crowd ", "  traffic "]) {
+            line = line.put(what, d).put(format!("{:.0}%", scale * 100.0), if scale != 1.0 { Tone::Changed } else { v });
+        }
+        rows.push(line.row());
+    }
     // The graph: the last frames, the oldest on the left.
     let part = |ms: f32| ((ms / GRAPH_TOP).clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     let bars = (0..GRAPH)

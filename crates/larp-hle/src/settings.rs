@@ -66,6 +66,9 @@ impl Opt {
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
                 When::Start("DLSS is not there, or no hook of the title's frame reset")
             }
+            When::Now if density_group(self.def.target).is_some_and(|g| !larp_gpu::density::live(g)) => {
+                When::Start("its hooks are placed at the start when a density other than 100% is set; the log says if they were not")
+            }
             w => w,
         }
     }
@@ -127,8 +130,17 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The group of getters a density option scales.
+fn density_group(target: Target) -> Option<larp_gpu::density::Group> {
+    match target {
+        Target::CrowdDensity => Some(larp_gpu::density::Group::Crowd),
+        Target::TrafficDensity => Some(larp_gpu::density::Group::Traffic),
+        _ => None,
+    }
+}
+
 /// The choice of `s` whose text is `value` (any case) or whose number it
-/// is; `Some(None)` for `default`, `None` if it is neither.
+/// is (`85%` is 0.85); `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if value.eq_ignore_ascii_case("default") {
         return Some(None);
@@ -140,7 +152,10 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     {
         return Some(Some(i));
     }
-    let n = value.parse::<f64>().ok()?;
+    let n = match value.strip_suffix('%') {
+        Some(percent) => percent.trim().parse::<f64>().ok()? / 100.0,
+        None => value.parse::<f64>().ok()?,
+    };
     s.choices
         .iter()
         .position(|c| (c.value - n).abs() < 1e-4)
@@ -159,6 +174,8 @@ fn ours(target: Target, value: Option<f64>) {
         }),
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::CrowdDensity => larp_gpu::density::set(larp_gpu::density::Group::Crowd, value),
+        Target::TrafficDensity => larp_gpu::density::set(larp_gpu::density::Group::Traffic, value),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -385,7 +402,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
                 read(block, width_at, Kind::U32) as u32,
                 read(block, height_at, Kind::U32) as u32,
             )),
-            Target::UpscalerScale | Target::Reflex | Target::Upscaler => None,
+            Target::UpscalerScale | Target::Reflex | Target::Upscaler | Target::CrowdDensity | Target::TrafficDensity => None,
         }
     }
 }
@@ -413,7 +430,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                     write(block, 0x640, Kind::U32, 2160.0);
                 }
             }
-            Target::UpscalerScale | Target::Reflex | Target::Upscaler => {}
+            Target::UpscalerScale | Target::Reflex | Target::Upscaler | Target::CrowdDensity | Target::TrafficDensity => {}
         }
     }
 }
