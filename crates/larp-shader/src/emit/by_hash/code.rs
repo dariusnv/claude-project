@@ -1490,5 +1490,57 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x041D_0506,
         ],
     },
+    // CS_GenerateRayCoords (022eb4531da1421b) adds the fog reconstruction tiles it finds to
+    // two lists, a 2x2 block of tiles per group. Where the grid's width or height is odd, the
+    // last groups reach one tile past it, and those padding tiles took list slots, so tiles in
+    // view were left out and kept the last frame's sky (rectangles of old sky while panning).
+    // A lane now leaves before the atomic and the store unless its tile is inside the grid,
+    // whose size is the list stride the program reads (s[12:13] from 0xb90). The last
+    // instruction stays where it was: a PC-relative table follows the code.
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x708,
+        to: 0x718,
+        words: &[
+            0xBF88_002A, // 708 s_cbranch_execz 0x7b4 (the same exit, after the last barrier)
+            0xF424_0318, // 70c s_buffer_load_dwordx2 s[12:13], s[48:51], 0xb90
+            0xFA00_0B90,
+            0xBF8C_C07F, // 714 s_waitcnt lgkmcnt(0)
+        ],
+    },
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x750,
+        to: 0x75c,
+        words: &[
+            0x7DA8_000C, // 750 v_cmpx_gt_u32 s12, v0 (x < width)
+            0x7DA8_0A0D, // 754 v_cmpx_gt_u32 s13, v5 (y < height)
+            0xBF88_0016, // 758 s_cbranch_execz 0x7b4 (out before the atomic and the store)
+        ],
+    },
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x76c,
+        to: 0x780,
+        words: &[
+            0xD501_0002, // 76c v_cndmask_b32 v2, 1, 0, s4 (the list-select XOR, folded)
+            0x0011_0081,
+            0xD76F_0000, // 774 v_lshl_or_b32 v0, v0, 16, v5 (x:y packed)
+            0x0415_2100,
+            0x7E02_0280, // 77c v_mov_b32 v1, 0 (an output channel nothing reads)
+        ],
+    },
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x798,
+        to: 0x79c,
+        words: &[
+            0x9304_0D0C, // 798 s_mul_i32 s4, s12, s13 (the list stride)
+        ],
+    },
 ]
 }
