@@ -278,13 +278,8 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
-    // How long it waits for the card, for `auto` density (`crate::density`).
-    let slept = crate::density::trimming().then(std::time::Instant::now);
     // SAFETY: the host device.
     unsafe { (api.sleep)(api.device as *mut c_void) };
-    if let Some(at) = slept {
-        crate::density::slept(at.elapsed());
-    }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
 }

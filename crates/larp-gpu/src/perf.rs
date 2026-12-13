@@ -198,8 +198,7 @@ pub(crate) fn frame() {
     LOCAL.with(|l| flush(l, tsc));
     let hud = crate::hud::shown();
     let log = LOG.get();
-    let trimming = crate::density::trimming();
-    if log.is_none() && !hud && !trimming {
+    if log.is_none() && !hud {
         return;
     }
     let spent = TICKS.each_ref().map(|n| n.swap(0, Relaxed));
@@ -211,13 +210,6 @@ pub(crate) fn frame() {
         let row = Row { end: now, frame: now - then, cycles, tsc, ticks: spent, counts };
         if hud {
             crate::hud::frame(now, sample(&row));
-        }
-        if trimming {
-            let frame = row.frame.as_secs_f64() * 1e3;
-            let per_ms = row.tsc as f64 / frame;
-            let ms = |w: Work| row.ticks[w as usize] as f64 / per_ms;
-            let cpu = frame - ms(Work::Pace) - ms(Work::Present);
-            crate::density::frame(now, frame as f32, cpu as f32, crate::hud::cap());
         }
         if let Some(log) = log {
             let _ = log.send(row);

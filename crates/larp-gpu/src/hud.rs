@@ -61,11 +61,6 @@ pub fn frame_cap(fps: u32) {
     CAP.store(fps, Relaxed);
 }
 
-/// The title's frame-rate cap, 0 before its settings are known.
-pub(crate) fn cap() -> u32 {
-    CAP.load(Relaxed)
-}
-
 /// The rows of the list under the panel's numbers: the settings the owner
 /// runs above the title's own values ([`above`]).
 static ABOVE: Mutex<Vec<Row>> = Mutex::new(Vec::new());
@@ -355,13 +350,10 @@ fn make(st: &mut Stats, now: Instant) -> Panel {
     );
     // The crowd and traffic density applied, when not the title's own.
     let density = crate::density::now();
-    if density.iter().any(|&(scale, _)| scale != 1.0) {
+    if density.iter().any(|&scale| scale != 1.0) {
         let mut line = Line::new().put("density", d);
-        for ((scale, auto), what) in density.into_iter().zip(["  crowd ", "  traffic "]) {
+        for (scale, what) in density.into_iter().zip(["  crowd ", "  traffic "]) {
             line = line.put(what, d).put(format!("{:.0}%", scale * 100.0), if scale != 1.0 { Tone::Changed } else { v });
-            if auto {
-                line = line.put(" auto", d);
-            }
         }
         rows.push(line.row());
     }
