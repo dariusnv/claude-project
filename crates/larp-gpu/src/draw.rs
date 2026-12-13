@@ -988,16 +988,19 @@ impl EntryCache {
         }
     }
 
+    #[inline]
     fn set(record: &[u64; 4], class: u8) -> usize {
-        let mut h = record[0]
-            ^ record[1].rotate_left(13)
-            ^ record[2].rotate_left(29)
-            ^ record[3].rotate_left(47)
-            ^ u64::from(class).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 33;
-        h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-        h ^= h >> 33;
-        (h as usize % ENTRY_SETS) * 2
+        use std::arch::x86_64::{_mm_aesenc_si128, _mm_cvtsi128_si64, _mm_loadu_si128, _mm_set_epi64x};
+        const _: () = assert!(cfg!(target_feature = "aes"));
+        const _: () = assert!(ENTRY_SETS.is_power_of_two());
+        // SAFETY: `record` is 32 bytes (`[u64; 4]`), so two 16-byte unaligned loads stay in bounds.
+        let h = unsafe {
+            let r0 = _mm_loadu_si128(record.as_ptr().cast());
+            let r1 = _mm_loadu_si128(record.as_ptr().add(2).cast());
+            let c = _mm_set_epi64x(0x9E37_79B9_7F4A_7C15u64 as i64, u64::from(class) as i64);
+            _mm_cvtsi128_si64(_mm_aesenc_si128(_mm_aesenc_si128(r0, r1), c)) as usize
+        };
+        (h & (ENTRY_SETS - 1)) * 2
     }
 
     fn get(&self, record: &[u64; 4], class: u8) -> Option<CachedEntry> {
