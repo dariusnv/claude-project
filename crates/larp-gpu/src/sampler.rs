@@ -25,6 +25,8 @@ struct Fields {
     mip: u32,
     /// Plain 0, minimum 1, maximum 2.
     mode: u32,
+    /// The title's anisotropy ratio (word 13).
+    anisotropy: u32,
     /// Host address modes.
     address: [u32; 3],
     /// Host comparison function.
@@ -38,7 +40,13 @@ struct Fields {
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let aniso = self.mag >= 2 || self.min >= 2;
+        // The title's point samplers come as anisotropic point both ways
+        // at a ratio of 1: one tap of one texel. The host's anisotropic
+        // filter blends texels and levels there (and at 16x since
+        // [`max_anisotropy`]), so that one is the point filter, with the
+        // mip filter the title names.
+        let one_tap = self.mag == 2 && self.min == 2 && self.anisotropy <= 1;
+        let aniso = !one_tap && (self.mag >= 2 || self.min >= 2);
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;
@@ -106,7 +114,8 @@ fn level_bias(first: f32, second: f32) -> f32 {
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words. The
-/// anisotropy (word 13) is not read: [`max_anisotropy`] sets it.
+/// anisotropy (word 13) only tells a single point tap from an anisotropic
+/// filter: [`max_anisotropy`] sets the host's.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
@@ -114,6 +123,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         min: words[2],
         mip: words[3],
         mode: words[5],
+        anisotropy: words[13],
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
