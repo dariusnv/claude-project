@@ -4022,6 +4022,9 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        if let Some(wait) = p.wait_after {
+            crate::barriers::wait(list, wait);
+        }
     }
 
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
@@ -5531,6 +5534,9 @@ impl State {
                 )
             }
         };
+        if let Some(wait) = p.wait_after.filter(|_| kind == DISPATCH) {
+            crate::barriers::wait(list, wait);
+        }
         Ok(())
     }
 }

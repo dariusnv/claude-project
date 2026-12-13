@@ -75,7 +75,8 @@
 //! (`crate::host::Host::send_groups`), the waiter's list is sent after it,
 //! and D3D12 finishes and flushes a call's work at its completion
 //! (DirectX-Specs `D3D12EnhancedBarriers.md`). The layer orders only what it
-//! writes itself, the clamp's scratch ([`Wait::ClampAfter`]).
+//! writes itself, the clamp's scratch ([`Wait::ClampAfter`]), and one
+//! dispatch of the title's that it leaves unordered ([`Wait::after_compute`]).
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
@@ -746,9 +747,23 @@ pub(crate) enum Wait {
     CopyBefore,
     /// After a copy on the card.
     CopyAfter,
+    /// After a dispatch of the title's that writes what later work on the
+    /// queue reads with no barrier of the title's between
+    /// ([`Wait::after_compute`]).
+    ComputeAfter,
 }
 
 impl Wait {
+    /// The wait after each dispatch of the compute program `hash`, if it
+    /// has one: the cull of the distant windows' emissives
+    /// (CS_DistanceWindowEmissivesCulling) writes the list of the windows
+    /// seen and their draw arguments, and the title records no barrier
+    /// before what reads them. Without one the host may run the readers
+    /// on what the dispatch has not written yet: far windows flash white.
+    pub(crate) fn after_compute(hash: &str) -> Option<Self> {
+        (hash == "a1f6cdf8874960a9").then_some(Wait::ComputeAfter)
+    }
+
     /// The global barrier it is: from the accesses that may have written
     /// what follows reads, to the access that follows.
     /// - After the clamp: its compute writes before; the fetch after.
@@ -757,6 +772,8 @@ impl Wait {
     /// - Between the two copies through a list buffer: the first copy's
     ///   read of a range the second writes.
     /// - After a copy: its reads and writes before; anything after.
+    /// - After a dispatch that needs it: its compute writes before; anything
+    ///   after (what reads them is not known).
     ///
     /// A global barrier whose access before is any (COMMON) has any after:
     /// D3D12 refuses another (the list does not close), so such a wait
@@ -766,6 +783,10 @@ impl Wait {
             Wait::ClampAfter => Global {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+            },
+            Wait::ComputeAfter => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
             },
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },

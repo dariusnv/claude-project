@@ -555,6 +555,9 @@ pub(crate) struct HostPipeline {
     /// indirect dispatch of it is executed as the title made it, and why
     /// (`crate::indirect::bounded`).
     pub(crate) group: Option<((u32, u32), Option<crate::indirect::Bound>)>,
+    /// The wait recorded after each dispatch of a compute pipeline, if its
+    /// program has one (`crate::barriers::Wait::after_compute`).
+    pub(crate) wait_after: Option<crate::barriers::Wait>,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -853,6 +856,8 @@ impl HostPipeline {
                 let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
                 Some(((param, word.index), crate::indirect::bounded(stage.shader.hash.as_str())))
             });
+            let wait_after =
+                bound.first().and_then(|stage| crate::barriers::Wait::after_compute(stage.shader.hash.as_str()));
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -866,6 +871,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
 
                 group,
+                wait_after,
             });
         }
         let Some(g) = g else {
@@ -905,6 +911,7 @@ impl HostPipeline {
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 group: None,
+                wait_after: None,
             });
         }
 
@@ -1028,6 +1035,7 @@ impl HostPipeline {
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             group: None,
+            wait_after: None,
         })
     }
 }
