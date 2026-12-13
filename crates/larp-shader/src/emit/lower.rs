@@ -3493,9 +3493,21 @@ pub(super) fn lane_uniform(
                         && v.sdwa.is_none()
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
+                        // (reads VCC, a lane mask, as its select)
+                        && !name.starts_with("v_div_fmas")
                         && !name.contains("lane") =>
                 {
-                    v.src.clone()
+                    // An accumulation, a swap and a dot product also read their destination,
+                    // each lane its own.
+                    let reads_dst = matches!(
+                        name,
+                        "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" | "v_fmac_f16" | "v_mac_f16" | "v_swap_b32"
+                    ) || name.starts_with("v_dot");
+                    let mut ops = v.src.clone();
+                    if reads_dst && let Some(dst) = v.dst {
+                        ops.push(dst);
+                    }
+                    ops
                 }
                 _ => continue,
             };
@@ -3509,11 +3521,14 @@ pub(super) fn lane_uniform(
                         inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
                     !read.is_empty() && read.iter().all(|x| same.contains(x))
                 }
-                // a scalar is one value unless derived from per-lane waterfall/own_bits or a lane mask
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code))
-                        .is_none_or(|x| !tainted.contains(&x) && (!is_mask(x) || same.contains(&x)))
-                }
+                // a scalar is one value unless derived from per-lane waterfall/own_bits or a lane
+                // mask: every dword of it the instruction reads
+                Operand::Scalar { code, dwords } if code != NULL => (code..code.saturating_add(dwords)).all(|c| {
+                    inst.read(Reg::S(c)).is_none_or(|x| !tainted.contains(&x) && (!is_mask(x) || same.contains(&x)))
+                }),
+                // VCCZ, EXECZ, SCC, LDS_DIRECT and an interpolation attribute are no one value
+                // of the wave.
+                Operand::Const(251..=254) | Operand::Attr { .. } => false,
                 _ => true,
             });
             if alike {
