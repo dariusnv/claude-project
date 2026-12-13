@@ -153,25 +153,59 @@ pub(crate) enum Bound {
     /// No bound is read for it, and nothing read says its record can pass
     /// the limit (it is not one of [`OVER`]).
     Unread = 3,
+    /// One of [`OVER`] whose record counts tiles of the screen, at an
+    /// output size this run gave the title (fixed at the start:
+    /// `crate::output_mode`) that keeps the count at or below [`PART`]:
+    /// 57,600 tiles of 8 pixels at 2560x1440.
+    Output = 4,
 }
 
 /// The programs whose indirect dispatches are executed in parts
 /// ([`bound_split`]): by their writer's arithmetic the record can pass
-/// [`PART`] groups in x at a render size the layer gives.
-/// By hash, in order.
-const OVER: &[&str] = &[
-    "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
-    "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
-    "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
-    "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
-    "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
-    "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
-    "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
-    "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
-    "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
-    "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
-    "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
+/// [`PART`] groups in x at a render size the layer gives. One whose count
+/// the run's output size keeps below that is executed as the title made
+/// it ([`Bound::Output`]); with no size given by the run (the title's own,
+/// not known here) every one is executed in parts.
+/// By hash, in order; each with what its record counts ([`Over`]).
+const OVER: &[(&str, Over)] = &[
+    ("0ea6fac38d096770", Over::Content), // DenoiseShadowMaskLDSPacked: by content
+    ("1f1fbd86759b3da2", Over::Tiles),   // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
+    ("2dc364df5d3278b8", Over::Gather),  // FinalGather_0_1_1_0: 115,200 at 1440p
+    ("34992f2b65a789a5", Over::Tiles),   // TemporalResolve1_Alpha: 129,600 at 2160p
+    ("559d9f0184e15fe3", Over::Content), // TraceShadowRays_Checkerboard: by content
+    ("71883e40620a567a", Over::Tiles),   // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    ("940c2635dc1312f4", Over::Gather),  // FinalGather_1_1_1_0: 115,200 at 1440p
+    ("b96880482a17f632", Over::Tiles),   // ProjDecalReduceClassification_Vectorized: a group a listed tile
+    ("c4183d3cbee28e8e", Over::Tiles),   // ProjDecalResolve_Vectorized: a group a listed tile
+    ("cad2edef5ecea3ba", Over::Tiles),   // Transmission: 129,600 at 2160p
+    ("e4a9f58e3acfcf7b", Over::Tiles),   // ProjDecalResolve_Scalarized: a group a listed tile
 ];
+
+/// What the record of one of [`OVER`] counts, which says how far it can go
+/// at an output size.
+#[derive(Clone, Copy)]
+enum Over {
+    /// At most one group for each 8x8 tile of the screen (the decal
+    /// programs take theirs from a list with a word a tile).
+    Tiles,
+    /// Eight groups for each 16x16 tile of the screen.
+    Gather,
+    /// What the scene holds: no bound from the screen.
+    Content,
+}
+
+impl Over {
+    /// The most groups the record asks at an output of `width` x `height`
+    /// (the render size is at most the output's), if the screen bounds it.
+    fn most(self, width: u32, height: u32) -> Option<u64> {
+        let tiles = |side: u32| u64::from(width.div_ceil(side)) * u64::from(height.div_ceil(side));
+        match self {
+            Over::Tiles => Some(tiles(8)),
+            Over::Gather => Some(tiles(16) * 8),
+            Over::Content => None,
+        }
+    }
+}
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
 /// order.
@@ -262,10 +296,13 @@ const BOUNDED: &[(&str, Bound)] = &[
 ];
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
+/// made it, and why: every program but those of [`OVER`] that this run's
+/// output size does not bound. Asked where a pipeline is made; the size is
+/// set before the title runs.
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search(&hash).is_ok() {
-        return None;
+    if let Ok(i) = OVER.binary_search_by(|(h, _)| (*h).cmp(hash)) {
+        let (width, height) = crate::output_mode::selected()?;
+        return (OVER[i].1.most(width, height)? <= u64::from(PART)).then_some(Bound::Output);
     }
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
 }
