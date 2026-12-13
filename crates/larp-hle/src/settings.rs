@@ -176,6 +176,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::CrowdDensity => larp_gpu::density::set(larp_gpu::density::Group::Crowd, value),
         Target::TrafficDensity => larp_gpu::density::set(larp_gpu::density::Group::Traffic, value),
+        Target::Vignette => larp_gpu::set_vignette(value != Some(0.0)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -402,7 +403,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
                 read(block, width_at, Kind::U32) as u32,
                 read(block, height_at, Kind::U32) as u32,
             )),
-            Target::UpscalerScale | Target::Reflex | Target::Upscaler | Target::CrowdDensity | Target::TrafficDensity => None,
+            Target::UpscalerScale | Target::Reflex | Target::Upscaler | Target::CrowdDensity | Target::TrafficDensity | Target::Vignette => None,
         }
     }
 }
@@ -430,7 +431,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                     write(block, 0x640, Kind::U32, 2160.0);
                 }
             }
-            Target::UpscalerScale | Target::Reflex | Target::Upscaler | Target::CrowdDensity | Target::TrafficDensity => {}
+            Target::UpscalerScale | Target::Reflex | Target::Upscaler | Target::CrowdDensity | Target::TrafficDensity | Target::Vignette => {}
         }
     }
 }

@@ -12,7 +12,8 @@
 //!   path builds its IR from). What follows – IR, structurisation, lowering – then treats the
 //!   program like any other. The key is the length and FNV-1a of the code, the only bytes
 //!   that path holds. Code replaced to keep more in LDS than the title's build of the program
-//!   allocates gets its LDS by the same key ([`LDS_BYTES`]).
+//!   allocates gets its LDS by the same key ([`LDS_BYTES`]), and, while the F10 `vignette`
+//!   option is off, the composite programs' vignette guard always skips ([`NO_VIGNETTE`]).
 //! - Lowering rules ([`Rules`], [`TABLE`]): what the lowering does differently for the
 //!   program ([`rules`], entered in `emit` for every form tried). The key is the first 8
 //!   bytes of the BLAKE3 hash of the container's `DXIL` part (the console code and its stage
@@ -57,6 +58,39 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
+/// The composite programs' vignette guards, skipped while the vignette is off ([`set_vignette`]):
+/// (the code's length, its FNV-1a, the byte offset of the guard's branch). What the branch
+/// skips: with the entries.
+const NO_VIGNETTE: &[(usize, u64, usize)] = include!("by_hash/no_vignette.rs");
+
+/// The vignette guard's `s_cbranch_scc1 +83`, and the `s_branch +83` that takes its skip always.
+const VIGNETTE_GUARD: u32 = 0xBF85_0053;
+const VIGNETTE_SKIPPED: u32 = 0xBF82_0053;
+
+static VIGNETTE_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the composite programs keep the title's vignette (the F10 `vignette` option, set at
+/// the start before any translation; on unless set off).
+pub fn set_vignette(on: bool) {
+    VIGNETTE_OFF.store(!on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the vignette is kept ([`set_vignette`]).
+pub fn vignette() -> bool {
+    !VIGNETTE_OFF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The byte offset of the vignette guard to skip in a program's code as stored, while the
+/// vignette is off: one of [`NO_VIGNETTE`], where the code holds the guard there.
+fn vignette_guard(code: &[u8]) -> Option<usize> {
+    if vignette() {
+        return None;
+    }
+    let len = code.len();
+    let at = NO_VIGNETTE.iter().filter(|e| e.0 == len).find(|e| e.1 == code_key(code))?.2;
+    (code.get(at..at + 4)? == VIGNETTE_GUARD.to_le_bytes()).then_some(at)
+}
+
 /// The rules of [`CODE`] for a program's GFX10 code as stored, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
@@ -69,11 +103,15 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program.
 pub(crate) fn replace_code(code: &mut [u8]) {
     let rules: Vec<&Code> = code_rules(code).collect();
+    let vignette = vignette_guard(code);
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
             code[at..at + 4].copy_from_slice(&word.to_le_bytes());
         }
+    }
+    if let Some(at) = vignette {
+        code[at..at + 4].copy_from_slice(&VIGNETTE_SKIPPED.to_le_bytes());
     }
 }
 
@@ -504,6 +542,11 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
         f.usize(*from);
         f.usize(*to);
         f.list(words, |f, &w| f.u32(w));
+    }
+    // [`NO_VIGNETTE`], by the same code, while the vignette is off
+    if let Some(at) = program.and_then(|p| vignette_guard(&p.code)) {
+        f.u64(11);
+        f.usize(at);
     }
     // [`LDS_BYTES`], by the same code
     if let Some(bytes) = program.and_then(|p| lds_rule(&p.code)) {

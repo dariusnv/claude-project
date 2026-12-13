@@ -678,7 +678,14 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
+///
+/// None for PS_Composite while the vignette is off (`larp_shader::emit::vignette`): its
+/// replacement is the translation with the title's vignette in it, and the translation of the
+/// program with its vignette guard skipped is used instead.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    if stage == "pixel" && hash == "7c649c422f6208e4" && !larp_shader::emit::vignette() {
+        return None;
+    }
     let base = entry(hash, stage)?;
     let file = base;
     let with = match with_views(host, &file.views) {

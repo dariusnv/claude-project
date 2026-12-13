@@ -90,6 +90,8 @@ pub mod wcdemand;
 pub use host::{hide_cursor, on_failure, renderer_resetting, window_message};
 pub use output_mode::set_present_size;
 pub use titleviews::title_memory_view;
+/// The F10 `vignette` option, for the translator (`larp_shader::emit::set_vignette`).
+pub use larp_shader::emit::set_vignette;
 pub use watch::{
     kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped, title_memory_remapping,
     title_memory_view_again,

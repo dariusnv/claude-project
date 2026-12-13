@@ -36,6 +36,9 @@ pub enum Target {
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS.
     Upscaler,
+    /// The title's vignette in its composite pixel programs
+    /// (`larp_shader::emit::set_vignette`): 0 skipped, 1 kept.
+    Vignette,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -57,6 +60,7 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Reflex => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+            Target::Vignette => Some("on"),
         }
     }
 
@@ -65,7 +69,7 @@ impl Target {
     pub const fn in_block(self) -> bool {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => true,
-            Target::UpscalerScale | Target::Reflex | Target::Upscaler | Target::CrowdDensity | Target::TrafficDensity => {
+            Target::UpscalerScale | Target::Reflex | Target::Upscaler | Target::CrowdDensity | Target::TrafficDensity | Target::Vignette => {
                 false
             }
         }
@@ -156,7 +160,7 @@ impl Setting {
             "upscaler" | "upscaler_mode" | "reflex" | "scaling_mode" | "taa" | "motion_blur" | "motion_blur_limit"
             | "motion_blur_scale" | "gamma" | "sync_interval" | "desired_fps" | "graphics_quality_preset"
             | "async_compute_enabled" | "damage_models_enabled" | "texture_upgrades_a_frame" | "sharpen_intensity"
-            | "transfer_queues_enabled" | "texture_level_bias" | "crowd_density" | "traffic_density" => None,
+            | "transfer_queues_enabled" | "texture_level_bias" | "crowd_density" | "traffic_density" | "vignette" => None,
             // Lower is more detail.
             "decoration_texture_shift" | "lens_flares_screen_res_div_exponent" | "small_cull_threshold" | "vrs_enabled" => {
                 Some(-v)
@@ -368,6 +372,15 @@ pub const SETTINGS: &[Setting] = &[
         target: field(0x574, Kind::F32),
         choices: &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0)],
         when: When::Now,
+    },
+    Setting {
+        key: "vignette",
+        page: Page::Picture,
+        label: "Vignette",
+        about: "The title's darkening toward the screen's edges, the last step of its final picture: off skips it in the 13 composite shaders, which saves a little work on the card.",
+        target: Target::Vignette,
+        choices: SWITCH,
+        when: When::Start("the composite shaders are translated once, at their first use"),
     },
     Setting {
         key: "gamma",
