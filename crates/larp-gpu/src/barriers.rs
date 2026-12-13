@@ -93,6 +93,7 @@ const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_CLEAR_UNORDERED_ACCESS_VIEW: u32 = 0x8000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
@@ -534,6 +535,38 @@ pub(crate) struct Read {
     /// (`crate::resource::host_side`), so the entries that follow on the
     /// same texture (one a subresource) take these as they are.
     last: Option<(usize, usize, *mut std::ffi::c_void, bool, Option<std::sync::Arc<crate::resource::Twin>>)>,
+    /// The title textures an entry of the call discards into UNORDERED_ACCESS and the layer
+    /// then zeroes ([`zeroed_on_discard`]), each once.
+    zero: Vec<usize>,
+}
+
+/// A texture barrier's flag for a discard (`D3D12_TEXTURE_BARRIER_FLAG_DISCARD`).
+const FLAG_DISCARD: u32 = 1;
+
+/// Whether the layer zeroes `texture` when the title discards it into unordered access. The
+/// console's discard leaves a texture that reads as zeros (larpcity/larp #6271); the host's
+/// leaves what the texture last held, here its own texels of an earlier frame. Of the kinds
+/// of texture the title discards, one is read where nothing has written it since: the
+/// reflection radiance at half the render size (R11G11B10_FLOAT, one mip, one slice, each
+/// side half the render size rounded either way), the only kind of PengVIn's table of them
+/// (`discard_classes.txt`) whose discards show in the picture. No render size given yet (the
+/// title's upscaler is not answered by ours): none.
+fn zeroed_on_discard(texture: &crate::resource::HostTexture) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+    let Some((width, height)) = crate::dlss::last_render_size() else {
+        return false;
+    };
+    if texture.shape() != [1, 1, 1] {
+        return false;
+    }
+    // SAFETY: a live host texture.
+    let desc = unsafe { texture.texture.GetDesc() };
+    let half = |side: u64, of: u32| side == u64::from(of / 2) || side == u64::from(of.div_ceil(2));
+    desc.Format == DXGI_FORMAT_R11G11B10_FLOAT
+        && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && half(desc.Width, width)
+        && half(u64::from(desc.Height), height)
 }
 
 /// The groups of a title call `(count, groups)`, read into `read` (emptied
@@ -546,6 +579,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.copies.clear();
     read.says.clear();
     read.twins.clear();
+    read.zero.clear();
     read.last = None;
     if groups.is_null() || count > MOST_GROUPS {
         read.keep(FULL);
@@ -665,8 +699,22 @@ impl Read {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
+        // A discard the layer zeroes behind the call: the clear is one of the uses the entry
+        // makes way for. An entry of the call that takes the texture on from there leaves
+        // nothing to clear in unordered access.
+        let zero = r.flags & FLAG_DISCARD != 0
+            && after.0 == LAYOUT_UNORDERED_ACCESS
+            && after.1 != ACCESS_NO_ACCESS
+            && after.1 & ACCESS_UNORDERED_ACCESS != 0
+            && zeroed_on_discard(&self.copies[at]);
+        let sync_after = if zero && after.2 & SYNC_ALL == 0 { after.2 | SYNC_CLEAR_UNORDERED_ACCESS_VIEW } else { after.2 };
+        if !zero {
+            self.zero.retain(|&resource| resource != r.resource);
+        } else if !self.zero.contains(&r.resource) {
+            self.zero.push(r.resource);
+        }
         self.textures.push(Texture {
-            sync: [before.2, after.2],
+            sync: [before.2, sync_after],
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource: host,
@@ -830,8 +878,9 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 /// [`Read::keep`]) and its texture entries as texture barriers (nothing
 /// when no entry is left), with the copies of depth textures' twins ahead
 /// of and behind it ([`Read::twins`]). The list is told what the entries
-/// say of each texture (`HostList::stated_all`).
-pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) {
+/// say of each texture (`HostList::stated_all`). Gives the title textures the caller zeroes
+/// behind the call ([`zeroed_on_discard`]; none allocates nothing).
+pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> Vec<usize> {
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
@@ -860,6 +909,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) {
         read.copies.clear();
         read.twins.clear();
         read.last = None;
+        std::mem::take(&mut read.zero)
     })
 }
 
@@ -905,7 +955,8 @@ pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
                 count: records.len() as u32,
                 records: records.as_ptr().cast(),
             };
-            title_groups(list, 1, std::ptr::from_ref(&group).cast());
+            // (no discard among them: nothing to zero)
+            let _ = title_groups(list, 1, std::ptr::from_ref(&group).cast());
         }
     });
 }

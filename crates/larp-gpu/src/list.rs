@@ -2821,8 +2821,36 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
-        crate::barriers::title_groups(list, count, groups);
+        for resource in crate::barriers::title_groups(list, count, groups) {
+            zero_discarded(this, resource as This);
+        }
     }
+}
+
+/// Zeroes title texture `resource`, which a barrier of list `this` has just discarded into
+/// UNORDERED_ACCESS and the title reads as the console leaves it, zeroed (`crate::barriers`
+/// `zeroed_on_discard`): a clear through an unordered access view of the whole texture, staged
+/// and noted as a clear of the title's is ([`clear_uav_with`]). Nothing where the list has no
+/// view heap bound yet.
+fn zero_discarded(this: This, resource: This) {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let view = crate::descriptor::View::Unordered(resource as usize, 0, None);
+    let host_cpu = host.uav_slot();
+    let Some(host_res) = crate::descriptor::host::make_uav(&view, host_cpu) else {
+        return;
+    };
+    with_state_raw(this, true, |list, state| {
+        let Some(host_gpu) = state.stage_clear_uav(list, 0, host_cpu, &host_res) else {
+            return;
+        };
+        note_uav_clear_use(list, &view, resource, &host_res);
+        // SAFETY: an open list; matching shader-visible and non-shader-visible UAV handles for `host_res`.
+        unsafe {
+            list.list.ClearUnorderedAccessViewFloat(host_gpu, host_cpu, &host_res, &[0.0; 4], &[]);
+        }
+    });
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and

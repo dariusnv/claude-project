@@ -187,7 +187,20 @@ pub fn answers() -> bool {
 /// `height`: native uses the output size; other modes round down to the
 /// nearest grid size when rounding up would exceed the output.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    scaled_render_size(width, height, f64::from(f32::from_bits(taken() as u32)))
+    let (w, h) = scaled_render_size(width, height, f64::from(f32::from_bits(taken() as u32)));
+    LAST_RENDER.store((w as u32 as u64) << 32 | h as u32 as u64, Relaxed);
+    (w, h)
+}
+
+/// The render size the title was last given ([`render_size`]); 0 before the first.
+static LAST_RENDER: AtomicU64 = AtomicU64::new(0);
+
+/// The render size the title was last given, width and height; `None` before the first.
+pub(crate) fn last_render_size() -> Option<(u32, u32)> {
+    match LAST_RENDER.load(Relaxed) {
+        0 => None,
+        size => Some(((size >> 32) as u32, size as u32)),
+    }
 }
 
 /// For the performance panel (`crate::hud`): the render size DLSS has for
