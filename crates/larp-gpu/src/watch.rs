@@ -32,6 +32,13 @@ struct Journal {
     asked: u64,
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// Numbers the changes of `written`: moved before each set of pages
+    /// noted there.
+    changes: u64,
+    /// By chunk of title memory ([`CHUNK`] pages): the change that last
+    /// noted a page of it. A chunk not noted since a change holds in
+    /// `written` what it held then ([`unchanged`]).
+    chunks: BTreeMap<usize, u64>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
     /// and the asking that did: `writes` answers for a range inside one
     /// from the journal, without another kernel call.
@@ -46,10 +53,15 @@ struct Journal {
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
+    changes: 0,
+    chunks: BTreeMap::new(),
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
 });
+
+/// The pages of a chunk of [`Journal::chunks`]: 2 MiB.
+pub(crate) const CHUNK: usize = 32;
 
 /// Held by a kernel asking (which clears the written pages it reports)
 /// from before its call until what it found is in the journal, so that no
@@ -302,7 +314,12 @@ pub(crate) fn wrote(at: usize, len: usize) {
     j.asked += 1;
     let now = j.asked;
     j.ahead_asked = now;
+    j.changes += 1;
+    let change = j.changes;
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    for chunk in first / CHUNK..=(last - 1) / CHUNK {
+        j.chunks.insert(chunk, change);
+    }
     // Nothing leaves the journal, so most pages have an entry already: one
     // walk over them, and a second pass only for pages new to it.
     let mut n = 0;
@@ -360,10 +377,15 @@ fn ask_kernel(j: &mut Journal, found: &mut Vec<usize>, first: usize, last: usize
         return false;
     }
     let now = j.ahead_asked;
+    j.changes += 1;
     let mut last_page = usize::MAX;
     for &at in &found[..count] {
         let page = at / PAGE;
         if page != last_page {
+            // (Noted with the first of a chunk's pages that follow each other.)
+            if page / CHUNK != last_page / CHUNK {
+                j.chunks.insert(page / CHUNK, j.changes);
+            }
             last_page = page;
             j.written.insert(page, now);
         }
@@ -380,13 +402,43 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Written)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
     ahead_covers(&j.ahead, first, last)
-        .then(|| (j.ahead_asked, Written::of(&j.written, first, last)))
+        .then(|| (j.ahead_asked, Written::of(&j, first, last)))
+}
+
+/// Whether the journal alone answers for `[start, end)` (it lies in a range
+/// asked ahead, as for [`asked`]) and no page of a chunk the range meets was
+/// noted written since the change the caller last saw the chunk at:
+/// `seen(chunk)` is that change plus one ([`Written::change`]), 0 if it saw
+/// none. [`writes`] of the range would then give for those chunks the pages
+/// and askings it gave then (`crate::shadow`'s `update_free`, which leaves
+/// out the walk over the range's pages, here and there).
+pub(crate) fn unchanged(start: usize, end: usize, seen: impl Fn(usize) -> u64) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if first >= last {
+        return false;
+    }
+    let j = journal_read();
+    if !ahead_covers(&j.ahead, first, last) {
+        return false;
+    }
+    let chunks = first / CHUNK..=(last - 1) / CHUNK;
+    let mut noted = j.chunks.range(chunks.clone()).peekable();
+    chunks.into_iter().all(|chunk| {
+        let change = match noted.peek() {
+            Some(&(&c, &change)) if c == chunk => {
+                noted.next();
+                change
+            }
+            _ => 0,
+        };
+        change < seen(chunk)
+    })
 }
 
 /// Pages and the askings that last found them written, in page order, as
 /// [`writes`] and [`asked`] answer. The room it holds is the thread's: the
 /// thread's next answer takes it again once this one is dropped.
-pub(crate) struct Written(Vec<(usize, u64)>);
+pub(crate) struct Written(Vec<(usize, u64)>, u64);
 
 thread_local! {
     /// The room of the thread's answers ([`Written`]).
@@ -395,10 +447,15 @@ thread_local! {
 
 impl Written {
     /// The entries of pages `[first, last)`.
-    fn of(written: &BTreeMap<usize, u64>, first: usize, last: usize) -> Self {
+    fn of(j: &Journal, first: usize, last: usize) -> Self {
         let mut room = WRITTEN_ROOM.take();
-        room.extend(written.range(first..last).map(|(&p, &w)| (p, w)));
-        Written(room)
+        room.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+        Written(room, j.changes)
+    }
+
+    /// The journal's change these entries were read at ([`unchanged`]).
+    pub(crate) fn change(&self) -> u64 {
+        self.1
     }
 }
 
@@ -432,7 +489,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Written)> {
     {
         let j = journal_read();
         if ahead_covers(&j.ahead, first, last) {
-            return Some((j.ahead_asked, Written::of(&j.written, first, last)));
+            return Some((j.ahead_asked, Written::of(&j, first, last)));
         }
     }
     // Check `known_view` safely before acquiring `ASK` so view-memory
@@ -447,7 +504,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Written)> {
         {
             let j = journal_read();
             if ahead_covers(&j.ahead, first, last) {
-                return Some((j.ahead_asked, Written::of(&j.written, first, last)));
+                return Some((j.ahead_asked, Written::of(&j, first, last)));
             }
         }
         let view_locked = known_view(&guards(), first);
@@ -474,15 +531,19 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Written)> {
                 let j = &mut *j;
                 j.asked += 1;
                 let now = j.asked;
+                j.changes += 1;
                 let mut last_page = usize::MAX;
                 for &at in &found[..count] {
                     let page = at / PAGE;
                     if page != last_page {
+                        if page / CHUNK != last_page / CHUNK {
+                            j.chunks.insert(page / CHUNK, j.changes);
+                        }
                         last_page = page;
                         j.written.insert(page, now);
                     }
                 }
-                return Some((now, Written::of(&j.written, first, last)));
+                return Some((now, Written::of(j, first, last)));
             }
         }
     }
@@ -491,16 +552,19 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Written)> {
     guard(first * PAGE, last * PAGE)?;
     // Re-acquire `JOURNAL.write()` briefly to publish newly guarded dirty pages.
     let mut j = journal_write();
+    let j = &mut *j;
     j.asked += 1;
     let now = j.asked;
     if HAS_PENDING_GUARD_PAGES.load(Ordering::Acquire) {
         let mut pending = PENDING_GUARD_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        j.changes += 1;
         for page in pending.drain(..) {
             j.written.insert(page, now);
+            j.chunks.insert(page / CHUNK, j.changes);
         }
         HAS_PENDING_GUARD_PAGES.store(false, Ordering::Release);
     }
-    Some((now, Written::of(&j.written, first, last)))
+    Some((now, Written::of(j, first, last)))
 }
 
 /// Dirty pages detected by `guard(...)` while `JOURNAL.write()` is released,
