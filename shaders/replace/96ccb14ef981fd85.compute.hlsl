@@ -16,6 +16,9 @@
 //   are not read, so the interface (.interface) is user data 4 (slot 0), 5 (slot 1) and 7 (group base);
 // - after X, the walk's pass count (which X counts as a hit when > 0xFFFE) is the candidate loop's count,
 //   which stops at the walk's cap (the include's stop);
+// - the tile's atlas entry goes from the lane that chose it to the tile's other lanes by a wave read
+//   (shadow_rays_tile_entry, the include), where the translation stored it to group memory in that lane and
+//   loaded it in the others with no barrier between;
 // - code that only fed what is gone is removed.
 // Departures from the console code: the include's (the t range, the stop counting candidates where the
 //   walk counts node visits, each lane's own instance
@@ -7157,6 +7160,7 @@ void comp_main()
         heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_118 + 512u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_287, _286)] = asfloat(_22369).xxxx;
         uint4 _22390 = asuint(table_cbv(asuint(asfloat(_54.Load<uint>((_126 >> 2u) * 4 + 0))), 5u));
         uint _22391 = _22390.y;
+        uint tile_entry = 0u;
         if (0u == _382)
         {
             uint _22397 = min((((_118 + 384u) >> 5u) << 2u), 2147483584u);
@@ -7301,12 +7305,13 @@ void comp_main()
             uint _22614 = _22611 ? _22612 : _22183;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_118 + 640u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_287, _286)] = asfloat(_22614).xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_118 + 544u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_287, _286)] = asfloat(_22611 ? _22612 : _22182).xxxx;
-            _92[(_22213 + 2112u) >> 2u] = _22614;
+            tile_entry = _22614;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_118 + 480u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_287, _286)] = asfloat(_239).xxxx;
         }
         uint _22644 = min((((_118 + 576u) >> 5u) << 2u), 2147483584u);
         uint _22649 = min((((_118 + 608u) >> 5u) << 2u), 2147483584u);
-        uint _22651 = (_22213 + 2112u) >> 2u;
+        // lane 8 x tile chose the tile's atlas entry (the include's shadow_rays_tile_entry)
+        uint atlas_entry = shadow_rays_tile_entry(tile_entry, _237 << 3u);
         uint _22994;
         uint _22654 = 0u;
         uint _22656 = 0u;
@@ -7318,10 +7323,10 @@ void comp_main()
         for (;;)
         {
             bool _22658 = _22656 == 2u;
-            _22659 = 4294967040u + _92[_22651];
+            _22659 = 4294967040u + atlas_entry;
             bool _22660 = _22656 == 3u;
             bool _22662 = _22656 == 4u;
-            _22663 = 255u < _92[_22651];
+            _22663 = 255u < atlas_entry;
             bool _22666 = _22656 == 5u;
             _22667 = _22391 > _22659;
             bool _22670 = _22656 == 6u;

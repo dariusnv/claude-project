@@ -31,6 +31,9 @@
 // - after each X, the walk's pass count (which X counts as a hit when > 0xFFFE; trace 1's fixed copy's, v35,
 //   also enters a select of the vertex words after X, _17150, as the console's register does) is the
 //   candidate loop's count, which stops at the walk's cap (the include's stop);
+// - the tile's atlas entry goes from the lane that chose it to the tile's other lanes by a wave read
+//   (shadow_rays_tile_entry, the include), where the translation stored it to group memory in that lane and
+//   loaded it in the others with no barrier between;
 // - code that only fed what is gone is removed.
 // The code after trace 2 (the tail) is the translation's, but for one lane test (below).
 // Departures from the console code: the include's (the t range, the stop counting candidates where the walk
@@ -83,8 +86,6 @@ struct SPIRV_Cross_Input
     uint3 gl_WorkGroupID : SV_GroupID;
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
-
-groupshared uint _77[640];
 
 // view_shifts (t253 space1), table_cbv and spvTextureSize come with the include.
 #include "trace_shadow_rays.hlsli"
@@ -8264,6 +8265,7 @@ void comp_main()
                 float _33353 = min(_33352, 0.0f);
                 uint _33362 = uint(((_33351 & 2147483647u) > 2139095040u) ? min(_33353, 64.0f) : max(_33353, min(max(_33352, 0.0f), 64.0f)));
                 heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_106 + 512u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_360, _361)] = asfloat(_33362).xxxx;
+                uint tile_entry = 0u;
                 if (0u == ((_104 << 2u) + _101))
                 {
                     uint _33379 = min((((_106 + 384u) >> 5u) << 2u), 2147483584u);
@@ -8419,19 +8421,21 @@ void comp_main()
                     bool _33646 = 4294967295u != _33607;
                     uint _33647 = 256u + _33607;
                     uint _33649 = _33646 ? _33647 : _33228;
-                    _77[512u] = _33649;
+                    tile_entry = _33649;
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_106 + 640u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_360, _361)] = asfloat(_33649).xxxx;
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_106 + 544u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_360, _361)] = asfloat(_33646 ? _33647 : _33231).xxxx;
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_106 + 480u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_360, _361)] = asfloat(_330).xxxx;
                 }
+                // lane 0 chose the tile's atlas entry (the include's shadow_rays_tile_entry)
+                uint atlas_entry = shadow_rays_tile_entry(tile_entry, 0u);
                 float _33660 = float(_33228);
                 uint _33665 = min((((_106 + 576u) >> 5u) << 2u), 2147483584u);
                 precise float _33668 = 0.0039215688593685626983642578125f * _33660;
                 uint _33675 = min((((_106 + 608u) >> 5u) << 2u), 2147483584u);
                 precise float _33676 = 0.5f + float(_33231);
                 uint _33678 = uint(_33676);
-                uint _33683 = 4294967040u + _77[512u];
-                bool _33689 = (255u < _77[512u]) ? (!(_963 > _33683)) : true;
+                uint _33683 = 4294967040u + atlas_entry;
+                bool _33689 = (255u < atlas_entry) ? (!(_963 > _33683)) : true;
                 if (!_33689)
                 {
                     uint _33694 = asuint(asfloat(table_lists.Load<uint>((_117 >> 2u) * 4 + 0)));

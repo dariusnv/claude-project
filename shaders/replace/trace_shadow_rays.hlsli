@@ -48,6 +48,19 @@ float4 table_cbv(uint e, uint row)
 // view from the heap, except where the sum passes 2^32, as the translation does.
 ByteAddressBuffer view_shifts : register(t253, space1);
 uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4); uint b = off + s; return b < s ? off : b; }
+// The atlas entry of a tile, in every lane of the tile: the entry lane `leader` chose (`entry` in that lane;
+// the lane that also wrote it to the tile's table). The console code hands it on through LDS, the first lane's
+// store read by all lanes of the wave. In the decompiled text that was a store to group memory in one lane and
+// loads in the others with no barrier between them, which the host need not run in that order; the wave read
+// has no such order to keep. A tile whose leader left the program before this point has no entry: 0, which
+// (as every value below 256) tells the store path to leave the atlas alone. Never reads a lane that is not
+// running.
+uint shadow_rays_tile_entry(uint entry, uint leader)
+{
+    bool live = (WaveActiveBallot(true).x & (1u << leader)) != 0u;
+    uint value = WaveReadLaneAt(entry, live ? leader : WaveGetLaneIndex());
+    return live ? value : 0u;
+}
 // Whether view heap slot `slot` (a light record's) shows a host ray-tracing structure: one of the title's
 // slots whose shift is the structure mark (larp_shader::emit::SHIFT_STRUCTURE), which the layer writes with
 // the slot's structure view and only then. Any other slot is not traced (the ray misses): a texture, buffer
