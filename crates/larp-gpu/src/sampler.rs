@@ -27,7 +27,7 @@ struct Fields {
     mode: u32,
     /// The title's anisotropy ratio (word 13).
     anisotropy: u32,
-    /// Host address modes.
+    /// The console's address modes ([`address_mode`]).
     address: [u32; 3],
     /// Host comparison function.
     compare: u32,
@@ -66,9 +66,9 @@ impl Fields {
         };
         D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
-            AddressU: D3D12_TEXTURE_ADDRESS_MODE(self.address[0] as i32),
-            AddressV: D3D12_TEXTURE_ADDRESS_MODE(self.address[1] as i32),
-            AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
+            AddressU: address_mode(self.address[0]),
+            AddressV: address_mode(self.address[1]),
+            AddressW: address_mode(self.address[2]),
             MipLODBias: self.bias,
             MaxAnisotropy: max_anisotropy(filter, 1),
             ComparisonFunc: D3D12_COMPARISON_FUNC(self.compare.max(1) as i32),
@@ -81,6 +81,22 @@ impl Fields {
                 self.max_lod
             },
         }
+    }
+}
+
+/// The host's address mode for the console's: 1 to 5 are the host's own
+/// (wrap, mirror, clamp, border, mirror once). The console has three more,
+/// which are no host mode at all and take the nearest: 6 (clamp to half
+/// the border) the border, which is the same wherever the coordinate is
+/// inside the texture (the edge texel blended with the border, up to half
+/// of each at the edge); 7 and 8 (mirror once, then the border or half of
+/// it) mirror once. Anything else clamps.
+fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
+    match mode {
+        1..=5 => D3D12_TEXTURE_ADDRESS_MODE(mode as i32),
+        6 => D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+        7 | 8 => D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
+        _ => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
     }
 }
 
