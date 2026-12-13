@@ -10,7 +10,9 @@
 //! time is the union of the spans that came back since the panel was last
 //! made, which is a frame or two behind the present. The panel is made
 //! again at most every [`EVERY`], on the present's thread, and drawn by the
-//! overlay's thread (`crate::overlay::show_hud`).
+//! overlay's thread (`crate::overlay::show_hud`). Under the numbers it
+//! lists the settings set above the title's own values ([`above`]), whose
+//! rows are made when the settings change.
 //!
 //! Hidden, it costs the load of one flag at each present, at each frame's
 //! end and at each host list opened.
@@ -57,6 +59,27 @@ pub fn key(held: bool) {
 /// settings, at each of the title's applies).
 pub fn frame_cap(fps: u32) {
     CAP.store(fps, Relaxed);
+}
+
+/// The rows of the list under the panel's numbers: the settings the owner
+/// runs above the title's own values ([`above`]).
+static ABOVE: Mutex<Vec<Row>> = Mutex::new(Vec::new());
+
+/// The settings now set above the title's own values, each its name and
+/// its value (`larp_hle`'s settings, at each change): made into the rows
+/// of the list under the panel's numbers, one a setting, the values in a
+/// column, under a header; none for an empty list.
+pub fn above(list: &[(String, String)]) {
+    let at = list.iter().map(|(name, _)| name.chars().count()).max().unwrap_or(0) as u16 + 1;
+    let mut rows = Vec::with_capacity(list.len() + 1);
+    if !list.is_empty() {
+        rows.push(Line::new().put("ABOVE SERIES X", Tone::Dim).row());
+    }
+    for (name, value) in list {
+        let span = |column, text: &String, tone| Span { column, text: text.clone(), tone };
+        rows.push(Row { band: Band::Plain, spans: vec![span(0, name, Tone::Dim), span(at, value, Tone::Value)] });
+    }
+    *ABOVE.lock().unwrap_or_else(|e| e.into_inner()) = rows;
 }
 
 /// The present's output size while the panel shows.
@@ -345,6 +368,7 @@ fn make(st: &mut Stats, now: Instant) -> Panel {
         .collect();
     let marks = MARKS.iter().map(|&(ms, colour)| (part(ms), colour)).collect();
     rows.push(Row { band: Band::Graph { bars, marks, high: 36 }, spans: Vec::new() });
+    rows.extend(ABOVE.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
     Panel { columns: COLUMNS, rows }
 }
 

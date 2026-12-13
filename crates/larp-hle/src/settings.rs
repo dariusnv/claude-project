@@ -163,6 +163,40 @@ fn ours(target: Target, value: Option<f64>) {
     }
 }
 
+/// Gives the performance panel (F9, `larp_gpu::hud::above`) the options the
+/// file sets above the title's own values, each by its value in the file
+/// (one that takes effect at the next start too): DLSS at native size, whose
+/// title renders below the output size, then each option whose value
+/// ranks above the title's (`Setting::rank`); one whose title's value is
+/// not known yet is listed unless it is the lowest offered.
+fn show_above(opts: &[Opt]) {
+    let wanted = |key: &str| {
+        let o = opts.iter().find(|o| o.def.key == key)?;
+        o.wanted.map(|i| o.def.choices[i].value)
+    };
+    let mut list = Vec::new();
+    if wanted("upscaler") != Some(0.0) && wanted("upscaler_mode") == Some(1.0) {
+        list.push(("DLSS".to_owned(), "NATIVE".to_owned()));
+    }
+    for o in opts {
+        let Some(i) = o.wanted else { continue };
+        let choice = o.def.choices[i];
+        let Some(rank) = o.def.rank(choice.value) else { continue };
+        let above = match o.title.and_then(|t| o.def.rank(t)) {
+            Some(title) => rank > title + 1e-4,
+            None => o.def.choices.iter().filter_map(|c| o.def.rank(c.value)).any(|r| r < rank - 1e-4),
+        };
+        if above {
+            let value = match o.def.target {
+                Target::OutputSize { .. } => choice.text.to_owned(),
+                _ => choice.text.to_uppercase(),
+            };
+            list.push((o.def.short(), value));
+        }
+    }
+    larp_gpu::hud::above(&list);
+}
+
 /// Writes the file's text, through a new file put in its place.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
     let new = path.with_extension("ini.new");
@@ -237,6 +271,7 @@ pub fn load(path: PathBuf) {
             larp_gpu::set_present_size(width, height);
         }
     }
+    show_above(&opts);
     *state() = Some(State {
         path,
         file,
@@ -420,6 +455,10 @@ pub unsafe fn applying(block: *mut u8) {
                 larp_gpu::hud::frame_cap(fps as u32);
             }
         }
+    }
+    // The title's values are known from its first apply on.
+    if first {
+        show_above(&s.opts);
     }
 }
 

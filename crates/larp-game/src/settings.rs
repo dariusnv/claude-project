@@ -135,6 +135,56 @@ pub struct Setting {
     pub when: When,
 }
 
+impl Setting {
+    /// How good a value of the option is for the picture, higher better,
+    /// to tell a value above the title's own (the performance panel's list,
+    /// `larp_gpu::hud`); `None` for an option that is not about the
+    /// picture's quality, or has no such order. A size ranks by its pixels.
+    /// An option not named here ranks by its number.
+    pub fn rank(&self, v: f64) -> Option<f64> {
+        match self.key {
+            // The layer's upscaler is ranked apart (`larp_hle::settings`);
+            // the others are a matter of taste, of pacing, or of the work's
+            // order on the card, or have no reader.
+            "upscaler" | "upscaler_mode" | "reflex" | "scaling_mode" | "taa" | "motion_blur" | "motion_blur_limit"
+            | "motion_blur_scale" | "gamma" | "sync_interval" | "desired_fps" | "graphics_quality_preset"
+            | "async_compute_enabled" | "damage_models_enabled" | "texture_upgrades_a_frame" | "sharpen_intensity"
+            | "transfer_queues_enabled" | "texture_level_bias" => None,
+            // Lower is more detail.
+            "decoration_texture_shift" | "lens_flares_screen_res_div_exponent" | "small_cull_threshold" | "vrs_enabled" => {
+                Some(-v)
+            }
+            _ if let Target::OutputSize { .. } = self.target => {
+                let (w, h) = size_of(v);
+                Some(f64::from(w) * f64::from(h))
+            }
+            _ => Some(v),
+        }
+    }
+
+    /// Its name in the performance panel's list: short, in capitals.
+    pub fn short(&self) -> String {
+        let name = match self.key {
+            "frame_rate" => "fps cap",
+            "directional_shadow_quality" => "sun shadows",
+            "local_shadow_quality" => "local shadows",
+            "mirror_quality" => "mirrors",
+            "particle_quality" => "particles",
+            "reflection_quality" => "reflections",
+            "texture_quality" => "textures",
+            "pom_quality" => "parallax occlusion",
+            "rt_directional_shadows" => "rt sun shadows",
+            "rt_local_shadows" => "rt local shadows",
+            "rt_lod_light_shadows" => "rt distant lights",
+            "rt_dynamic_shadows" => "rt moving shadows",
+            "shadow_alpha_shadow_quality" => "see-through shadows",
+            "timecycle_quality" => "time of day",
+            _ => self.label.strip_suffix(" quality").unwrap_or(self.label),
+        };
+        name.to_uppercase()
+    }
+}
+
 const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }

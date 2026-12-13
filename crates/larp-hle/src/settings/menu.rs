@@ -171,6 +171,7 @@ fn apply(s: &mut State) -> Option<(PathBuf, String)> {
         (0, later) => format!("Saved {later} for the next start"),
         (now, later) => format!("Applied {now}, saved {later} for the next start"),
     };
+    super::show_above(&s.opts);
     Some((s.path.clone(), s.file.text()))
 }
 
