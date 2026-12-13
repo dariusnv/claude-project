@@ -744,36 +744,118 @@ fn give_back(v: Vec<u8>) {
 
 const NOT_WATCHED: u8 = 2;
 
-// Fixed-size equality compiles to two SIMD comparisons on Windows x64.
-// Only the first or last unequal chunk needs a byte-wise search.
-const DIFF_CHUNK: usize = 32;
+const _: () = assert!(
+    cfg!(target_feature = "avx512f")
+        && cfg!(target_feature = "avx512bw")
+        && cfg!(target_feature = "bmi1")
+        && cfg!(target_feature = "lzcnt")
+);
 
 /// Where `a` and `b` first differ within their common length.
 fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
-    let len = a.len().min(b.len());
-    let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
-    let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
-    let (offset, a, b) = match a_chunks.iter().zip(b_chunks).position(|(x, y)| x != y) {
-        Some(i) => (i * DIFF_CHUNK, &a_chunks[i][..], &b_chunks[i][..]),
-        None => (len - a_tail.len(), a_tail, b_tail),
+    use std::arch::x86_64::{
+        _mm512_cmpneq_epi8_mask, _mm512_loadu_si512, _mm512_mask_cmpneq_epi8_mask,
+        _mm512_maskz_loadu_epi8,
     };
-    a.iter().zip(b).position(|(x, y)| x != y).map(|i| offset + i)
+    let len = a.len().min(b.len());
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: every load stays within `len <= a.len(), b.len()`; masked tail
+    // loads suppress faults on inactive lanes for `rem in 1..64`.
+    unsafe {
+        while i + 128 <= len {
+            let a0 = _mm512_loadu_si512(ap.add(i).cast());
+            let b0 = _mm512_loadu_si512(bp.add(i).cast());
+            let a1 = _mm512_loadu_si512(ap.add(i + 64).cast());
+            let b1 = _mm512_loadu_si512(bp.add(i + 64).cast());
+            let m0 = _mm512_cmpneq_epi8_mask(a0, b0);
+            let m1 = _mm512_cmpneq_epi8_mask(a1, b1);
+            if (m0 | m1) != 0 {
+                return Some(if m0 != 0 {
+                    i + m0.trailing_zeros() as usize
+                } else {
+                    i + 64 + m1.trailing_zeros() as usize
+                });
+            }
+            i += 128;
+        }
+        if i + 64 <= len {
+            let m0 = _mm512_cmpneq_epi8_mask(
+                _mm512_loadu_si512(ap.add(i).cast()),
+                _mm512_loadu_si512(bp.add(i).cast()),
+            );
+            if m0 != 0 {
+                return Some(i + m0.trailing_zeros() as usize);
+            }
+            i += 64;
+        }
+        let rem = len - i;
+        if rem != 0 {
+            let k = (1u64 << rem) - 1;
+            let a0 = _mm512_maskz_loadu_epi8(k, ap.add(i).cast());
+            let b0 = _mm512_maskz_loadu_epi8(k, bp.add(i).cast());
+            let m0 = _mm512_mask_cmpneq_epi8_mask(k, a0, b0);
+            if m0 != 0 {
+                return Some(i + m0.trailing_zeros() as usize);
+            }
+        }
+    }
+    None
 }
 
 /// Where `a` and `b` last differ within their common length.
 fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::{
+        _mm512_cmpneq_epi8_mask, _mm512_loadu_si512, _mm512_mask_cmpneq_epi8_mask,
+        _mm512_maskz_loadu_epi8,
+    };
     let len = a.len().min(b.len());
-    let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
-    let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
-    if let Some(i) = a_tail.iter().zip(b_tail).rposition(|(x, y)| x != y) {
-        return Some(len - a_tail.len() + i);
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut i = len;
+    // SAFETY: every load stays within `len <= a.len(), b.len()`; masked tail
+    // loads suppress faults on inactive lanes for `rem in 1..64`.
+    unsafe {
+        let rem = len & 63;
+        if rem != 0 {
+            i -= rem;
+            let k = (1u64 << rem) - 1;
+            let a0 = _mm512_maskz_loadu_epi8(k, ap.add(i).cast());
+            let b0 = _mm512_maskz_loadu_epi8(k, bp.add(i).cast());
+            let m0 = _mm512_mask_cmpneq_epi8_mask(k, a0, b0);
+            if m0 != 0 {
+                return Some(i + (63 - m0.leading_zeros() as usize));
+            }
+        }
+        while i >= 128 {
+            i -= 128;
+            let a1 = _mm512_loadu_si512(ap.add(i + 64).cast());
+            let b1 = _mm512_loadu_si512(bp.add(i + 64).cast());
+            let a0 = _mm512_loadu_si512(ap.add(i).cast());
+            let b0 = _mm512_loadu_si512(bp.add(i).cast());
+            let m1 = _mm512_cmpneq_epi8_mask(a1, b1);
+            let m0 = _mm512_cmpneq_epi8_mask(a0, b0);
+            if (m0 | m1) != 0 {
+                return Some(if m1 != 0 {
+                    i + 64 + (63 - m1.leading_zeros() as usize)
+                } else {
+                    i + (63 - m0.leading_zeros() as usize)
+                });
+            }
+        }
+        if i >= 64 {
+            i -= 64;
+            let m0 = _mm512_cmpneq_epi8_mask(
+                _mm512_loadu_si512(ap.add(i).cast()),
+                _mm512_loadu_si512(bp.add(i).cast()),
+            );
+            if m0 != 0 {
+                return Some(i + (63 - m0.leading_zeros() as usize));
+            }
+        }
     }
-    let chunk = a_chunks.iter().zip(b_chunks).rposition(|(x, y)| x != y)?;
-    a_chunks[chunk]
-        .iter()
-        .zip(&b_chunks[chunk])
-        .rposition(|(x, y)| x != y)
-        .map(|i| chunk * DIFF_CHUNK + i)
+    None
 }
 
 /// The unit shader writes are looked for and put back in.
@@ -987,7 +1069,7 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
 /// (offset, bytes), as [`Shadow::relay_merge`] takes them; found on several
 /// threads.
 pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, usize)>> {
-    find_pieces(scans(work), |now, old| (now != old).then_some(now.len()))
+    find_pieces(scans(work), |now, old| first_difference(now, old).is_some().then_some(now.len()))
 }
 
 /// [`find_all`], each piece with where in it its bytes first and last
@@ -1145,69 +1227,94 @@ fn back_piece(
     (!runs.is_empty()).then_some(first)
 }
 
-#[target_feature(enable = "avx2")]
-unsafe fn changed_runs_avx2(now: &[u8], was: &[u8], mut run: impl FnMut(usize, usize)) {
-    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+/// The runs of bytes where `now` differs from `was` (of one length), as
+/// (offset, bytes) in order, each given to `run`: every differing byte is
+/// in a run and no equal byte is.
+fn changed_runs(now: &[u8], was: &[u8], mut run: impl FnMut(usize, usize)) {
+    use std::arch::x86_64::{
+        _mm512_cmpneq_epi8_mask, _mm512_loadu_si512, _mm512_mask_cmpneq_epi8_mask,
+        _mm512_maskz_loadu_epi8,
+    };
+
+    #[inline(always)]
+    fn drain_mask(base: usize, mut diff: u64, open: &mut usize, run: &mut impl FnMut(usize, usize)) {
+        if *open != usize::MAX {
+            if diff == u64::MAX {
+                return;
+            }
+            let eq_at = (!diff).trailing_zeros() as usize;
+            run(*open, base + eq_at - *open);
+            *open = usize::MAX;
+            if eq_at > 0 {
+                diff &= !((1u64 << eq_at) - 1);
+            }
+        }
+        while diff != 0 {
+            let start = diff.trailing_zeros() as usize;
+            let ones = (!(diff >> start)).trailing_zeros() as usize;
+            if start + ones == 64 {
+                *open = base + start;
+                return;
+            }
+            run(base + start, ones);
+            diff &= !(((1u64 << ones) - 1) << start);
+        }
+    }
 
     let n = now.len().min(was.len());
     let now_ptr = now.as_ptr();
     let was_ptr = was.as_ptr();
-    let mut i = 0;
-    while i < n {
-        // Skip equal bytes 32 at a time using AVX2 unaligned loads.
-        while i + 32 <= n {
-            // SAFETY: i + 32 <= n <= now.len(), was.len(), and _mm256_loadu_si256
-            // permits arbitrary byte alignment.
-            let eq = unsafe {
-                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
-                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
-                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
-            };
-            if eq == u32::MAX {
-                i += 32;
+    let mut i = 0usize;
+    let mut open = usize::MAX;
+    // SAFETY: every load stays within `n <= now.len(), was.len()`; masked tail
+    // loads suppress faults on inactive lanes for `rem in 1..64`.
+    unsafe {
+        while i + 128 <= n {
+            let a0 = _mm512_loadu_si512(now_ptr.add(i).cast());
+            let b0 = _mm512_loadu_si512(was_ptr.add(i).cast());
+            let a1 = _mm512_loadu_si512(now_ptr.add(i + 64).cast());
+            let b1 = _mm512_loadu_si512(was_ptr.add(i + 64).cast());
+            let m0 = _mm512_cmpneq_epi8_mask(a0, b0);
+            let m1 = _mm512_cmpneq_epi8_mask(a1, b1);
+            if (m0 | m1) == 0 {
+                if open != usize::MAX {
+                    run(open, i - open);
+                    open = usize::MAX;
+                }
             } else {
-                i += (!eq).trailing_zeros() as usize;
-                break;
+                if m0 != 0 || open != usize::MAX {
+                    drain_mask(i, m0, &mut open, &mut run);
+                }
+                if m1 != 0 || open != usize::MAX {
+                    drain_mask(i + 64, m1, &mut open, &mut run);
+                }
+            }
+            i += 128;
+        }
+        if i + 64 <= n {
+            let m0 = _mm512_cmpneq_epi8_mask(
+                _mm512_loadu_si512(now_ptr.add(i).cast()),
+                _mm512_loadu_si512(was_ptr.add(i).cast()),
+            );
+            if m0 != 0 || open != usize::MAX {
+                drain_mask(i, m0, &mut open, &mut run);
+            }
+            i += 64;
+        }
+        let rem = n - i;
+        if rem != 0 {
+            let k = (1u64 << rem) - 1;
+            let a0 = _mm512_maskz_loadu_epi8(k, now_ptr.add(i).cast());
+            let b0 = _mm512_maskz_loadu_epi8(k, was_ptr.add(i).cast());
+            let m0 = _mm512_mask_cmpneq_epi8_mask(k, a0, b0);
+            if m0 != 0 || open != usize::MAX {
+                drain_mask(i, m0, &mut open, &mut run);
             }
         }
-        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
-            i += 8;
+        if open != usize::MAX {
+            run(open, n - open);
         }
-        while i < n && now[i] == was[i] {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let first = i;
-        // Skip differing bytes 32 at a time using AVX2 unaligned loads.
-        while i + 32 <= n {
-            // SAFETY: i + 32 <= n <= now.len(), was.len().
-            let eq = unsafe {
-                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
-                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
-                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
-            };
-            if eq == 0 {
-                i += 32;
-            } else {
-                i += eq.trailing_zeros() as usize;
-                break;
-            }
-        }
-        while i < n && now[i] != was[i] {
-            i += 1;
-        }
-        run(first, i - first);
     }
-}
-
-/// The runs of bytes where `now` differs from `was` (of one length), as
-/// (offset, bytes) in order, each given to `run`: every differing byte is
-/// in a run and no equal byte is.
-fn changed_runs(now: &[u8], was: &[u8], run: impl FnMut(usize, usize)) {
-    // SAFETY: the one machine's CPU (a Ryzen 7 7800X3D) has AVX2.
-    unsafe { changed_runs_avx2(now, was, run) }
 }
 
 
