@@ -41,7 +41,7 @@ pub enum Target {
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
     /// The title's people and vehicles as a part of its own
-    /// (`larp_gpu::density`), as a scale.
+    /// (`larp_gpu::density`): a scale, or `larp_gpu::density::AUTO`.
     CrowdDensity,
     TrafficDensity,
 }
@@ -200,7 +200,8 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
-/// The crowd and traffic densities offered (vodka's).
+/// The crowd and traffic densities offered (vodka's), and `auto`, whose
+/// value is `larp_gpu::density::AUTO`.
 const DENSITY: &[Choice] = &[
     c("0%", 0.0),
     c("10%", 0.1),
@@ -213,6 +214,7 @@ const DENSITY: &[Choice] = &[
     c("100%", 1.0),
     c("125%", 1.25),
     c("150%", 1.5),
+    c("auto", -1.0),
 ];
 
 const fn field(at: usize, kind: Kind) -> Target {
@@ -399,7 +401,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "crowd_density",
         page: Page::Picture,
         label: "Crowd density",
-        about: "People walking about and at scenario points, as a part of the title's own (fewer cost less CPU). Changes go at once, but a density other than 100% at the start places its hooks.",
+        about: "People walking about and at scenario points, as a part of the title's own (fewer cost less CPU). Auto: 100% while the frames keep up with the cap, down to 50% by 5% steps while the CPU misses it, back up when it has room. Changes go at once, but a density other than 100% at the start places its hooks.",
         target: Target::CrowdDensity,
         choices: DENSITY,
         when: When::Now,
@@ -408,7 +410,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "traffic_density",
         page: Page::Picture,
         label: "Traffic density",
-        about: "Vehicles on the roads and parked, as a part of the title's own (fewer cost less CPU). Changes go at once, but a density other than 100% at the start places its hooks.",
+        about: "Vehicles on the roads and parked, as a part of the title's own (fewer cost less CPU). Auto: 100% while the frames keep up with the cap, down to 50% by 5% steps while the CPU misses it, back up when it has room. Changes go at once, but a density other than 100% at the start places its hooks.",
         target: Target::TrafficDensity,
         choices: DENSITY,
         when: When::Now,
