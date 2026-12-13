@@ -2640,6 +2640,12 @@ pub(crate) fn texture_use(view: &View) -> Option<TextureUse> {
 /// came; grey is no colour and a flat normal there. sRGB colour (albedo,
 /// emissive: zeros are black, and no light) and every other format (depth,
 /// masks, float and integer data) keep zeros.
+///
+/// The grey has alpha 0, as the zeros had: at 0x80 a texture whose alpha is
+/// its cover passed a test at one half and blended half way, a grey card
+/// or square where the surface is not there yet (MiniXS #420: smoke
+/// billboards, cutouts). A format with no alpha channel reads 1 there, as
+/// its own texture will.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static ID3D12Resource> {
     const TEXTURE2D: u32 = 4;
     let words = match view {
@@ -2647,31 +2653,31 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static 
         View::Placed(false, resource, desc) if resource[0] != 1 => Some(&desc[..]),
         _ => None,
     };
-    let grey = words.is_some_and(|w| {
-        w.len() >= 2
-            && w[1] == TEXTURE2D
-            && matches!(
-                DXGI_FORMAT(crate::resource::pc_format(w[0]) as i32),
-                DXGI_FORMAT_R8G8B8A8_UNORM
-                    | DXGI_FORMAT_B8G8R8A8_UNORM
-                    | DXGI_FORMAT_B8G8R8X8_UNORM
-                    | DXGI_FORMAT_R8G8_UNORM
-                    | DXGI_FORMAT_BC1_UNORM
-                    | DXGI_FORMAT_BC2_UNORM
-                    | DXGI_FORMAT_BC3_UNORM
-                    | DXGI_FORMAT_BC5_UNORM
-                    | DXGI_FORMAT_BC7_UNORM
-            )
+    // Whether the format has an alpha channel, for those that read grey.
+    let alpha = words.filter(|w| w.len() >= 2 && w[1] == TEXTURE2D).and_then(|w| {
+        match DXGI_FORMAT(crate::resource::pc_format(w[0]) as i32) {
+            DXGI_FORMAT_R8G8B8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_BC1_UNORM
+            | DXGI_FORMAT_BC2_UNORM
+            | DXGI_FORMAT_BC3_UNORM
+            | DXGI_FORMAT_BC7_UNORM => Some(true),
+            DXGI_FORMAT_B8G8R8X8_UNORM | DXGI_FORMAT_R8G8_UNORM | DXGI_FORMAT_BC5_UNORM => Some(false),
+            _ => None,
+        }
     });
     let host = host();
-    let Some((host, texture)) = host.and_then(|h| h.neutral.as_ref().map(|t| (h, t))).filter(|_| grey) else {
+    let Some((host, texture, alpha)) = host.and_then(|h| Some((h, h.neutral.as_ref()?, alpha?))) else {
         null_for(view, at);
         return None;
     };
+    /// Red, green and blue as they are, alpha 1
+    /// (`D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 1, 2, FORCE_VALUE_1)`).
+    const ALPHA_ONE: u32 = 1 << 3 | 2 << 6 | 5 << 9 | 1 << 12;
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Shader4ComponentMapping: if alpha { D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING } else { ALPHA_ONE },
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
             Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
         },

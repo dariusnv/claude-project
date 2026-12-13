@@ -140,8 +140,8 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
-    /// A 1x1 mid-grey texture in the shader-read state, made with the
-    /// device: what a plain 2D texture slot with no texture to show yet
+    /// A 1x1 mid-grey texture of alpha 0 in the shader-read state, made with
+    /// the device: what a plain 2D texture slot with no texture to show yet
     /// reads (`crate::descriptor::host` `neutral_for`). None if it could
     /// not be made: such slots read null.
     pub(crate) neutral: Option<ID3D12Resource>,
@@ -1383,8 +1383,8 @@ fn create() -> windows::core::Result<Host> {
     }
 }
 
-/// [`Host::neutral`]: a 1x1 `R8G8B8A8_UNORM` texture of mid-grey (0x80),
-/// its texel copied on `queue` (the graphics queue, before anything else is
+/// [`Host::neutral`]: a 1x1 `R8G8B8A8_UNORM` texture of mid-grey (0x80)
+/// with alpha 0, its texel copied on `queue` (the graphics queue, before anything else is
 /// sent to it) and taken to the shader-read state there; waited for.
 unsafe fn make_neutral_texture(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> windows::core::Result<ID3D12Resource> {
     const READ: D3D12_RESOURCE_STATES =
@@ -1437,7 +1437,8 @@ unsafe fn make_neutral_texture(device: &ID3D12Device, queue: &ID3D12CommandQueue
         let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, 256)?;
         let mut data = std::ptr::null_mut();
         from.Map(0, None, Some(&mut data))?;
-        std::ptr::write_bytes(data.cast::<u8>(), 0x80, 4);
+        // Grey with no alpha: a texture not there yet covers nothing.
+        data.cast::<[u8; 4]>().write([0x80, 0x80, 0x80, 0x00]);
         from.Unmap(0, None);
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
         let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
