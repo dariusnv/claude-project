@@ -554,6 +554,22 @@ struct Voice {
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
+    /// The head of a frame that ran past the end of the input it began in,
+    /// read on at the start of the next input.
+    head: Option<Head>,
+}
+
+/// The head of a frame that runs past the end of its input buffer: that
+/// buffer's packets from the frame's own on, and the frame's first bit in
+/// them.
+struct Head {
+    packets: Vec<u8>,
+    at: usize,
+    /// The read position (word 2, bits 0-25) when the frame ran past the
+    /// end. The next input goes on with the frame when it is read from its
+    /// start (below 32: the other input, switched to) or from here still
+    /// (the same input, refilled in place); another position is a seek.
+    offset: u32,
 }
 
 const SLOT_INACTIVE: u8 = 0;
@@ -748,6 +764,7 @@ impl Xma {
             frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
+            head: None,
         });
         slot.state.store(SLOT_ACTIVE, Ordering::Release);
         drop(voice);
@@ -920,12 +937,16 @@ fn decode_frame(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             // buffer for the context after this one (the decoder keeps it
             // too, should the title refill this one); without a buffer, the
             // overlap tail, then nothing.
-            if let Some(decoder) = &mut voice.decoder
-                && !save_carry(context.words, decoder)
-            {
-                voice.scratch.clear();
-                decoder.flush(&mut voice.scratch);
-                voice.pcm.extend(&voice.scratch);
+            let carried = voice.decoder.as_ref().is_some_and(|decoder| save_carry(context.words, decoder));
+            if !carried {
+                if let Some(decoder) = &mut voice.decoder {
+                    voice.scratch.clear();
+                    decoder.flush(&mut voice.scratch);
+                    voice.pcm.extend(&voice.scratch);
+                }
+                // The decoder starts over, so a frame across the gap goes
+                // with its state.
+                voice.head = None;
             }
             voice.ended = true;
             context.set_field(2, 26, 5, INPUT_INVALID);
@@ -940,16 +961,36 @@ fn decode_frame(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
+    // The frame the last input ended in the middle of goes on at this one's
+    // start, if this one is read from there. (Taken first: a head is never
+    // kept for an input after this one.)
+    let head = voice.head.take();
     let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
+    if let Some(head) = head {
+        let offset = context.field(2, 0, 26);
+        if (offset < 32 || offset == head.offset) && decode_across(context, voice, current, &data, head) {
+            return true;
+        }
+    }
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
         at = 32 + xma::packet(&data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
     let Some(frame) = xma::read_frame_into(&data, at, &mut voice.frame_buf) else {
-        // This input is used up.
+        // This input is used up. A frame that runs past its end goes on in
+        // the next input, unless the voice loops (its loop end and start
+        // are this input's bits).
+        if context.field(0, 12, 8) == 0 && xma::crosses_end(&data, at, &mut voice.frame_buf) {
+            let first = at / (xma::PACKET_BYTES * 8);
+            voice.head = Some(Head {
+                packets: data[first * xma::PACKET_BYTES..].to_vec(),
+                at: at % (xma::PACKET_BYTES * 8),
+                offset: context.field(2, 0, 26),
+            });
+        }
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
@@ -981,6 +1022,33 @@ fn decode_frame(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         // this one, its last.
         voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
     }
+    if next == 0 {
+        context.set_field(0, 20 + current, 1, 0);
+    }
+    context.set_field(2, 0, 26, next as u32);
+    true
+}
+
+/// Decodes the frame whose head the last input ended with on into `data`,
+/// the start of input `current`, and sets the read position after it;
+/// false when the input does not go on with it: the input is then read as
+/// before, the frame dropped.
+fn decode_across(context: &mut DecoderContext<'_>, voice: &mut Voice, current: u32, data: &[u8], head: Head) -> bool {
+    let seam = head.packets.len() / xma::PACKET_BYTES;
+    let mut joined = head.packets;
+    joined.extend_from_slice(data);
+    let Ok(frame) = xma::read_frame_across(&joined, head.at, seam, &mut voice.frame_buf) else {
+        return false;
+    };
+    let channels = context.channels();
+    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
+    voice.scratch.clear();
+    let _ = decoder.decode(&voice.frame_buf, frame.bits, &mut voice.scratch);
+    let skip = (voice.skip * channels).min(voice.scratch.len());
+    voice.skip -= skip / channels;
+    voice.pcm.extend(&voice.scratch[skip..]);
+    // Where the next frame is, in this input.
+    let next = frame.next.map_or(0, |n| n - seam * xma::PACKET_BYTES * 8);
     if next == 0 {
         context.set_field(0, 20 + current, 1, 0);
     }
