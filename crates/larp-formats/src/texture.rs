@@ -1336,6 +1336,8 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
     ly
 }
 
+const _: () = assert!(cfg!(target_feature = "avx512f"));
+
 #[inline(always)]
 fn detile_strip_4x16<const BLOCK_LINES: usize>(
     tile64: &[[u8; 64]],
@@ -1344,25 +1346,67 @@ fn detile_strip_4x16<const BLOCK_LINES: usize>(
     dst: &mut [u8],
     row_pitch: usize,
 ) {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm_storeu_si128, _mm512_loadu_si512, _mm512_shuffle_i64x2,
+        _mm512_storeu_si512,
+    };
     let mask = BLOCK_LINES - 1;
     let n = col_strips.len();
     let strip_bytes = n * 16;
-    let (row0, rest) = dst.split_at_mut(row_pitch);
-    let (row1, rest) = rest.split_at_mut(row_pitch);
-    let (row2, row3) = rest.split_at_mut(row_pitch);
-    let d0 = row0[..strip_bytes].as_chunks_mut::<16>().0;
-    let d1 = row1[..strip_bytes].as_chunks_mut::<16>().0;
-    let d2 = row2[..strip_bytes].as_chunks_mut::<16>().0;
-    let d3 = row3[..strip_bytes].as_chunks_mut::<16>().0;
     assert!(tile64.len() == BLOCK_LINES);
-    assert!(d0.len() == n && d1.len() == n && d2.len() == n && d3.len() == n);
-    for i in 0..n {
-        let idx = y_line | usize::from(col_strips[i]);
-        let chunks = tile64[idx & mask].as_chunks::<16>().0;
-        d0[i] = chunks[0];
-        d1[i] = chunks[1];
-        d2[i] = chunks[2];
-        d3[i] = chunks[3];
+    assert!(row_pitch >= strip_bytes);
+    assert!(
+        row_pitch
+            .checked_mul(3)
+            .and_then(|o| o.checked_add(strip_bytes))
+            .is_some_and(|need| dst.len() >= need)
+    );
+    let tile_ptr = tile64.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    let mut i = 0usize;
+    // SAFETY: `tile64.len() == BLOCK_LINES` (power of two, so `idx & mask < BLOCK_LINES`),
+    // `dst` covers `3 * row_pitch + n * 16` bytes with non-overlapping rows (`row_pitch >= n * 16`),
+    // and AVX-512F is enabled for the build (asserted above).
+    unsafe {
+        let r0 = dst_ptr;
+        let r1 = dst_ptr.add(row_pitch);
+        let r2 = dst_ptr.add(2 * row_pitch);
+        let r3 = dst_ptr.add(3 * row_pitch);
+        while i + 4 <= n {
+            let idx0 = (y_line | usize::from(*col_strips.get_unchecked(i))) & mask;
+            let idx1 = (y_line | usize::from(*col_strips.get_unchecked(i + 1))) & mask;
+            let idx2 = (y_line | usize::from(*col_strips.get_unchecked(i + 2))) & mask;
+            let idx3 = (y_line | usize::from(*col_strips.get_unchecked(i + 3))) & mask;
+            let z0 = _mm512_loadu_si512(tile_ptr.add(idx0).cast());
+            let z1 = _mm512_loadu_si512(tile_ptr.add(idx1).cast());
+            let z2 = _mm512_loadu_si512(tile_ptr.add(idx2).cast());
+            let z3 = _mm512_loadu_si512(tile_ptr.add(idx3).cast());
+            // Transpose 4x4 of 128-bit lanes so each row gets one 64-byte store.
+            let t0 = _mm512_shuffle_i64x2::<0x44>(z0, z1);
+            let t1 = _mm512_shuffle_i64x2::<0xEE>(z0, z1);
+            let t2 = _mm512_shuffle_i64x2::<0x44>(z2, z3);
+            let t3 = _mm512_shuffle_i64x2::<0xEE>(z2, z3);
+            let o0 = _mm512_shuffle_i64x2::<0x88>(t0, t2);
+            let o1 = _mm512_shuffle_i64x2::<0xDD>(t0, t2);
+            let o2 = _mm512_shuffle_i64x2::<0x88>(t1, t3);
+            let o3 = _mm512_shuffle_i64x2::<0xDD>(t1, t3);
+            let off = i * 16;
+            _mm512_storeu_si512(r0.add(off).cast(), o0);
+            _mm512_storeu_si512(r1.add(off).cast(), o1);
+            _mm512_storeu_si512(r2.add(off).cast(), o2);
+            _mm512_storeu_si512(r3.add(off).cast(), o3);
+            i += 4;
+        }
+        while i < n {
+            let idx = (y_line | usize::from(*col_strips.get_unchecked(i))) & mask;
+            let src = tile_ptr.add(idx).cast::<u8>();
+            let off = i * 16;
+            _mm_storeu_si128(r0.add(off).cast(), _mm_loadu_si128(src.cast()));
+            _mm_storeu_si128(r1.add(off).cast(), _mm_loadu_si128(src.add(16).cast()));
+            _mm_storeu_si128(r2.add(off).cast(), _mm_loadu_si128(src.add(32).cast()));
+            _mm_storeu_si128(r3.add(off).cast(), _mm_loadu_si128(src.add(48).cast()));
+            i += 1;
+        }
     }
 }
 
@@ -1374,22 +1418,64 @@ fn tile_strip_4x16<const BLOCK_LINES: usize>(
     src: &[u8],
     row_pitch: usize,
 ) {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm_storeu_si128, _mm512_loadu_si512, _mm512_shuffle_i64x2,
+        _mm512_storeu_si512,
+    };
     let mask = BLOCK_LINES - 1;
     let n = col_strips.len();
     let strip_bytes = n * 16;
-    let s0 = src[..strip_bytes].as_chunks::<16>().0;
-    let s1 = src[row_pitch..][..strip_bytes].as_chunks::<16>().0;
-    let s2 = src[2 * row_pitch..][..strip_bytes].as_chunks::<16>().0;
-    let s3 = src[3 * row_pitch..][..strip_bytes].as_chunks::<16>().0;
     assert!(tile64.len() == BLOCK_LINES);
-    assert!(s0.len() == n && s1.len() == n && s2.len() == n && s3.len() == n);
-    for i in 0..n {
-        let idx = y_line | usize::from(col_strips[i]);
-        let chunks = tile64[idx & mask].as_chunks_mut::<16>().0;
-        chunks[0] = s0[i];
-        chunks[1] = s1[i];
-        chunks[2] = s2[i];
-        chunks[3] = s3[i];
+    assert!(
+        row_pitch
+            .checked_mul(3)
+            .and_then(|o| o.checked_add(strip_bytes))
+            .is_some_and(|need| src.len() >= need)
+    );
+    let tile_ptr = tile64.as_mut_ptr();
+    let src_ptr = src.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: `tile64.len() == BLOCK_LINES` (power of two, so `idx & mask < BLOCK_LINES`),
+    // `src` covers `3 * row_pitch + n * 16` bytes, and AVX-512F is enabled (asserted above).
+    unsafe {
+        let r0 = src_ptr;
+        let r1 = src_ptr.add(row_pitch);
+        let r2 = src_ptr.add(2 * row_pitch);
+        let r3 = src_ptr.add(3 * row_pitch);
+        while i + 4 <= n {
+            let off = i * 16;
+            let z0 = _mm512_loadu_si512(r0.add(off).cast());
+            let z1 = _mm512_loadu_si512(r1.add(off).cast());
+            let z2 = _mm512_loadu_si512(r2.add(off).cast());
+            let z3 = _mm512_loadu_si512(r3.add(off).cast());
+            let t0 = _mm512_shuffle_i64x2::<0x44>(z0, z1);
+            let t1 = _mm512_shuffle_i64x2::<0xEE>(z0, z1);
+            let t2 = _mm512_shuffle_i64x2::<0x44>(z2, z3);
+            let t3 = _mm512_shuffle_i64x2::<0xEE>(z2, z3);
+            let o0 = _mm512_shuffle_i64x2::<0x88>(t0, t2);
+            let o1 = _mm512_shuffle_i64x2::<0xDD>(t0, t2);
+            let o2 = _mm512_shuffle_i64x2::<0x88>(t1, t3);
+            let o3 = _mm512_shuffle_i64x2::<0xDD>(t1, t3);
+            let idx0 = (y_line | usize::from(*col_strips.get_unchecked(i))) & mask;
+            let idx1 = (y_line | usize::from(*col_strips.get_unchecked(i + 1))) & mask;
+            let idx2 = (y_line | usize::from(*col_strips.get_unchecked(i + 2))) & mask;
+            let idx3 = (y_line | usize::from(*col_strips.get_unchecked(i + 3))) & mask;
+            _mm512_storeu_si512(tile_ptr.add(idx0).cast(), o0);
+            _mm512_storeu_si512(tile_ptr.add(idx1).cast(), o1);
+            _mm512_storeu_si512(tile_ptr.add(idx2).cast(), o2);
+            _mm512_storeu_si512(tile_ptr.add(idx3).cast(), o3);
+            i += 4;
+        }
+        while i < n {
+            let idx = (y_line | usize::from(*col_strips.get_unchecked(i))) & mask;
+            let dst = tile_ptr.add(idx).cast::<u8>();
+            let off = i * 16;
+            _mm_storeu_si128(dst.cast(), _mm_loadu_si128(r0.add(off).cast()));
+            _mm_storeu_si128(dst.add(16).cast(), _mm_loadu_si128(r1.add(off).cast()));
+            _mm_storeu_si128(dst.add(32).cast(), _mm_loadu_si128(r2.add(off).cast()));
+            _mm_storeu_si128(dst.add(48).cast(), _mm_loadu_si128(r3.add(off).cast()));
+            i += 1;
+        }
     }
 }
 
