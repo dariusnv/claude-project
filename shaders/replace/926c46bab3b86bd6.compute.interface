@@ -1,0 +1,9 @@
+# 926c46bab3b86bd6.compute.hlsl (CS_TransmissionVolumetricsSubmerged): for when the program does not translate;
+# the interface is the console layout's (the tables, t252, t253) and these lines. Sampler words from the
+# replacement's own declarations (s0-s5; s4 compares).
+sampler 0 00000092 00c00000 14000000 00000000
+sampler 1 00000092 00c00000 14500000 00000000
+sampler 2 00000000 00c00000 18500000 00000000
+sampler 3 000001b6 00c00000 18500000 00000000
+sampler 4 00003092 00c00000 18500000 00000000 compare
+sampler 5 00000092 00c00000 18500000 00000000
