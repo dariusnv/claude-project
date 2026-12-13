@@ -73,18 +73,20 @@ pub enum MoveError {
 }
 
 /// What the image's headers say that the search needs.
-struct Layout {
+pub(crate) struct Layout {
     /// Executable sections, as offsets in the image.
-    code: Vec<Range<u32>>,
+    pub(crate) code: Vec<Range<u32>>,
     /// The function table: (begin, end), sorted.
-    functions: Vec<(u32, u32)>,
+    pub(crate) functions: Vec<(u32, u32)>,
     /// Offsets in the image of its absolute 64-bit pointers.
     pointers: Vec<u32>,
+    /// The function table's offset in the image and its length in bytes.
+    pub(crate) table: (u32, u32),
 }
 
 /// # Safety
 /// `base` is a mapped PE32+ image.
-unsafe fn layout(base: usize) -> Option<Layout> {
+pub(crate) unsafe fn layout(base: usize) -> Option<Layout> {
     // SAFETY: the headers of a mapped image, each read inside its first
     // page or where the headers say a directory lies.
     unsafe {
@@ -109,6 +111,7 @@ unsafe fn layout(base: usize) -> Option<Layout> {
             }
         }
         let (table, size) = directory(3);
+        let function_table = (table, size);
         let mut functions: Vec<(u32, u32)> = (0..size as usize / 12)
             .map(|i| (u32_at(table as usize + 12 * i), u32_at(table as usize + 12 * i + 4)))
             .filter(|&(b, e)| b < e)
@@ -132,7 +135,7 @@ unsafe fn layout(base: usize) -> Option<Layout> {
             }
             at += block;
         }
-        Some(Layout { code, functions, pointers })
+        Some(Layout { code, functions, pointers, table: function_table })
     }
 }
 

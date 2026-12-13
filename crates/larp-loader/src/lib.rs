@@ -21,6 +21,7 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+mod addloop;
 mod detour;
 mod hooks;
 pub mod prepare;
@@ -34,6 +35,7 @@ mod thunks;
 mod tls;
 mod windows;
 
+pub use addloop::add_loops;
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};

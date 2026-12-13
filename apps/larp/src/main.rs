@@ -13,6 +13,7 @@ mod nvprofile;
 mod pieces;
 mod run;
 mod subrender;
+mod title_patches;
 
 use std::path::PathBuf;
 
