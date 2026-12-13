@@ -857,6 +857,31 @@ fn make_feature(
     })
 }
 
+/// The `dlss_reactive_mask` option is off ([`ask_reactive`]).
+static REACTIVE_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Whether an evaluation is given the title's reactive mask (the layer's
+/// settings; on unless asked otherwise). Taken up by the next dispatch.
+pub fn ask_reactive(on: bool) {
+    REACTIVE_OFF.store(!on, Relaxed);
+}
+
+/// The legacy state of an `FfxApiResourceState` (`ffx_api.h`), as
+/// FidelityFX's own D3D12 code reads it.
+fn ffx_state(state: u32) -> u32 {
+    const MAP: [(u32, u32); 8] = [
+        (1 << 1, 0x8),   // unordered access
+        (1 << 2, 0x40),  // compute read
+        (1 << 3, 0x80),  // pixel read
+        (1 << 4, 0x800), // copy source
+        (1 << 5, 0x400), // copy destination
+        (1 << 6, 0x200), // indirect argument
+        (1 << 8, 0x4),   // render target
+        (1 << 9, 0x10),  // depth attachment
+    ];
+    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
+}
+
 /// A title resource's host copy, made readable as a draw's shader view is
 /// (`draw.rs` `readable`): the title hands its upscaler inputs in a layout
 /// shaders read them in.
@@ -904,6 +929,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    // The title's reactive mask (where the frame's own colour is to win
+    // over the history: fog, particles, water) and the state it is handed
+    // in, which FidelityFX reads it from: the resource's last field.
+    let reactive = if REACTIVE_OFF.load(Relaxed) { std::ptr::null_mut() } else { resource(0xD8) };
+    let reactive_from = ffx_state(read(desc, 0xD8 + 0x28));
     let jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
@@ -966,6 +996,23 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        // The mask in a layout the evaluation reads, there and back, as
+        // FidelityFX takes its inputs from the states they are handed in:
+        // nothing for one handed in a state shaders read it in, or in the
+        // common one. Behind the returns above, so none is left half way.
+        const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+        let moved = (reactive_from != 0 && reactive_from & 0xc0 == 0 && crate::resource::host_side(reactive).is_some()).then(|| {
+            crate::barriers::Transition {
+                resource: reactive as usize,
+                subresource: u32::MAX,
+                before: reactive_from,
+                after: NON_PIXEL_SHADER_RESOURCE,
+            }
+        });
+        if let Some(there) = moved {
+            crate::barriers::title_transitions(list, &[there]);
+        }
+        let mask = input(list, reactive);
         let map = Map { params: feature.params as *mut Params };
         let result = {
             let _held = lock();
@@ -975,6 +1022,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask.unwrap_or(std::ptr::null_mut()));
             // No number NGX cannot take reaches it: one that is none (or an
             // exposure or a scale of nothing) spreads through the history
             // as pink and white blobs, or blows the exposure out.
@@ -996,6 +1044,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             feature.history.evaluated(dispatch, result);
             result
         };
+        if let Some(there) = moved {
+            let back = crate::barriers::Transition { before: there.after, after: there.before, ..there };
+            crate::barriers::title_transitions(list, &[back]);
+        }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.

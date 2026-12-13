@@ -34,6 +34,7 @@ The menu shows the options of `settings.ini` in two groups. The header shows the
 | Frame-rate cap (`frame_rate`) | 30, 40, 60, 90 | at once |
 | Upscaler (`upscaler`) | `off` (the game's own), `dlss`; default `dlss` | at once |
 | DLSS mode (`upscaler_mode`) | native (DLAA), ultra quality, quality, balanced, performance, ultra performance; default `performance` | at once |
+| DLSS reactive mask (`dlss_reactive_mask`) | off, on; default `on` (DLSS gets the game's mask of fog, particles and water, where the new frame is to win over the frames before; off leaves them to DLSS alone) | at once |
 | NVIDIA Reflex (`reflex`) | off, on, boost; default `off` (on costs 3 to 6 fps while the card is the limit) | at once |
 | Render scale, the game's own (`scaling_mode`) | 1/1 to 29/30 | at once; not used while DLSS upscales |
 | Temporal anti-aliasing (`taa`) | 0, 1, 2 | at once; leave at `default` with DLSS |

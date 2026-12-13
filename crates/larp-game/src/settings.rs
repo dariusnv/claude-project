@@ -36,6 +36,9 @@ pub enum Target {
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS.
     Upscaler,
+    /// Whether DLSS is given the title's reactive mask
+    /// (`larp_gpu::dlss::ask_reactive`): 0 not, 1 given.
+    ReactiveMask,
     /// The title's vignette in its composite pixel programs
     /// (`larp_shader::emit::set_vignette`): 0 skipped, 1 kept.
     Vignette,
@@ -66,7 +69,7 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Reflex => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
-            Target::Vignette | Target::HeatHaze | Target::AimVignette => Some("on"),
+            Target::ReactiveMask | Target::Vignette | Target::HeatHaze | Target::AimVignette => Some("on"),
         }
     }
 
@@ -78,6 +81,7 @@ impl Target {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::ReactiveMask
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::Vignette
@@ -168,7 +172,7 @@ impl Setting {
             // The layer's upscaler is ranked apart (`larp_hle::settings`);
             // the others are a matter of taste, of pacing, or of the work's
             // order on the card, or have no reader.
-            "upscaler" | "upscaler_mode" | "reflex" | "scaling_mode" | "taa" | "motion_blur" | "motion_blur_limit"
+            "upscaler" | "upscaler_mode" | "dlss_reactive_mask" | "reflex" | "scaling_mode" | "taa" | "motion_blur" | "motion_blur_limit"
             | "motion_blur_scale" | "gamma" | "sync_interval" | "desired_fps" | "graphics_quality_preset"
             | "async_compute_enabled" | "damage_models_enabled" | "texture_upgrades_a_frame" | "sharpen_intensity"
             | "transfer_queues_enabled" | "texture_level_bias" | "crowd_density" | "traffic_density" | "vignette" | "heat_haze"
@@ -311,6 +315,15 @@ pub const SETTINGS: &[Setting] = &[
             c("ultra performance", 1.0 / 3.0),
         ],
         when: When::Reset,
+    },
+    Setting {
+        key: "dlss_reactive_mask",
+        page: Page::Picture,
+        label: "DLSS reactive mask",
+        about: "DLSS is given the title's mask of fog, particles and water, where the frame's own colour is to win over the frames before, as the title's own upscaler is on the console: off leaves DLSS to blend them over time by itself.",
+        target: Target::ReactiveMask,
+        choices: SWITCH,
+        when: When::Now,
     },
     Setting {
         key: "reflex",
