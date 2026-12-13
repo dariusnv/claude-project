@@ -2212,20 +2212,57 @@ impl Sent {
 // D3D12 preserves untouched root constants. Keep one call even when
 // unchanged words separate the first and last changed word.
 fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
+    use std::arch::x86_64::{
+        _mm512_cmpneq_epi32_mask, _mm512_loadu_si512, _mm512_mask_cmpneq_epi32_mask,
+        _mm512_maskz_loadu_epi32,
+    };
+    const _: () = assert!(
+        cfg!(target_feature = "avx512f")
+            && cfg!(target_feature = "bmi1")
+            && cfg!(target_feature = "lzcnt")
+    );
     let Some(old) = old.filter(|v| v.len() == new.len()) else {
         return 0..new.len();
     };
-    if old == new {
+    let n = new.len();
+    if n == 0 {
         return 0..0;
     }
-    let first = old.iter().zip(new).position(|(a, b)| a != b).unwrap();
-    let tail = old[first + 1..]
-        .iter()
-        .rev()
-        .zip(new.iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    first..new.len() - tail
+    let op = old.as_ptr();
+    let np = new.as_ptr();
+    let mut first = usize::MAX;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    // SAFETY: `old.len() == new.len() == n`; masked tail loads suppress faults
+    // on inactive lanes for `rem in 1..16`.
+    unsafe {
+        while i + 16 <= n {
+            let a = _mm512_loadu_si512(op.add(i).cast());
+            let b = _mm512_loadu_si512(np.add(i).cast());
+            let m = _mm512_cmpneq_epi32_mask(a, b);
+            if m != 0 {
+                if first == usize::MAX {
+                    first = i + m.trailing_zeros() as usize;
+                }
+                last = i + (15 - m.leading_zeros() as usize);
+            }
+            i += 16;
+        }
+        let rem = n - i;
+        if rem != 0 {
+            let k = ((1u32 << rem) - 1) as u16;
+            let a = _mm512_maskz_loadu_epi32(k, op.add(i).cast());
+            let b = _mm512_maskz_loadu_epi32(k, np.add(i).cast());
+            let m = _mm512_mask_cmpneq_epi32_mask(k, a, b);
+            if m != 0 {
+                if first == usize::MAX {
+                    first = i + m.trailing_zeros() as usize;
+                }
+                last = i + (15 - m.leading_zeros() as usize);
+            }
+        }
+    }
+    if first == usize::MAX { 0..0 } else { first..last + 1 }
 }
 
 macro_rules! once {
