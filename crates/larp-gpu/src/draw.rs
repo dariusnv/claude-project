@@ -3260,15 +3260,22 @@ impl State {
         let index_key = (at.0, at.1, at.2, 0);
         let vertex_stands = self.input_vertex == Some(vertex_key);
         let index_stands = !indexed || self.input_index == Some(index_key);
+        // The copies of what does not stand are let go, in one pass (a
+        // draw without indices keeps the index buffer's for the next with).
+        match (vertex_stands, index_stands) {
+            (true, true) => {}
+            (true, false) => self.input_copies.retain(|c| !c.0),
+            (false, true) => self.input_copies.retain(|c| c.0),
+            (false, false) => self.input_copies.clear(),
+        }
         // What stands: its copies' use noted.
         for (index, shadow) in &self.input_copies {
-            if if *index { indexed && index_stands } else { vertex_stands } {
+            if indexed || !*index {
                 shadow.used_by(list);
             }
         }
         if !vertex_stands {
             self.input_vertex = None;
-            self.input_copies.retain(|c| c.0);
             // Whether every slot the layout reads got its host copy (one
             // without is asked again by the next draw).
             let mut whole = true;
@@ -3316,7 +3323,6 @@ impl State {
         }
         if !index_stands {
             self.input_index = None;
-            self.input_copies.retain(|c| !c.0);
             let v = self.index;
             let Some(shadow) = self.memo.find(v.address, u64::from(v.size)) else {
                 return false;
