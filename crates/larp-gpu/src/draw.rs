@@ -3273,12 +3273,14 @@ impl State {
             // without is asked again by the next draw).
             let mut whole = true;
             let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-            let mut count = 0;
-            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
+            // Up to the highest slot the layout reads (the bind holds the
+            // slots below it too, null where the layout reads none or
+            // the buffer is missing): the walk ends there.
+            let count = (u32::BITS - slots.leading_zeros()) as usize;
+            for (slot, (view, &v)) in views[..count].iter_mut().zip(&self.vertex).enumerate() {
                 if slots & 1 << slot == 0 {
                     continue;
                 }
-                count = slot + 1;
                 if v.address == 0 || v.size == 0 {
                     continue;
                 }
