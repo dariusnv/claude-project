@@ -2014,6 +2014,35 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The title's heat haze question as it was (`larp_game::hooks::Hooks::heat_haze`).
+static HEAT_HAZE_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the title's question whether a view's heat haze is active: no while the
+/// `heat_haze` option is off, else the function's own answer.
+extern "system" fn heat_haze_active(view: usize) -> u8 {
+    if !larp_hle::settings::heat_haze() {
+        return 0;
+    }
+    // SAFETY: the function as it was; its callers pass the view alone and read a byte.
+    let original: extern "system" fn(usize) -> u8 = unsafe { std::mem::transmute(HEAT_HAZE_ACTIVE.load(Ordering::Acquire)) };
+    original(view)
+}
+
+/// From PengVIn 16fff0c: detours the title's question whether a view's heat haze is active
+/// in the image at `base`, if it is a build we have it for: the `heat_haze` option then
+/// turns the haze off and on while the title runs. Call before the title runs.
+pub fn heat_haze(blake3_hex: &str, base: usize) {
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.heat_haze) else {
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, heat_haze_active as *const () as usize, &HEAT_HAZE_ACTIVE) } {
+        Ok(()) => (),
+        Err(e) => tracing::warn!("hook: the heat haze question at title+{:#x} not placed: {e}; the heat_haze option does nothing", f.rva),
+    }
+}
+
 /// The population getters as they were (`larp_game::hooks::Population`).
 static PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
 static PED_DENSITY: AtomicUsize = AtomicUsize::new(0);

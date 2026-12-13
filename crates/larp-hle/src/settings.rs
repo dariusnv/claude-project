@@ -177,8 +177,18 @@ fn ours(target: Target, value: Option<f64>) {
         Target::CrowdDensity => larp_gpu::density::set(larp_gpu::density::Group::Crowd, value),
         Target::TrafficDensity => larp_gpu::density::set(larp_gpu::density::Group::Traffic, value),
         Target::Vignette => larp_gpu::set_vignette(value != Some(0.0)),
+        Target::HeatHaze => HEAT_HAZE_OFF.store(value == Some(0.0), Ordering::Relaxed),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
+}
+
+/// The `heat_haze` option is off.
+static HEAT_HAZE_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title's heat haze is left to the title (the `heat_haze` option; off: never
+/// active). For the hook on the title's question (`apps/larp` `hooks.rs` `heat_haze`).
+pub fn heat_haze() -> bool {
+    !HEAT_HAZE_OFF.load(Ordering::Relaxed)
 }
 
 /// Gives the performance panel (F9, `larp_gpu::hud::above`) the options the
@@ -403,7 +413,13 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
                 read(block, width_at, Kind::U32) as u32,
                 read(block, height_at, Kind::U32) as u32,
             )),
-            Target::UpscalerScale | Target::Reflex | Target::Upscaler | Target::CrowdDensity | Target::TrafficDensity | Target::Vignette => None,
+            Target::UpscalerScale
+            | Target::Reflex
+            | Target::Upscaler
+            | Target::CrowdDensity
+            | Target::TrafficDensity
+            | Target::Vignette
+            | Target::HeatHaze => None,
         }
     }
 }
@@ -431,7 +447,13 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                     write(block, 0x640, Kind::U32, 2160.0);
                 }
             }
-            Target::UpscalerScale | Target::Reflex | Target::Upscaler | Target::CrowdDensity | Target::TrafficDensity | Target::Vignette => {}
+            Target::UpscalerScale
+            | Target::Reflex
+            | Target::Upscaler
+            | Target::CrowdDensity
+            | Target::TrafficDensity
+            | Target::Vignette
+            | Target::HeatHaze => {}
         }
     }
 }

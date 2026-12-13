@@ -1133,6 +1133,14 @@ pub struct Hooks {
     /// draws things twice and breaks up what the camera follows. Made nops
     /// of its length: the way of a slow turn.
     pub turn_limit: Option<Load>,
+    /// From PengVIn 16fff0c: `(view) -> byte`, whether the view's heat haze (the shimmer of
+    /// hot air) is active: three of the view's parts asked in turn (at +0x44, +0x90 and
+    /// +0xDC). Its two callers are the one that decides whether the HeatHaze pass renders
+    /// (title+0x17B_D8B4) and the one that sets the pass's flag in the shader constants
+    /// (title+0xAA_1241); with a false answer the title binds its fallback texture. The
+    /// layer's `heat_haze` option answers false while it is off (`apps/larp` `hooks.rs`
+    /// `heat_haze`).
+    pub heat_haze: Option<Function>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1770,6 +1778,8 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // ja +326h becomes nops.
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    // `push rsi`, `sub rsp, 20h`; `mov rsi, rcx`, `add rcx, 44h` and a call follow.
+    heat_haze: Some(Function { rva: 0xAA_1290, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] }),
     // vodka (skuza-oss) 225e47f8, from larpcity/larp PR #2563. Read in this
     // image: four leaves that load a global and multiply it by others
     // (`vmovss xmm0, [rip+disp32]` first), and one with a frame that reads

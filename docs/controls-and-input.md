@@ -39,6 +39,7 @@ The menu shows the options of `settings.ini` in two groups. The header shows the
 | Temporal anti-aliasing (`taa`) | 0, 1, 2 | at once; leave at `default` with DLSS |
 | Motion blur (`motion_blur`), its limit and scale | off/on; 4 to 32; 0.25 to 2 | at once |
 | Vignette (`vignette`) | off, on; default `on` (the game's darkening toward the screen's edges; off skips it) | next start |
+| Heat haze (`heat_haze`) | off, on; default `on` (the game's shimmer of hot air; off never renders it) | at once |
 | Gamma (`gamma`) | 0 to 30 (the game's default 15 is gamma 2.4) | at once |
 | Sync interval (`sync_interval`) | 1 to 4 | at once; only matters while the frame-rate cap is 0 |
 | Crowd density (`crowd_density`), traffic density (`traffic_density`) | 0% to 150% (0, 10, 25, 40, 50, 65, 75, 85, 100, 125, 150), `auto`; default 100% | at once if a density other than 100% was set at the start, else next start |
@@ -61,7 +62,7 @@ upscaler_mode = native
 frame_rate = 60
 ```
 
-`default` (or a missing line) keeps the game's own value, or larp's own default for the upscaler, the DLSS mode, Reflex and the vignette. The menu changes only the line of the option it sets, and keeps your comments. Unknown keys and values are reported in the log and ignored.
+`default` (or a missing line) keeps the game's own value, or larp's own default for the upscaler, the DLSS mode, Reflex, the vignette and the heat haze. The menu changes only the line of the option it sets, and keeps your comments. Unknown keys and values are reported in the log and ignored.
 
 ## 3. The performance panel (F9)
 
@@ -75,7 +76,7 @@ F9 shows and hides a small panel of numbers over the game, to see what a setting
 - the card's memory in use and the budget Windows gives the game (in GiB), and draws and dispatches per frame;
 - while the crowd or traffic density applied is not 100%, a `density` line with both, `auto` after the ones `auto` sets;
 - a graph of the last 120 frames' times (green up to 16.7 ms, yellow up to 21 ms, orange up to 25 ms, red above; top 33.3 ms), with lines at 16.7 ms (60 fps) and 20.8 ms (48 fps);
-- under `ABOVE SERIES X`, one a line, the settings `settings.ini` sets above the game's own Series X values, the name in grey and the value in green (`DLSS NATIVE`, `REFLECTIONS ULTRA`, ...). `DLSS NATIVE` shows while `upscaler_mode` is `native` and the upscaler is not off: the game's own upscaler renders below the output size. Another option shows when its value is better for the picture than the game's own, the value the menu shows as `title (...)`: a higher quality level, a switch on, a longer distance, a larger size or a higher cap; for decoration texture shift, lens flare resolution shift, small object cull size and variable-rate shading lower is better. Options that are not about picture quality are never listed (upscaler and its mode but for DLAA, Reflex, the game's render scale, TAA, motion blur, gamma, sync interval, desired frame rate, preset, asynchronous compute, transfer queues, damage models, texture upgrades a frame, sharpening, texture level bias, vignette). Options at `default` are never listed. An option that takes effect at the next start counts with its value in the file. Until the game's first settings apply, when its values are not known yet, an option shows unless its value is the lowest the menu offers. The list is made again when the settings change, not while the panel draws.
+- under `ABOVE SERIES X`, one a line, the settings `settings.ini` sets above the game's own Series X values, the name in grey and the value in green (`DLSS NATIVE`, `REFLECTIONS ULTRA`, ...). `DLSS NATIVE` shows while `upscaler_mode` is `native` and the upscaler is not off: the game's own upscaler renders below the output size. Another option shows when its value is better for the picture than the game's own, the value the menu shows as `title (...)`: a higher quality level, a switch on, a longer distance, a larger size or a higher cap; for decoration texture shift, lens flare resolution shift, small object cull size and variable-rate shading lower is better. Options that are not about picture quality are never listed (upscaler and its mode but for DLAA, Reflex, the game's render scale, TAA, motion blur, gamma, sync interval, desired frame rate, preset, asynchronous compute, transfer queues, damage models, texture upgrades a frame, sharpening, texture level bias, vignette, heat haze). Options at `default` are never listed. An option that takes effect at the next start counts with its value in the file. Until the game's first settings apply, when its values are not known yet, an option shows unless its value is the lowest the menu offers. The list is made again when the settings change, not while the panel draws.
 
 Hidden, the panel costs one flag read per frame and per list larp opens. Shown, the card's timestamps add three commands to each list larp sends.
 
