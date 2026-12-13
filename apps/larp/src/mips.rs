@@ -538,10 +538,14 @@ fn release_in_place(handle: u64) {
     layer::release(handle);
 }
 
-/// The in-place handle `handle` holds the levels from entry `first` on.
-fn set_levels(handle: u64, first: u32) {
+/// The in-place handle `handle` holds the levels from entry `first` on: the
+/// end (exclusive) of the entries its change reads, from `first` on (none
+/// for a value that is no handle).
+fn set_levels(handle: u64, first: u32) -> Option<u32> {
     if layer::is_handle(handle) {
-        layer::set_levels(handle, first);
+        layer::set_levels(handle, first)
+    } else {
+        None
     }
 }
 
@@ -746,13 +750,19 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
         (self::memory(slot.texture()), 0)
     } else if n < cur {
         // 0x1443C4945: in place -> in place, the slot texture's handle grows.
+        // The layer may lack levels the title holds (a change of them that
+        // was dropped): those are read again too.
         let handle = self::memory(slot.texture());
-        set_levels(handle, class.first(w));
-        (handle, cur)
+        let held = set_levels(handle, class.first(w)).map_or(cur, |end| class.entries().saturating_sub(end));
+        (handle, held)
     } else {
         // 0x1443C48C1: whole -> in place, every level into the new handle.
         (entry.memory(), 0)
     };
+    if held >= w {
+        layer::issued(handle);
+        return;
+    }
     // The layer may have the new level set on the card: then no read.
     let wants = layer::wants_reads(handle);
     // 0x1443C4962
@@ -843,7 +853,7 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
     } else {
         // 0x1443C4F6D: in place, to fewer.
         let handle = self::memory(slot.texture());
-        set_levels(handle, class.first(w));
+        let _ = set_levels(handle, class.first(w));
         layer::issued(handle);
         if u32::from(slot.resident()) > w {
             slot.set_resident(w);

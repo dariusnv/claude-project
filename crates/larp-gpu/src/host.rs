@@ -5500,8 +5500,13 @@ impl Host {
         }
         drop(seen);
         drop(ops);
-        for slot in crate::texevents::slots_showing(&handles) {
+        let (slots, created) = crate::texevents::mip_slots_to_remake(&handles);
+        for slot in slots {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+        }
+        // Slots made null from a handle's record before its first texture.
+        for slot in created {
+            crate::descriptor::mirror_now(slot);
         }
         drop(shows);
     }

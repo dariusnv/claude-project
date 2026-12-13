@@ -93,7 +93,7 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -876,6 +876,13 @@ struct Registry {
     /// the handle's entry until a drain has sent their texture's copies
     /// ([`handle_shows`], [`handles_sent`]).
     waiting: BTreeMap<u64, Vec<Entry>>,
+    /// Live mip handles whose first texture is not shown yet
+    /// ([`handle_created`]), with the title slots made null meanwhile from
+    /// a record of the handle (its creation view, [`hold`]): mirrored again
+    /// once a drain sends the first texture ([`mip_slots_to_remake`]).
+    mip_creations: BTreeMap<u64, BTreeSet<u64>>,
+    /// The same by title slot, to forget a slot written again.
+    creation_slots: BTreeMap<u64, u64>,
 }
 
 impl Registry {
@@ -892,6 +899,11 @@ impl Registry {
     }
 
     fn forget_slot(&mut self, handle: u64) {
+        self.forget_creation_slot(handle);
+        self.forget_shown(handle);
+    }
+
+    fn forget_shown(&mut self, handle: u64) {
         self.lingering.remove(&handle);
         let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
         if let Some(slots) = self.by_address.get_mut(&at) {
@@ -900,6 +912,33 @@ impl Registry {
                 self.by_address.remove(&at);
             }
         }
+    }
+
+    fn forget_creation_slot(&mut self, slot: u64) {
+        if let Some(handle) = self.creation_slots.remove(&slot)
+            && let Some(slots) = self.mip_creations.get_mut(&handle)
+        {
+            slots.remove(&slot);
+        }
+    }
+
+    /// The title slot `slot` was made null from a record of the mip handle
+    /// `handle`, which shows no texture yet.
+    fn wait_for_mip(&mut self, handle: u64, slot: u64) {
+        if let Some(slots) = self.mip_creations.get_mut(&handle) {
+            slots.insert(slot);
+            self.creation_slots.insert(slot, handle);
+        }
+    }
+
+    /// The slots waiting for `handle`'s first texture; the handle waits no
+    /// more.
+    fn take_creation_slots(&mut self, handle: u64) -> BTreeSet<u64> {
+        let slots = self.mip_creations.remove(&handle).unwrap_or_default();
+        for slot in &slots {
+            self.creation_slots.remove(slot);
+        }
+        slots
     }
 
     /// No entry at `address` after an event that makes none; the event is
@@ -916,6 +955,11 @@ impl Registry {
         if let Some(e) = self.entries.remove(&address) {
             e.hosted.leave();
         }
+        self.remove_waiting(address);
+    }
+
+    /// The entries waiting behind `address`'s leave the registry.
+    fn remove_waiting(&mut self, address: u64) {
         if !self.waiting.is_empty()
             && let Some(waiting) = self.waiting.remove(&address)
         {
@@ -1560,7 +1604,10 @@ pub(crate) fn placed(view: &View) {
 /// that reads the record finds it noted, and one that reads the record
 /// before finds the note before.
 pub(crate) fn slot_writing(handle: u64, key: u64) {
-    with_registry(|r| r.written.insert(handle, key));
+    with_registry(|r| {
+        r.forget_creation_slot(handle);
+        r.written.insert(handle, key);
+    });
 }
 
 /// The record of an event was written at `handle` ([`slot_writing`]): its
@@ -1682,7 +1729,7 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
 /// judged, was not made of it (the host had no memory for it, or the view
 /// does not fit it): it reads null and shows no texture of the registry.
 pub(crate) fn unshown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    with_registry(|r| r.forget_shown(handle));
 }
 
 /// The title slot at `handle` shows no texture of the registry any more.
@@ -1848,7 +1895,7 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// registry when there is none. So a change of the registry comes either
 /// before the judgement, which sees it, or after the note, and finds the
 /// slot: an exchange of a mip handle's texture ([`handle_shows`],
-/// [`handles_sent`]) makes it again ([`slots_showing`]), and a release lets
+/// [`handles_sent`]) makes it again ([`mip_slots_to_remake`]), and a release lets
 /// it linger on the texture ([`release`]), both under the lock over the
 /// made keys (`crate::descriptor::host` `HostHeap::remake`,
 /// `HostHeap::unmake_shown`), which the making holds until the slot is
@@ -1880,8 +1927,15 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View) -> Hold {
         let Some(new) = entry.filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
-            if !released {
+            if released {
+                r.forget_creation_slot(handle);
+            } else {
                 r.show(handle, view, &texture);
+            }
+            // A mip handle's record before its first texture is shown: the
+            // slot is mirrored again once it is.
+            if matches!(texture.texture, Err(Miss::Creation)) {
+                r.wait_for_mip(address, handle);
             }
             return (texture, Err(released));
         };
@@ -2305,7 +2359,19 @@ pub(crate) fn freed_held(handle: u64, view: Option<&View>) -> bool {
 /// entry leaves, and the slots showing its texture show a released texture
 /// from here on ([`linger`]).
 pub(crate) fn handle_released(handle: u64) {
+    with_registry(|r| {
+        r.take_creation_slots(handle);
+        r.remove_waiting(handle);
+    });
     let _ = release(handle, 1);
+}
+
+/// The mip handle `handle` was handed out (`crate::mips::hand_out`): its
+/// first texture is being filled. Until a drain sends that texture's
+/// copies it shows none ([`handle_shows`]), and the slots made null from a
+/// record of it meanwhile are noted ([`hold`]).
+pub(crate) fn handle_created(handle: u64) {
+    with_registry(|r| r.mip_creations.insert(handle, BTreeSet::new()));
 }
 
 /// The mip handle `handle` (`crate::mips`) shows `hosted`, of `shape`, of
@@ -2327,20 +2393,25 @@ pub(crate) fn handle_released(handle: u64) {
 /// on showing the entry's texture, whose copies are ahead of every list
 /// sent from here on, until the drain that sends the new texture's copies
 /// makes it the entry ([`handles_sent`]) and then the slots that show the
-/// handle again ([`slots_showing`]) under [`hold`], which keeps each on the
+/// handle again ([`mip_slots_to_remake`]) under [`hold`], which keeps each on the
 /// old texture until the new one's copy runs before every list that can
 /// read it. A making on a bind or a copy shows the older texture too: the
 /// slot it writes is read by every list that names it, those of a
 /// submission in its drain among them.
 ///
 /// A texture already sent (a kept one drained before) replaces the entry
-/// at once, and those waiting before it are passed over; so does any
-/// texture at a handle with no entry yet (its first: no older texture to
-/// show; the records written before it are its creation view, null).
-/// Either way a staged view of the handle is made again at its next use.
+/// at once, and those waiting before it are passed over. A mip handle's
+/// first texture not sent waits too (there is no entry to show meanwhile:
+/// the slots made of the handle are null and noted, [`hold`], and
+/// mirrored again after its copies, [`mip_slots_to_remake`]), where a slot
+/// made of it at once would be read unfilled by the lists of a drain that
+/// took the ops before the exchange. A loaded handle's first texture
+/// replaces at once. Either way a staged view of the handle is made again
+/// at its next use.
 pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) {
     let replaced = with_registry(|r| {
-        let waits = hosted.sent.load(Relaxed) == 0 && r.entries.contains_key(&handle);
+        let waits = hosted.sent.load(Relaxed) == 0
+            && (r.entries.contains_key(&handle) || r.mip_creations.contains_key(&handle));
         hosted.enter();
         let entry = Entry {
             key,
@@ -2407,29 +2478,33 @@ fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
     for e in ahead {
         e.hosted.leave();
     }
-    // (The handle's entry leaves only at its release, which takes
-    // those waiting with it.)
-    let Some(shown) = r.entries.get_mut(&handle) else {
-        entry.hosted.leave();
-        return false;
-    };
-    std::mem::replace(shown, entry).hosted.leave();
+    // (A release takes those waiting with the entry. With no entry, this
+    // is the handle's first texture.)
+    if let Some(old) = r.entries.insert(handle, entry) {
+        old.hosted.leave();
+    }
     true
 }
 
 /// The title slots whose host slot shows a texture of the entries at
-/// `addresses` (mip handles', `crate::mips`), under one lock: in the order
-/// of the addresses, each slot once.
-pub(crate) fn slots_showing(addresses: &[u64]) -> Vec<u64> {
+/// `addresses` (mip handles', `crate::mips`), in the order of the
+/// addresses, each slot once; and the slots made null from a record of one
+/// of those handles before its first texture was shown, which a drain that
+/// sent it mirrors again from their record as it is now. Under one lock.
+pub(crate) fn mip_slots_to_remake(addresses: &[u64]) -> (Vec<u64>, BTreeSet<u64>) {
     with_registry(|r| {
         let mut slots = Vec::new();
+        let mut created = BTreeSet::new();
         let mut seen = crate::host::FastSet::default();
         for address in addresses {
             if let Some(v) = r.by_address.get(address) {
                 slots.extend(v.iter().map(|(h, _)| *h).filter(|h| seen.insert(*h)));
             }
+            if r.entries.contains_key(address) {
+                created.append(&mut r.take_creation_slots(*address));
+            }
         }
-        slots
+        (slots, created)
     })
 }
 

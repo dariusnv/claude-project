@@ -39,14 +39,19 @@
 //! its bytes have landed, the levels of the change whose bytes lie whole in
 //! it (by the class layout's offsets, slice after slice) are detiled into
 //! upload memory and their uploads into the change's texture queued, on the
-//! thread that landed the last bytes. A change is complete when it was
-//! [`issued`] and all its buffers are detiled, and the changes of a handle
-//! complete in the order they were opened (the first waits for none; a
-//! later one for the one before): at completion the levels it keeps are
-//! copied on the card from the texture the handle shows (the one before
-//! it), its texture becomes the handle's (the registry's entry at the
-//! handle, `crate::texevents::handle_shows`), and the slots showing the
-//! handle are made again at the next drain, after its copies.
+//! thread that landed the last bytes. A change is resolved when it was
+//! [`issued`] and all its buffers have landed, and the changes of a handle
+//! resolve in the order they were opened (the first waits for none; a
+//! later one for the one before). A change is published only when it is
+//! complete: every piece of its new levels detiled and uploaded, and every
+//! level it keeps in the texture the handle shows. Then the levels it keeps
+//! are copied on the card from that texture into its own, its texture
+//! becomes the handle's (the registry's entry at the handle,
+//! `crate::texevents::handle_shows`), and the slots showing the handle are
+//! made again at the next drain, after its copies. A change one of whose
+//! reads failed, or that lacks a piece, is dropped: the handle keeps its
+//! last complete texture and level set, and the next change of the handle
+//! reads from that level set again ([`set_levels`]).
 //!
 //! A texture per change, where the console mapped pages into one range: a
 //! host texture whose levels come and go in place would be a reserved
@@ -64,8 +69,8 @@
 //! said twice) counts once: the sizes said adding up to the
 //! buffer's is no completion, as bytes no request has written yet would be
 //! detiled. The storage queue writes a request's status entry after that
-//! call, so a change is complete, and its copies queued, before the title's
-//! poll can see its reads done.
+//! call, so a change is resolved, and its copies queued if it is complete,
+//! before the title's poll can see its reads done.
 //!
 //! **Order.** The uploads, card copies and exchanges are one list in the
 //! order they were queued (`Host::texture_send`, ahead of the submission's
@@ -335,8 +340,12 @@ struct Change {
     /// Its buffers not yet landed and detiled.
     open: u32,
     issued: bool,
+    /// One of its storage reads failed: it is not published.
+    read_failed: bool,
     /// The new levels' pieces detiled from its buffers, (level, slice).
     done: BTreeSet<(u32, u32)>,
+    /// With `range.cpu_read`: level 0's slices detiled for it.
+    cpu_slices: BTreeMap<u32, Vec<u8>>,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -355,18 +364,14 @@ struct Record {
     /// change is complete.
     shown: Option<(u32, Arc<Shape>, Arc<Hosted>)>,
     /// The name under which the store has the texture shown, if it is the
-    /// store's (the handle is one of its users); whether it holds every
-    /// piece of its levels.
+    /// store's (the handle is one of its users). A texture shown holds every
+    /// piece of its levels ([`complete`]).
     shown_name: Option<Name>,
-    shown_whole: bool,
-    /// The first level of the last change opened.
-    target: u32,
-    /// Changes not complete, oldest first.
+    /// Changes not resolved, oldest first.
     changes: VecDeque<Change>,
     next_change: u64,
-    /// With `range.cpu_read`: level 0's slices detiled so far, and the
-    /// image once they all are.
-    cpu_slices: BTreeMap<u32, Vec<u8>>,
+    /// With `range.cpu_read`: the image of level 0 of the first change
+    /// published.
     cpu_image: Option<CpuImage>,
     /// A loaded handle's own ([`hand_out_loaded`]); none for a mip handle.
     /// A loaded handle's `range` is its texture as one load: the texture
@@ -544,7 +549,6 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     };
     let id = r.next_change;
     r.next_change += 1;
-    r.target = first;
     r.changes.push_back(Change {
         id,
         first,
@@ -553,7 +557,9 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         hosted,
         open: 0,
         issued: false,
+        read_failed: false,
         done: BTreeSet::new(),
+        cpu_slices: BTreeMap::new(),
         name,
         found,
     });
@@ -573,18 +579,19 @@ pub fn hand_out(range: &Range) -> u64 {
         key,
         shown: None,
         shown_name: None,
-        shown_whole: false,
-        target: range.first,
         changes: VecDeque::new(),
         next_change: 0,
-        cpu_slices: BTreeMap::new(),
         cpu_image: None,
         loaded: None,
     };
     let mips = levels_of(&record);
     with_mips(|m| {
         open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
-        insert(m, record)
+        let handle = insert(m, record);
+        if handle != HANDLE {
+            crate::texevents::handle_created(handle);
+        }
+        handle
     })
 }
 
@@ -629,18 +636,31 @@ fn free(m: &mut Mips, handle: u64) {
 /// The in-place handle's level set becomes the levels from `first` on
 /// (fewer than it holds: a growth, whose new levels' reads follow; more: a
 /// drop, with no read). The change is open until [`issued`]; the handle
-/// shows its levels as before until the change is complete. A change may be
+/// shows its levels as before until the change is published. A change may be
 /// opened while an earlier one of the handle still waits for its reads: they
-/// complete in the order they were opened.
-pub fn set_levels(handle: u64, first: u32) {
+/// resolve in the order they were opened. Returns the end (exclusive, a
+/// title level) of the levels the change brings, which the front end reads
+/// from `first` on; none for a handle not known.
+///
+/// The change brings the levels the handle will not hold before it: those
+/// above the last change still open (which brings its own, if it is
+/// published), or with none open the level set shown, or every level when
+/// nothing was ever shown. So a change after one that was dropped reads
+/// that one's levels again.
+pub fn set_levels(handle: u64, first: u32) -> Option<u32> {
     with_mips(|m| {
-        if mip_record(m, handle).is_none() {
-            return;
-        }
-        let Some(r) = record_in(&mut m.slots, handle) else { return };
-        let before = r.target;
-        open_change(&mut m.store, r, first, (first, before.max(first)));
-    });
+        mip_record(m, handle)?;
+        let r = record_in(&mut m.slots, handle)?;
+        let before = r
+            .changes
+            .back()
+            .map(|c| c.first)
+            .or_else(|| r.shown.as_ref().map(|(first, ..)| *first))
+            .unwrap_or_else(|| levels_of(r));
+        let end = before.max(first);
+        open_change(&mut m.store, r, first, (first, end));
+        Some(end)
+    })
 }
 
 /// Whether the front end makes the storage reads of the handle's open
@@ -892,11 +912,13 @@ pub fn landed(into: Destination, ok: bool) {
         let id = b.change?;
         let cpu = r.range.cpu_read;
         let c = r.changes.iter_mut().find(|c| c.id == id)?;
-        if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
+        c.read_failed |= b.failed;
+        if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), c.read_failed) {
             let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
             return Some((b, Work { id, shape, hosted, new: c.new, cpu, image }));
         }
-        // (Nothing to detile: the change goes on without it.)
+        // (Nothing to detile: the buffer is done with, and the change is
+        // not published if a read failed.)
         c.open -= 1;
         advance(&mut m.store, handle, r);
         None
@@ -928,18 +950,16 @@ pub fn landed(into: Destination, ok: bool) {
     drop(b);
     with_mips(|m| {
         let Some(r) = record_in(&mut m.slots, handle) else { return };
-        // Queued under the handles' lock, before a completion it allows.
-        if let Some(upload) = d.upload {
-            queue([upload]);
-        }
-        for (slice, image) in d.cpu {
-            r.cpu_slices.insert(slice, image);
-        }
-        if r.range.cpu_read && r.cpu_image.is_none() {
-            r.cpu_image = cpu_image_of(r, &shape);
-        }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
-        c.done.extend(d.done);
+        // Queued under the handles' lock, before a completion it allows; not
+        // for a change another of whose reads failed meanwhile.
+        if !c.read_failed
+            && let Some(upload) = d.upload
+        {
+            queue([upload]);
+            c.cpu_slices.extend(d.cpu);
+            c.done.extend(d.done);
+        }
         c.open -= 1;
         advance(&mut m.store, handle, r);
     });
@@ -1279,15 +1299,14 @@ fn detile(
     d
 }
 
-/// The plain image of level 0 of `r` (of `shape`'s layout), once each of its
-/// slices was detiled.
-fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
+/// The plain image of level 0 of `shape`'s layout, from its `slices` once
+/// each was detiled.
+fn cpu_image_of(slices: BTreeMap<u32, Vec<u8>>, shape: &Shape) -> Option<CpuImage> {
     let layout = shape.layout();
-    if (r.cpu_slices.len() as u32) < layout.slices {
+    if (slices.len() as u32) < layout.slices {
         return None;
     }
     let m = layout.mips.first()?;
-    let slices = std::mem::take(&mut r.cpu_slices);
     let bytes: Vec<u8> = slices.into_values().flatten().collect();
     Some(CpuImage {
         bytes: bytes.into(),
@@ -1299,8 +1318,8 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
     })
 }
 
-/// Completes `r`'s changes that are complete, oldest first: each only once
-/// the one before it is.
+/// Resolves `r`'s changes whose reads have all landed, oldest first: each
+/// only once the one before it is.
 fn advance(store: &mut Store, handle: u64, r: &mut Record) {
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
         let Some(c) = r.changes.pop_front() else { break };
@@ -1308,14 +1327,21 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
     }
 }
 
-/// The change `c` of `handle` is complete: the levels it keeps are copied on
-/// the card from the texture the handle shows into its own, which the
-/// handle shows from now on, and the drain makes the slots showing the
-/// handle again after those copies. Its texture enters the store if it
-/// holds every piece of its levels; the texture shown before is let go
-/// ([`Store::release`]). A change found in the store shows its texture with
-/// no copy (module comment, "Kept textures": the order).
+/// The change `c` of `handle` is resolved. If it is complete (no read
+/// failed, every piece of its new levels detiled and its uploads queued,
+/// every level it keeps in the texture the handle shows), the levels it
+/// keeps are copied on the card from the texture the handle shows into its
+/// own, which the handle shows from now on, and the drain makes the slots
+/// showing the handle again after those copies; its texture enters the
+/// store, and the texture shown before is let go ([`Store::release`]). If
+/// not, it is dropped and the handle keeps the texture it shows: a texture
+/// with levels never filled would show whatever its memory held. A change
+/// found in the store shows its texture with no copy (module comment,
+/// "Kept textures": the order).
 fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
+    if c.read_failed {
+        return;
+    }
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     if c.found {
         let Some(name) = c.name else { return };
@@ -1329,59 +1355,52 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             store.release(old_name, old);
         }
         r.shown = Some((c.first, shape, hosted));
-        (r.shown_name, r.shown_whole) = (Some(name), true);
+        r.shown_name = Some(name);
         return;
     }
     let layout = shape.layout();
+    if c.first >= layout.desc.mips {
+        return;
+    }
     let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
     let missing = (c.new.0..c.new.1.min(layout.desc.mips))
         .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .filter(|p| !c.done.contains(p))
-        .count();
+        .any(|p| !c.done.contains(&p));
+    if missing {
+        return;
+    }
     // The levels it holds already, with nothing brought: no change.
     if c.new.0 == c.new.1 && r.shown.as_ref().is_some_and(|(first, ..)| *first == c.first) {
         return;
     }
-    // Whether it will hold every piece of its levels.
-    let mut whole = missing == 0;
+    // Every level it keeps must come from the texture shown.
     let mut ops = Vec::new();
-    let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
+    let kept = c.new.1..layout.desc.mips;
     if !kept.is_empty() {
-        match &r.shown {
-            Some((_, old_shape, old)) => {
-                whole &= r.shown_whole;
-                let mut subresources = Vec::new();
-                let mut lacking = 0;
-                for &level in &kept {
-                    for slice in 0..slices {
-                        match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
-                            (Some(from), Some(to)) => subresources.push((from, to)),
-                            _ => lacking += 1,
-                        }
-                    }
-                }
-                if lacking > 0 {
-                    whole = false;
-                }
-                if !subresources.is_empty() {
-                    ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
-                }
-            }
-            None => {
-                whole = false;
+        let Some((_, old_shape, old)) = &r.shown else { return };
+        let mut subresources = Vec::new();
+        for level in kept {
+            for slice in 0..slices {
+                let (Some(from), Some(to)) =
+                    (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice))
+                else {
+                    return;
+                };
+                subresources.push((from, to));
             }
         }
+        ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
     }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
-    let indexed = match c.name {
-        Some(name) if whole => store.enter(name, r.key, &hosted).then_some(name),
-        _ => None,
-    };
+    let indexed = c.name.and_then(|name| store.enter(name, r.key, &hosted).then_some(name));
     if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
         store.release(old_name, old);
     }
+    if r.range.cpu_read && r.cpu_image.is_none() {
+        r.cpu_image = cpu_image_of(c.cpu_slices, &shape);
+    }
     r.shown = Some((c.first, shape, hosted));
-    (r.shown_name, r.shown_whole) = (indexed, whole);
+    r.shown_name = indexed;
 }
 
 /// `hosted` (of `shape`, from title level `first`) is `handle`'s texture
@@ -1895,11 +1914,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         key,
         shown: None,
         shown_name: None,
-        shown_whole: false,
-        target: 0,
         changes: VecDeque::new(),
         next_change: 0,
-        cpu_slices: BTreeMap::new(),
         cpu_image: None,
         loaded: Some(Box::new(Loading {
             field: false,
