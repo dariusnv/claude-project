@@ -118,21 +118,113 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     } else {
         [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
     };
-    let mut at = layout + 24;
-    out.reserve(runs.iter().map(|r| r.1 as usize).sum());
-    for (class, n) in runs {
-        for _ in 0..n {
-            // SAFETY: as above, the layout's words.
-            let word = unsafe { (at as *const u32).read_unaligned() };
-            at += 4;
-            let k = word >> 16 & 0x3FF;
-            if k >= count {
-                continue;
+    let total: usize = runs.iter().map(|r| r.1 as usize).sum();
+    let at = (layout + 24) as *const u32;
+    if total >= 16 {
+        // SAFETY: `at` points to `total` readable `u32` layout words of the title's.
+        unsafe { entries_avx512(at, runs, count, total, out) };
+    } else {
+        let mut p = at;
+        out.reserve(total);
+        for (class, n) in runs {
+            for _ in 0..n {
+                // SAFETY: as above, the layout's words.
+                let word = unsafe { p.read_unaligned() };
+                // SAFETY: advancing across the `total` words of the layout.
+                p = unsafe { p.add(1) };
+                let k = word >> 16 & 0x3FF;
+                if k >= count {
+                    continue;
+                }
+                out.push(k | class << CLASS_SHIFT);
             }
-            out.push(k | class << CLASS_SHIFT);
         }
     }
     Some(count)
+}
+
+/// Unpacks `runs` (`total` layout words starting at `at`) into `out` using
+/// AVX-512F register-to-register `vpcompressd` for runs of 8+ words and scalar
+/// for short tails.
+///
+/// # Safety
+/// `at` must be readable for `total` `u32` words.
+#[target_feature(enable = "avx512f,popcnt")]
+unsafe fn entries_avx512(
+    mut at: *const u32,
+    runs: [(u32, u32); 3],
+    count: u32,
+    total: usize,
+    out: &mut Vec<u32>,
+) {
+    use std::arch::x86_64::{
+        _mm512_and_si512, _mm512_cmplt_epu32_mask, _mm512_loadu_si512,
+        _mm512_mask_cmplt_epu32_mask, _mm512_maskz_compress_epi32, _mm512_maskz_loadu_epi32,
+        _mm512_or_si512, _mm512_set1_epi32, _mm512_srli_epi32, _mm512_storeu_si512,
+    };
+    const _: () = assert!(cfg!(target_feature = "avx512f") && cfg!(target_feature = "popcnt"));
+    // Reserve +16 slack so full 64-byte stores after reg-to-reg compress never
+    // write past `out`'s allocation (avoids Zen 4's slow memory-dest vpcompressd).
+    out.reserve(total + 16);
+    let vmask = _mm512_set1_epi32(0x3FF);
+    let vcount = _mm512_set1_epi32(count as i32);
+    let mut len = out.len();
+    let base = out.as_mut_ptr();
+    // SAFETY: `at` covers `total` words (caller contract), masked loads suppress
+    // faults on inactive lanes, and `base` has room for `orig_len + total + 16` words.
+    unsafe {
+        for (class, n) in runs {
+            if n == 0 {
+                continue;
+            }
+            let vclass = _mm512_set1_epi32((class << CLASS_SHIFT) as i32);
+            let mut left = n as usize;
+            while left >= 16 {
+                let w = _mm512_loadu_si512(at.cast());
+                at = at.add(16);
+                let k = _mm512_and_si512(_mm512_srli_epi32::<16>(w), vmask);
+                let keep = _mm512_cmplt_epu32_mask(k, vcount);
+                if keep == u16::MAX {
+                    _mm512_storeu_si512(base.add(len).cast(), _mm512_or_si512(k, vclass));
+                    len += 16;
+                } else if keep != 0 {
+                    let vals = _mm512_or_si512(k, vclass);
+                    let comp = _mm512_maskz_compress_epi32(keep, vals);
+                    _mm512_storeu_si512(base.add(len).cast(), comp);
+                    len += keep.count_ones() as usize;
+                }
+                left -= 16;
+            }
+            if left >= 8 {
+                let lane_mask = ((1u32 << left) - 1) as u16;
+                let w = _mm512_maskz_loadu_epi32(lane_mask, at.cast());
+                at = at.add(left);
+                let k = _mm512_and_si512(_mm512_srli_epi32::<16>(w), vmask);
+                let keep = _mm512_mask_cmplt_epu32_mask(lane_mask, k, vcount);
+                if keep != 0 {
+                    let vals = _mm512_or_si512(k, vclass);
+                    let comp = if keep == lane_mask {
+                        vals
+                    } else {
+                        _mm512_maskz_compress_epi32(keep, vals)
+                    };
+                    _mm512_storeu_si512(base.add(len).cast(), comp);
+                    len += keep.count_ones() as usize;
+                }
+            } else {
+                for _ in 0..left {
+                    let word = at.read_unaligned();
+                    at = at.add(1);
+                    let k = word >> 16 & 0x3FF;
+                    if k < count {
+                        base.add(len).write(k | class << CLASS_SHIFT);
+                        len += 1;
+                    }
+                }
+            }
+        }
+        out.set_len(len);
+    }
 }
 
 /// The front end's place of the title's array of persistent table objects
