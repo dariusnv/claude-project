@@ -8,6 +8,12 @@
 //!
 //! shortcut: event offsets are ignored (every event is at the tick); tie
 //! the clock to presentation if a title paces by them.
+//!
+//! The title never asks for an interval under a sixtieth: with the
+//! frame-rate cap (`frame_rate`) above 60, the cap's interval takes the
+//! place of the title's ([`host_rate`]), else nothing above 60 is honoured.
+//! From larpcity/larp 85d17ca2e (#2447), without its environment variable
+//! and its display modes.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
@@ -33,6 +39,39 @@ struct Clock {
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
+/// The title's last interval, in ns.
+static TITLE_NS: AtomicU64 = AtomicU64::new(16_667_000);
+/// The frame-rate cap's interval in place of the title's, in ns (0: the
+/// title's).
+static ASKED_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The interval the clock runs at: the cap's above 60, else the title's.
+fn interval_now() -> Duration {
+    match ASKED_NS.load(Ordering::Relaxed) {
+        0 => Duration::from_nanos(TITLE_NS.load(Ordering::Relaxed)),
+        ns => Duration::from_nanos(ns),
+    }
+}
+
+/// Starts the clock afresh at `interval` from now, after the last tick
+/// handed out.
+fn restart(clock: &mut Option<Clock>, interval: Duration) {
+    let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+    *clock = Some(Clock { start: Instant::now(), interval, first });
+}
+
+/// The frame-rate cap the title's settings now have (`larp_hle`'s
+/// settings, at each apply): above 60 its interval paces the frames in
+/// place of the title's.
+pub fn host_rate(fps: u32) {
+    let ns = if fps > 60 { 1_000_000_000 / u64::from(fps) } else { 0 };
+    if ASKED_NS.swap(ns, Ordering::Relaxed) != ns {
+        let mut clock = clock();
+        if clock.is_some() {
+            restart(&mut clock, interval_now());
+        }
+    }
+}
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
@@ -49,21 +88,13 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let title = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
+    TITLE_NS.store(title.as_nanos() as u64, Ordering::Relaxed);
     // A new interval starts from now, after the last tick handed out.
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    *clock() = Some(Clock {
-        start: Instant::now(),
-        interval,
-        first,
-    });
+    restart(&mut clock(), interval_now());
     S_OK
 }
 
@@ -104,7 +135,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        interval: interval_now(),
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();

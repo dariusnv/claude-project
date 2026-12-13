@@ -59,6 +59,7 @@ pub fn key(held: bool) {
 /// settings, at each of the title's applies).
 pub fn frame_cap(fps: u32) {
     CAP.store(fps, Relaxed);
+    crate::frame::host_rate(fps);
 }
 
 /// The rows of the list under the panel's numbers: the settings the owner
