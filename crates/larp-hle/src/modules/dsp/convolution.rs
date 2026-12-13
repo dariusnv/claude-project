@@ -18,6 +18,12 @@ use super::{BLOCK_SIZE, CONVOLUTION, StreamDesc};
 
 const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 
+/// The longest impulse response read, in floats (2 MiB: 256 partitions,
+/// 5.4 s at 48 kHz; the title's longest is 243,712 floats, 2.5 s). A
+/// stream that says it has more is not convolved and gives silence,
+/// instead of a read of up to 16 GiB past the response.
+const MAX_IR_FLOATS: u32 = 0x8_0000;
+
 /// Circular ring index `delay` partitions behind `head` (`0 <= delay < len`).
 #[inline(always)]
 fn ring_slot(head: usize, len: usize, delay: usize) -> usize {
@@ -53,7 +59,12 @@ impl ConvolutionState {
             desc.ir_floats,
             desc.ir,
         );
-        if kind != CONVOLUTION || channels != 1 || frames != BLOCK_SIZE as u32 || ir.is_null() {
+        if kind != CONVOLUTION
+            || channels != 1
+            || frames != BLOCK_SIZE as u32
+            || ir.is_null()
+            || ir_floats > MAX_IR_FLOATS
+        {
             return None;
         }
         let mut num_partitions = (ir_floats as usize) / FFT_SIZE;
