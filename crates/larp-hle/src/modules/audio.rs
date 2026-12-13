@@ -1075,6 +1075,7 @@ fn wake_decoder() {
                 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
                 // SAFETY: this thread's own priority (above normal).
                 unsafe { SetThreadPriority(GetCurrentThread(), 1) };
+                flush_denormals();
                 let mut busy = Vec::new();
                 loop {
                     DIRTY.store(false, Ordering::SeqCst);
@@ -1114,8 +1115,31 @@ fn decoder_thread<T>(
     }
 }
 
+/// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// Gives the calling thread flush-to-zero and denormals-are-zero if it does
+/// not have both. A Windows thread starts with both off, and audio (reverb
+/// tails, filters, voices fading out) decays into denormal floats, which
+/// the processor takes 10 to 100 times longer over: the longer a session
+/// runs, the more such tails there are and the more time the mixer takes.
+/// Called where the title's audio thread comes into the APU, the DSP and
+/// the XMA contexts, and by the XMA decoder; with both bits set, it is one
+/// read of the control word.
+pub(super) fn flush_denormals() {
+    let mut csr = 0u32;
+    // SAFETY: stores this thread's SSE control word to `csr`.
+    unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack, preserves_flags)) };
+    if csr & FTZ_DAZ != FTZ_DAZ {
+        csr |= FTZ_DAZ;
+        // SAFETY: loads it back with only the two denormal bits changed.
+        unsafe { std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack, preserves_flags)) };
+    }
+}
+
 /// Runs an XMA command; false for one this does not know.
 fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {
+    flush_denormals();
     let xma = xma();
     match command {
         ENABLE_XMA => xma.enable(word(0).unwrap_or(u32::MAX)),
