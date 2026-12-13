@@ -1141,6 +1141,13 @@ pub struct Hooks {
     /// layer's `heat_haze` option answers false while it is off (`apps/larp` `hooks.rs`
     /// `heat_haze`).
     pub heat_haze: Option<Function>,
+    /// From ZiZc3's VI-Patch, as Frontier 9f414d8 ports it: the two `jne`s ahead of the
+    /// blocks of the exposure spot meter's function (title+0x49_6970) that apply
+    /// `SPOTMETER_aiming` (aiming) and `SPOTMETER_fast` (moving fast). Each block brings a black
+    /// vignette and moves the spot the exposure is metered on; with `new` (`jmp`) both are
+    /// skipped. The layer's `aim_vignette` option writes `new` while it is off and `old` while
+    /// it is on (`apps/larp` `hooks.rs` `aim_vignette`).
+    pub aim_vignette: Option<[Load; 2]>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1780,6 +1787,20 @@ const HOOKS: &[Hooks] = &[Hooks {
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
     // `push rsi`, `sub rsp, 20h`; `mov rsi, rcx`, `add rcx, 44h` and a call follow.
     heat_haze: Some(Function { rva: 0xAA_1290, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] }),
+    // `cmp byte [rip+...], 1; jne +27h` and `test al, 40h; sete cl; or cl, bl; test cl, 1;
+    // jne +43h`, read in this image; each `jne` becomes `jmp`.
+    aim_vignette: Some([
+        Load {
+            rva: 0x49_6AAF,
+            old: &[0x80, 0x3D, 0xF6, 0x0F, 0x70, 0x07, 0x01, 0x75, 0x27],
+            new: &[0x80, 0x3D, 0xF6, 0x0F, 0x70, 0x07, 0x01, 0xEB, 0x27],
+        },
+        Load {
+            rva: 0x49_6B47,
+            old: &[0xA8, 0x40, 0x0F, 0x94, 0xC1, 0x08, 0xD9, 0xF6, 0xC1, 0x01, 0x75, 0x43],
+            new: &[0xA8, 0x40, 0x0F, 0x94, 0xC1, 0x08, 0xD9, 0xF6, 0xC1, 0x01, 0xEB, 0x43],
+        },
+    ]),
     // vodka (skuza-oss) 225e47f8, from larpcity/larp PR #2563. Read in this
     // image: four leaves that load a global and multiply it by others
     // (`vmovss xmm0, [rip+disp32]` first), and one with a frame that reads

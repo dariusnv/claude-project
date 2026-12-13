@@ -42,6 +42,9 @@ pub enum Target {
     /// The title's heat haze (`apps/larp` `hooks.rs` `heat_haze`): 0 never
     /// active, 1 as the title decides.
     HeatHaze,
+    /// The title's dark vignette when aiming or moving fast (`apps/larp`
+    /// `hooks.rs` `aim_vignette`): 0 skipped, 1 kept.
+    AimVignette,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -63,7 +66,7 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Reflex => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
-            Target::Vignette | Target::HeatHaze => Some("on"),
+            Target::Vignette | Target::HeatHaze | Target::AimVignette => Some("on"),
         }
     }
 
@@ -78,7 +81,8 @@ impl Target {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::Vignette
-            | Target::HeatHaze => false,
+            | Target::HeatHaze
+            | Target::AimVignette => false,
         }
     }
 }
@@ -167,7 +171,8 @@ impl Setting {
             "upscaler" | "upscaler_mode" | "reflex" | "scaling_mode" | "taa" | "motion_blur" | "motion_blur_limit"
             | "motion_blur_scale" | "gamma" | "sync_interval" | "desired_fps" | "graphics_quality_preset"
             | "async_compute_enabled" | "damage_models_enabled" | "texture_upgrades_a_frame" | "sharpen_intensity"
-            | "transfer_queues_enabled" | "texture_level_bias" | "crowd_density" | "traffic_density" | "vignette" | "heat_haze" => None,
+            | "transfer_queues_enabled" | "texture_level_bias" | "crowd_density" | "traffic_density" | "vignette" | "heat_haze"
+            | "aim_vignette" => None,
             // Lower is more detail.
             "decoration_texture_shift" | "lens_flares_screen_res_div_exponent" | "small_cull_threshold" | "vrs_enabled" => {
                 Some(-v)
@@ -395,6 +400,15 @@ pub const SETTINGS: &[Setting] = &[
         label: "Heat haze",
         about: "The title's heat haze, the shimmer of hot air: off never renders it, so its pass costs the card nothing.",
         target: Target::HeatHaze,
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "aim_vignette",
+        page: Page::Picture,
+        label: "Aim vignette",
+        about: "The title's dark vignette when aiming or moving fast, which also moves the spot the exposure is metered on: off skips both, as when standing still.",
+        target: Target::AimVignette,
         choices: SWITCH,
         when: When::Now,
     },

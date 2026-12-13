@@ -178,6 +178,12 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TrafficDensity => larp_gpu::density::set(larp_gpu::density::Group::Traffic, value),
         Target::Vignette => larp_gpu::set_vignette(value != Some(0.0)),
         Target::HeatHaze => HEAT_HAZE_OFF.store(value == Some(0.0), Ordering::Relaxed),
+        Target::AimVignette => {
+            AIM_VIGNETTE_OFF.store(value == Some(0.0), Ordering::Relaxed);
+            if let Some(switch) = AIM_VIGNETTE_SWITCH.get() {
+                switch(value != Some(0.0));
+            }
+        }
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -189,6 +195,20 @@ static HEAT_HAZE_OFF: AtomicBool = AtomicBool::new(false);
 /// active). For the hook on the title's question (`apps/larp` `hooks.rs` `heat_haze`).
 pub fn heat_haze() -> bool {
     !HEAT_HAZE_OFF.load(Ordering::Relaxed)
+}
+
+/// The `aim_vignette` option is off.
+static AIM_VIGNETTE_OFF: AtomicBool = AtomicBool::new(false);
+/// Turns the title's aim vignette on (true) or off in its code (`apps/larp` `hooks.rs`
+/// `aim_vignette`), once that hook is placed.
+static AIM_VIGNETTE_SWITCH: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+
+/// Gives the `aim_vignette` option the hook that applies it, and applies the option's value
+/// as it stands. The option calls `switch` at each change from then on.
+pub fn set_aim_vignette_switch(switch: fn(bool)) {
+    if AIM_VIGNETTE_SWITCH.set(switch).is_ok() {
+        switch(!AIM_VIGNETTE_OFF.load(Ordering::Relaxed));
+    }
 }
 
 /// Gives the performance panel (F9, `larp_gpu::hud::above`) the options the
@@ -419,7 +439,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::Vignette
-            | Target::HeatHaze => None,
+            | Target::HeatHaze
+            | Target::AimVignette => None,
         }
     }
 }
@@ -453,7 +474,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::Vignette
-            | Target::HeatHaze => {}
+            | Target::HeatHaze
+            | Target::AimVignette => {}
         }
     }
 }

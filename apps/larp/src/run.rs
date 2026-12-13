@@ -117,6 +117,7 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     crate::hooks::population(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::heat_haze(&hash, image.base());
+    crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::video_planes(&hash, image.base());

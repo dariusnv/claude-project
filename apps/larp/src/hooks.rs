@@ -2043,6 +2043,43 @@ pub fn heat_haze(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The title's aim vignette blocks (`larp_game::hooks::Hooks::aim_vignette`) and the image's
+/// base, once placed; and whether they are skipped now.
+static AIM_VIGNETTE: std::sync::Mutex<Option<([larp_game::hooks::Load; 2], usize, bool)>> = std::sync::Mutex::new(None);
+
+/// Keeps (true) or skips the title's aim vignette blocks: the `aim_vignette` option.
+fn aim_vignette_switch(on: bool) {
+    let mut held = AIM_VIGNETTE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((loads, base, skipped)) = held.as_mut() else {
+        return;
+    };
+    if *skipped == !on {
+        return;
+    }
+    for l in loads.iter() {
+        let (old, new) = if on { (l.new, l.old) } else { (l.old, l.new) };
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`; the bytes are
+        // checked before they are changed, and only a `jne rel8` becomes `jmp rel8` or back,
+        // one byte, which a thread running there reads whole.
+        if let Err(e) = unsafe { larp_loader::patch(*base + l.rva, old, new) } {
+            tracing::warn!("hook: the aim vignette at title+{:#x} not switched: {e}", l.rva);
+            return;
+        }
+    }
+    *skipped = !on;
+}
+
+/// From ZiZc3's VI-Patch (Frontier 9f414d8): places the title's aim vignette blocks in the image
+/// at `base`, if it is a build we have them for, so the `aim_vignette` option turns them off
+/// and on while the title runs. Call before the title runs.
+pub fn aim_vignette(blake3_hex: &str, base: usize) {
+    let Some(loads) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.aim_vignette) else {
+        return;
+    };
+    *AIM_VIGNETTE.lock().unwrap_or_else(|e| e.into_inner()) = Some((loads, base, false));
+    larp_hle::settings::set_aim_vignette_switch(aim_vignette_switch);
+}
+
 /// The population getters as they were (`larp_game::hooks::Population`).
 static PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
 static PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
