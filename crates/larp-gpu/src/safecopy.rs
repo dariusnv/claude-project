@@ -38,11 +38,20 @@
 //! expect none; one reader relies on it ([`copy_known`] of memory that
 //! may be gone). Guard pages and stack overflows are not taken.
 
+const _: () = assert!(
+    cfg!(target_feature = "avx512f")
+        && cfg!(target_feature = "avx512bw")
+        && cfg!(target_feature = "bmi2")
+);
+
 std::arch::global_asm!(
     ".section .text,\"xr\"",
-    // AVX2 128-byte-per-iteration streaming copy into write-combined (UPLOAD)
-    // and write-back host memory. Avoids AMD Zen 4/5 `rep movsb` ~5 GB/s WC
-    // degradation (reaches ~35-55 GB/s). Uses only volatile Windows x64 regs.
+    // Hybrid AVX2/AVX-512 streaming copy into write-combined (UPLOAD) and
+    // write-back host memory on Zen 4:
+    // - <= 64 B (and tails): fault-safe masked AVX-512BW vmovdqu8 (1 load + 1 store)
+    // - 65..16383 B: 32B-aligned AVX2 128 B/iter loop (fastest in L1)
+    // - >= 16384 B: 64B-aligned AVX-512 256 B/iter loop (fastest in L2 / WC)
+    // Avoids Zen 4 `rep movsb` WC degradation. Uses only volatile Windows x64 regs.
     // Args: rcx = dst, rdx = src, r8 = len. Returns 0 on success, 1 on fault.
     ".p2align 4",
     ".globl larp_read_in_place_avx2",
@@ -52,9 +61,13 @@ std::arch::global_asm!(
     ".seh_endprologue",
     ".globl larp_read_in_place_avx2_begin",
     "larp_read_in_place_avx2_begin:",
+    "cmp r8, 64",
+    "jbe 4f",
+    "cmp r8, 16384",
+    "jae 5f",
+    // Medium (65..16383 B): AVX2 128 B/iter
     "cmp r8, 128",
     "jb 3f",
-    // Align dst (rcx) up to a 32-byte boundary with an unaligned 32-byte head.
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymmword ptr [rcx], ymm0",
     "mov rax, rcx",
@@ -82,35 +95,62 @@ std::arch::global_asm!(
     "cmp r8, 128",
     "jae 2b",
     "3:",
-    "cmp r8, 32",
-    "jb 4f",
-    "vmovdqu ymm0, ymmword ptr [rdx]",
-    "vmovdqu ymmword ptr [rcx], ymm0",
-    "add rdx, 32",
-    "add rcx, 32",
-    "sub r8, 32",
-    "jmp 3b",
+    "cmp r8, 64",
+    "jbe 4f",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vmovdqu64 zmmword ptr [rcx], zmm0",
+    "add rdx, 64",
+    "add rcx, 64",
+    "sub r8, 64",
+    // Tail / small copy (0..=64 B): single fault-safe masked AVX-512BW move.
     "4:",
-    "cmp r8, 8",
-    "jb 5f",
-    "mov rax, qword ptr [rdx]",
-    "mov qword ptr [rcx], rax",
-    "add rdx, 8",
-    "add rcx, 8",
-    "sub r8, 8",
-    "jmp 4b",
-    "5:",
     "test r8, r8",
-    "jz 6f",
-    "mov al, byte ptr [rdx]",
-    "mov byte ptr [rcx], al",
-    "inc rdx",
-    "inc rcx",
-    "dec r8",
-    "jmp 5b",
+    "jz 8f",
+    "mov rax, -1",
+    "bzhi rax, rax, r8",
+    "kmovq k1, rax",
+    "vmovdqu8 zmm0 {{k1}}{{z}}, zmmword ptr [rdx]",
+    "vmovdqu8 zmmword ptr [rcx] {{k1}}, zmm0",
+    "jmp 8f",
+    // Large (>= 16384 B): 64B-aligned AVX-512 256 B/iter
+    ".p2align 4",
+    "5:",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vmovdqu64 zmmword ptr [rcx], zmm0",
+    "mov rax, rcx",
+    "and rax, 63",
+    "mov r9, 64",
+    "sub r9, rax",
+    "add rcx, r9",
+    "add rdx, r9",
+    "sub r8, r9",
+    ".p2align 4",
+    "6:",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vmovdqu64 zmm1, zmmword ptr [rdx + 64]",
+    "vmovdqu64 zmm2, zmmword ptr [rdx + 128]",
+    "vmovdqu64 zmm3, zmmword ptr [rdx + 192]",
+    "vmovdqa64 zmmword ptr [rcx], zmm0",
+    "vmovdqa64 zmmword ptr [rcx + 64], zmm1",
+    "vmovdqa64 zmmword ptr [rcx + 128], zmm2",
+    "vmovdqa64 zmmword ptr [rcx + 192], zmm3",
+    "add rdx, 256",
+    "add rcx, 256",
+    "sub r8, 256",
+    "cmp r8, 256",
+    "jae 6b",
+    "7:",
+    "cmp r8, 64",
+    "jbe 4b",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vmovdqu64 zmmword ptr [rcx], zmm0",
+    "add rdx, 64",
+    "add rcx, 64",
+    "sub r8, 64",
+    "jmp 7b",
     ".globl larp_read_in_place_avx2_end",
     "larp_read_in_place_avx2_end:",
-    "6:",
+    "8:",
     "vzeroupper",
     "xor eax, eax",
     "ret",
