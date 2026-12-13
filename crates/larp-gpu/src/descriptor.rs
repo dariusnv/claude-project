@@ -588,23 +588,41 @@ fn shape_at(n: usize) -> Option<&'static Shape> {
 static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
 
+const _: () = assert!(cfg!(target_feature = "vaes") && cfg!(target_feature = "avx2"));
+
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
 /// its high bits in [`SHAPE_INDEX`]. The resource words and the view words
-/// are folded two at a time in two lanes, which are mixed at the end.
+/// (56 bytes each) are mixed with 256-bit VAES rounds.
+#[inline]
 fn shape_hash(shape: &Shape) -> u64 {
-    const K: u64 = 0x9E37_79B9_7F4A_7C15;
-    let (mut h1, mut h2) = (u64::from(shape.0), 0u64);
-    for k in 0..7 {
-        let a = u64::from(shape.1[2 * k]) | u64::from(shape.1[2 * k + 1]) << 32;
-        let b = u64::from(shape.2[2 * k]) | u64::from(shape.2[2 * k + 1]) << 32;
-        h1 = (h1 ^ a).wrapping_mul(K);
-        h1 ^= h1 >> 29;
-        h2 = (h2 ^ b).wrapping_mul(K);
-        h2 ^= h2 >> 29;
+    use std::arch::x86_64::{
+        _mm_aesenc_si128, _mm_cvtsi128_si64, _mm_extract_epi64, _mm256_aesenc_epi128,
+        _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_set_epi64x,
+    };
+    let p1 = shape.1.as_ptr().cast::<u8>();
+    let p2 = shape.2.as_ptr().cast::<u8>();
+    // SAFETY: each `[u32; 14]` is 56 bytes, so unaligned 32-byte loads at
+    // offsets 0 and 24 cover bytes 0..32 and 24..56 in bounds.
+    unsafe {
+        let a0 = _mm256_loadu_si256(p1.cast());
+        let b0 = _mm256_loadu_si256(p2.cast());
+        let a1 = _mm256_loadu_si256(p1.add(24).cast());
+        let b1 = _mm256_loadu_si256(p2.add(24).cast());
+        let seed = _mm256_set_epi64x(
+            0x9E37_79B9_7F4A_7C15u64 as i64,
+            0xBF58_476D_1CE4_E5B9u64 as i64,
+            0x94D0_49BB_1331_11EBu64 as i64,
+            u64::from(shape.0) as i64,
+        );
+        let s0 = _mm256_aesenc_epi128(a0, seed);
+        let s1 = _mm256_aesenc_epi128(b0, a1);
+        let s2 = _mm256_aesenc_epi128(s0, b1);
+        let s3 = _mm256_aesenc_epi128(s2, s1);
+        let lo = _mm256_castsi256_si128(s3);
+        let hi = _mm256_extracti128_si256::<1>(s3);
+        let fin = _mm_aesenc_si128(lo, hi);
+        _mm_cvtsi128_si64(fin) as u64 ^ _mm_extract_epi64::<1>(fin) as u64
     }
-    let mut h = (h1 ^ h2.rotate_left(32)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h ^= h >> 32;
-    h
 }
 
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
