@@ -5,6 +5,16 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+/// The host's anisotropy for a sampler with D3D12 filter `filter` that the
+/// title gave `title`: 16 for every anisotropic filter (with or without a
+/// comparison or reduction), where the title asks 1 to 16, for sharper
+/// textures at grazing angles; `title` for every other filter. Game samplers
+/// ([`console`]) and the translation's static samplers
+/// (`crate::pipeline::samplers`, the host root signatures) all take it.
+pub(crate) fn max_anisotropy(filter: u32, title: u32) -> u32 {
+    if filter & 0x7f == 0x55 { 16 } else { title }
+}
+
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Fields {
@@ -17,7 +27,6 @@ struct Fields {
     mode: u32,
     /// Host address modes.
     address: [u32; 3],
-    anisotropy: u32,
     /// Host comparison function.
     compare: u32,
     min_lod: f32,
@@ -53,7 +62,7 @@ impl Fields {
             AddressV: D3D12_TEXTURE_ADDRESS_MODE(self.address[1] as i32),
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
             MipLODBias: self.bias,
-            MaxAnisotropy: if aniso { self.anisotropy.clamp(1, 16) } else { 1 },
+            MaxAnisotropy: max_anisotropy(filter, 1),
             ComparisonFunc: D3D12_COMPARISON_FUNC(self.compare.max(1) as i32),
             BorderColor: self.border,
             MinLOD: self.min_lod,
@@ -96,7 +105,8 @@ fn level_bias(first: f32, second: f32) -> f32 {
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
-/// and threshold, comparison, border color, then tuning words.
+/// and threshold, comparison, border color, then tuning words. The
+/// anisotropy (word 13) is not read: [`max_anisotropy`] sets it.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
@@ -108,7 +118,6 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         min_lod: f(9),
         max_lod: f(10),
         bias: level_bias(f(11), f(12)),
-        anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
