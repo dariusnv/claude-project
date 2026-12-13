@@ -820,12 +820,13 @@ impl Channel {
 }
 
 /// What a [`Decoder`] carries from one frame into the next.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Carry {
     /// Each channel's last block length (unused channels as new).
     pub block_len: [u16; 2],
-    /// Half a frame per channel, interleaved.
-    pub samples: Vec<i16>,
+    /// Half a frame per channel, interleaved, at the decoder's own
+    /// precision: the tail before its window can exceed full scale.
+    pub samples: Vec<f32>,
 }
 
 /// Decodes the frames of one mono or stereo stream.
@@ -978,7 +979,7 @@ impl Decoder {
         let mut samples = Vec::with_capacity(FRAME_SAMPLES / 2 * self.channels);
         for i in 0..FRAME_SAMPLES / 2 {
             for c in 0..self.channels {
-                samples.push(to_i16(self.ch[c].out[i]));
+                samples.push(self.ch[c].out[i]);
             }
         }
         Carry {
@@ -988,9 +989,11 @@ impl Decoder {
     }
 
     /// Goes on from what another decoder of the same channels carried
-    /// ([`Decoder::carry`]); one of other channels is not taken.
+    /// ([`Decoder::carry`]); one of other channels, or with a sample that is
+    /// not finite, is not taken.
     pub fn resume(&mut self, carry: &Carry) -> bool {
         if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels
+            || carry.samples.iter().any(|sample| !sample.is_finite())
             || (0..self.channels).any(|c| {
                 let len = usize::from(carry.block_len[c]);
                 !(MIN_SUBFRAME..=FRAME_SAMPLES).contains(&len) || !len.is_power_of_two()
@@ -1002,7 +1005,7 @@ impl Decoder {
         for c in 0..self.channels {
             self.ch[c].prev_block_len = usize::from(carry.block_len[c]);
             for i in 0..FRAME_SAMPLES / 2 {
-                self.ch[c].out[i] = f32::from(carry.samples[i * self.channels + c]) / 32768.0;
+                self.ch[c].out[i] = carry.samples[i * self.channels + c];
             }
         }
         true
