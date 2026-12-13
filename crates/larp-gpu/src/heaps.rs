@@ -31,12 +31,15 @@
 //!
 //! **Heaps go back.** A piece is taken from the fullest heap that has room
 //! for it, so that pieces gather in few heaps and the others empty. A heap
-//! with every piece free is released, but for one spare of each kind kept
-//! empty for the next buffers: made and let go every frame, they would
-//! otherwise make and release a heap at the boundary, also while the card's
-//! use is past the layer's target, where it stays on a small card. So
-//! memory the reserved buffers give back is the card's again, but for one
-//! heap. A heap's number stays its own while it lives (pieces name it); a released
+//! with every piece free is released once it has stayed empty for
+//! [`PC_EMPTY_HOLD`], but for one spare of each kind kept empty for the next
+//! buffers: made and let go every frame, they would otherwise make and
+//! release a heap at the boundary, a driver call of 16 to 74 ms in the
+//! title's and the recording threads each way. Of the card's memory at
+//! most [`CARD_EMPTY_MOST`] empty heaps are kept; one emptied beyond them is
+//! released at once. So memory the reserved buffers give back is the
+//! card's again, but for one heap, once the hold has passed.
+//! A heap's number stays its own while it lives (pieces name it); a released
 //! one's number is taken by the next heap made. Releasing is safe once every
 //! piece is free: a buffer's piece is given back when the host destroys the
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
@@ -62,12 +65,14 @@ const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
-/// Grace period before releasing an extra empty system-memory heap (`Upload`,
-/// `ReadBack`, `Shared`). Stops bursty streaming frames from rapidly creating
-/// and destroying 128 MiB heaps (and triggering OS page-zeroing stutters),
-/// while still returning truly idle heaps on memory-constrained hosts.
-/// `Kind::Card` (VRAM) keeps immediate release.
+/// Grace period before releasing an extra empty heap of any kind. Stops
+/// bursty streaming frames from rapidly creating and destroying 128 MiB heaps
+/// (and triggering OS page-zeroing stutters for system memory), while still
+/// returning truly idle heaps.
 const PC_EMPTY_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
+/// The most empty heaps of the card's memory kept (512 MiB, its spare
+/// included); one emptied beyond them is released at once.
+const CARD_EMPTY_MOST: usize = 4;
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -552,39 +557,41 @@ fn put_back_locked<H>(
     if became_empty {
         h.empty_since.get_or_insert_with(&mut now);
     }
-    if is_card {
-        let mut out = Vec::new();
-        if became_empty
-            && pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty))
-            && let Some(h) = pool.heaps[heap].take()
-        {
-            out.push(h);
-        }
-        out
-    } else {
-        let empty_count = pool.heaps.iter().filter(|h| h.as_ref().is_some_and(Heap::empty)).count();
-        if empty_count > 1 {
-            take_expired_extra_empty(pool, now(), PC_EMPTY_HOLD)
-        } else {
-            Vec::new()
-        }
+    let mut out = Vec::new();
+    let mut empty_count = pool.heaps.iter().filter(|h| h.as_ref().is_some_and(Heap::empty)).count();
+    if is_card
+        && became_empty
+        && empty_count > CARD_EMPTY_MOST
+        && let Some(h) = pool.heaps[heap].take()
+    {
+        out.push(h);
+        empty_count -= 1;
     }
+    if empty_count > 1 {
+        out.extend(take_expired_extra_empty(pool, now(), PC_EMPTY_HOLD));
+    }
+    out
 }
 
-/// Releases any extra empty system-memory heaps whose [`PC_EMPTY_HOLD`] grace
-/// period has expired, called periodically from `host::sweep` so idle systems
-/// reclaim extra 128 MiB heaps even when no further buffers are returned.
-/// Skips a kind whose lock is contended.
+/// Releases any extra empty heaps whose [`PC_EMPTY_HOLD`] grace period has
+/// expired, called periodically from `host::sweep` so idle systems reclaim
+/// extra 128 MiB heaps even when no further buffers are returned. A card
+/// heap released here lets the kind be made again at once, as one released
+/// by [`put_back`] does. Skips a kind whose lock is contended.
 pub(crate) fn trim_idle() {
     let mut now = None;
-    for kind in 1..POOLS.len() {
+    for kind in 0..POOLS.len() {
         let released = {
             let Ok(mut pool) = POOLS[kind].try_lock() else { continue };
             if pool.heaps.iter().filter(|h| h.as_ref().is_some_and(Heap::empty)).count() <= 1 {
                 continue;
             }
             let now = *now.get_or_insert_with(std::time::Instant::now);
-            take_expired_extra_empty(&mut pool, now, PC_EMPTY_HOLD)
+            let released = take_expired_extra_empty(&mut pool, now, PC_EMPTY_HOLD);
+            if kind == Kind::Card as usize && !released.is_empty() {
+                pool.refused_at = None;
+            }
+            released
         };
         for h in released {
             if kind == Kind::Upload as usize {
@@ -596,10 +603,10 @@ pub(crate) fn trim_idle() {
     }
 }
 
-/// A piece free again: joined with the free pieces beside it. A `Kind::Card`
-/// heap it leaves empty is released immediately unless it is its kind's spare;
-/// an extra empty system-memory heap is released once it has remained empty for
-/// [`PC_EMPTY_HOLD`] (by `put_back` or periodic [`trim_idle`]).
+/// A piece free again: joined with the free pieces beside it. An extra empty
+/// heap is released once it has remained empty for [`PC_EMPTY_HOLD`] (by
+/// `put_back` or periodic [`trim_idle`]); a `Kind::Card` heap it leaves empty
+/// beyond [`CARD_EMPTY_MOST`] empty ones is released at once.
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let is_card = kind == Kind::Card as usize;
     let released = {
