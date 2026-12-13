@@ -258,10 +258,12 @@ fn runs(layout: &larp_formats::texture::Layout, first: u32) -> Option<Vec<(u64, 
     if first == 0 || first >= d.mips {
         return Some(vec![(0, layout.size)]);
     }
-    if layout.slices == 1 {
+    // (A thick layout's slabs are not slices of the title's: all of it,
+    // `Layout::bytes_from`.)
+    if layout.slices == 1 || layout.thick {
         return Some(vec![(0, layout.bytes_from(first))]);
     }
-    if layout.thick || d.dimension == larp_formats::texture::Dimension::Tex3d || d.samples != 1 {
+    if d.dimension == larp_formats::texture::Dimension::Tex3d || d.samples != 1 {
         return None;
     }
     let end = layout.mips[first as usize..]
