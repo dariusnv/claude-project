@@ -354,7 +354,7 @@ struct HeldResource(#[allow(dead_code)] ID3D12Resource);
 unsafe impl Send for HeldResource {}
 
 /// Slots of a [`Memo`].
-const MEMO_SLOTS: usize = 64;
+const MEMO_SLOTS: usize = 256;
 
 /// A host copy [`Memo::find_held`] gave, kept by the caller.
 enum Held {
@@ -441,7 +441,7 @@ impl Memo {
             self.slots.resize_with(MEMO_SLOTS, || None);
         }
         let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let i = (h >> 59) as usize * 2;
+        let i = (h >> 57) as usize * 2;
         let holds = |s: &Option<(u64, u64, std::sync::Arc<crate::shadow::Shadow>)>| {
             matches!(s, Some((a, l, _)) if *a == address && *l == len)
         };
