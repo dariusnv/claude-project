@@ -46,9 +46,10 @@
 //
 // Not established: the cross-lane code after X is the translation's, and its ballots, minimum and sums are
 // each host wave's over its 32 lanes where the console's are over the wave's 64; whether the tile's results
-// then stand for both halves. The translation's read at 0x1ef0 (_6363) runs in every lane, at the address
-// register's value in the lanes outside the console's exec there, past the group-shared array (in the
-// translation as here); only lane 0's code uses what it reads.
+// then stand for both halves. The read at 0x1ef0 (_6363) is of LDS word 0: the console sets its address
+// register (v7) to zero at 0x1ee0 in the lanes that run it, and only lane 0's code uses what it reads. The
+// translation ran it in every lane at the register's value, in the other lanes past the group-shared array;
+// here every lane reads word 0 and the other lanes drop it.
 
 #include "view_heap_layout.hlsli"
 
@@ -1806,7 +1807,7 @@ void comp_main()
     uint _6355 = (asuint(asfloat(heap_ByteAddressBuffer(_6104).Load<uint>((min(((_6217 < _6113) ? _6216 : _6217), 2147483584u) >> 2u) * 4 + 0))) & 511u) << 3u;
     uint _6360 = min((((_102 + 160u) >> 5u) << 2u), 2147483584u);
     GroupMemoryBarrierWithGroupSync();
-    uint _6363 = _65[(_190 ? 0u : _6333) >> 2u];
+    uint _6363 = _65[0u];
     uint _6365 = _6355 + _6353;
     uint _6373 = asuint(asfloat(heap_ByteAddressBuffer(_6344).Load<uint>((min(((_6365 < _6353) ? _6355 : _6365), 2147483584u) >> 2u) * 4 + 0)));
     uint _6374 = _6355 + 4u;
