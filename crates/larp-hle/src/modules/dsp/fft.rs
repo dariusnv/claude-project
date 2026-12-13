@@ -102,24 +102,27 @@ pub(super) fn fft_plan() -> &'static FftPlan {
     })
 }
 
-/// Packs `BLOCK_SIZE` real samples (followed by `BLOCK_SIZE` implicit zeros)
-/// into `z[j] = x[2j] + i * x[2j + 1]` in 10-bit bit-reversed order, with
-/// stage-0 (`half = 1`) butterflies pre-applied by duplicating each sample into
-/// its paired odd slot (`z[j + CFFT_HALF] == 0`).
+/// Packs the 2048 real samples `previous` then `input` (an overlap-save
+/// frame: the last block, then this one) into `z[j] = x[2j] + i * x[2j + 1]`
+/// in 10-bit bit-reversed order, with the stage-0 (`half = 1`) butterflies
+/// pre-applied: bit-reversed slots `2q` and `2q + 1` hold `z[j]` (from
+/// `previous`) and `z[j + CFFT_HALF]` (from `input`), `j` the 9-bit reversal
+/// of `q`, so the butterfly is their sum and difference.
 #[inline]
-pub(super) fn pack_zero_padded_input(
+pub(super) fn pack_input(
+    previous: &[f32; super::BLOCK_SIZE],
     input: &[f32; super::BLOCK_SIZE],
     dst: &mut Spectrum,
     plan: &FftPlan,
 ) {
     for q in 0..CFFT_HALF {
         let j = plan.bit_rev_9[q] as usize;
-        let even = input[2 * j];
-        let odd = input[2 * j + 1];
-        dst.re[2 * q] = even;
-        dst.re[2 * q + 1] = even;
-        dst.im[2 * q] = odd;
-        dst.im[2 * q + 1] = odd;
+        let (ar, ai) = (previous[2 * j], previous[2 * j + 1]);
+        let (br, bi) = (input[2 * j], input[2 * j + 1]);
+        dst.re[2 * q] = ar + br;
+        dst.re[2 * q + 1] = ar - br;
+        dst.im[2 * q] = ai + bi;
+        dst.im[2 * q + 1] = ai - bi;
     }
 }
 
@@ -167,8 +170,8 @@ fn butterfly_block(
 }
 
 /// In-place 1024-point radix-2 DIT FFT on bit-reversed SoA buffers (unnormalized).
-/// When `SKIP_STAGE0` is true, the caller already folded stage 0 during zero-padded
-/// input packing.
+/// When `SKIP_STAGE0` is true, the caller already folded stage 0 during input
+/// packing.
 pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
     buf: &mut Spectrum,
     plan: &FftPlan,
@@ -225,11 +228,12 @@ pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
 }
 
 /// Unpacks a 1024-point complex DFT of `z[n] = x[2n] + i * x[2n + 1]` into bins
-/// `0..HALF_BINS` of the 2048-point real DFT (Nyquist is omitted, matching the
-/// title's IR partition format).
+/// `0..HALF_BINS` of the 2048-point real DFT, packed as the title's IR
+/// partitions are read: bin 0's imaginary slot holds the real Nyquist bin
+/// (`HALF_BINS`), as a real signal's DC has no imaginary part.
 pub(super) fn r2c_unpack(src: &Spectrum, dst: &mut Spectrum, plan: &FftPlan) {
     dst.re[0] = src.re[0] + src.im[0];
-    dst.im[0] = 0.0;
+    dst.im[0] = src.re[0] - src.im[0];
     dst.re[CFFT_HALF] = src.re[CFFT_HALF];
     dst.im[CFFT_HALF] = -src.im[CFFT_HALF];
     for k in 1..CFFT_HALF {
@@ -250,11 +254,14 @@ pub(super) fn r2c_unpack(src: &Spectrum, dst: &mut Spectrum, plan: &FftPlan) {
     }
 }
 
-/// Packs conjugate-symmetric bins `0..HALF_BINS` (with Nyquist zeroed) in-place
-/// into `2 * Z[k]` so an unnormalized 1024-point inverse FFT yields `2 * x[2n]`
-/// in `re` and `2 * x[2n + 1]` in `im`, matching `IFFT_SCALE = 2.0 / FFT_SIZE`.
+/// Packs conjugate-symmetric bins `0..HALF_BINS` (bin 0's imaginary slot the
+/// real Nyquist bin, as [`r2c_unpack`] leaves it) in-place into `2 * Z[k]` so
+/// an unnormalized 1024-point inverse FFT yields `2 * x[2n]` in `re` and
+/// `2 * x[2n + 1]` in `im`, matching `IFFT_SCALE = 2.0 / FFT_SIZE`.
 pub(super) fn c2r_pack(buf: &mut Spectrum, plan: &FftPlan) {
-    buf.im[0] = buf.re[0];
+    let (dc, nyquist) = (buf.re[0], buf.im[0]);
+    buf.re[0] = dc + nyquist;
+    buf.im[0] = dc - nyquist;
     buf.re[CFFT_HALF] *= 2.0;
     buf.im[CFFT_HALF] *= -2.0;
     for k in 1..CFFT_HALF {

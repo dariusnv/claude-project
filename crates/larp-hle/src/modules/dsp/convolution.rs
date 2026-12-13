@@ -1,9 +1,18 @@
 //! Partitioned overlap-save frequency-domain convolution for mono 1024-sample
 //! `chad.dll` reverb streams.
+//!
+//! The impulse response's layout is read, not documented: each 1024-frame
+//! partition is 2048 floats, bins 0 to 1023 of the 2048-point spectrum of
+//! that partition zero-padded, real and imaginary interleaved, with bin 0's
+//! imaginary slot holding the real Nyquist bin (a real partition's DC has no
+//! imaginary part; packed real spectra keep Nyquist there). Each block is
+//! transformed with the block before it (`[previous, input]`) and the second
+//! half of the inverse kept, which is the whole linear convolution of the
+//! stream with that response (overlap-save).
 
 use super::fft::{
     CFFT_HALF, FFT_SIZE, HALF_BINS, IFFT_SCALE, Spectrum, bit_reverse_swap, c2r_pack, fft_plan,
-    fft1024, pack_zero_padded_input, r2c_unpack,
+    fft1024, pack_input, r2c_unpack,
 };
 use super::{BLOCK_SIZE, CONVOLUTION, StreamDesc};
 
@@ -30,6 +39,8 @@ pub(super) struct ConvolutionState {
     ring: Vec<Spectrum>,
     ring_head: usize,
     fft_buf: Box<Spectrum>,
+    /// The last block processed: the first half of the next transform.
+    previous: Box<[f32; BLOCK_SIZE]>,
 }
 
 impl ConvolutionState {
@@ -74,6 +85,7 @@ impl ConvolutionState {
             ring: vec![Spectrum::ZERO; num_partitions],
             ring_head: 0,
             fft_buf: Box::new(Spectrum::ZERO),
+            previous: Box::new([0.0; BLOCK_SIZE]),
         })
     }
 
@@ -89,12 +101,16 @@ impl ConvolutionState {
         for (c, &s) in clean.iter_mut().zip(input) {
             *c = if s.is_finite() { s } else { 0.0 };
         }
-        pack_zero_padded_input(&clean, &mut self.fft_buf, plan);
+        pack_input(&self.previous, &clean, &mut self.fft_buf, plan);
+        *self.previous = clean;
         fft1024::<false, true>(&mut self.fft_buf, plan);
         r2c_unpack(&self.fft_buf, &mut self.ring[self.ring_head], plan);
 
         let n = self.num_partitions;
         let head = self.ring_head;
+        // Bin 0 holds two real bins (DC, and Nyquist in its imaginary
+        // slot): each is multiplied on its own, not as one complex bin.
+        let (mut dc, mut nyquist);
         {
             let x0 = &self.ring[head];
             let h0 = &self.ir_partitions[0];
@@ -102,6 +118,7 @@ impl ConvolutionState {
                 self.fft_buf.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
                 self.fft_buf.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
             }
+            (dc, nyquist) = (x0.re[0] * h0.re[0], x0.im[0] * h0.im[0]);
         }
         for k in 1..n {
             let x_part = &self.ring[ring_slot(head, n, k)];
@@ -110,7 +127,10 @@ impl ConvolutionState {
                 self.fft_buf.re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
                 self.fft_buf.im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
             }
+            dc += x_part.re[0] * ir_part.re[0];
+            nyquist += x_part.im[0] * ir_part.im[0];
         }
+        (self.fft_buf.re[0], self.fft_buf.im[0]) = (dc, nyquist);
         self.ring_head = ring_next(head, n);
 
         c2r_pack(&mut self.fft_buf, plan);
