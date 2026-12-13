@@ -804,6 +804,10 @@ struct SlotTable {
     table: u64,
     described: Described,
     built: Box<Built>,
+    /// Set or its list asked for since it was last forgotten
+    /// ([`SlotTable::forget`]): a list reset passes over the slots no bind
+    /// of the list touched, which are as that left them.
+    used: bool,
 }
 
 /// Max capacity kept per vector inside a [`Built`] across list resets.
@@ -852,6 +856,9 @@ impl Built {
 
 impl SlotTable {
     fn forget(&mut self) {
+        if !std::mem::take(&mut self.used) {
+            return;
+        }
         self.table = 0;
         self.described = Described::None;
         self.built.reuse();
@@ -2816,6 +2823,7 @@ impl State {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
+        at.used = true;
         if let Some(layout) = crate::tablefill::noted(handle) {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
@@ -4849,7 +4857,9 @@ impl State {
     fn built_mut(&mut self, compute: bool, at: At) -> &mut Box<Built> {
         match at {
             At::Slot(slot) => {
-                &mut self.table_slots[usize::from(compute)][usize::from(slot)].built
+                let at = &mut self.table_slots[usize::from(compute)][usize::from(slot)];
+                at.used = true;
+                &mut at.built
             }
             At::Persistent(i) => {
                 let pool = &mut self.built_pool;
