@@ -64,6 +64,11 @@ impl Fields {
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
+        // A bound that is no number is no bound (the least: level 0); an
+        // infinite one is the host's largest number, and the greatest
+        // level is never under the least.
+        let lod = |v: f32, or: f32| if v.is_nan() { or } else { v.clamp(-D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX) };
+        let min_lod = lod(self.min_lod, 0.0);
         D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
             AddressU: address_mode(self.address[0]),
@@ -71,15 +76,13 @@ impl Fields {
             AddressW: address_mode(self.address[2]),
             MipLODBias: self.bias,
             MaxAnisotropy: max_anisotropy(filter, 1),
-            ComparisonFunc: D3D12_COMPARISON_FUNC(self.compare.max(1) as i32),
-            BorderColor: self.border,
-            MinLOD: self.min_lod,
+            // Read by a comparison sampler only; never, for the others,
+            // whatever the word holds.
+            ComparisonFunc: if compares { D3D12_COMPARISON_FUNC(self.compare as i32) } else { D3D12_COMPARISON_FUNC_NEVER },
+            BorderColor: self.border.map(|c| if c.is_nan() { 0.0 } else { c }),
+            MinLOD: min_lod,
             // Without a mip filter the console samples mip 0 only.
-            MaxLOD: if self.mip == 0 {
-                self.min_lod
-            } else {
-                self.max_lod
-            },
+            MaxLOD: if self.mip == 0 { min_lod } else { lod(self.max_lod, min_lod).max(min_lod) },
         }
     }
 }
