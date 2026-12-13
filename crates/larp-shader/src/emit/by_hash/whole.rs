@@ -269,4 +269,16 @@
     // `STRIPPED_GONE` and `IDLE_LDS_READS` for the forms tried after this one.
     (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
     (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (8 x 8 threads: one 8 x 8-pixel tile per console
+    // wave), on the constant-cost path of the ray-traced local shadows (`rt_local_shadows` medium
+    // and above). 0x1308-0x1330: `s_bcnt1_i32_b64` of VCC choose the whole tile's path ("some
+    // pixel needs a ray", "every pixel is below the cut-off"). Without a rule no exact form takes
+    // it on a host of 32-lane waves and it runs as approximate local waves: each half-wave
+    // chooses for its four rows alone. With the squares the atlas layout left (code.rs) gone,
+    // blocky squares stayed on floors, walls and signs in lit interiors at that setting
+    // (RTX 4080 SUPER, driver 621.47), gone with this program and the path's classifier
+    // (2620618869072a85) both as the console runs them. The classifier has no rule here: nothing
+    // in its code shows its half-wave form wrong (its wave-wide values are the slot allocation
+    // and waterfall reads), and the two were not tried apart.
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
 ]
