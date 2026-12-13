@@ -576,11 +576,16 @@ fn put_back_locked<H>(
 
 /// Releases any extra empty heaps whose [`PC_EMPTY_HOLD`] grace period has
 /// expired, called periodically from `host::sweep` so idle systems reclaim
-/// extra 128 MiB heaps even when no further buffers are returned. A card
-/// heap released here lets the kind be made again at once, as one released
-/// by [`put_back`] does. Skips a kind whose lock is contended.
+/// extra 128 MiB heaps even when no further buffers are returned. While the
+/// card's memory in use is over the layer's target (`crate::cardmem`), its
+/// empty heaps but the spare go at once, not after the hold: the title's
+/// own memory needs the room more than the next buffers do. A card heap
+/// released here lets the kind be made again at once, as one released by
+/// [`put_back`] does. Skips a kind whose lock is contended.
 pub(crate) fn trim_idle() {
     let mut now = None;
+    // Asked before any pool's lock is taken.
+    let card_over = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
     for kind in 0..POOLS.len() {
         let released = {
             let Ok(mut pool) = POOLS[kind].try_lock() else { continue };
@@ -588,7 +593,8 @@ pub(crate) fn trim_idle() {
                 continue;
             }
             let now = *now.get_or_insert_with(std::time::Instant::now);
-            let released = take_expired_extra_empty(&mut pool, now, PC_EMPTY_HOLD);
+            let hold = if kind == Kind::Card as usize && card_over { std::time::Duration::ZERO } else { PC_EMPTY_HOLD };
+            let released = take_expired_extra_empty(&mut pool, now, hold);
             if kind == Kind::Card as usize && !released.is_empty() {
                 pool.refused_at = None;
             }
