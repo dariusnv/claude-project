@@ -185,6 +185,10 @@ pub(crate) struct Pending {
     /// The last frame it was recorded in for `LRU_ENTRIES`, which reads
     /// it there (`u64::MAX` = never / evicted).
     last_lru_frame: AtomicU64,
+    /// Created by the title during its world's load (after the menu's hold,
+    /// before the render phases, [`in_world_load`]): made and kept, as if a
+    /// draw had asked for it, since the world's first frames draw with it.
+    world: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -224,6 +228,7 @@ impl Pending {
             waiters: AtomicU32::new(0),
             base: None,
             last_lru_frame: AtomicU64::new(u64::MAX),
+            world: AtomicBool::new(false),
         }
     }
 
@@ -247,6 +252,7 @@ impl Pending {
             waiters: AtomicU32::new(0),
             base: Some(base.clone()),
             last_lru_frame: AtomicU64::new(u64::MAX),
+            world: AtomicBool::new(false),
         }
     }
 
@@ -296,7 +302,10 @@ impl Pending {
         // Loading draw history for the first time can publish a commit pause.
         // (Upstream larpcity/larp `8f49177b`, #4499, by hand.)
         let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
-        let guarded = keep_drawn || keep_quad;
+        // One the title created during its world's load is made and kept
+        // too, under the same commit guard ([`world_load_admits`]).
+        let world = !compute && self.world.load(Ordering::Relaxed);
+        let guarded = keep_drawn || keep_quad || world;
         let keep_resident = compute || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
@@ -826,8 +835,10 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 
 /// Hands `p` to the workers unless it is queued or made.
 fn queue(p: &Arc<Pending>) {
-    // One made and released already has its blob: its first draw makes it.
-    if p.warmed.load(Ordering::Relaxed) {
+    // One made and released already has its blob: its first draw makes it,
+    // unless the title created it during its world's load: a blob on disk
+    // is not a live pipeline, so that one is made and kept now.
+    if p.warmed.load(Ordering::Relaxed) && !p.world.load(Ordering::Relaxed) {
         return;
     }
     if !p.shaders.is_empty() {
@@ -841,8 +852,94 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static LISTED: std::sync::Once = std::sync::Once::new();
     LISTED.call_once(listed);
     let p = shared(p);
+    // The world's load (after the menu's hold, before the render phases):
+    // kept once made. Otherwise these are made and let go with nothing
+    // asking, or passed over for their blobs, and the world's first frames
+    // make them again at their draws, on the threads that draw.
+    if !p.computes()
+        && in_world_load(
+            HOLD.load(Ordering::Relaxed),
+            PHASES_DONE.load(Ordering::Relaxed),
+            HOLD_ENDED_MS.load(Ordering::Relaxed),
+            crate::host::now_ms(),
+        )
+        && world_load_admits(&p)
+    {
+        p.world.store(true, Ordering::Relaxed);
+    }
     queue(&p);
     p
+}
+
+/// The fewest creations the world's load marks to keep, and the most when
+/// the Windows commit headroom is under every one of [`WORLD_LOAD_TIERS`] or
+/// unread.
+const WORLD_LOAD_FLOOR: u64 = 256;
+
+/// The larger caps, the highest first: from this much Windows commit
+/// headroom (bytes), at most this many creations. (With 1,024 kept the
+/// source's process held 0.35 GB more.)
+const WORLD_LOAD_TIERS: [(u64, u64); 2] = [(16 << 30, 1024), (8 << 30, 512)];
+
+/// The most creations the world's load marks to keep, for the Windows commit
+/// headroom when the menu's hold ended.
+fn world_load_cap(headroom_bytes: Option<u64>) -> u64 {
+    headroom_bytes
+        .and_then(|headroom| WORLD_LOAD_TIERS.iter().find(|(from, _)| headroom >= *from))
+        .map_or(WORLD_LOAD_FLOOR, |(_, cap)| *cap)
+}
+
+/// [`world_load_cap`] as read when the hold ended ([`note_hold_ended`]).
+static WORLD_LOAD_CAP: AtomicU64 = AtomicU64::new(WORLD_LOAD_FLOOR);
+
+/// Creations the world's load has marked ([`world_load_admits`]).
+static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether one more creation in the world's load is marked to keep: not past
+/// [`WORLD_LOAD_CAP`], and not once Windows commit headroom is low (the
+/// 4 GiB floor that pauses the drawn pipelines' retention). One that is made
+/// already, or that a draw of an earlier run asked for (kept anyway,
+/// [`keep_drawn_pipeline`]), takes no place: the places go to those that
+/// would be let go.
+fn world_load_admits(p: &Pending) -> bool {
+    if p.world.load(Ordering::Relaxed) {
+        return true;
+    }
+    if p.made.is_some() || drawn_before(&p.key) {
+        return false;
+    }
+    let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
+    if WORLD_LOAD_MARKED.load(Ordering::Relaxed).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+        refresh_drawn_commit_guard();
+    }
+    if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+        return false;
+    }
+    // Threads that ask at once for the last place get it once.
+    WORLD_LOAD_MARKED
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < cap).then_some(n + 1))
+        .is_ok()
+}
+
+/// When (host ms) the menu's hold ended; 0 while it has not.
+static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The longest the world-load window stays open after the hold, in case the
+/// render phases are never built (a title left at its menu).
+const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
+
+/// The menu's hold ended: sets the world load's cap for the commit headroom
+/// now and opens the world-load window ([`in_world_load`]).
+fn note_hold_ended() {
+    WORLD_LOAD_CAP.store(world_load_cap(SystemCommit::sample().map(|c| c.headroom())), Ordering::Relaxed);
+    HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
+}
+
+/// Whether a creation now falls in the world's load: the hold is over, the
+/// render phases are not built yet ([`wait_until_all_made`]), and the hold
+/// ended less than [`WORLD_LOAD_WINDOW_MS`] ago.
+fn in_world_load(hold: bool, phases_done: bool, hold_ended_ms: u64, now_ms: u64) -> bool {
+    !hold && !phases_done && hold_ended_ms != 0 && now_ms.saturating_sub(hold_ended_ms) < WORLD_LOAD_WINDOW_MS
 }
 
 /// Queues every pipeline the list of earlier runs names
@@ -918,6 +1015,10 @@ pub fn holding_input() -> bool {
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
+/// The title's render phases are built ([`wait_until_all_made`] returned):
+/// its creations from then are in play, and the world-load window is closed.
+static PHASES_DONE: AtomicBool = AtomicBool::new(false);
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
@@ -941,6 +1042,7 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    PHASES_DONE.store(true, Ordering::Relaxed);
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
@@ -986,6 +1088,7 @@ fn progress() {
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                    note_hold_ended();
                     publish_phase_flag(&QUEUE, &AVAILABLE, &HOLD, false);
                 }
                 if !HOLD.load(Ordering::Relaxed) {
@@ -1008,6 +1111,7 @@ fn progress() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
+        note_hold_ended();
         publish_phase_flag(&QUEUE, &AVAILABLE, &HOLD, false);
     }
 }
