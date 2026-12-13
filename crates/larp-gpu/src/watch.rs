@@ -1213,10 +1213,6 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     crate::finals::written(at, len);
     // Buffer objects of `crate::bufobj`'s class there leave it.
     crate::bufobj::layer_writes(at, len);
-    // Textures of the title's events (`crate::texevents`) there: what the
-    // card wrote through a view of the memory is in title memory only now,
-    // so they are counted and uploaded again, as for [`writing`].
-    crate::texevents::ours(at, len);
     let end = at.saturating_add(len);
     let active = if at < end {
         let first = at / BLOCK;
@@ -1229,6 +1225,12 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     };
     let r = write();
     drop(active);
+    // Textures of the title's events (`crate::texevents`) there: what the
+    // card wrote through a view of the memory is in title memory only now,
+    // so they are counted and uploaded again, as for [`writing`]. Told after
+    // the write, not before: an upload taken between read half-written
+    // memory and nothing told it again.
+    crate::texevents::ours(at, len);
     // In the heap fed in the card's memory: the bytes go up to it too.
     crate::heapfeed::layer_wrote(at, len);
     r
