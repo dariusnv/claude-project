@@ -5670,11 +5670,12 @@ fn readable(
                     list.uses(this, copy, SHADER_READ);
                 }
                 // Read again in the list, the note stands until a texture
-                // of the list is written: but a view placed by the title,
-                // an alias's copy, and a depth texture (a draw between may
-                // write it) are asked at every use.
+                // of the list is written: but one read where the command
+                // writes it (no read state was asked), a view placed by the
+                // title, an alias's copy, and a depth texture (a draw between
+                // may write it) are asked at every use.
                 const DEPTH_STENCIL: u32 = 0x2;
-                if placed.is_none() && alias.is_none() && copy.flags() & DEPTH_STENCIL == 0 {
+                if !written_here && placed.is_none() && alias.is_none() && copy.flags() & DEPTH_STENCIL == 0 {
                     steady = Some(Steady::Texture);
                 }
             }
