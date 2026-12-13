@@ -196,14 +196,43 @@ pub fn start(dir: &Path) {
 pub(crate) fn frame() {
     let (now, tsc) = (Instant::now(), ticks());
     LOCAL.with(|l| flush(l, tsc));
-    let Some(log) = LOG.get() else { return };
+    let hud = crate::hud::shown();
+    let log = LOG.get();
+    if log.is_none() && !hud {
+        return;
+    }
     let spent = TICKS.each_ref().map(|n| n.swap(0, Relaxed));
     let counts = COUNTED.each_ref().map(|n| n.swap(0, Relaxed));
     let cycles = process_cycles();
     let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((now, cycles, tsc));
     if let Some((then, cycles_then, tsc_then)) = last {
         let (cycles, tsc) = (cycles - cycles_then, tsc - tsc_then);
-        let _ = log.send(Row { end: now, frame: now - then, cycles, tsc, ticks: spent, counts });
+        let row = Row { end: now, frame: now - then, cycles, tsc, ticks: spent, counts };
+        if hud {
+            crate::hud::frame(now, sample(&row));
+        }
+        if let Some(log) = log {
+            let _ = log.send(row);
+        }
+    }
+}
+
+/// A frame's numbers for the performance panel (`crate::hud`), worked out
+/// as the file's row is.
+fn sample(row: &Row) -> crate::hud::Sample {
+    let frame = row.frame.as_secs_f64() * 1e3;
+    let per_ms = row.tsc as f64 / frame;
+    let ms = |w: Work| row.ticks[w as usize] as f64 / per_ms;
+    let pace = ms(Work::Pace);
+    crate::hud::Sample {
+        frame: frame as f32,
+        pace: pace as f32,
+        busy: (frame - pace).max(0.0) as f32,
+        cpu: (row.cycles as f64 / per_ms) as f32,
+        layer: LAYER.iter().map(|&(w, _)| ms(w)).sum::<f64>() as f32,
+        draws: row.counts[Count::Draws as usize] as u32,
+        dispatches: row.counts[Count::Dispatches as usize] as u32,
+        translations: row.counts[Count::Translations as usize] as u32,
     }
 }
 

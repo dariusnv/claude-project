@@ -190,6 +190,19 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     scaled_render_size(width, height, f64::from(f32::from_bits(taken() as u32)))
 }
 
+/// For the performance panel (`crate::hud`): the render size DLSS has for
+/// an output of `width` x `height` and the scale it is from, as the title
+/// was last answered (read without being a question of the title's, so
+/// nothing is taken); `None` while DLSS does not answer.
+pub(crate) fn answered(width: i32, height: i32) -> Option<((i32, i32), f32)> {
+    let taken = TAKEN.load(Relaxed);
+    if taken == NOT_TAKEN || NOT_USED.load(Relaxed) || upscaler_of(taken) == OWN {
+        return None;
+    }
+    let scale = f32::from_bits(taken as u32);
+    Some((scaled_render_size(width, height, f64::from(scale)), scale))
+}
+
 fn scaled_render_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
     if scale == 1.0 && width > 0 && height > 0 {
         return (width, height);

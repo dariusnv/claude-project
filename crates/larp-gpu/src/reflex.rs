@@ -133,6 +133,15 @@ pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
+/// The mode asked for, by name (for the performance panel, `crate::hud`).
+pub(crate) fn asked_name() -> &'static str {
+    match WANTED.load(Relaxed) {
+        1 => "on",
+        2 => "boost",
+        _ => "off",
+    }
+}
+
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
 /// The mode asked for.

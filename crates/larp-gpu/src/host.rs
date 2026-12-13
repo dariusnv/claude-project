@@ -1531,6 +1531,10 @@ pub(crate) struct HostList {
     refresh_epoch: std::sync::atomic::AtomicU64,
     /// The title's occlusion queries recorded into it (`crate::query`).
     queries: crate::query::OnList,
+    /// The pair of the card's timestamps that brackets the list's run, for
+    /// the performance panel (`crate::hud`): taken where the list is opened
+    /// while the panel shows, [`crate::hud::NO_STAMP`] for none.
+    stamp: std::sync::atomic::AtomicU32,
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -4796,6 +4800,7 @@ impl Host {
             id: std::sync::atomic::AtomicU64::new(fresh_id()),
             refresh_epoch: std::sync::atomic::AtomicU64::new(0),
             queries: crate::query::OnList::default(),
+            stamp: std::sync::atomic::AtomicU32::new(crate::hud::NO_STAMP),
         })
     }
 
@@ -7778,6 +7783,10 @@ impl HostList {
         }
         // After everything else the list records.
         self.own_back();
+        let stamp = self.stamp.swap(crate::hud::NO_STAMP, Ordering::Relaxed);
+        if stamp != crate::hud::NO_STAMP {
+            crate::hud::list_closing(&self.list, stamp);
+        }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -7804,6 +7813,9 @@ impl HostList {
     pub(crate) fn open(&self) {
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
+        }
+        if crate::hud::shown() {
+            self.stamp.store(crate::hud::list_opened(&self.list), Ordering::Relaxed);
         }
     }
 
@@ -9836,6 +9848,14 @@ impl Host {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
             }
+            // The performance panel, drawn over the frame (F9).
+            if crate::hud::shown() {
+                if state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                }
+                crate::hud::output(width, height);
+                crate::overlay::record_hud(self, list, &back, format, width, height);
+            }
             let overlay_shown = crate::overlay::shown();
             let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
             if let Some((before, after)) = to_overlay {
@@ -10062,6 +10082,12 @@ impl Host {
                 .ok()?;
         }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+    }
+
+    /// Ticks per second of the card's timestamps on the graphics queue.
+    pub(crate) fn timestamp_frequency(&self) -> Option<u64> {
+        // SAFETY: a plain query of our queue.
+        unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency() }.ok()
     }
 
     /// Converts the UMD version returned by DXGI to NVIDIA's public driver version.

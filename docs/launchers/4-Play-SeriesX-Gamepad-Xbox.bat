@@ -45,7 +45,7 @@ echo Game:     %LARP_GAME_DIR%
 echo Data:     %LARP_DATA_DIR%
 echo Cache:    %LARP_CACHE_DIR%
 echo Mods:     %LARP_ROOT%\mods
-echo In-game:  F10 or View+Menu = settings menu
+echo In-game:  F10 or View+Menu = settings menu, F9 = performance panel
 echo.
 
 pushd "%LARP_ROOT%"

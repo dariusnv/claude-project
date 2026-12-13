@@ -118,9 +118,11 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 
 /// The settings menu's share of a poll (`crate::settings`): its actions
 /// held on the host's keyboard and pads. While the menu takes the input the
-/// title gets pads at rest and no keys.
+/// title gets pads at rest and no keys. F9 shows and hides the performance
+/// panel (`larp_gpu::hud`), which takes nothing from the title.
 fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     use crate::settings as menu;
+    larp_gpu::hud::key(keys.iter().any(|k| k.virtual_key == 0x78));
     // Virtual keys: F10, the arrows, Enter, Escape.
     const KEYS: [(u8, u32); 7] = [
         (0x79, menu::TOGGLE),

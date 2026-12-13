@@ -6,7 +6,7 @@
 - **Rumble** works on XInput pads. larp stops the motors when the game exits, and when you press Ctrl+C in or close the console window.
 - **While no pad is connected**, the game is shown a pad at rest.
 - **At the first start**, the game gets no input until pipeline compilation is done (the count across the top of the picture).
-- **There are no keyboard or mouse controls for the game.** larp maps no keys or mouse buttons to the pad. The keyboard is for the settings menu (below) and for a mod's own menu key, such as Kerosene's F4. larp reads keys only while its window is in the foreground.
+- **There are no keyboard or mouse controls for the game.** larp maps no keys or mouse buttons to the pad. The keyboard is for the settings menu (below), the performance panel (F9) and a mod's own menu key, such as Kerosene's F4. larp reads keys only while its window is in the foreground.
 
 ## 2. The settings menu (F10)
 
@@ -59,7 +59,21 @@ frame_rate = 60
 
 `default` (or a missing line) keeps the game's own value, or larp's own default for the upscaler, the DLSS mode and Reflex. The menu changes only the line of the option it sets, and keeps your comments. Unknown keys and values are reported in the log and ignored.
 
-## 3. Mods
+## 3. The performance panel (F9)
+
+F9 shows and hides a small panel of numbers over the game, to see what a setting costs while you play. It takes no input: the game keeps the pad and the keys, and it can be open together with the settings menu (it then moves to the top right corner). Its background is see-through. The numbers are those of the frame log, made again four times a second:
+
+- frame rate over the last half second and the mean frame time; the 1% and 0.1% lows over the last five seconds;
+- the worst frame of the last five seconds, the frames longer than 25 ms in them, `pace` (how long the game slept on its frame-rate cap per frame: the headroom under the cap), and the shaders translated in the last second;
+- `CPU`: the frame's time less the pace, the part of it that was larp's own work (`layer`), and the CPU time of all the process's threads per frame;
+- `GPU`: the card's busy time per frame, measured with the card's timestamps around every list larp sends while the panel shows, and how much of the time the card was busy; `bound` says what limits the frame rate: `GPU` (busy 90% of the time or more), `cap` (the game sleeps a millisecond or more a frame), else `CPU`; the Reflex mode;
+- the render size, the output size and the DLSS mode, and the frame-rate cap;
+- the card's memory in use and the budget Windows gives the game (in GiB), and draws and dispatches per frame;
+- a graph of the last 120 frames' times (green up to 16.7 ms, yellow up to 21 ms, orange up to 25 ms, red above; top 33.3 ms), with lines at 16.7 ms (60 fps) and 20.8 ms (48 fps).
+
+Hidden, the panel costs one flag read per frame and per list larp opens. Shown, the card's timestamps add three commands to each list larp sends.
+
+## 4. Mods
 
 larp loads every `.dll` in `mods\` in the larp folder (beside `bin\`; the launcher makes it) before the game starts, in name order. A mod that fails to load is reported as `Mod <name> did not load (Windows error <code>): running without it.`, and the game starts anyway.
 

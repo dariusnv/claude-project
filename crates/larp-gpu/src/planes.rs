@@ -222,11 +222,28 @@ impl Pass {
 /// what `back` holds (`blend`) or in place of it. The draw sets the list's
 /// descriptor heap, root signature, pipeline, target, viewport, scissor
 /// and topology and puts none of them back. False if nothing was drawn.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
     back: &ID3D12Resource,
     size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+) -> bool {
+    record_at(host, list, back, [0, 0, size[0], size[1]], format, plane, viewed, blend)
+}
+
+/// [`record`] into the part `at` of `back` only (left, top, width, height,
+/// inside it): the plane stretched over that part.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_at(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    at: [u32; 4],
     format: DXGI_FORMAT,
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
@@ -256,14 +273,15 @@ pub(crate) fn record(
         list.SetGraphicsRootDescriptorTable(0, gpu);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: size[0] as f32,
-            Height: size[1] as f32,
+            TopLeftX: at[0] as f32,
+            TopLeftY: at[1] as f32,
+            Width: at[2] as f32,
+            Height: at[3] as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
         }]);
-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+        let (right, bottom) = ((at[0] + at[2]) as i32, (at[1] + at[3]) as i32);
+        list.RSSetScissorRects(&[RECT { left: at[0] as i32, top: at[1] as i32, right, bottom }]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
     }

@@ -413,6 +413,13 @@ pub unsafe fn applying(block: *mut u8) {
                 unsafe { put(block, o.def.target, v) };
             }
         }
+        // The cap the block now has, for the performance panel (F9).
+        if o.def.key == "frame_rate" {
+            // SAFETY: the caller's block.
+            if let Some(fps) = unsafe { get(block, o.def.target) } {
+                larp_gpu::hud::frame_cap(fps as u32);
+            }
+        }
     }
 }
 
