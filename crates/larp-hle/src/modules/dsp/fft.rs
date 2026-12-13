@@ -103,27 +103,24 @@ pub(super) fn fft_plan() -> &'static FftPlan {
     })
 }
 
-/// Packs the 2048 real samples `previous` then `input` (an overlap-save
-/// frame: the last block, then this one) into `z[j] = x[2j] + i * x[2j + 1]`
-/// in 10-bit bit-reversed order, with the stage-0 (`half = 1`) butterflies
-/// pre-applied: bit-reversed slots `2q` and `2q + 1` hold `z[j]` (from
-/// `previous`) and `z[j + CFFT_HALF]` (from `input`), `j` the 9-bit reversal
-/// of `q`, so the butterfly is their sum and difference.
+/// Packs `BLOCK_SIZE` real samples (followed by `BLOCK_SIZE` implicit zeros)
+/// into `z[j] = x[2j] + i * x[2j + 1]` in 10-bit bit-reversed order, with
+/// stage-0 (`half = 1`) butterflies pre-applied by duplicating each sample into
+/// its paired odd slot (`z[j + CFFT_HALF] == 0`).
 #[inline]
-pub(super) fn pack_input(
-    previous: &[f32; super::BLOCK_SIZE],
+pub(super) fn pack_zero_padded_input(
     input: &[f32; super::BLOCK_SIZE],
     dst: &mut Spectrum,
     plan: &FftPlan,
 ) {
     for q in 0..CFFT_HALF {
         let j = plan.bit_rev_9[q] as usize;
-        let (ar, ai) = (previous[2 * j], previous[2 * j + 1]);
-        let (br, bi) = (input[2 * j], input[2 * j + 1]);
-        dst.re[2 * q] = ar + br;
-        dst.re[2 * q + 1] = ar - br;
-        dst.im[2 * q] = ai + bi;
-        dst.im[2 * q + 1] = ai - bi;
+        let even = input[2 * j];
+        let odd = input[2 * j + 1];
+        dst.re[2 * q] = even;
+        dst.re[2 * q + 1] = even;
+        dst.im[2 * q] = odd;
+        dst.im[2 * q + 1] = odd;
     }
 }
 

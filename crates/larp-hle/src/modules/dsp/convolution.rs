@@ -1,18 +1,19 @@
 //! Partitioned overlap-save frequency-domain convolution for mono 1024-sample
 //! `chad.dll` reverb streams.
 //!
-//! The impulse response's layout is read, not documented: each 1024-frame
-//! partition is 2048 floats, bins 0 to 1023 of the 2048-point spectrum of
-//! that partition zero-padded, real and imaginary interleaved, with bin 0's
-//! imaginary slot holding the real Nyquist bin (a real partition's DC has no
-//! imaginary part; packed real spectra keep Nyquist there). Each block is
-//! transformed with the block before it (`[previous, input]`) and the second
-//! half of the inverse kept, which is the whole linear convolution of the
-//! stream with that response (overlap-save).
+//! The impulse response's layout is read, not documented: each partition is
+//! 2048 floats, bins 0 to 1023 of the 2048-point spectrum of a 2048-frame
+//! piece of the response, real and imaginary interleaved, with bin 0's
+//! imaginary slot the real Nyquist bin (0 in the title's responses). The
+//! pieces overlap by half: partition 0's second half is partition 1's first
+//! (measured on the title's responses in larpcity/larp#5131). So each block
+//! is transformed alone, zero-padded, and the second half of the inverse
+//! kept: every lag of the response is used once. A frame of the block before
+//! and this one would use each overlapping half twice.
 
 use super::fft::{
     CFFT_HALF, FFT_SIZE, HALF_BINS, IFFT_SCALE, Spectrum, bit_reverse_swap, c2r_pack, fft_plan,
-    fft1024, pack_input, r2c_unpack,
+    fft1024, pack_zero_padded_input, r2c_unpack,
 };
 use super::{BLOCK_SIZE, CONVOLUTION, StreamDesc};
 use std::arch::x86_64::*;
@@ -57,8 +58,6 @@ pub(super) struct ConvolutionState {
     ring: Vec<Spectrum>,
     ring_head: usize,
     fft_buf: Box<Spectrum>,
-    /// The last block processed: the first half of the next transform.
-    previous: Box<[f32; BLOCK_SIZE]>,
     /// Quiet blocks in a row, this one included.
     quiet_blocks: usize,
 }
@@ -119,7 +118,6 @@ impl ConvolutionState {
             ring: vec![Spectrum::ZERO; num_partitions],
             ring_head: 0,
             fft_buf: Box::new(Spectrum::ZERO),
-            previous: Box::new([0.0; BLOCK_SIZE]),
             quiet_blocks: 0,
         })
     }
@@ -149,10 +147,10 @@ impl ConvolutionState {
             *c = if s.is_finite() { s } else { 0.0 };
             peak = peak.max(c.abs());
         }
-        // Once every block the output reaches (this one, the one before it,
-        // and one per further partition) is quiet, the output is silence
-        // and the transforms and sums are not run. The ring slot and the
-        // block before take zeros, so a later sound convolves nothing older.
+        // Once every block the output reaches (one per partition, and one
+        // more) is quiet, the output is silence and the transforms and sums
+        // are not run. The ring slot takes zeros, so a later sound convolves
+        // nothing older.
         if peak < QUIET {
             self.quiet_blocks += 1;
             if self.quiet_blocks > self.num_partitions + 1 {
@@ -160,15 +158,13 @@ impl ConvolutionState {
                 slot.re.fill(0.0);
                 slot.im.fill(0.0);
                 self.ring_head = ring_next(self.ring_head, self.num_partitions);
-                self.previous.fill(0.0);
                 output.fill(0.0);
                 return;
             }
         } else {
             self.quiet_blocks = 0;
         }
-        pack_input(&self.previous, &clean, &mut self.fft_buf, plan);
-        *self.previous = clean;
+        pack_zero_padded_input(&clean, &mut self.fft_buf, plan);
         fft1024::<false, true>(&mut self.fft_buf, plan);
         r2c_unpack(&self.fft_buf, &mut self.ring[self.ring_head], plan);
 
