@@ -2683,28 +2683,32 @@ extern "system" fn execute_indirect(
     });
     let counter = crate::resource::buffer_bytes(count)
         .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4));
-    let mut ran = false;
+    // Why it did not run, if it did not.
+    let mut why = Some("not one argument of a kind the host runs, or records outside their buffer");
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        why = Some("the list has no host list");
         with_state_raw(this, true, |list, s| {
-            ran = s.execute_indirect(list, (kind, layout, max), address, counter);
+            let ran = s.execute_indirect(list, (kind, layout, max), address, counter);
             if kind != DISPATCH {
-                s.queried(list, ran);
+                s.queried(list, ran.is_ok());
             }
+            why = ran.err();
         });
     }
-    if ran {
+    let Some(why) = why else {
         return;
-    }
+    };
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&(signature as usize)) {
         seen.push(signature as usize);
         tracing::warn!(
+            why,
             stride,
             ?args,
             max,

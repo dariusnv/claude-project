@@ -5379,19 +5379,20 @@ impl State {
     /// the title signature's records (`stride` bytes apart) at title address
     /// `arguments`, and the record count at `count` if the title gives one:
     /// the GPU reads them from the buffer's host copy, where earlier
-    /// dispatches may have written them. False if it cannot run on the host.
+    /// dispatches may have written them. If it cannot run on the host, why
+    /// (for the caller's one warning a signature).
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
         signature: (u32, &crate::signature::Signature, u32),
         arguments: u64,
         count: Option<u64>,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         if crate::pipeline::is_builder(self.pipeline as This) {
-            return false;
+            return Err("the bound pipeline is a builder's");
         }
         let Some(p) = self.pipeline_taken() else {
-            return false;
+            return Err("the bound pipeline has no host pipeline (yet)");
         };
         let ran = self.execute_indirect_with(list, &p, signature, arguments, count);
         self.pipeline_back(p);
@@ -5406,7 +5407,7 @@ impl State {
         (kind, layout, max): (u32, &crate::signature::Signature, u32),
         arguments: u64,
         count: Option<u64>,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         let stride = layout.stride;
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
@@ -5414,7 +5415,7 @@ impl State {
         const MESH: u32 = 10;
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out(p) {
-            return true;
+            return Ok(());
         }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
@@ -5437,24 +5438,24 @@ impl State {
             _ => false,
         };
         if !matches_kind {
-            return false;
+            return Err("the bound pipeline is of another kind than the signature");
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         // (Held over the bind, which asks the memo again.)
         let Some(args) = self.memo.find_held(arguments, len) else {
-            return false;
+            return Err("no host copy holds the records");
         };
         let counter = match count {
             Some(at) => match self.memo.find_held(at, 4) {
                 Some(s) => Some((s, at)),
                 None => {
-                    return false;
+                    return Err("no host copy holds the count");
                 }
             },
             None => None,
         };
         let Some(signature) = layout.host else {
-            return false;
+            return Err("the host made no signature for it");
         };
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
@@ -5486,7 +5487,7 @@ impl State {
             // writes the parts into a place of a scratch buffer.
             if parts.is_some() {
                 let Some((scratch, at)) = crate::indirect::bound_split(list, (&args.buffer, offset)) else {
-                    return false;
+                    return Err("the split of its record could not be made");
                 };
                 // (The split bound its own compute pipeline and root.)
                 self.host_pipeline = 0;
@@ -5506,7 +5507,7 @@ impl State {
             _ => false,
         };
         if !ran {
-            return false;
+            return Err("the bind or the draw's buffers failed");
         }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
@@ -5530,7 +5531,7 @@ impl State {
                 )
             }
         };
-        true
+        Ok(())
     }
 }
 
