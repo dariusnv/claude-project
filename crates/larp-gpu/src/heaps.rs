@@ -105,19 +105,31 @@ impl<H> Heap<H> {
 struct Pool<H = ID3D12Heap> {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap<H>>>,
-    /// The host refused a heap of this kind: none more is made.
-    refused: bool,
+    /// When the host last refused a heap of this kind: none more is made
+    /// until [`REFUSE_COOLDOWN`] has passed or a heap of the kind was
+    /// released ([`put_back`]).
+    refused_at: Option<std::time::Instant>,
+}
+
+/// How long a kind's heaps are not tried again after the host refused one.
+const REFUSE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl<H> Pool<H> {
+    /// Whether the host refused a heap of this kind within [`REFUSE_COOLDOWN`].
+    fn refused(&self) -> bool {
+        self.refused_at.is_some_and(|at| at.elapsed() < REFUSE_COOLDOWN)
+    }
 }
 
 impl<H> Default for Pool<H> {
     fn default() -> Self {
-        Self { heaps: Vec::new(), refused: false }
+        Self { heaps: Vec::new(), refused_at: None }
     }
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool<ID3D12Heap> {}
 
-static POOLS: [Mutex<Pool>; 4] = [const { Mutex::new(Pool { heaps: Vec::new(), refused: false }) }; 4];
+static POOLS: [Mutex<Pool>; 4] = [const { Mutex::new(Pool { heaps: Vec::new(), refused_at: None }) }; 4];
 
 /// Serializes slow-path `CreateHeap(128 MiB)` per heap kind so concurrent
 /// callers that miss the fast path wait and re-check the newly installed
@@ -159,7 +171,7 @@ fn pool(kind: usize) -> std::sync::MutexGuard<'static, Pool> {
 }
 
 /// A heap of `kind` made; `None` where the host refuses. With
-/// `latch`, the kind is committed from then on ([`refuse`]); a heap made ahead does not latch: its
+/// `latch`, the kind is committed for a while ([`refuse`]); a heap made ahead does not latch: its
 /// failure stops nothing but itself.
 fn create(device: &ID3D12Device, kind: Kind, latch: bool) -> Option<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
@@ -203,11 +215,11 @@ fn create(device: &ID3D12Device, kind: Kind, latch: bool) -> Option<ID3D12Heap> 
     Some(heap)
 }
 
-/// A heap of `kind` the host refused to make: with `latch`, the kind is committed from then on;
-/// without, nothing.
+/// A heap of `kind` the host refused to make: with `latch`, the kind is committed for
+/// [`REFUSE_COOLDOWN`] or until one of its heaps is released; without, nothing.
 fn refuse(pool: &mut Pool, latch: bool) {
     if latch {
-        pool.refused = true;
+        pool.refused_at = Some(std::time::Instant::now());
     }
 }
 
@@ -231,7 +243,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64, may_make: bool) -> Option<(
             reserve_ahead(kind, &pool);
             return Some(hit);
         }
-        if pool.refused || !may_make {
+        if pool.refused() || !may_make {
             return None;
         }
     }
@@ -242,7 +254,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64, may_make: bool) -> Option<(
             reserve_ahead(kind, &pool);
             return Some(hit);
         }
-        if pool.refused || !may_make {
+        if pool.refused() || !may_make {
             return None;
         }
     }
@@ -289,7 +301,7 @@ fn has_room(pool: &Pool) -> bool {
 /// finds it (`take` would make it, 16 to 74 ms, in the title's or a storage thread). The caller
 /// holds `POOLS`; asking takes no lock.
 fn reserve_ahead(kind: Kind, pool: &Pool) {
-    if kind != Kind::Upload || pool.refused || has_room(pool) {
+    if kind != Kind::Upload || pool.refused() || has_room(pool) {
         return;
     }
     if pool.heaps.iter().flatten().count() < AHEAD_MOST {
@@ -317,7 +329,7 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
         let pool = pool(Kind::Upload as usize);
         if has_room(&pool) {
             UploadNeed::Room
-        } else if pool.refused || pool.heaps.iter().flatten().count() >= AHEAD_MOST {
+        } else if pool.refused() || pool.heaps.iter().flatten().count() >= AHEAD_MOST {
             UploadNeed::None
         } else {
             UploadNeed::Make
@@ -591,7 +603,13 @@ pub(crate) fn trim_idle() {
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let is_card = kind == Kind::Card as usize;
     let released = {
-        put_back_locked(&mut pool(kind), is_card, heap, at, len, std::time::Instant::now)
+        let mut pool = pool(kind);
+        let released = put_back_locked(&mut pool, is_card, heap, at, len, std::time::Instant::now);
+        // Memory given back to the host: a heap of the kind may be made again at once.
+        if !released.is_empty() {
+            pool.refused_at = None;
+        }
+        released
     };
     // Released outside the lock (the host's release of the heap waits in the
     // driver): an upload heap by the thread of memory made ahead where it runs.
