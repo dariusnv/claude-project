@@ -2300,6 +2300,76 @@ fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     }
 }
 
+/// The dwords of `CardWork::differs` (and of `CardInflight::table` past its
+/// counter) taken by the plans whose results were not read yet, as a ring:
+/// each plan takes one run of dwords, never around the end (a compare's
+/// dispatch writes consecutive dwords), and gives it back when it is done
+/// with ([`Host::card_done`]). So the area is half taken
+/// ([`Host::card_results_low`]) only when the plans in the air hold that
+/// much. Taken from the start only when no plan is out, it filled up
+/// however little the plans in the air held, since with submissions sent
+/// ahead one nearly always is out, and every time it was half taken the
+/// submission waited for all the card's work.
+struct Results {
+    /// The area's dwords.
+    cap: u32,
+    /// Where the next plan's run starts.
+    head: u32,
+    /// The plans out, oldest first: its number, and its dwords `[from, to)`.
+    live: std::collections::VecDeque<(u64, u32, u32)>,
+    plans: u64,
+}
+
+impl Results {
+    fn new(cap: u32) -> Results {
+        Results { cap, head: 0, live: std::collections::VecDeque::new(), plans: 0 }
+    }
+
+    /// The free dwords `[from, to)` the next plan takes its run from: the
+    /// larger of the two sides where the taken dwords lie in the middle.
+    fn room(&self) -> (u32, u32) {
+        let Some(&(_, tail, _)) = self.live.front() else {
+            return (0, self.cap);
+        };
+        if self.head > tail {
+            if self.cap - self.head >= tail { (self.head, self.cap) } else { (0, tail) }
+        } else {
+            // (`head == tail` with a plan out: all taken.)
+            (self.head, tail)
+        }
+    }
+
+    /// The dwords `[from, to)` of [`Results::room`] are a plan's from now
+    /// on: its number for [`Results::give`] (0 for none taken).
+    fn take(&mut self, from: u32, to: u32) -> u64 {
+        if to <= from {
+            return 0;
+        }
+        self.plans += 1;
+        self.live.push_back((self.plans, from, to));
+        self.head = to;
+        self.plans
+    }
+
+    /// The plan `plan`'s dwords are free again.
+    fn give(&mut self, plan: u64) {
+        self.live.retain(|l| l.0 != plan);
+        if self.live.is_empty() {
+            self.head = 0;
+        }
+    }
+
+    /// The dwords from the oldest plan's first to the newest's last.
+    fn used(&self) -> u32 {
+        match self.live.front() {
+            None => 0,
+            Some(&(_, tail, _)) if self.head > tail => self.head - tail,
+            Some(&(_, tail, _)) if self.head < tail => self.cap - (tail - self.head),
+            Some(_) => self.cap,
+        }
+    }
+}
+
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
 struct CardWork {
@@ -2322,7 +2392,7 @@ struct CardWork {
     fetched: Option<(ID3D12Resource, usize, u64)>,
     /// The dwords of `differs` taken by plans whose results were not read
     /// yet.
-    taken: u32,
+    results: Results,
     /// Plans made and not done with (`Host::card_done`).
     out: u32,
     /// The fetch inside flights ([`inflight_fetch`]), if it is on and was
@@ -2729,6 +2799,8 @@ struct CardPlan {
     /// The `CardInflight::landed` its [`CARD_FETCH`] was told: which of its
     /// tickets got a slot ([`inflight_gets_slot`]).
     inflight_landed: u32,
+    /// Its dwords of the compare's results ([`Results::take`]).
+    results: u64,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -5740,7 +5812,7 @@ impl Host {
             pso,
             differs: (differs, data as usize, RESULTS),
             fetched: None,
-            taken: 0,
+            results: Results::new((RESULTS / 4) as u32),
             out: 0,
             inflight: self.make_card_inflight(RESULTS),
         })
@@ -5968,10 +6040,12 @@ impl Host {
             sent_as,
             inflight: false,
             inflight_landed: 0,
+            results: 0,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
-        // results go behind those of plans still in the air.
-        let mut at = work.taken;
+        // results go into dwords no plan still in the air holds.
+        let (results_from, results_to) = work.results.room();
+        let mut at = results_from;
         let mut compares: Vec<PieceRun> = Vec::new();
         for (shadow, ranges) in &declared {
             // Runs never cross copies.
@@ -5991,7 +6065,7 @@ impl Host {
                     continue;
                 };
                 let placed = if twin {
-                    plan_pieces(&mut compares, floor, plan.ranges.len(), span.skew, span.first, span.pieces, &mut at, work.differs.2 / 4)
+                    plan_pieces(&mut compares, floor, plan.ranges.len(), span.skew, span.first, span.pieces, &mut at, u64::from(results_to))
                 } else {
                     None
                 };
@@ -6003,7 +6077,7 @@ impl Host {
                 });
             }
         }
-        work.taken = at;
+        plan.results = work.results.take(results_from, at);
         if !compares.is_empty() {
             let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
@@ -6078,20 +6152,18 @@ impl Host {
     }
 
     /// With [`Host::execute_late`]: whether the compare's result area is half taken by
-    /// plans in the air. It starts from the beginning only when no plan is
-    /// out, so the caller lets the flights land first.
+    /// plans in the air ([`Results`]): the caller lets the flights land first.
     fn card_results_low(&self) -> bool {
         CARD_WORK
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|work| u64::from(work.taken) * 8 > work.differs.2)
+            .is_some_and(|work| u64::from(work.results.used()) * 2 > u64::from(work.results.cap))
     }
 
     /// The plan's submission has run and its results were read
-    /// ([`Host::card_back`]): its lists are free for the next plan. Called
-    /// when nothing of ours is on the card, so the compare's results start
-    /// from the beginning again.
+    /// ([`Host::card_back`]): its lists and its dwords of the compare's
+    /// results are free for the next plan.
     fn card_done(&self, plan: CardPlan) {
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
@@ -6102,9 +6174,11 @@ impl Host {
         }
         work.out = work.out.saturating_sub(1);
         // With the relay other plans may be on the card, their results
-        // not read yet: the area starts again only when none is out.
+        // not read yet: only this plan's dwords are free.
+        work.results.give(plan.results);
         if work.out == 0 {
-            work.taken = 0;
+            work.results.live.clear();
+            work.results.head = 0;
         }
     }
 
