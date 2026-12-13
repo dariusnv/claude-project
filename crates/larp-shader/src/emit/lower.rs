@@ -2204,6 +2204,12 @@ fn lds_use(inst: &Inst) -> LdsUse {
 /// meeting kept on any way from the entry: both halves passed that meeting and touched nothing
 /// since, so the meeting would order nothing.
 ///
+/// The meeting before a write is left out too where the access before it in the block, with
+/// none of any other kind between, is the same kind of write: a full-dword `ds_write*` of the
+/// same constant word ([`same_const_full_ds_write`]), or the same commutative LDS atomic with no
+/// result ([`returnless_comm_lds_atomic`]). Since the meeting before the first, the halves wrote
+/// only that word or applied only that atomic, which give the same LDS in either order.
+///
 /// `all`: the blocks every lane runs, where each LDS access gets its meeting (with `meet` `None`,
 /// every block, which then holds all the accesses). `meet`: [`lds_meetings`]. The program's
 /// `s_barrier` in such a block counts as a meeting kept; the barriers the lowering adds for its
@@ -2219,6 +2225,7 @@ fn lds_left_out(
     let meet_at = |b: usize| meet.map_or(none, |m| m.get(b).copied().unwrap_or(none));
     // each access in such a block gets its own meeting ([`Lower::inst`], `lds_barrier`)
     let own = |b: usize| meet.is_none() || all[b];
+    let consts = constant_word_values(p, st);
     // the instructions of a whole-wave section past its first, which `Lower::inst` does not
     // lower (no meeting is made for them)
     let inside: Vec<HashSet<usize>> = (0..n)
@@ -2248,13 +2255,25 @@ fn lds_left_out(
             }
             dirty = false;
         }
+        // The write before in the block, with no other LDS access since: the constant word it
+        // wrote, or the atomic it applied.
+        let mut last_const_write: Option<u32> = None;
+        let mut last_comm_atomic: Option<&'static str> = None;
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             let lowered = !inside[b].contains(&i);
             match lds_use(inst) {
                 LdsUse::Write => {
-                    if lowered && own(b) && !touched && let Some(l) = left.as_deref_mut() {
+                    let (word, op) = if lowered && own(b) {
+                        let word = same_const_full_ds_write(b, inst, st.guards[b][i], &consts);
+                        (word, if word.is_none() { returnless_comm_lds_atomic(inst) } else { None })
+                    } else {
+                        (None, None)
+                    };
+                    let run = (word.is_some() && last_const_write == word) || (op.is_some() && last_comm_atomic == op);
+                    if lowered && own(b) && (!touched || run) && let Some(l) = left.as_deref_mut() {
                         l.writes.insert((b, i));
                     }
+                    (last_const_write, last_comm_atomic) = (word, op);
                     // Always dirty: a later read keeps its barrier.
                     dirty = true;
                     touched = true;
@@ -2265,10 +2284,19 @@ fn lds_left_out(
                     }
                     dirty = false;
                     touched = true;
+                    (last_const_write, last_comm_atomic) = (None, None);
                 }
-                LdsUse::Read => touched = true,
-                LdsUse::Barrier if lowered && all[b] => (dirty, touched) = (false, false),
-                LdsUse::Barrier | LdsUse::None => {}
+                LdsUse::Read => {
+                    touched = true;
+                    (last_const_write, last_comm_atomic) = (None, None);
+                }
+                LdsUse::Barrier => {
+                    if lowered && all[b] {
+                        (dirty, touched) = (false, false);
+                    }
+                    (last_const_write, last_comm_atomic) = (None, None);
+                }
+                LdsUse::None => {}
             }
         }
         if m.exit {
@@ -2317,6 +2345,114 @@ fn lds_left_out(
         walk(b, state_in[b], Some(&mut left));
     }
     left
+}
+
+/// Compile-time constant 32-bit values held in VGPRs and SGPRs (`s_mov_b32` and plain `v_mov_b32`
+/// of inline constants or literals, and copies of such values), each with where it holds: `None`
+/// defined unguarded, so every lane that runs a use holds it; `Some((block, guard))` defined
+/// under `guard` in `block`, so the lanes running under that same guard of that block hold it.
+fn constant_word_values(p: &Program, st: &Structured) -> HashMap<Value, (u32, Option<(usize, Bool)>)> {
+    let mut vals: HashMap<Value, (u32, Option<(usize, Bool)>)> = HashMap::new();
+    let imm = |op: &Operand,
+               inst: &Inst,
+               def_req: Option<(usize, Bool)>,
+               vals: &HashMap<Value, (u32, Option<(usize, Bool)>)>|
+     -> Option<(u32, Option<(usize, Bool)>)> {
+        let copied = |reg: Reg| {
+            let (k, src_req) = inst.read(reg).and_then(|v| vals.get(&v).copied())?;
+            (src_req.is_none() || src_req == def_req).then_some((k, def_req))
+        };
+        match *op {
+            Operand::Const(c) => crate::resource::inline(c).map(|k| (k, def_req)),
+            Operand::Literal(k) => Some((k, def_req)),
+            Operand::Scalar { code, dwords: 1 } if code != NULL => copied(Reg::S(code)),
+            Operand::Vector { reg, dwords: 1 } => copied(Reg::V(reg)),
+            _ => None,
+        }
+    };
+    for b in crate::ir::reverse_postorder(&p.blocks) {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            let def_req = st.guards[b][i].map(|g| (b, g));
+            let name = inst.name();
+            let entry = match &inst.fields {
+                Fields::Sop { src, .. } if name == "s_mov_b32" => src.first().and_then(|op| imm(op, inst, def_req, &vals)),
+                Fields::Valu(v)
+                    if name == "v_mov_b32"
+                        && v.dpp.is_none()
+                        && v.sdwa.is_none()
+                        && v.abs == 0
+                        && v.neg == 0
+                        && !v.clamp
+                        && v.omod == 0 =>
+                {
+                    v.src.first().and_then(|op| imm(op, inst, def_req, &vals))
+                }
+                _ => None,
+            };
+            if let Some(val) = entry {
+                for &(r, w) in &inst.writes {
+                    if matches!(r, Reg::S(_) | Reg::V(_)) {
+                        vals.insert(w, val);
+                    }
+                }
+            }
+        }
+    }
+    vals
+}
+
+/// The constant word every dword of `inst` writes in every lane that runs it, if `inst` is a
+/// full-dword `ds_write*` (no `b8`, `b16` or `d16`) whose data are values of
+/// [`constant_word_values`] defined unguarded or under the same block and guard as `inst`
+/// (`guard`, in `block`).
+fn same_const_full_ds_write(
+    block: usize,
+    inst: &Inst,
+    guard: Option<Bool>,
+    consts: &HashMap<Value, (u32, Option<(usize, Bool)>)>,
+) -> Option<u32> {
+    if !matches!(
+        inst.name(),
+        "ds_write_b32" | "ds_write2_b32" | "ds_write_b64" | "ds_write2_b64" | "ds_write_b96" | "ds_write_b128"
+    ) {
+        return None;
+    }
+    let Fields::Ds { gds: false, ref data, .. } = inst.fields else {
+        return None;
+    };
+    let use_req = guard.map(|g| (block, g));
+    let mut common: Option<u32> = None;
+    for op in data {
+        let Operand::Vector { reg, dwords } = *op else {
+            return None;
+        };
+        for k in 0..dwords {
+            let v = inst.read(Reg::V(reg + k))?;
+            let (word, def_req) = *consts.get(&v)?;
+            if def_req.is_some() && def_req != use_req {
+                return None;
+            }
+            match common {
+                None => common = Some(word),
+                Some(prev) if prev == word => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    common
+}
+
+/// The name of `inst` if it is a commutative and associative 32-bit LDS atomic that returns
+/// nothing: two of the same in either order leave the same LDS.
+fn returnless_comm_lds_atomic(inst: &Inst) -> Option<&'static str> {
+    if !matches!(inst.fields, Fields::Ds { gds: false, dst: None, .. }) || !inst.writes.is_empty() {
+        return None;
+    }
+    match inst.name() {
+        op @ ("ds_add_u32" | "ds_min_i32" | "ds_max_i32" | "ds_min_u32" | "ds_max_u32" | "ds_and_b32" | "ds_or_b32"
+        | "ds_xor_b32") => Some(op),
+        _ => None,
+    }
 }
 
 /// The value of the lanes' numbers (0..63) in a console wave64 compute program whose thread
