@@ -17,7 +17,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 mod convolution;
@@ -55,21 +55,38 @@ pub struct StreamDesc {
     ir: *const f32,
 }
 
-/// The status block a stream's owner polls.
+/// The status block a stream's owner polls from other threads: atomics, so
+/// a poll never races a submission.
 #[repr(C)]
 pub struct Status {
-    submitted: u32,
-    completed: u32,
-    reserved: u32,
-    result: HRESULT,
+    submitted: AtomicU32,
+    completed: AtomicU32,
+    reserved: AtomicU32,
+    result: AtomicI32,
+}
+
+const _: () = {
+    assert!(size_of::<Status>() == 16);
+    assert!(std::mem::offset_of!(Status, completed) == 4);
+    assert!(std::mem::offset_of!(Status, result) == 12);
+};
+
+/// What a submission changes, one at a time.
+struct Submit {
+    /// The last ticket handed out.
+    last: u32,
+    convolution: Option<ConvolutionState>,
 }
 
 pub struct Stream {
     dsp: *mut Dsp,
     frames: u32,
     channels: u32,
+    /// Submissions of one stream from several threads take turns: tickets
+    /// go up one by one, the convolution's state is never raced, and each
+    /// output is whole before `completed` says so.
+    submit: Mutex<Submit>,
     status: Box<Status>,
-    convolution: Option<ConvolutionState>,
 }
 
 /// One block of work.
@@ -161,18 +178,20 @@ pub extern "system" fn XDspActivate(
         dsp,
         frames: desc.frames,
         channels: desc.channels,
+        submit: Mutex::new(Submit { last: 0, convolution: ConvolutionState::from_desc(desc) }),
         status: Box::new(Status {
-            submitted: 0,
-            completed: 0,
-            reserved: 0,
-            result: S_OK,
+            submitted: AtomicU32::new(0),
+            completed: AtomicU32::new(0),
+            reserved: AtomicU32::new(0),
+            result: AtomicI32::new(S_OK),
         }),
-        convolution: ConvolutionState::from_desc(desc),
     });
-    // SAFETY: checked non-null.
+    let raw = Box::into_raw(new);
+    // SAFETY: checked non-null; `raw` lives until `XDspDeactivate`, and the
+    // status pointer is taken after the box gave up ownership.
     unsafe {
-        status.write(&*new.status);
-        stream.write(Box::into_raw(new));
+        status.write(std::ptr::from_ref(&*(*raw).status));
+        stream.write(raw);
     }
     S_OK
 }
@@ -199,10 +218,15 @@ pub extern "system" fn XDspSubmitCommand(
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: a stream from `XDspActivate`, the title's command.
-    let (stream, command) = unsafe { (&mut *stream, &*command) };
+    // SAFETY: a stream from `XDspActivate`, the title's command; shared, as
+    // other threads poll its status.
+    let (stream, command) = unsafe { (&*stream, &*command) };
+    let mut submit = stream.submit.lock().unwrap_or_else(|e| e.into_inner());
+    let next = submit.last.wrapping_add(1);
+    submit.last = next;
+    stream.status.submitted.store(next, Ordering::Release);
     if !command.output.is_null() {
-        if let Some(conv) = stream.convolution.as_mut()
+        if let Some(conv) = submit.convolution.as_mut()
             && !command.input.is_null()
         {
             // SAFETY: mono 1024-sample convolution stream; title provides one
@@ -220,16 +244,10 @@ pub extern "system" fn XDspSubmitCommand(
             unsafe { std::ptr::write_bytes(command.output, 0, samples) };
         }
     }
-    let status = &mut *stream.status;
-    let next = status.submitted.wrapping_add(1);
-    // SAFETY: the status block is read by title code on other threads; the
-    // release fence ensures output samples are visible before `completed`.
-    unsafe {
-        std::ptr::write_volatile(&mut status.submitted, next);
-        std::ptr::write_volatile(&mut status.result, S_OK);
-        fence(Ordering::Release);
-        std::ptr::write_volatile(&mut status.completed, next);
-    }
+    stream.status.result.store(S_OK, Ordering::Relaxed);
+    // Release: the output and the result are seen before the ticket is.
+    stream.status.completed.store(next, Ordering::Release);
+    drop(submit);
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
