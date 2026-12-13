@@ -1258,9 +1258,21 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     // above), which the list keeps.
     unsafe {
         if std::sync::Arc::ptr_eq(&from, &to) {
-            // One buffer: through one of the list's own.
-            use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
-            let Some(through) = host.uav_buffer(len) else {
+            // One buffer: through one of the list's own, a piece of a heap
+            // of ours (`crate::heaps`): the copy writes all of it before the
+            // second copy reads it.
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            };
+            let Some(through) = crate::heaps::buffer(
+                &host.device,
+                crate::heaps::Kind::Card,
+                len,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_NONE,
+            )
+            .or_else(|| host.uav_buffer(len)) else {
                 return true;
             };
             list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
@@ -1465,7 +1477,8 @@ extern "system" fn copy_texture_region(
 /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
 /// memory at `data` from, memory the GPU owns: its host copy, where the
 /// offset suits a placed footprint (512 bytes); else a buffer of the list's
-/// own the bytes are first copied into on the card. `None` if
+/// own the bytes are first copied into on the card, a piece of a heap of
+/// ours (`crate::heaps`), which that copy writes whole. `None` if
 /// there is no host copy.
 fn owned_footprint_source(
     list: &crate::host::HostList,
@@ -1474,7 +1487,8 @@ fn owned_footprint_source(
     bytes: u64,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
     };
     let Some(shadow) = crate::shadow::find(data, bytes).filter(|s| s.left(data) >= bytes) else {
         return None;
@@ -1485,7 +1499,14 @@ fn owned_footprint_source(
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
-    let Some(through) = host.uav_buffer(bytes) else {
+    let Some(through) = crate::heaps::buffer(
+        &host.device,
+        crate::heaps::Kind::Card,
+        bytes,
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_FLAG_NONE,
+    )
+    .or_else(|| host.uav_buffer(bytes)) else {
         return None;
     };
     // SAFETY: an open list; the range lies in the live copy (checked
