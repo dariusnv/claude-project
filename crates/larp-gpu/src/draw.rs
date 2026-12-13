@@ -3445,7 +3445,7 @@ impl State {
                             .iter()
                             .find(|d| d.root_slot == slot)
                             .and_then(|&d| self.direct_constants(list, compute, d));
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                        if !root_at(&mut self.sent, list, Arg::Srv, gpu, param, compute) {
                             return false;
                         }
                         continue;
