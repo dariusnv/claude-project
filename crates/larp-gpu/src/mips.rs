@@ -1749,13 +1749,22 @@ fn kept_limit(target: u64) -> u64 {
 
 /// The store's look at the card's memory once a frame (`Host::mips_send`),
 /// skipping per-submission mutex contention when nothing was queued since.
+/// The submitting thread does not wait for the handles' lock here: while a
+/// title thread or the texture pool holds it, the look is left to the next
+/// submission (the ceiling is kept at every keep as well, [`Store::release`]).
 pub(crate) fn submission() {
     static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
-    if LAST_TRIM_FRAME.swap(frame, std::sync::atomic::Ordering::Relaxed) == frame {
+    if LAST_TRIM_FRAME.load(std::sync::atomic::Ordering::Relaxed) == frame {
         return;
     }
-    with_mips(|m| m.store.trim());
+    let mut g = match MIPS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    LAST_TRIM_FRAME.store(frame, std::sync::atomic::Ordering::Relaxed);
+    g.get_or_insert_with(Mips::default).store.trim();
 }
 
 
