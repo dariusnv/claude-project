@@ -253,6 +253,8 @@ pub(crate) struct State {
     scratch: Scratch,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
+    /// The entries its lists found, by record ([`EntryCache`]).
+    entry_cache: EntryCache,
     /// What the host list's vertex buffers and its index buffer were recorded
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
@@ -922,6 +924,107 @@ struct Entry {
     owed: bool,
     lasts: Lasts,
     own: Own,
+}
+
+/// Sets of an [`EntryCache`], two entries each.
+const ENTRY_SETS: usize = 256;
+
+/// An entry of an [`EntryCache`]: the record it was found from and the
+/// class its layout gave it, what was found ([`Entry`], and whether its word
+/// names bytes by their place, [`bytes_word`]), and the counts of [`Seen`]
+/// its work stood under. `epoch` 0: empty.
+#[derive(Clone, Copy, Default)]
+struct CachedEntry {
+    record: [u64; 4],
+    epoch: u32,
+    word: u32,
+    buffers: u64,
+    textures: u64,
+    objects: u64,
+    class: u8,
+    place: bool,
+    lasts: u8,
+    bytes: bool,
+    owed: bool,
+}
+
+/// The entries a state's lists found anew ([`State::stand`]), by the 32
+/// bytes of their record and their class: a record names one view, and the
+/// title fills the same records into many tables of a list (other root
+/// slots, later fills), each of which found the same word by the same
+/// lookups. Kept are the entries a list built from the list before carries
+/// too ([`Built`]): a staged view's slot or the null slot, bytes' place, the
+/// place of constants the card reads in place; a single slot of a list's
+/// own is not. An entry stands where a list would: in the same part of the
+/// title's list, host list, live serial and view heap, with no staged slot
+/// moved since ([`EntryCache::begin`]; anything else empties it, by a new
+/// epoch). Its work stands as [`Lasts`] says, told by [`Seen`]'s counts as
+/// they are when it is asked for.
+#[derive(Default)]
+struct EntryCache {
+    at: (u64, u64, u64, usize, u64),
+    epoch: u32,
+    /// Which entry of a full set the next one takes.
+    turn: bool,
+    slots: Vec<CachedEntry>,
+}
+
+impl EntryCache {
+    fn empty(&mut self) {
+        self.at = Default::default();
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+            self.slots.iter_mut().for_each(|s| s.epoch = 0);
+        }
+    }
+
+    /// Before a build's entries: what the cache holds stands at `at` (the
+    /// part, the host list, the live serial, the view heap, `stage::moved`).
+    fn begin(&mut self, at: (u64, u64, u64, usize, u64)) {
+        if self.at != at || self.epoch == 0 {
+            self.empty();
+            self.at = at;
+        }
+    }
+
+    fn set(record: &[u64; 4], class: u8) -> usize {
+        let mut h = record[0]
+            ^ record[1].rotate_left(13)
+            ^ record[2].rotate_left(29)
+            ^ record[3].rotate_left(47)
+            ^ u64::from(class).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        h ^= h >> 33;
+        (h as usize % ENTRY_SETS) * 2
+    }
+
+    fn get(&self, record: &[u64; 4], class: u8) -> Option<CachedEntry> {
+        let i = Self::set(record, class);
+        let holds = |s: &CachedEntry| s.epoch == self.epoch && s.class == class && s.record == *record;
+        self.slots.get(i..i + 2)?.iter().find(|s| holds(s)).copied()
+    }
+
+    fn put(&mut self, entry: CachedEntry) {
+        if self.slots.is_empty() {
+            self.slots.resize(ENTRY_SETS * 2, CachedEntry::default());
+        }
+        let i = Self::set(&entry.record, entry.class);
+        let epoch = self.epoch;
+        let set = &mut self.slots[i..i + 2];
+        let way = match set.iter().position(|s| s.epoch == epoch && s.class == entry.class && s.record == entry.record) {
+            Some(way) => way,
+            None => match set.iter().position(|s| s.epoch != epoch) {
+                Some(way) => way,
+                None => {
+                    self.turn = !self.turn;
+                    usize::from(self.turn)
+                }
+            },
+        };
+        set[way] = CachedEntry { epoch, ..entry };
+    }
 }
 
 /// Where a table's list is, for [`State::built_mut`]: in the root slot,
@@ -2231,6 +2334,7 @@ impl State {
             part,
             scratch,
             memo,
+            entry_cache,
             input_vertex,
             input_index,
             input_copies,
@@ -2300,6 +2404,7 @@ impl State {
         *part = 0;
         scratch.clear();
         memo.clear();
+        entry_cache.empty();
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
@@ -2358,6 +2463,7 @@ impl State {
             part: _,
             scratch,
             memo,
+            entry_cache,
             input_vertex: _,
             input_index: _,
             input_copies,
@@ -2387,6 +2493,7 @@ impl State {
             + retained_vec_payload_bytes(&singles[1].1)
             + retained_map_payload_bytes(list_views)
             + retained_vec_payload_bytes(&upload_blocks.blocks)
+            + retained_vec_payload_bytes(&entry_cache.slots)
             + retained_vec_payload_bytes(&scratch.values)
             + retained_vec_payload_bytes(&scratch.addresses)
             + retained_vec_payload_bytes(&scratch.constants)
@@ -4394,6 +4501,7 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            self.entry_cache.begin((self.part, list.id(), self.live.serial(), heap_key, now.moved));
             for i in 0..built.entries.len() {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
@@ -4436,15 +4544,31 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let staged = title(k).and_then(|_| crate::descriptor::staged_record(handle(k)));
-                let entry = match staged.as_ref().and_then(|r| bytes_word(list, host, r)) {
-                    Some(word) => {
+                // Found before in this list from the same record, by this
+                // table or another ([`EntryCache`]).
+                let class = (e >> tablefill::CLASS_SHIFT & 3) as u8;
+                let cached = record.as_ref().and_then(|r| self.cached_entry(list, r, class, reads.has(k)));
+                let entry = if let Some((entry, bytes)) = cached {
+                    if bytes {
                         built.bytes.push(slot);
-                        Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
-                    None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), staged, entry_kind(e), reads.has(k), kept)?
+                    entry
+                } else {
+                    let staged = title(k).and_then(|_| crate::descriptor::staged_record(handle(k)));
+                    let (entry, bytes) = match staged.as_ref().and_then(|r| bytes_word(list, host, r)) {
+                        Some(word) => {
+                            built.bytes.push(slot);
+                            (Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }, true)
+                        }
+                        None => (
+                            self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), staged, entry_kind(e), reads.has(k), kept)?,
+                            false,
+                        ),
+                    };
+                    if let Some(record) = record {
+                        self.cache_entry(record, class, &entry, bytes);
                     }
+                    entry
                 };
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
@@ -4558,6 +4682,62 @@ impl State {
         }
         built.found.clear();
         Some(())
+    }
+
+    /// The entry found before from `record` for an entry of `class`
+    /// ([`EntryCache`]), and whether its word names bytes by their place;
+    /// `read`: the binding stage reads the entry. As [`State::list_entry`]
+    /// answers for a staged slot the list named already: work that still
+    /// stands is not owed; work that does not is owed at the next read by a
+    /// stage, and for a stage that reads the entry now there is no answer
+    /// here (the entry is found again, its memory made readable).
+    fn cached_entry(&mut self, list: &HostList, record: &[u64; 4], class: u8, read: bool) -> Option<(Entry, bool)> {
+        let c = self.entry_cache.get(record, class)?;
+        let lasts = match c.lasts {
+            1 => Lasts::Opening,
+            2 => Lasts::List,
+            _ => Lasts::Counts,
+        };
+        let stands = match lasts {
+            Lasts::List => true,
+            Lasts::Counts => {
+                !c.owed && {
+                    self.seen.refreshes_now(list);
+                    self.seen.textures_now(list);
+                    (c.buffers, c.textures) == (self.seen.buffers_emptied, self.seen.textures_emptied)
+                }
+            }
+            Lasts::Opening => !c.owed && c.objects == self.seen.objects_emptied,
+        };
+        if !stands && read {
+            return None;
+        }
+        let own = if c.place { Own::Place } else { Own::None };
+        Some((Entry { word: c.word, owed: !stands, lasts, own }, c.bytes))
+    }
+
+    /// Keeps `entry`, found from `record` for an entry of `class`
+    /// (`bytes`: by [`bytes_word`]), for [`State::cached_entry`], if it is
+    /// one a list built from the list before would carry ([`EntryCache`]).
+    fn cache_entry(&mut self, record: [u64; 4], class: u8, entry: &Entry, bytes: bool) {
+        let place = match entry.own {
+            Own::None => false,
+            Own::Place if bytes || entry.word & larp_shader::emit::CONSTANTS_IN_HEAP != 0 => true,
+            _ => return,
+        };
+        self.entry_cache.put(CachedEntry {
+            record,
+            epoch: 0,
+            word: entry.word,
+            buffers: self.seen.buffers_emptied,
+            textures: self.seen.textures_emptied,
+            objects: self.seen.objects_emptied,
+            class,
+            place,
+            lasts: entry.lasts as u8,
+            bytes,
+            owed: entry.owed,
+        });
     }
 
     /// The memory of a list's entry made readable for a stage that reads
