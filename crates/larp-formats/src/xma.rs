@@ -1809,29 +1809,29 @@ fn windows() -> &'static [Vec<f32>; 3] {
 
 /// FFmpeg's `vector_fmul_window` in place: the first half of `block` holds
 /// the previous block's tail, the second half the current block's head.
-/// Eight samples at a time from each end, the second half's in reverse
+/// Sixteen samples at a time from each end, the second half's in reverse
 /// lane order; separate multiplies and adds, as one at a time.
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx512f")]
 fn window_overlap(block: &mut [f32], window: &[f32]) {
     let len = block.len() / 2;
     let (b0, b1) = block[..len * 2].split_at_mut(len);
     let (w0, w1) = window[..len * 2].split_at(len);
-    let rev = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    let rev = _mm512_setr_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
     let mut i = 0;
-    while i + 8 <= len {
-        let j = len - 8 - i;
-        // SAFETY: i + 8 <= len and j + 8 <= len, the length of each half.
+    while i + 16 <= len {
+        let j = len - 16 - i;
+        // SAFETY: i + 16 <= len and j + 16 <= len, the length of each half.
         unsafe {
-            let a = _mm256_loadu_ps(b0.as_ptr().add(i));
-            let b = _mm256_permutevar8x32_ps(_mm256_loadu_ps(b1.as_ptr().add(j)), rev);
-            let wi = _mm256_loadu_ps(w0.as_ptr().add(i));
-            let wj = _mm256_permutevar8x32_ps(_mm256_loadu_ps(w1.as_ptr().add(j)), rev);
-            let s0 = _mm256_sub_ps(_mm256_mul_ps(a, wj), _mm256_mul_ps(b, wi));
-            let s1 = _mm256_add_ps(_mm256_mul_ps(a, wi), _mm256_mul_ps(b, wj));
-            _mm256_storeu_ps(b0.as_mut_ptr().add(i), s0);
-            _mm256_storeu_ps(b1.as_mut_ptr().add(j), _mm256_permutevar8x32_ps(s1, rev));
+            let a = _mm512_loadu_ps(b0.as_ptr().add(i));
+            let b = _mm512_permutexvar_ps(rev, _mm512_loadu_ps(b1.as_ptr().add(j)));
+            let wi = _mm512_loadu_ps(w0.as_ptr().add(i));
+            let wj = _mm512_permutexvar_ps(rev, _mm512_loadu_ps(w1.as_ptr().add(j)));
+            let s0 = _mm512_sub_ps(_mm512_mul_ps(a, wj), _mm512_mul_ps(b, wi));
+            let s1 = _mm512_add_ps(_mm512_mul_ps(a, wi), _mm512_mul_ps(b, wj));
+            _mm512_storeu_ps(b0.as_mut_ptr().add(i), s0);
+            _mm512_storeu_ps(b1.as_mut_ptr().add(j), _mm512_permutexvar_ps(rev, s1));
         }
-        i += 8;
+        i += 16;
     }
     for k in i..len {
         let j = len - 1 - k;
@@ -1846,26 +1846,31 @@ fn to_i16(v: f32) -> i16 {
     (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
 }
 
-// The output is packed with AVX2, which the build's processor (Zen 4) has.
-const _: () = assert!(cfg!(target_feature = "avx2"));
+// The transform, window overlap and PCM pack assume Zen 4 (AVX-512F/DQ/BW + FMA).
+const _: () = assert!(
+    cfg!(target_feature = "avx512f")
+        && cfg!(target_feature = "avx512dq")
+        && cfg!(target_feature = "avx512bw")
+        && cfg!(target_feature = "fma")
+);
 
-/// Eight samples to 16-bit exactly as [`to_i16`]: scaled, clamped, rounded
+/// Sixteen samples to 16-bit exactly as [`to_i16`]: scaled, clamped, rounded
 /// half away from zero (adding the largest float under one half, with the
 /// sample's sign, then truncating), NaN to 0.
 #[inline]
-#[target_feature(enable = "avx2")]
-fn pcm8(v: __m256) -> __m256i {
-    let scaled = _mm256_mul_ps(v, _mm256_set1_ps(32768.0));
-    let clamped = _mm256_min_ps(scaled, _mm256_set1_ps(32767.0));
-    let clamped = _mm256_max_ps(clamped, _mm256_set1_ps(-32768.0));
-    let sign = _mm256_and_ps(clamped, _mm256_set1_ps(-0.0));
-    let half = _mm256_or_ps(sign, _mm256_set1_ps(f32::from_bits(0x3eff_ffff)));
-    let not_nan = _mm256_cmp_ps::<_CMP_ORD_Q>(v, v);
-    _mm256_cvttps_epi32(_mm256_and_ps(_mm256_add_ps(clamped, half), not_nan))
+#[target_feature(enable = "avx512f,avx512dq")]
+fn pcm16(v: __m512) -> __m512i {
+    let scaled = _mm512_mul_ps(v, _mm512_set1_ps(32768.0));
+    let clamped = _mm512_min_ps(scaled, _mm512_set1_ps(32767.0));
+    let clamped = _mm512_max_ps(clamped, _mm512_set1_ps(-32768.0));
+    let sign = _mm512_and_ps(clamped, _mm512_set1_ps(-0.0));
+    let half = _mm512_or_ps(sign, _mm512_set1_ps(f32::from_bits(0x3eff_ffff)));
+    let ord = _mm512_cmp_ps_mask::<_CMP_ORD_Q>(v, v);
+    _mm512_maskz_cvttps_epi32(ord, _mm512_add_ps(clamped, half))
 }
 
 /// Appends `src` as 16-bit samples ([`to_i16`]).
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx512f,avx512dq")]
 fn push_pcm(src: &[f32], out: &mut Vec<i16>) {
     let base = out.len();
     out.resize(base + src.len(), 0);
@@ -1874,9 +1879,8 @@ fn push_pcm(src: &[f32], out: &mut Vec<i16>) {
     while i + 16 <= src.len() {
         // SAFETY: i + 16 <= src.len() == dst.len().
         unsafe {
-            let a = pcm8(_mm256_loadu_ps(src.as_ptr().add(i)));
-            let b = pcm8(_mm256_loadu_ps(src.as_ptr().add(i + 8)));
-            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(a, b));
+            let a = pcm16(_mm512_loadu_ps(src.as_ptr().add(i)));
+            let packed = _mm512_cvtepi32_epi16(a);
             _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), packed);
         }
         i += 16;
@@ -1887,22 +1891,24 @@ fn push_pcm(src: &[f32], out: &mut Vec<i16>) {
 }
 
 /// Appends `left` and `right` interleaved as 16-bit samples ([`to_i16`]).
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq")]
 fn push_pcm_stereo(left: &[f32], right: &[f32], out: &mut Vec<i16>) {
     let n = left.len().min(right.len());
     let base = out.len();
     out.resize(base + 2 * n, 0);
     let dst = &mut out[base..];
     let mut i = 0;
-    while i + 8 <= n {
-        // SAFETY: i + 8 <= n, and 2 * (i + 8) <= dst.len().
+    while i + 16 <= n {
+        // SAFETY: i + 16 <= n, and 2 * (i + 16) <= dst.len().
         unsafe {
-            let l = pcm8(_mm256_loadu_ps(left.as_ptr().add(i)));
-            let r = pcm8(_mm256_loadu_ps(right.as_ptr().add(i)));
-            let pairs = _mm256_packs_epi32(_mm256_unpacklo_epi32(l, r), _mm256_unpackhi_epi32(l, r));
-            _mm256_storeu_si256(dst.as_mut_ptr().add(2 * i).cast(), pairs);
+            let l = _mm512_cvtepi32_epi16(pcm16(_mm512_loadu_ps(left.as_ptr().add(i))));
+            let r = _mm512_cvtepi32_epi16(pcm16(_mm512_loadu_ps(right.as_ptr().add(i))));
+            let lo = _mm256_unpacklo_epi16(l, r);
+            let hi = _mm256_unpackhi_epi16(l, r);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(2 * i).cast(), _mm256_permute2x128_si256::<0x20>(lo, hi));
+            _mm256_storeu_si256(dst.as_mut_ptr().add(2 * i + 16).cast(), _mm256_permute2x128_si256::<0x31>(lo, hi));
         }
-        i += 8;
+        i += 16;
     }
     for k in i..n {
         (dst[2 * k], dst[2 * k + 1]) = (to_i16(left[k]), to_i16(right[k]));
