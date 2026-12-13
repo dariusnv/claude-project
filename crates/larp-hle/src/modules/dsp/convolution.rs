@@ -20,9 +20,13 @@ use std::arch::x86_64::*;
 
 const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 
-// The transforms and sums are AVX2 and FMA, which the build's processor
-// (Zen 4) has.
-const _: () = assert!(cfg!(target_feature = "avx2") && cfg!(target_feature = "fma"));
+// The transforms, input sanitize and sums assume Zen 4 (AVX-512F/DQ, AVX2, FMA).
+const _: () = assert!(
+    cfg!(target_feature = "avx2")
+        && cfg!(target_feature = "fma")
+        && cfg!(target_feature = "avx512f")
+        && cfg!(target_feature = "avx512dq")
+);
 
 /// The longest impulse response read, in floats (2 MiB: 256 partitions,
 /// 5.4 s at 48 kHz; the title's longest is 243,712 floats, 2.5 s). A
@@ -142,11 +146,7 @@ impl ConvolutionState {
         // it would turn every output sample to NaN for as many blocks as the
         // response has partitions.
         let mut clean = [0.0f32; BLOCK_SIZE];
-        let mut peak = 0.0f32;
-        for (c, &s) in clean.iter_mut().zip(input) {
-            *c = if s.is_finite() { s } else { 0.0 };
-            peak = peak.max(c.abs());
-        }
+        let peak = clean_and_peak(input, &mut clean);
         // Once every block the output reaches (one per partition, and one
         // more) is quiet, the output is silence and the transforms and sums
         // are not run. The ring slot takes zeros, so a later sound convolves
@@ -230,6 +230,31 @@ impl ConvolutionState {
             even = _mm256_add_ps(even, sixteen);
             odd = _mm256_add_ps(odd, sixteen);
         }
+    }
+}
+
+/// Replaces non-finite samples in `input` with `0.0` into `clean` and returns
+/// the maximum absolute sample value, 16 floats per iteration via AVX-512DQ.
+#[inline]
+fn clean_and_peak(input: &[f32; BLOCK_SIZE], clean: &mut [f32; BLOCK_SIZE]) -> f32 {
+    const _: () = assert!(BLOCK_SIZE.is_multiple_of(16));
+    let ip = input.as_ptr();
+    let cp = clean.as_mut_ptr();
+    // SAFETY: `input` and `clean` both hold `BLOCK_SIZE` (a multiple of 16) floats,
+    // and AVX-512F/DQ are asserted for the build above.
+    unsafe {
+        let abs_mask = _mm512_set1_epi32(0x7FFF_FFFFu32 as i32);
+        let mut vmax = _mm512_setzero_ps();
+        for i in (0..BLOCK_SIZE).step_by(16) {
+            let v = _mm512_loadu_ps(ip.add(i));
+            // 0x99 = qNaN (0x01) | +Inf (0x08) | -Inf (0x10) | sNaN (0x80).
+            let ok = !_mm512_fpclass_ps_mask::<0x99>(v);
+            let c = _mm512_maskz_mov_ps(ok, v);
+            _mm512_storeu_ps(cp.add(i), c);
+            let a = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(c), abs_mask));
+            vmax = _mm512_max_ps(vmax, a);
+        }
+        _mm512_reduce_max_ps(vmax)
     }
 }
 
