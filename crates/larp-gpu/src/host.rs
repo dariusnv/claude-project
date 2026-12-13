@@ -1617,12 +1617,12 @@ pub(crate) struct HostList {
     /// card copies write (copy, address, bytes), declared as shaders'
     /// writes are (`Step::GpuWrite`) so that the flight's landing puts
     /// them into title memory. Set anew at each submission of the list.
-    card_declared: Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>>,
+    card_declared: Held<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// With [`refresh_late`]: the ranges of host copies this submission's
     /// card copies write from another copy (copy, address, bytes, the
     /// other copy), kept closed until the flight lands ([`Closed`]). Set
     /// anew at each submission of the list.
-    card_closed: Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, std::sync::Arc<crate::shadow::Shadow>)>>,
+    card_closed: Held<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, std::sync::Arc<crate::shadow::Shadow>)>,
     /// The list's number ([`fresh_id`]), taken anew at every reset: two
     /// equal ones are the same list with no reset between.
     id: std::sync::atomic::AtomicU64,
@@ -3218,6 +3218,41 @@ const LATE_MOST: usize = 256;
 /// (address, end).
 type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 
+/// What a list holds for its card copies ([`HostList::card_declared`],
+/// [`HostList::card_closed`]): empty on most lists, and looked at some
+/// eight times a list and submission, so a flag says whether anything is
+/// held and an empty one is passed without its lock.
+struct Held<T> {
+    any: std::sync::atomic::AtomicBool,
+    held: Mutex<Vec<T>>,
+}
+
+impl<T> Default for Held<T> {
+    fn default() -> Self {
+        Held { any: std::sync::atomic::AtomicBool::new(false), held: Mutex::default() }
+    }
+}
+
+impl<T> Held<T> {
+    fn push(&self, one: T) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.push(one);
+        self.any.store(true, Ordering::Release);
+    }
+
+    fn clear(&self) {
+        if self.any.swap(false, Ordering::AcqRel) {
+            self.held.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    fn each(&self, mut f: impl FnMut(&T)) {
+        if self.any.load(Ordering::Acquire) {
+            self.held.lock().unwrap_or_else(|e| e.into_inner()).iter().for_each(&mut f);
+        }
+    }
+}
+
 /// Per host copy, ranges (address, end) a submission's card copies wrote
 /// from another host copy ([`refresh_late`]), and that copy: kept closed
 /// to the copy's refreshes until the submission lands, with nothing put
@@ -3451,13 +3486,13 @@ impl Touch {
                     t.held.insert(key);
                 }
             }
-            for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            list.card_declared.each(|(shadow, address, len)| {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
-            }
-            for (shadow, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            });
+            list.card_closed.each(|(shadow, address, len, from)| {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
                 add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
-            }
+            });
             for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.steps, shadow, from, end);
             }
@@ -4720,9 +4755,7 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
             }
         }
         // What the list's card copies write ([`copy_late`]).
-        for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            add(shadow, *address, *len);
-        }
+        list.card_declared.each(|(shadow, address, len)| add(shadow, *address, *len));
     }
     back
 }
@@ -4895,8 +4928,8 @@ impl Host {
             card_reads: Mutex::default(),
             repeat: std::sync::atomic::AtomicU8::new(0),
             card_fills: Mutex::default(),
-            card_declared: Mutex::default(),
-            card_closed: Mutex::default(),
+            card_declared: Held::default(),
+            card_closed: Held::default(),
             id: std::sync::atomic::AtomicU64::new(fresh_id()),
             refresh_epoch: std::sync::atomic::AtomicU64::new(0),
             queries: crate::query::OnList::default(),
@@ -7681,7 +7714,7 @@ impl Host {
             let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
             for (&list, &group) in runs.iter().zip(&groups_of) {
-                for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                list.card_closed.each(|(copy, address, len, from)| {
                     let range = (*address, *address + *len);
                     match closed
                         .iter_mut()
@@ -7694,7 +7727,7 @@ impl Host {
                         }
                         None => closed.push((copy.clone(), vec![range], from.clone())),
                     }
-                }
+                });
                 // Each write counts from the signal behind its list's group.
                 let mark = marks.get(group).copied().unwrap_or(fence);
                 let deferred = list.deferred();
@@ -7992,8 +8025,8 @@ impl HostList {
         self.pass_state.store(false, Ordering::Relaxed);
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.card_declared.clear();
+        self.card_closed.clear();
         self.repeat.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
@@ -8507,7 +8540,7 @@ impl HostList {
         batch.add(dest, dst, len);
         batch.flush_one(dest);
         dest.writing(dst, len);
-        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).push((dest.clone(), dst, len));
+        self.card_declared.push((dest.clone(), dst, len));
         CARD_COPIES.with(|c| {
             c.borrow_mut().push(CardCopy {
                 src: source.clone(),
@@ -9062,8 +9095,8 @@ impl HostList {
             deferred.at_close.run();
             had_work
         };
-        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.card_declared.clear();
+        self.card_closed.clear();
         if !had_deferred {
             return false;
         }
@@ -9116,12 +9149,7 @@ impl HostList {
                             for (source, a, b) in pieces {
                                 if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
                                     shadow.closing(*a, b - a);
-                                    self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
-                                        shadow.clone(),
-                                        *a,
-                                        b - a,
-                                        source.clone(),
-                                    ));
+                                    self.card_closed.push((shadow.clone(), *a, b - a, source.clone()));
                                     CARD_COPIES.with(|c| {
                                         c.borrow_mut().push(CardCopy {
                                             src: source.clone(),
