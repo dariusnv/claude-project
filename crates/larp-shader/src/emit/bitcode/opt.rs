@@ -3127,11 +3127,14 @@ impl Module {
         (Some(v), delta)
     }
 
-    /// [`LOADS`]: raw loads of one dword (`mask = 1`, read only by `extractvalue` 0) at
-    /// consecutive offsets of the same view in one block, with no instruction with an
-    /// effect between them, become one load of 2 to 4 dwords (`mask = 3/7/15`) at the
-    /// first one's place, with the alignment the offset is known to have. Only views
-    /// that cannot end inside such a load ([`CoalesceHandle`]).
+    /// [`LOADS`]: raw loads of one to three dwords (`mask = 1/3/7`, read only by
+    /// `extractvalue` of the dwords they load) at adjoining offsets of the same view in one
+    /// block become one load of 2 to 4 dwords (`mask = 3/7/15`) at the first one's place,
+    /// with the alignment the offset is known to have. The loads may come in any order: one
+    /// below the first joins where its offset is computed before the first one. Nothing that
+    /// may write a view lies between them (a store call, a barrier, an output); a store to
+    /// the program's own memory (LDS, a local array) writes no view. Only views that cannot
+    /// end inside such a load ([`CoalesceHandle`]).
     fn coalesce_raw_loads(&mut self, effects: &[Effect]) -> bool {
         let raw_load_fn: Vec<bool> = self
             .funcs
@@ -3148,12 +3151,21 @@ impl Module {
             .position(|f| f.name == "dx.op.createHandleFromHeap")
             .map(|i| i as u32);
         let n_insts = self.insts.len();
+        // Per load: read other than by `extractvalue` of a data dword, and the dwords read.
         let mut unsafe_coalesce = vec![false; n_insts];
-        let mut has_extract0 = vec![false; n_insts];
-        for blk in &self.blocks {
+        let mut read_lanes = vec![0u8; n_insts];
+        // Where an instruction is: its block, and its place in the body plus one (0: a phi).
+        let mut place = vec![(usize::MAX, 0usize); n_insts];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &u in &blk.phis {
+                place[u as usize] = (b, 0);
+            }
+            for (pos, &u) in blk.body.iter().enumerate() {
+                place[u as usize] = (b, pos + 1);
+            }
             for &u in blk.phis.iter().chain(&blk.body) {
                 match &self.insts[u as usize].op {
-                    Op::Extract(V::Inst(src), 0) => has_extract0[*src as usize] = true,
+                    Op::Extract(V::Inst(src), k @ 0..=3) => read_lanes[*src as usize] |= 1 << k,
                     Op::Extract(V::Inst(src), _) => unsafe_coalesce[*src as usize] = true,
                     op => for_each_operand(op, |v| {
                         if let V::Inst(src) = v {
@@ -3179,19 +3191,34 @@ impl Module {
             off: V,
             base: Option<V>,
             delta: u32,
+            /// Dwords loaded.
+            width: u32,
             orig_align: u32,
             kind: CoalesceHandle,
         }
 
+        /// A load made wider: its id, mask, alignment and offset operand.
+        struct Wide {
+            id: u32,
+            mask: u8,
+            align: u32,
+            off: V,
+        }
+
         let reached = self.reached();
-        let mut widened: Vec<(u32, u8, u32)> = Vec::new();
-        let mut rewrites: Vec<Option<(u32, u32)>> = vec![None; n_insts];
+        let mut widened: Vec<Wide> = Vec::new();
+        // Per load taken into another: gone from its block.
+        let mut gone = vec![false; n_insts];
+        // Per load of a merge: the load its dwords are read from and the first of them there.
+        let mut moved: Vec<Option<(u32, u32)>> = vec![None; n_insts];
         let mut seg: Vec<Cand> = Vec::new();
 
         let flush_seg = |m: &Self,
+                         b: usize,
                          seg: &mut Vec<Cand>,
-                         widened: &mut Vec<(u32, u8, u32)>,
-                         rewrites: &mut [Option<(u32, u32)>]| {
+                         widened: &mut Vec<Wide>,
+                         gone: &mut [bool],
+                         moved: &mut [Option<(u32, u32)>]| {
             if seg.len() < 2 {
                 seg.clear();
                 return;
@@ -3202,63 +3229,81 @@ impl Module {
                     continue;
                 }
                 let c0 = seg[i];
-                if m.known_u32_max(c0.off, 12) > 0x7fff_ffc0 {
-                    continue;
-                }
                 if c0.kind == CoalesceHandle::AlignedGranule16
                     && c0.base.is_some_and(|b| m.known_align(b, 12) < 16)
                 {
                     continue;
                 }
-                let mut lanes: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-                let mut n = 1usize;
-                for k in 1..4usize {
-                    if c0.kind == CoalesceHandle::AlignedGranule16
-                        && (c0.delta % 16) + 4 * (k as u32 + 1) > 16
-                    {
-                        break;
-                    }
-                    let want_delta = c0.delta.wrapping_add(4 * (k as u32));
-                    let mut found = false;
-                    for j in (i + 1)..seg.len() {
-                        if seg[j].pos - c0.pos > COALESCE_MAX_DIST {
-                            break;
-                        }
-                        if !consumed[j]
-                            && seg[j].func == c0.func
-                            && seg[j].handle == c0.handle
-                            && seg[j].elem_off == c0.elem_off
-                            && seg[j].base == c0.base
-                            && seg[j].delta == want_delta
-                        {
-                            lanes[k - 1].push(j);
-                            found = true;
-                        }
-                    }
-                    if !found {
-                        break;
-                    }
-                    n = k + 1;
+                // The loads after `c0` that read the same view from the same base.
+                let near = |j: usize, consumed: &[bool]| {
+                    !consumed[j]
+                        && seg[j].pos - c0.pos <= COALESCE_MAX_DIST
+                        && seg[j].func == c0.func
+                        && seg[j].handle == c0.handle
+                        && seg[j].elem_off == c0.elem_off
+                        && seg[j].base == c0.base
+                };
+                // `total` dwords from offset `start` of the base stay inside what the view
+                // surely holds.
+                let fits = |start: u32, total: u32| {
+                    total <= 4 && (c0.kind != CoalesceHandle::AlignedGranule16 || (start % 16) + 4 * total <= 16)
+                };
+                // An operand of a load after `c0` computed before `c0`.
+                let before = |v: V| match v {
+                    V::Inst(x) => place[x as usize].0 != b || place[x as usize].1 <= c0.pos,
+                    _ => true,
+                };
+                let (mut start, mut total, mut off, mut align) = (c0.delta, c0.width, c0.off, c0.orig_align);
+                // Upwards: the widest load that begins where the dwords so far end.
+                loop {
+                    let end = start.wrapping_add(4 * total);
+                    let next = ((i + 1)..seg.len())
+                        .filter(|&j| near(j, &consumed) && seg[j].delta == end && fits(start, total + seg[j].width))
+                        .map(|j| seg[j].width)
+                        .max();
+                    let Some(w) = next else { break };
+                    total += w;
                 }
-                if n >= 2 {
-                    consumed[i] = true;
-                    for k in 1..n {
-                        for &j in &lanes[k - 1] {
-                            consumed[j] = true;
-                            rewrites[seg[j].id as usize] = Some((c0.id, k as u32));
-                        }
-                    }
-                    let new_mask = (1u8 << n) - 1;
-                    let prov_align = m.known_align(c0.off, 12).max(c0.orig_align);
-                    let new_align = if prov_align >= 16 {
-                        16
-                    } else if prov_align >= 8 {
-                        8
-                    } else {
-                        4
-                    };
-                    widened.push((c0.id, new_mask, new_align));
+                // Downwards: the widest load that ends where they begin, its offset known
+                // before `c0`.
+                loop {
+                    let next = ((i + 1)..seg.len())
+                        .filter(|&j| {
+                            near(j, &consumed)
+                                && seg[j].delta.wrapping_add(4 * seg[j].width) == start
+                                && fits(seg[j].delta, total + seg[j].width)
+                                && before(seg[j].off)
+                        })
+                        .max_by_key(|&j| seg[j].width);
+                    let Some(j) = next else { break };
+                    start = seg[j].delta;
+                    total += seg[j].width;
+                    off = seg[j].off;
+                    align = seg[j].orig_align;
                 }
+                if total == c0.width || m.known_u32_max(off, 12) > 0x7fff_ffc0 {
+                    continue;
+                }
+                consumed[i] = true;
+                moved[c0.id as usize] = Some((c0.id, c0.delta.wrapping_sub(start) / 4));
+                // Every load after `c0` whose dwords are among them is read from it.
+                for j in (i + 1)..seg.len() {
+                    let at = seg[j].delta.wrapping_sub(start);
+                    if near(j, &consumed) && at % 4 == 0 && at / 4 + seg[j].width <= total {
+                        consumed[j] = true;
+                        gone[seg[j].id as usize] = true;
+                        moved[seg[j].id as usize] = Some((c0.id, at / 4));
+                    }
+                }
+                let prov_align = m.known_align(off, 12).max(align);
+                let align = if prov_align >= 16 {
+                    16
+                } else if prov_align >= 8 {
+                    8
+                } else {
+                    4
+                };
+                widened.push(Wide { id: c0.id, mask: (1u8 << total) - 1, align, off });
             }
             seg.clear();
         };
@@ -3270,10 +3315,13 @@ impl Module {
             seg.clear();
             for (pos, &id) in blk.body.iter().enumerate() {
                 if self.class(effects, id) == Effect::Writes {
-                    flush_seg(self, &mut seg, &mut widened, &mut rewrites);
+                    // (a store to the program's own memory writes no view)
+                    if !matches!(self.insts[id as usize].op, Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..)) {
+                        flush_seg(self, b, &mut seg, &mut widened, &mut gone, &mut moved);
+                    }
                     continue;
                 }
-                if unsafe_coalesce[id as usize] || !has_extract0[id as usize] {
+                if unsafe_coalesce[id as usize] {
                     continue;
                 }
                 let Op::Call(f, args) = &self.insts[id as usize].op else {
@@ -3283,8 +3331,18 @@ impl Module {
                     || args.len() != 6
                     || self.int_k(args[0]) != Some((32, 139))
                     || !self.is_undef(args[3])
-                    || self.int_k(args[4]) != Some((8, 1))
                 {
+                    continue;
+                }
+                let width = match self.int_k(args[4]) {
+                    Some((8, 1)) => 1,
+                    Some((8, 3)) => 2,
+                    Some((8, 7)) => 3,
+                    _ => continue,
+                };
+                // Read, and only in the dwords it loads.
+                let lanes = read_lanes[id as usize];
+                if lanes == 0 || lanes >> width != 0 {
                     continue;
                 }
                 let Some(kind) = self.coalesce_handle_kind(args[1], &ff, heap_fn) else {
@@ -3301,34 +3359,36 @@ impl Module {
                     off: args[2],
                     base,
                     delta,
+                    width,
                     orig_align,
                     kind,
                 });
             }
-            flush_seg(self, &mut seg, &mut widened, &mut rewrites);
+            flush_seg(self, b, &mut seg, &mut widened, &mut gone, &mut moved);
         }
 
         if widened.is_empty() {
             return false;
         }
-        for (id, new_mask, new_align) in widened {
-            let m_val = self.i8(new_mask);
-            let a_val = self.i32(new_align);
+        for Wide { id, mask, align, off } in widened {
+            let m_val = self.i8(mask);
+            let a_val = self.i32(align);
             if let Op::Call(_, args) = &mut self.insts[id as usize].op {
+                args[2] = off;
                 args[4] = m_val;
                 args[5] = a_val;
             }
         }
         for blk in &mut self.blocks {
-            blk.body.retain(|&id| rewrites[id as usize].is_none());
+            blk.body.retain(|&id| !gone[id as usize]);
         }
         let (blocks, insts) = (&self.blocks, &mut self.insts);
         for blk in blocks {
             for &u in &blk.body {
-                if let Op::Extract(V::Inst(src), 0) = insts[u as usize].op
-                    && let Some((target, lane)) = rewrites[src as usize]
+                if let Op::Extract(V::Inst(src), k) = insts[u as usize].op
+                    && let Some((target, first)) = moved[src as usize]
                 {
-                    insts[u as usize].op = Op::Extract(V::Inst(target), lane);
+                    insts[u as usize].op = Op::Extract(V::Inst(target), first + k);
                 }
             }
         }
