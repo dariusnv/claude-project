@@ -1132,6 +1132,370 @@ impl Module {
         (rpo, preds, idom)
     }
 
+    /// A mesh shader of `32 * passes` lanes (`passes` 2 to 4) whose lanes never meet, as one
+    /// wave of 32 that runs them 32 at a time (`Shader::try_fold_mesh_wave32`): pass `k` runs
+    /// lanes `32k..32k + 31`, the lanes host wave `k` of the group had, and each lane computes
+    /// what it did. The code up to `setMeshOutputCounts` runs once, before the loop, and so do
+    /// the invariant pure instructions right after the call; what the loop takes from before
+    /// the call that depends on the lane is computed again at the top of each pass.
+    ///
+    /// Refused, leaving the module as it was: LDS, memory writes, barriers, discards, quad
+    /// and wave operations but `waveReadLaneFirst`, `threadId`, `threadIdInGroup` but its x,
+    /// outputs written before the counts, counts or branches before them that depend on the
+    /// lane, a count call not made exactly once, and `waveReadLaneFirst` beside two returns
+    /// that lanes of one pass may reach apart (a lane that returns goes on to its next pass,
+    /// and D3D12 does not hold it until the others leave this one). With `dead`, what the
+    /// fold leaves unused is dropped ([`opt::DEAD`]); declarations left unused always are.
+    pub(crate) fn fold_mesh_wave32(&mut self, passes: u32, i32t: Ty, dead: bool) -> bool {
+        use std::collections::HashSet;
+        if !(2..=4).contains(&passes) || self.blocks.is_empty() || !self.blocks[0].phis.is_empty() {
+            return false;
+        }
+        if self.globals.iter().any(|g| g.init.is_none()) {
+            return false;
+        }
+        let n = self.blocks.len();
+        let reached = self.reached();
+        if (0..n).any(|b| reached[b] && successors(self.blocks[b].term).contains(&0)) {
+            return false;
+        }
+        let effects = self.effects();
+        let mut counts: Option<(usize, usize)> = None;
+        let mut tids: HashSet<u32> = HashSet::new();
+        let mut first_lane = false;
+        for b in (0..n).filter(|&b| reached[b]) {
+            for (at, &i) in self.blocks[b].body.iter().enumerate() {
+                match &self.insts[i as usize].op {
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => return false,
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                        let code = args.first().and_then(|&a| self.int_value(a));
+                        if code == Some(80)
+                            || ["barrier", "discard", "bufferStore", "rawBufferStore", "textureStore", "atomic", "quad"]
+                                .iter()
+                                .any(|p| short.starts_with(p))
+                            || short.starts_with("wave") && code != Some(118)
+                            || code == Some(93)
+                        {
+                            return false;
+                        }
+                        first_lane |= code == Some(118);
+                        if self.class(&effects, i) == opt::Effect::Writes
+                            && !matches!(code, Some(168 | 169))
+                            && !short.starts_with("storeVertexOutput")
+                            && !short.starts_with("storePrimitiveOutput")
+                        {
+                            return false;
+                        }
+                        match code {
+                            Some(95) if args.get(1).and_then(|&a| self.int_value(a)) != Some(0) => return false,
+                            Some(95 | 96) => {
+                                tids.insert(i);
+                            }
+                            Some(168) if counts.is_some() => return false,
+                            Some(168) => counts = Some((b, at)),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let Some((cb, cat)) = counts else {
+            return false;
+        };
+        if tids.is_empty() {
+            return false;
+        }
+        // What depends on the lane through its operands.
+        let mut dep = vec![false; self.insts.len()];
+        for &i in &tids {
+            dep[i as usize] = true;
+        }
+        loop {
+            let mut changed = false;
+            for b in (0..n).filter(|&b| reached[b]) {
+                for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                    let mut d = dep[i as usize];
+                    for_each_operand(&self.insts[i as usize].op, |v| {
+                        d |= matches!(v, V::Inst(j) if dep[j as usize]);
+                    });
+                    if d && !dep[i as usize] {
+                        dep[i as usize] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let is_dep = |v: V| matches!(v, V::Inst(j) if dep[j as usize]);
+        // Before the call: the blocks the entry reaches without the call's block, which must
+        // all lead to it. In the loop: what the call's block leads to, which must not lead
+        // back.
+        let mut before = vec![false; n];
+        if cb != 0 {
+            let mut stack = vec![0usize];
+            before[0] = true;
+            while let Some(b) = stack.pop() {
+                for &s in successors(self.blocks[b].term).iter() {
+                    if s != cb && !before[s] {
+                        before[s] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+        }
+        let mut inside = vec![false; n];
+        let mut stack = vec![cb];
+        while let Some(b) = stack.pop() {
+            for &s in successors(self.blocks[b].term).iter() {
+                if !inside[s] {
+                    inside[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        if inside[cb] || (0..n).any(|b| inside[b] && before[b]) {
+            return false;
+        }
+        let mut prefix = vec![false; self.insts.len()];
+        for b in (0..n).filter(|&b| before[b]) {
+            match self.blocks[b].term {
+                Some(Term::Ret) | None => return false,
+                Some(Term::CondBr(c, ..)) if is_dep(c) => return false,
+                _ => {}
+            }
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                prefix[i as usize] = true;
+            }
+        }
+        for &i in self.blocks[cb].phis.iter().chain(&self.blocks[cb].body[..cat]) {
+            prefix[i as usize] = true;
+        }
+        let call = self.blocks[cb].body[cat];
+        if let Op::Call(_, args) = &self.insts[call as usize].op
+            && args.iter().any(|&a| is_dep(a))
+        {
+            return false;
+        }
+        let writes_before = (0..self.insts.len())
+            .any(|i| prefix[i] && self.class(&effects, i as u32) == opt::Effect::Writes);
+        if writes_before {
+            return false;
+        }
+        // The returns lanes of one pass may reach apart: blocks entered by every lane of a
+        // pass at once or by none are those whose ways in all come from such blocks, by
+        // branches on values that are the same in every lane.
+        let tail: Vec<u32> = self.blocks[cb].body[cat + 1..].to_vec();
+        let in_loop = |b: usize| b == cb || inside[b];
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for p in (0..n).filter(|&p| in_loop(p)) {
+            for &s in successors(self.blocks[p].term).iter() {
+                preds[s].push(p);
+            }
+        }
+        let mut apart = vec![false; n];
+        let mut varying = dep.clone();
+        loop {
+            let mut changed = false;
+            for b in (0..n).filter(|&b| inside[b]) {
+                let mut a = apart[b];
+                for &p in &preds[b] {
+                    a |= apart[p]
+                        || matches!(self.blocks[p].term, Some(Term::CondBr(V::Inst(j), ..)) if varying[j as usize]);
+                }
+                if a && !apart[b] {
+                    apart[b] = true;
+                    changed = true;
+                }
+            }
+            for b in (0..n).filter(|&b| in_loop(b)) {
+                let body: &[u32] = if b == cb { &tail } else { &self.blocks[b].body };
+                let phis: &[u32] = if b == cb { &[] } else { &self.blocks[b].phis };
+                for &i in phis.iter().chain(body) {
+                    let mut v = varying[i as usize] || apart[b] && phis.contains(&i);
+                    for_each_operand(&self.insts[i as usize].op, |o| {
+                        v |= matches!(o, V::Inst(j) if varying[j as usize]);
+                    });
+                    if v && !varying[i as usize] {
+                        varying[i as usize] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let rets = |all: bool| {
+            (0..n)
+                .filter(|&b| in_loop(b) && (all || apart[b]) && matches!(self.blocks[b].term, Some(Term::Ret)))
+                .count()
+        };
+        if rets(true) == 0 || first_lane && rets(false) > 1 {
+            return false;
+        }
+        // What the loop takes from before the call that depends on the lane, in an order
+        // that has operands first; the lane itself becomes `flat`.
+        let mut roots: Vec<u32> = Vec::new();
+        let take = |op: &Op, roots: &mut Vec<u32>| {
+            for_each_operand(op, |v| {
+                if let V::Inst(j) = v
+                    && prefix[j as usize]
+                    && dep[j as usize]
+                    && !tids.contains(&j)
+                {
+                    roots.push(j);
+                }
+            });
+        };
+        for b in (0..n).filter(|&b| in_loop(b)) {
+            let body: &[u32] = if b == cb { &tail } else { &self.blocks[b].body };
+            let phis: &[u32] = if b == cb { &[] } else { &self.blocks[b].phis };
+            for &i in phis.iter().chain(body) {
+                take(&self.insts[i as usize].op, &mut roots);
+            }
+            if let Some(Term::CondBr(V::Inst(j), ..)) = self.blocks[b].term
+                && prefix[j as usize]
+                && dep[j as usize]
+                && !tids.contains(&j)
+            {
+                roots.push(j);
+            }
+        }
+        let mut order: Vec<u32> = Vec::new();
+        let mut placed: HashSet<u32> = HashSet::new();
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut stack: Vec<(u32, bool)> = roots.iter().map(|&j| (j, false)).collect();
+        while let Some((j, ready)) = stack.pop() {
+            if ready {
+                if placed.insert(j) {
+                    order.push(j);
+                }
+                continue;
+            }
+            if placed.contains(&j) || !seen.insert(j) {
+                continue;
+            }
+            // Phis and calls with effects cannot be computed again.
+            let class = self.class(&effects, j);
+            if matches!(self.insts[j as usize].op, Op::Phi(_)) || class == opt::Effect::Writes {
+                return false;
+            }
+            stack.push((j, true));
+            let mut ops = Vec::new();
+            take(&self.insts[j as usize].op, &mut ops);
+            stack.extend(ops.into_iter().filter(|k| !placed.contains(k)).map(|k| (k, false)));
+        }
+
+        // Checked: from here on the module changes.
+        let top = self.new_block();
+        let header = self.new_block();
+        let latch = self.new_block();
+        let exit = self.new_block();
+        self.blocks[cb].body.truncate(cat + 1);
+        self.blocks[top].term = self.blocks[cb].term.take();
+        for b in (0..n).filter(|&b| inside[b]) {
+            for &p in &self.blocks[b].phis {
+                if let Op::Phi(inc) = &mut self.insts[p as usize].op {
+                    for (_, from) in inc.iter_mut() {
+                        if *from == cb {
+                            *from = top;
+                        }
+                    }
+                }
+            }
+        }
+        let first_block: &[u32] = if cb == 0 { &self.blocks[0].body[..cat] } else { &self.blocks[0].body };
+        let found = first_block.iter().copied().find(|i| {
+            tids.contains(i) && matches!(&self.insts[*i as usize].op, Op::Call(_, a) if self.int_value(a[0]) == Some(96))
+        });
+        let lane = match found {
+            Some(i) => V::Inst(i),
+            None => {
+                let fty = self.func_ty(i32t, vec![i32t]);
+                self.ptr(fty);
+                let f = self.function("dx.op.flattenedThreadIdInGroup.i32", fty, Some(Attr::ReadNone), false);
+                let op96 = self.i32(96);
+                self.call(cb, f, vec![op96])
+            }
+        };
+        let mut kept: HashSet<u32> = HashSet::new();
+        for i in tail {
+            let mut invariant = !dep[i as usize] && self.class(&effects, i) == opt::Effect::Pure;
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                invariant &= !matches!(v, V::Inst(j) if kept.contains(&j));
+            });
+            if invariant {
+                self.blocks[cb].body.push(i);
+            } else {
+                kept.insert(i);
+                self.blocks[top].body.push(i);
+            }
+        }
+        self.terminate(cb, Term::Br(header));
+        let iter = self.phi(header, i32t);
+        let five = self.i32(5);
+        let base = self.bin(header, Bin::Shl, iter, five);
+        let flat = self.bin(header, Bin::Add, lane, base);
+        let mut map: HashMap<u32, V> = tids.iter().map(|&t| (t, flat)).collect();
+        for j in order {
+            let mut op = self.insts[j as usize].op.clone();
+            map_operands(&mut op, |v| {
+                if let V::Inst(k) = *v
+                    && let Some(&r) = map.get(&k)
+                {
+                    *v = r;
+                }
+            });
+            let ty = self.insts[j as usize].ty;
+            let c = self.push(header, ty, op);
+            map.insert(j, c);
+        }
+        self.terminate(header, Term::Br(top));
+        let one = self.i32(1);
+        let next = self.bin(latch, Bin::Add, iter, one);
+        let limit = self.i32(passes);
+        let again = self.cmp(latch, pred::IULT, next, limit);
+        self.terminate(latch, Term::CondBr(again, header, exit));
+        self.terminate(exit, Term::Ret);
+        let zero = self.i32(0);
+        self.set_phi(iter, vec![(zero, cb), (next, latch)]);
+        for b in (0..n).filter(|&b| inside[b]).chain([top]) {
+            self.blocks[b].body.retain(|i| !tids.contains(i));
+            let ids: Vec<u32> = self.blocks[b].phis.iter().chain(&self.blocks[b].body).copied().collect();
+            for i in ids {
+                map_operands(&mut self.insts[i as usize].op, |v| {
+                    if let V::Inst(k) = *v
+                        && let Some(&r) = map.get(&k)
+                    {
+                        *v = r;
+                    }
+                });
+            }
+            match &mut self.blocks[b].term {
+                Some(t @ Term::Ret) => *t = Term::Br(latch),
+                Some(Term::CondBr(c, ..)) => {
+                    if let V::Inst(k) = *c
+                        && let Some(&r) = map.get(&k)
+                    {
+                        *c = r;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if dead {
+            self.drop_dead();
+        } else {
+            self.drop_unused_functions();
+        }
+        true
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let est_words = self
             .insts

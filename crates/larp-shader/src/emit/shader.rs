@@ -720,6 +720,30 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// A triangle mesh shader of 64, 96 or 128 lanes whose lanes never meet (no LDS,
+    /// barriers, quad or wave exchanges but `waveReadLaneFirst`, no memory writes) runs as one
+    /// wave of 32 that takes the lanes 32 at a time ([`super::bitcode::Module::fold_mesh_wave32`]),
+    /// each pass the lanes one host wave of the group had: a group holds one wave, not two to
+    /// four. Host waves are 32 lanes here.
+    fn try_fold_mesh_wave32(&mut self, passes: u32) {
+        let Some(mesh) = self.mesh else {
+            return;
+        };
+        if mesh.topology != 2 || self.lds_dwords != 0 || self.lds.is_some() || self.wave_size.is_some_and(|w| w != 32) {
+            return;
+        }
+        let Some([threads, 1, 1]) = self.threads else {
+            return;
+        };
+        if threads <= 32 || threads % 32 != 0 || threads > 128 {
+            return;
+        }
+        let dead = passes & super::bitcode::opt::DEAD != 0;
+        if self.m.fold_mesh_wave32(threads / 32, self.t.i32, dead) {
+            self.threads = Some([32, 1, 1]);
+        }
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
@@ -746,6 +770,9 @@ impl Shader {
                 }
             }
         }
+        // After the clean-up and before the metadata and PSV0, which name the group size the
+        // fold may change.
+        self.try_fold_mesh_wave32(passes);
         self.m.native_low_precision = self.flags & flags::NATIVE_LOW_PRECISION != 0;
         let mut resources = None;
         let mut bindings = Vec::new();
