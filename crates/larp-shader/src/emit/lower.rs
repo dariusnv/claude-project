@@ -5051,23 +5051,6 @@ impl<'a> Lower<'a> {
         Ok(f)
     }
 
-    /// Whether [`Self::fsrc`] reads sources `j` and `k` of `inst` as one value: the
-    /// same operand with the same selection and modifiers, neither replaced by
-    /// another lane's value ([`Self::src0`]).
-    fn same_fsrc(&self, inst: &Inst, j: usize, k: usize) -> bool {
-        let Fields::Valu(v) = &inst.fields else {
-            return false;
-        };
-        let replaced = |i: usize| i == 0 && self.src0.is_some();
-        let modifiers = |i: usize| (v.abs >> i & 1, v.neg >> i & 1);
-        v.src.get(j).is_some()
-            && v.src.get(j) == v.src.get(k)
-            && !replaced(j)
-            && !replaced(k)
-            && Self::sdwa_src(inst, j) == Self::sdwa_src(inst, k)
-            && modifiers(j) == modifiers(k)
-    }
-
     fn src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -5475,25 +5458,14 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// `0 × anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`
-    /// and `b` as [`Self::fsrc`] reads them.
-    ///
-    /// A source multiplied by itself is the plain product, which gives the same bits for
-    /// every value: the legacy rule gives +0 where `x == 0` holds (±0, and a denormal
-    /// where the host's compare flushes it), and there `x × x` is +0 too (a denormal's
-    /// square is below half the least denormal, so +0 to nearest whether the host
-    /// flushes or not); everywhere else the legacy product is the plain one.
-    fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
-        let c = self.cur;
-        if self.same_fsrc(inst, 0, 1) {
-            return self.s.m.bin(c, Bin::Mul, a, a);
-        }
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
-        let zero = self.s.m.f32(0);
-        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
-        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
-        self.s.m.select(c, z, zero, m)
+    /// The product of sources 0 and 1 of the legacy multiplies (`v_mul_legacy_f32`,
+    /// `v_mac_legacy_f32`, `v_mad_legacy_f32`), `a` and `b` as [`Self::fsrc`] reads them,
+    /// as a plain product. Not exact: the console's rule gives +0 whenever a source is
+    /// ±0 (a denormal too, where the compare flushes), so `0 × ±Inf` and `0 × NaN`
+    /// become NaN here and `-0` products keep their sign. The owner chose it on
+    /// 2026-12-12 for its GPU time (about 0.8 ms a frame).
+    fn legacy_mul(&mut self, a: V, b: V) -> V {
+        self.s.m.bin(self.cur, Bin::Mul, a, b)
     }
 
     // ---- lane booleans ----
@@ -10316,7 +10288,7 @@ impl<'a> Lower<'a> {
                     "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
                     "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
                     "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
-                    "v_mul_legacy_f32" => self.legacy_mul(inst, a, bb),
+                    "v_mul_legacy_f32" => self.legacy_mul(a, bb),
                     "v_max_f32" => self.max_min(true, a, bb),
                     _ => self.max_min(false, a, bb),
                 };
@@ -10348,7 +10320,7 @@ impl<'a> Lower<'a> {
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
                     _ => {
-                        let m = self.legacy_mul(inst, a, bb);
+                        let m = self.legacy_mul(a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
                 };
@@ -10357,7 +10329,7 @@ impl<'a> Lower<'a> {
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let m = if name == "v_mad_legacy_f32" {
-                    self.legacy_mul(inst, a, bb)
+                    self.legacy_mul(a, bb)
                 } else {
                     self.s.m.bin(c, Bin::Mul, a, bb)
                 };
