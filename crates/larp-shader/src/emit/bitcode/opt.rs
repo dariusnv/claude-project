@@ -470,7 +470,7 @@ pub(super) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
 /// predicates stay so, as a NaN does).
 fn canonical_cmp(p: u8, a: V, b: V) -> (u8, V, V) {
     match p {
-        pred::EQ | pred::NE | pred::OEQ | pred::UEQ | pred::UNE | pred::ORD | pred::UNO => {
+        pred::EQ | pred::NE | pred::OEQ | pred::ONE | pred::UEQ | pred::UNE | pred::ORD | pred::UNO => {
             if b < a { (p, b, a) } else { (p, a, b) }
         }
         pred::IUGT => (pred::IULT, b, a),
