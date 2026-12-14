@@ -509,6 +509,34 @@ struct Structure {
     compacted: Option<(Arc<PostBuild>, u32)>,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// A bottom level built with `ALLOW_UPDATE`: its packed index buffers as decoded for it,
+    /// which its updates take ([`Kept`]). A copy keeps its source's.
+    indices: Option<Arc<Kept>>,
+}
+
+/// A bottom level's packed index buffers, decoded once and kept for its updates: an update's
+/// indices are its build's (D3D12 lets an update change positions and transforms only), so an
+/// update reads these and decodes nothing. 6 bytes a triangle ([`decoded_indices`]), in the
+/// buffer of the call that decoded them, alive while a structure of that call (or a copy of
+/// one) is.
+struct Kept {
+    resource: ID3D12Resource,
+    /// Each decoded geometry: (geometry, card address of its indices, triangles, corner swap).
+    at: Vec<(usize, u64, u32, bool)>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Kept {}
+// SAFETY: as above.
+unsafe impl Sync for Kept {}
+
+impl Kept {
+    /// Whether these are the indices `decodes` would make: the same geometries, triangle
+    /// counts and corner swaps (that the index values are the same is the title's promise for
+    /// an update; the source's address may differ).
+    fn takes(&self, decodes: &[(usize, (u64, u64), u32, bool)]) -> bool {
+        self.at.len() == decodes.len() && self.at.iter().zip(decodes).all(|(k, d)| k.0 == d.0 && k.2 == d.2 && k.3 == d.3)
+    }
 }
 
 impl Structure {
@@ -1577,6 +1605,10 @@ struct Job {
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap).
     decodes: Vec<(usize, (u64, u64), u32, bool)>,
+    /// Bottom level: its decoded indices kept for its updates ([`Kept`]): an update's are taken
+    /// from the structure it updates, in place of [`decodes`](Job::decodes); else made by it
+    /// where it takes updates ([`keeps`]).
+    kept: Option<Arc<Kept>>,
     /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
     /// header and vertices, vertices, stride).
     positions: Vec<(usize, (u64, u64), u32, u32)>,
@@ -1821,6 +1853,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                         None => (from.updatable, from.compactable, from.compacted.clone(), from.updated.clone()),
                     };
                     let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
+                    let indices = from.indices.clone();
                     let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
                     // The copy's positions: the destination's own range again where it holds
                     // them, else a new one.
@@ -1835,7 +1868,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                         Err(gone(m, dest))
                     } else {
                         Ok((
-                            (from_gpu, top, holds),
+                            (from_gpu, top, holds, indices),
                             (updatable, compactable, compacted, updated),
                             (from_resource, from_span, from_range, ranges, range),
                         ))
@@ -1844,7 +1877,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             }
         };
         let Ok((
-            (from_gpu, top, holds),
+            (from_gpu, top, holds, indices),
             (updatable, compactable, compacted, updated),
             (from_resource, from_span, from_range, ranges, range),
         )) = taken
@@ -1908,6 +1941,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compactable,
                 compacted,
                 updated,
+                indices,
             },
         );
         drop(old);
@@ -1932,6 +1966,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         count,
         geometries: Vec::new(),
         decodes: Vec::new(),
+        kept: None,
         positions: Vec::new(),
         transforms: Vec::new(),
         instances: None,
@@ -2441,41 +2476,114 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     if jobs.is_empty() {
         return false;
     }
-    // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
-    // the call, one decode for each distinct input ([`decode_plan`]), indices first.
-    let indices = jobs.iter().flat_map(|j| j.decodes.iter().map(|&(_, source, n, swap)| DecodeKey::Indices(source, n, swap)));
+    // What each update finds of the structure it updates in place, before the call records
+    // anything ([`standing`]): its kept indices, which the update takes and decodes none
+    // ([`Kept`]), and whether it is given a compacted size ([`takes_size`]; `sized`: the
+    // structures of the call that are).
+    let mut sized = 0u32;
+    {
+        let m = map_read();
+        for i in 0..jobs.len() {
+            let s = standing(m.as_ref(), &jobs, i);
+            if takes_size(jobs[i].flags, s.map(|s| s.compactable), !jobs[i].posts.is_empty()) {
+                sized += 1;
+            }
+            let kept = s.and_then(|s| s.indices.clone()).filter(|k| k.takes(&jobs[i].decodes));
+            jobs[i].kept = kept;
+        }
+    }
+    for job in &mut jobs {
+        let Some(kept) = &job.kept else { continue };
+        for &(g, at, ..) in &kept.at {
+            job.geometries[g].Anonymous.Triangles.IndexBuffer = at;
+        }
+        l.keep(&kept.resource);
+    }
+    // A bottom level that takes updates and took no kept indices ([`keeps`]) decodes its indices
+    // into a buffer of their own, kept with the structures for their updates; the call's other
+    // decoded indices ([`decoded_indices`]) and its positions (12 bytes a vertex) go in one
+    // buffer only the list holds. In each, one decode for each distinct input
+    // ([`decode_plan`]); in the call's, indices first.
+    let index_key = |&(_, source, n, swap): &(usize, (u64, u64), u32, bool)| DecodeKey::Indices(source, n, swap);
+    let (keeping, _) = decode_plan(jobs.iter().filter(|j| keeps(j)).flat_map(|j| j.decodes.iter().map(index_key)));
+    let own = (keeping > 0).then(|| buffer(keeping, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)).flatten();
+    // (without that buffer nothing is kept: the call's buffer has those indices too)
+    let in_call = |j: &Job| j.kept.is_none() && !(own.is_some() && keeps(j));
+    let indices = jobs.iter().filter(|j| in_call(j)).flat_map(|j| j.decodes.iter().map(index_key));
     let positions =
         jobs.iter().flat_map(|j| j.positions.iter().map(|&(_, source, n, stride)| DecodeKey::Positions(source, n, stride)));
     let (decoded, plan) = decode_plan(indices.chain(positions));
+    let out = (decoded > 0).then(|| buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)).flatten();
+    if decoded > 0 && out.is_none() {
+        // No buffer: the structures with indices or quantised positions to decode in it get none.
+        jobs.retain(|j| {
+            if (!in_call(j) || j.decodes.is_empty()) && j.positions.is_empty() {
+                return true;
+            }
+            let old = map().as_mut().and_then(|m| gone(m, j.dest));
+            drop(old);
+            false
+        });
+    }
     let mut offsets = plan.into_iter();
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
-    if decoded > 0
-        && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-    {
-        // SAFETY: a live buffer.
-        let base = unsafe { out.GetGPUVirtualAddress() };
-        if jobs.iter().any(|j| !j.decodes.is_empty()) {
-            ready.decode.bind(l);
+    // SAFETY: live buffers.
+    let (call_base, own_base) = unsafe {
+        (out.as_ref().map(|o| o.GetGPUVirtualAddress()), own.as_ref().map(|o| o.GetGPUVirtualAddress()))
+    };
+    if jobs.iter().any(|j| j.kept.is_none() && !j.decodes.is_empty()) {
+        ready.decode.bind(l);
+        passes = true;
+    }
+    // The kept buffer's decodes so far (key, offset) and its next byte.
+    let mut own_made: crate::host::FastMap<DecodeKey, u64> = crate::host::FastMap::default();
+    let mut own_next = 0u64;
+    for job in &mut jobs {
+        if job.kept.is_some() || job.decodes.is_empty() {
+            continue;
         }
-        for job in &mut jobs {
-            for &(g, (source, bias), triangles, swap) in &job.decodes {
-                let (at, first) = offsets.next().expect("one offset per decode");
-                if !first {
-                    job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
-                    continue;
+        let keep = own_base.filter(|_| keeps(job));
+        let mut kept_at = Vec::new();
+        for &(g, (source, bias), triangles, swap) in &job.decodes {
+            let (to, first) = match keep {
+                Some(base) => {
+                    let mut first = false;
+                    let at = *own_made.entry(DecodeKey::Indices((source, bias), triangles, swap)).or_insert_with(|| {
+                        first = true;
+                        let at = own_next;
+                        own_next += decoded_indices(triangles);
+                        at
+                    });
+                    kept_at.push((g, base + at, triangles, swap));
+                    (base + at, first)
                 }
+                None => {
+                    // (the call's buffer: made, or the job was taken out above)
+                    let Some(base) = call_base else { break };
+                    let (at, first) = offsets.next().expect("one offset per decode");
+                    (base + at, first)
+                }
+            };
+            if first {
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
                     let constants = [triangles, u32::from(swap), bias as u32, 0];
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
-                    l.list.SetComputeRootUnorderedAccessView(2, base + at);
+                    l.list.SetComputeRootUnorderedAccessView(2, to);
                     l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
-                    job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
                 }
             }
+            job.geometries[g].Anonymous.Triangles.IndexBuffer = to;
         }
+        if keep.is_some()
+            && let Some(resource) = &own
+        {
+            job.kept = Some(Arc::new(Kept { resource: resource.clone(), at: kept_at }));
+        }
+    }
+    if let Some(base) = call_base {
         if jobs.iter().any(|j| !j.positions.is_empty()) {
             ready.positions.bind(l);
         }
@@ -2498,18 +2606,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             }
         }
         passes = true;
-        written.push(out);
-    } else if decoded > 0 {
-        // No buffer: the structures with packed indices or quantised positions get none.
-        jobs.retain(|j| {
-            if j.decodes.is_empty() && j.positions.is_empty() {
-                return true;
-            }
-            let old = map().as_mut().and_then(|m| gone(m, j.dest));
-            drop(old);
-            false
-        });
     }
+    written.extend(out.into_iter().chain(own));
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array. Entries stay in job-index order for the cursor below.
     type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
@@ -2604,12 +2702,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     let mut sizes: Vec<u64> = Vec::new();
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
-    // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
-    // (one taken by a structure skipped below stays unused).
-    let post = {
-        let compactable = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
-        (compactable > 0).then(|| post_build(compactable)).flatten()
-    };
+    // A qword of the call's post-build buffer for each structure given its compacted size
+    // ([`takes_size`]; one counted for a structure skipped below stays unused).
+    let post = (sized > 0).then(|| post_build(u64::from(sized))).flatten();
     let mut slots = 0u32;
     // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
     // ([`shown_built`]), once the builds are recorded.
@@ -2634,7 +2729,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             // buffer and address, its range of a slab, its copy's length): the map is not
             // locked over the host's calls below.
             let mapped = map_read().as_ref().and_then(|m| m.get(&job.dest)).map(|s| {
-                (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.range.as_ref().map(|r| r.len))
+                (
+                    s.top,
+                    s.updatable,
+                    s.size,
+                    s.resource.clone(),
+                    s.gpu,
+                    s.lease.clone(),
+                    s.range.as_ref().map(|r| r.len),
+                    s.compactable,
+                )
             });
             let mapped_copy = mapped.as_ref().and_then(|s| Some((s.4, s.6?)));
             let mut flags = job.flags;
@@ -2647,7 +2751,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             let updating = flags & 0x20 != 0;
-            let compactable = flags & ALLOW_COMPACTION != 0;
+            // An update leaves its structure as compactable as it was (a compacted one is not
+            // compacted again, [`copied`]) unless the title asks its size; it is given a size
+            // only then ([`takes_size`]), and only while the call's buffer has a qword left
+            // (the map may have changed since they were counted).
+            let was = mapped.as_ref().filter(|_| updating).map(|s| s.7);
+            let compactable = takes_size(flags, was, !job.posts.is_empty());
+            let sized_here = compactable && slots < sized;
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
@@ -2765,7 +2875,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                 }
             };
             // Its compacted size's qword.
-            let slot = post.as_ref().filter(|_| compactable).map(|p| {
+            let slot = post.as_ref().filter(|_| sized_here).map(|p| {
                 slots += 1;
                 (p.clone(), slots - 1)
             });
@@ -2795,6 +2905,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                     compactable,
                     compacted,
                     updated,
+                    indices: job.kept.clone(),
                 },
             );
             descs.push((
@@ -2898,6 +3009,35 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+/// The structure job `index` of `jobs` updates in place, from the map `m` before the call
+/// records them: the one at an update's destination that takes it (its level, built with
+/// `ALLOW_UPDATE`). `None` for a full build, and for a job whose destination an earlier job
+/// of the call builds (that one's structure is not made yet).
+fn standing<'a>(m: Option<&'a BTreeMap<u64, Structure>>, jobs: &[Job], index: usize) -> Option<&'a Structure> {
+    let j = &jobs[index];
+    if j.flags & 0x20 == 0 || jobs[..index].iter().any(|earlier| earlier.dest == j.dest) {
+        return None;
+    }
+    m?.get(&j.dest).filter(|s| s.top == j.top && s.updatable)
+}
+
+/// Whether `j` decodes its packed indices into the buffer kept with its structure ([`Kept`]):
+/// a bottom level built with `ALLOW_UPDATE` that took none from the structure it updates.
+fn keeps(j: &Job) -> bool {
+    j.kept.is_none() && !j.top && j.flags & 0x1 != 0 && !j.decodes.is_empty()
+}
+
+/// Whether a build with `flags` is given its compacted size (D3D12 post-build information,
+/// a qword of the call's [`PostBuild`]): built with `ALLOW_COMPACTION`, and, for an update
+/// (`standing`: whether the structure it updates may still be compacted), only while that
+/// structure may be compacted, whose copy reads its newest size
+/// ([`Structure::compacted_size`]), or where the title asks. A compacted structure the title
+/// updates every frame asks nothing: each size written for it was a query on the card for no
+/// reader.
+fn takes_size(flags: u32, standing: Option<bool>, asked: bool) -> bool {
+    flags & ALLOW_COMPACTION != 0 && (standing.unwrap_or(true) || asked)
+}
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` when it cannot be
 /// made, and then the call's structures have no compacted size.
