@@ -143,10 +143,37 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     })
 }
 
+/// Layouts worked out so far, by their description ([`cached_layout`]).
+type KnownLayouts = std::collections::HashMap<texture::TextureDesc, Option<std::sync::Arc<texture::Texture>>>;
+
+/// At most this many layouts are kept; the cache starts over past it.
+const LAYOUTS_KEPT: usize = 8192;
+
+static LAYOUTS: std::sync::LazyLock<std::sync::RwLock<KnownLayouts>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(KnownLayouts::new()));
+
+/// A layout of `desc` from the cache, or worked out and kept (a description
+/// the library refuses is kept as refused). A texture's layout follows from
+/// its description alone, and the title asks again and again for the same
+/// few (each streamed texture's allocation size, its events, its placed
+/// views): every ask worked out every mip's layout anew (sousa c973e54).
+fn cached_layout(desc: &texture::TextureDesc) -> Option<std::sync::Arc<texture::Texture>> {
+    if let Some(known) = LAYOUTS.read().unwrap_or_else(|e| e.into_inner()).get(desc) {
+        return known.clone();
+    }
+    let made = texture::Texture::new(desc).ok().map(std::sync::Arc::new);
+    let mut layouts = LAYOUTS.write().unwrap_or_else(|e| e.into_inner());
+    if layouts.len() >= LAYOUTS_KEPT {
+        layouts.clear();
+    }
+    layouts.entry(*desc).or_insert(made).clone()
+}
+
 /// A texture's layout in console memory, as the console's layout library
 /// gives it (`larp-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
-pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+/// Kept by its description ([`cached_layout`]).
+pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<std::sync::Arc<texture::Texture>> {
     use texture::{Dimension, Swizzle, TextureDesc};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
@@ -167,7 +194,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
-    texture::Texture::new(&TextureDesc {
+    cached_layout(&TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
@@ -177,7 +204,6 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         samples: desc.sample_count.max(1),
         swizzle,
     })
-    .ok()
 }
 
 /// Bytes and alignment a resource takes: buffers their width (64 KiB

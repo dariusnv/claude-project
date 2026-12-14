@@ -76,7 +76,7 @@ impl Swizzle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Dimension {
     Tex1d,
     Tex2d,
@@ -1591,7 +1591,7 @@ pub fn format(dxgi: u32) -> Option<Format> {
 
 /// A texture as the console allocates it: a D3D12-style description with
 /// a swizzle mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TextureDesc {
     pub dimension: Dimension,
     /// In texels.
