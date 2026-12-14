@@ -1777,12 +1777,18 @@ fn buffer_srv(
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
-    let Some(shadow) = ({
-        crate::shadow::found(address, len)
-    }) else {
-        return None;
-    };
-    let (on_grid, shift) = buffer_srv_on(&shadow, address, desc, at)?;
+    let shadow = crate::shadow::found(address, len)?;
+    buffer_srv_of(&shadow, address, desc, at)
+}
+
+/// [`buffer_srv`] on `shadow`, the copy found for the buffer.
+fn buffer_srv_of(
+    shadow: &crate::shadow::Shadow,
+    address: u64,
+    desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<(Kept, u32)> {
+    let (on_grid, shift) = buffer_srv_on(shadow, address, desc, at)?;
     Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
 }
 
@@ -1936,14 +1942,20 @@ fn buffer_srv_on(
 fn buffer_uav(
     address: u64,
     len: u64,
+    desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<(Kept, u32)> {
+    let shadow = crate::shadow::found(address, len)?;
+    buffer_uav_of(&shadow, address, desc, at)
+}
+
+/// [`buffer_uav`] on `shadow`, the copy found for the buffer.
+fn buffer_uav_of(
+    shadow: &crate::shadow::Shadow,
+    address: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
-    let Some(shadow) = ({
-        crate::shadow::found(address, len)
-    }) else {
-        return None;
-    };
     let flags = shadow.host_shape().1;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
         return None;
@@ -2263,7 +2275,47 @@ fn sampler_in_views(view: &View) -> bool {
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
-    make_with(view, at, true)
+    make_with(view, at, true, None)
+}
+
+/// The copy a placed buffer view's host view was made on, and the title
+/// memory (address, bytes) it was found by: the whole buffer the view is of
+/// ([`buffer_extent`]).
+pub(super) type MadeOn = (crate::shadow::Found, (u64, u64));
+
+/// [`make`], which leaves in `on` the copy it made a placed buffer view on
+/// (nothing for any other view): [`buffer_copy_on`] resolves the view from
+/// it with no second lookup.
+pub(super) fn make_noting(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    on: &mut Option<MadeOn>,
+) -> Option<(Kept, u32)> {
+    make_with(view, at, true, Some(on))
+}
+
+/// [`buffer_copy_by`] of `view`, whose host view [`make_noting`] has just
+/// made, leaving `on`. With a copy in `on` that is the answer wherever
+/// [`buffer_copy_by`] would look the same memory up again (the view begins
+/// inside its buffer, as all but the console's lax ones do): one lookup a
+/// view where there were two, and the copy named is the one the slot shows
+/// even if the table changed between them (a change after the making's
+/// stamp is met as before).
+pub(super) fn buffer_copy_on(
+    view: &View,
+    on: Option<MadeOn>,
+) -> Option<((crate::shadow::Found, u64, u64), (u64, u64))> {
+    let Some((shadow, (base, width))) = on else {
+        return buffer_copy_by(view);
+    };
+    let (address, len) = buffer_range(view)?;
+    if len == 0 {
+        return None;
+    }
+    if address >= base && address - base < width.max(1) {
+        return Some(((shadow, address, len), (base, width)));
+    }
+    crate::shadow::found(address, len).map(|shadow| ((shadow, address, len), (address, len)))
 }
 
 /// Builds a non-shader-visible unordered access view at `cpu_at` for
@@ -2273,10 +2325,15 @@ pub(crate) fn make_uav(view: &View, cpu_at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Opti
     if !matches!(view, View::Unordered(..) | View::Placed(true, ..)) || crate::texevents::takes(view) {
         return None;
     }
-    make_with(view, cpu_at, false).and_then(|(kept, _)| kept)
+    make_with(view, cpu_at, false, None).and_then(|(kept, _)| kept)
 }
 
-fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) -> Option<(Kept, u32)> {
+fn make_with(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    track_shows: bool,
+    on: Option<&mut Option<MadeOn>>,
+) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -2393,7 +2450,7 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
                 return make_event(view, at).map(|(kept, _)| (kept, 0));
             }
             if let Some(view) = placed_texture_with(view) {
-                let made = make_with(&view, at, track_shows);
+                let made = make_with(&view, at, track_shows, None);
                 return made;
             }
             const BUFFER: u32 = 1;
@@ -2404,11 +2461,16 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
             // to the buffer it pads ([`buffer_extent`]).
             let (address, len) = buffer_extent(view)?;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
-            if *unordered {
-                buffer_uav(address, len, uav_desc(words), at)
+            let shadow = crate::shadow::found(address, len)?;
+            let made = if *unordered {
+                buffer_uav_of(&shadow, address, uav_desc(words), at)
             } else {
-                buffer_srv(address, len, srv_desc(words), at)
+                buffer_srv_of(&shadow, address, srv_desc(words), at)
+            }?;
+            if let Some(on) = on {
+                *on = Some((shadow, (address, len)));
             }
+            Some(made)
         }
     }
 }

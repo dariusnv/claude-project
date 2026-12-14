@@ -1780,7 +1780,8 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     let null = of_nothing(&view);
     // With the bytes its raw view begins early by, for the slot's entry in
     // the heap's table of shifts.
-    let resource = match super::host::make(&view, at) {
+    let mut on = None;
+    let resource = match super::host::make_noting(&view, at, &mut on) {
         Some((resource, shift)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             resource
@@ -1805,7 +1806,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // for a view that begins past its buffer's end, found by its own
     // range).
     let resolved = match range {
-        Some((start, end)) if buffer => super::host::buffer_copy_by(&view)
+        Some((start, end)) if buffer => super::host::buffer_copy_on(&view, on)
             .filter(|(_, (at, len))| *at >= start && at.saturating_add((*len).max(1)) <= end)
             .map(|((copy, at, len), _)| (copy.shared(), at, len)),
         _ => None,
@@ -1977,13 +1978,14 @@ impl Mine {
         };
         // Before the making: a change it does not see comes after.
         let stamp = SEQ.load(SeqCst);
-        let Some((resource, shift)) = super::host::make(&view, cpu(heap, slot)) else {
+        let mut on = None;
+        let Some((resource, shift)) = super::host::make_noting(&view, cpu(heap, slot), &mut on) else {
             self.slots.push(slot);
             return Err(Got::Refused(view));
         };
         super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
         // As for a kept view ([`make_kept`]).
-        let resolved = super::host::buffer_copy_by(&view)
+        let resolved = super::host::buffer_copy_on(&view, on)
             .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
             .map(|((copy, at, len), _)| (copy.shared(), at, len));
         let framed = Framed {
