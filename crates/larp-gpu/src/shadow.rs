@@ -3435,10 +3435,17 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
     {
         let mut map = buffers_mut();
         if take.is_some() || uploaded {
+            // Every entry that starts in the range meets it; of those that
+            // start below it (one may run into it), the nearest 256 are
+            // looked at.
+            let mut below = 0;
             let over: Vec<(u64, usize)> = map
                 .range(..(end, 0))
                 .rev()
-                .take(256)
+                .take_while(|(k, _)| {
+                    below += usize::from(k.0 < start);
+                    below <= 256
+                })
                 .filter(|(k, e)| e.end > start && (k.1 != resource || uploaded))
                 .map(|(k, _)| *k)
                 .collect();
