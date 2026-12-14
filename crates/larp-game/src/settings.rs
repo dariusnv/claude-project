@@ -51,6 +51,9 @@ pub enum Target {
     /// The layer's fix of the title's stuck weather and season
     /// (`larp_hle::weather`): 0 off, 1 on.
     WeatherFix,
+    /// The title's intro movie at start (`larp_hle::modules::bink`): 0
+    /// played, 1 skipped.
+    SkipIntro,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -72,7 +75,8 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Reflex => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
-            Target::ReactiveMask | Target::Vignette | Target::HeatHaze | Target::AimVignette | Target::WeatherFix => Some("on"),
+            Target::ReactiveMask | Target::Vignette | Target::HeatHaze | Target::AimVignette | Target::WeatherFix
+            | Target::SkipIntro => Some("on"),
         }
     }
 
@@ -90,7 +94,8 @@ impl Target {
             | Target::Vignette
             | Target::HeatHaze
             | Target::AimVignette
-            | Target::WeatherFix => false,
+            | Target::WeatherFix
+            | Target::SkipIntro => false,
         }
     }
 }
@@ -180,7 +185,7 @@ impl Setting {
             | "motion_blur_scale" | "gamma" | "sync_interval" | "desired_fps" | "graphics_quality_preset"
             | "async_compute_enabled" | "damage_models_enabled" | "texture_upgrades_a_frame" | "sharpen_intensity"
             | "transfer_queues_enabled" | "texture_level_bias" | "crowd_density" | "traffic_density" | "vignette" | "heat_haze"
-            | "aim_vignette" | "weather_fix" => None,
+            | "aim_vignette" | "weather_fix" | "skip_intro" => None,
             // Lower is more detail.
             "decoration_texture_shift" | "lens_flares_screen_res_div_exponent" | "small_cull_threshold" | "vrs_enabled" => {
                 Some(-v)
@@ -435,6 +440,15 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::WeatherFix,
         choices: SWITCH,
         when: When::Now,
+    },
+    Setting {
+        key: "skip_intro",
+        page: Page::Picture,
+        label: "Skip intro",
+        about: "Skips the intro movie at start, straight on to the start screen; no other movie is skipped.",
+        target: Target::SkipIntro,
+        choices: SWITCH,
+        when: When::Start("the intro movie plays once, at start"),
     },
     Setting {
         key: "gamma",

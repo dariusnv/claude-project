@@ -56,6 +56,9 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
         inner: &resolver,
         dlls: &dlls,
     };
+    // The title's Bink exports go through the intro skipper (the `skip_intro` option, read
+    // when the intro opens).
+    let with_dlls = larp_hle::modules::bink::SkipIntro { inner: &with_dlls };
     for (_, dll) in &dlls {
         dll.bind_imports(&with_dlls)?;
     }

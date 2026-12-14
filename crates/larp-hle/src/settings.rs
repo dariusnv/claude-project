@@ -186,6 +186,7 @@ fn ours(target: Target, value: Option<f64>) {
             }
         }
         Target::WeatherFix => crate::weather::set(value != Some(0.0)),
+        Target::SkipIntro => SKIP_INTRO_OFF.store(value == Some(0.0), Ordering::Relaxed),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -197,6 +198,14 @@ static HEAT_HAZE_OFF: AtomicBool = AtomicBool::new(false);
 /// active). For the hook on the title's question (`apps/larp` `hooks.rs` `heat_haze`).
 pub fn heat_haze() -> bool {
     !HEAT_HAZE_OFF.load(Ordering::Relaxed)
+}
+
+/// The `skip_intro` option is off.
+static SKIP_INTRO_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title's intro movie is skipped (the `skip_intro` option; `modules::bink`).
+pub(crate) fn skip_intro() -> bool {
+    !SKIP_INTRO_OFF.load(Ordering::Relaxed)
 }
 
 /// The `aim_vignette` option is off.
@@ -444,7 +453,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Vignette
             | Target::HeatHaze
             | Target::AimVignette
-            | Target::WeatherFix => None,
+            | Target::WeatherFix
+            | Target::SkipIntro => None,
         }
     }
 }
@@ -481,7 +491,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Vignette
             | Target::HeatHaze
             | Target::AimVignette
-            | Target::WeatherFix => {}
+            | Target::WeatherFix
+            | Target::SkipIntro => {}
         }
     }
 }
