@@ -497,8 +497,15 @@ impl Drop for Ended {
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
-            for &slot in &slots {
-                heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
+            // A slot given back still showed its view, of memory let go
+            // below: a shader that picks the slot's index before it is used
+            // again would read memory nobody owns (a device removal). It
+            // shows a null view first, as a kept view's does ([`Kept`]'s
+            // drop). Placed buffer views ([`Mine::frame`]): their null needs
+            // no title object.
+            for f in &framed {
+                super::host::null_for(&f.view, cpu(heap, f.slot));
+                heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
         }
@@ -885,6 +892,21 @@ pub(crate) struct Kept {
     is_texture: bool,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
+}
+
+impl Drop for Kept {
+    /// Before its slot goes back (`staged` is dropped after this, [`Staged`])
+    /// the slot shows a null view of its kind, so a slot on the free list
+    /// never shows a host resource that was let go. Typed from the host
+    /// resource the slot still holds: the title object the view names may
+    /// be gone. (A view of nothing is the null view already.)
+    fn drop(&mut self) {
+        if let Some(resource) = &self.staged.resource
+            && let Some(heap) = heap()
+        {
+            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
+        }
+    }
 }
 
 /// The kept views of table entries, by the entry's index, in pages made at
