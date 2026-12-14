@@ -37,6 +37,15 @@
 //! others are held against the card's budget for copies while they are made
 //! (`crate::cardmem::reserve`).
 //!
+//! **Larger copies in the card's memory.** The card's side of a big title
+//! buffer's copy (`crate::shadow`'s `card_for`, 1 MiB and more) and a buffer
+//! object's copy over [`LARGEST`] were committed too. Up to 32 MiB they are
+//! placed in a pool of their own ([`Pool::CardLarge`]) of 64 MiB heaps
+//! ([`LARGE`]), made ahead and held against the card's budget as the others,
+//! with counts and the same bound of their own. A copy that does not fit
+//! while more than an eighth of the heap placed in is unused is committed
+//! and the heap stays: what a heap let go had unused is never placed.
+//!
 //! **Mirrored copies.** A title buffer's mirrored copy (`crate::shadow`'s
 //! `mirrored`) of [`LARGEST`] or less was a committed buffer too, in the PC's
 //! memory that the CPU maps, made at the first look that needed it: by the
@@ -60,6 +69,26 @@ use windows::Win32::Graphics::Direct3D12::{
 const HEAP: u64 = 16 << 20;
 /// The largest copy placed: one heap holds 16 of them at least.
 const LARGEST: u64 = 1 << 20;
+
+/// A pool's heaps: their bytes, the largest copy placed in one, and the most
+/// bytes of the heap placed in that may be left unused when it is let go for
+/// the next: a copy that does not fit while more is unused is committed, and
+/// the heap stays for smaller copies. (A range is never placed twice, so what
+/// a heap let go had unused stays unused while a copy keeps the heap.)
+#[derive(Clone, Copy)]
+struct Shape {
+    heap: u64,
+    largest: u64,
+    tail: u64,
+}
+
+/// Of the copies of [`LARGEST`] or less. (One that does not fit leaves less
+/// than its own bytes unused: the heap placed in is always let go for it.)
+const SMALL: Shape = Shape { heap: HEAP, largest: LARGEST, tail: LARGEST };
+/// Of the larger copies in the card's memory ([`Pool::CardLarge`]): a heap
+/// holds two of the largest, and an eighth of it at most is left unused.
+const LARGE: Shape = Shape { heap: 64 << 20, largest: 32 << 20, tail: 8 << 20 };
+
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
@@ -80,20 +109,33 @@ static COUNTS: [Counts; POOLS] = [const { Counts { live: AtomicU64::new(0), kept
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
 enum Pool {
-    /// The card's memory: copies of memory the GPU owns and of buffer objects.
+    /// The card's memory: copies of memory the GPU owns and of buffer
+    /// objects, of [`LARGEST`] or less.
     Card = 0,
     /// The PC's memory that the CPU maps, as `Host::shared_buffer`'s: title
     /// buffers' mirrored copies.
     Shared = 1,
+    /// The card's memory, in larger heaps ([`LARGE`]): the card's sides of
+    /// big title buffers' copies, and buffer objects' copies over [`LARGEST`].
+    CardLarge = 2,
 }
-const POOLS: usize = 2;
+const POOLS: usize = 3;
 
 impl Pool {
-    /// The pool a copy of `kind` is placed in.
-    fn of(kind: CopyKind) -> Pool {
+    /// The pool a copy of `size` bytes of `kind` is placed in.
+    fn of(kind: CopyKind, size: u64) -> Pool {
         match kind {
-            CopyKind::Owned | CopyKind::Uploaded => Pool::Card,
             CopyKind::Mirrored => Pool::Shared,
+            CopyKind::Owned => Pool::Card,
+            CopyKind::Uploaded if size <= LARGEST => Pool::Card,
+            CopyKind::Uploaded | CopyKind::CardSide => Pool::CardLarge,
+        }
+    }
+
+    fn shape(self) -> Shape {
+        match self {
+            Pool::Card | Pool::Shared => SMALL,
+            Pool::CardLarge => LARGE,
         }
     }
 
@@ -110,19 +152,21 @@ impl Pool {
         match self {
             Pool::Card => crate::ahead::Job::CopiesHeap,
             Pool::Shared => crate::ahead::Job::SharedCopiesHeap,
+            Pool::CardLarge => crate::ahead::Job::LargeCopiesHeap,
         }
     }
 }
 
-/// A heap's share of `Counts::kept`, given back when the last copy in it
-/// and the heap's turn as the one placed in are over.
+/// A heap's share of `Counts::kept` (its bytes), given back when the last
+/// copy in it and the heap's turn as the one placed in are over.
 struct Book {
     counts: &'static Counts,
+    heap: u64,
 }
 
 impl Drop for Book {
     fn drop(&mut self) {
-        self.counts.kept.fetch_sub(HEAP, Relaxed);
+        self.counts.kept.fetch_sub(self.heap, Relaxed);
     }
 }
 
@@ -139,19 +183,19 @@ impl Drop for Placed {
     }
 }
 
-/// Where in a heap whose next free offset is `next` a buffer of `size`
-/// bytes goes (the offset, and the next free one after it); `None` if it
-/// does not fit.
-fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
+/// Where in a heap of `heap` bytes whose next free offset is `next` a buffer
+/// of `size` bytes goes (the offset, and the next free one after it); `None`
+/// if it does not fit.
+fn fit(next: u64, size: u64, heap: u64) -> Option<(u64, u64)> {
     let at = next.checked_next_multiple_of(ALIGN)?;
     let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
-    (end <= HEAP).then_some((at, end))
+    (end <= heap).then_some((at, end))
 }
 
-/// Whether one more heap may be made for a copy of `size` bytes, with
-/// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
-    kept.saturating_add(HEAP)
+/// Whether one more heap of `heap` bytes may be made for a copy of `size`
+/// bytes, with `live` bytes of copies alive and `kept` bytes of heaps kept.
+fn may_grow(live: u64, kept: u64, size: u64, heap: u64) -> bool {
+    kept.saturating_add(heap)
         <= live
             .saturating_add(size)
             .saturating_mul(2)
@@ -169,6 +213,7 @@ struct Now<H> {
 /// tests).
 struct Slabs<H> {
     counts: &'static Counts,
+    shape: Shape,
     now: Option<Now<H>>,
     /// The heap made ahead (`crate::ahead`), counted in
     /// `kept` from its install by its book.
@@ -183,13 +228,15 @@ struct Slabs<H> {
 }
 
 /// Whose copy is placed: of memory the GPU owns (`Shadow::owned_copy`), of
-/// a buffer object (`Shadow::uploaded_copy`), or a title buffer's mirrored
-/// copy in the PC's memory (`crate::shadow`'s `mirrored`).
+/// a buffer object (`Shadow::uploaded_copy`), a title buffer's mirrored
+/// copy in the PC's memory (`crate::shadow`'s `mirrored`), or the card's side
+/// of a big title buffer's (`crate::shadow`'s `card_for`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum CopyKind {
     Owned,
     Uploaded,
     Mirrored,
+    CardSide,
 }
 
 /// Whether a placement asks for a heap made ahead, and how: an owned copy's
@@ -214,9 +261,10 @@ struct Placing<H> {
 }
 
 impl<H: Clone> Slabs<H> {
-    const fn new(counts: &'static Counts) -> Self {
+    const fn new(counts: &'static Counts, shape: Shape) -> Self {
         Slabs {
             counts,
+            shape,
             now: None,
             next: None,
             early_asked: false,
@@ -227,13 +275,13 @@ impl<H: Clone> Slabs<H> {
 
     /// Whether a heap may be made, by the copies alive and the heaps kept.
     fn may_grow(&self) -> bool {
-        may_grow(self.counts.live.load(Relaxed), self.counts.kept.load(Relaxed), ALIGN)
+        may_grow(self.counts.live.load(Relaxed), self.counts.kept.load(Relaxed), ALIGN, self.shape.heap)
     }
 
     /// The early ask: once per `now`, when it is three quarters used and
     /// nothing is ahead.
     fn early_ask(&mut self) -> Ask {
-        let late = self.now.as_ref().is_some_and(|n| n.next * 4 > HEAP * 3);
+        let late = self.now.as_ref().is_some_and(|n| n.next * 4 > self.shape.heap * 3);
         if !self.early_asked && self.next.is_none() && late && self.may_grow() {
             self.early_asked = true;
             Ask::Plain
@@ -248,17 +296,20 @@ impl<H: Clone> Slabs<H> {
     /// With `ahead` (`crate::ahead`'s thread running), no heap is made
     /// here: a copy that does not fit the heap placed in goes to the heap
     /// made ahead, or, with none, is committed and asks for one (the heap
-    /// placed in stays, for smaller copies). Without, a heap is made by
+    /// placed in stays, for smaller copies). A copy that does not fit while
+    /// more than the shape's `tail` of the heap placed in is unused is
+    /// committed too, and the heap stays. Without, a heap is made by
     /// `make` when the last does not hold the copy, as before.
     fn place(&mut self, size: u64, kind: CopyKind, make: impl FnOnce() -> Option<H>, ahead: bool) -> Placing<H> {
         let mut out = Placing { placed: None, gone: None, ask: Ask::No };
-        if size == 0 || size > LARGEST {
+        let Shape { heap: heap_bytes, largest, tail } = self.shape;
+        if size == 0 || size > largest {
             return out;
         }
         let bytes = size.next_multiple_of(ALIGN);
         let counts = self.counts;
         if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
+            && let Some((at, end)) = fit(n.next, bytes, heap_bytes)
         {
             n.next = end;
             counts.live.fetch_add(bytes, Relaxed);
@@ -273,6 +324,9 @@ impl<H: Clone> Slabs<H> {
             return out;
         }
         if ahead {
+            if self.now.as_ref().is_some_and(|n| heap_bytes - n.next > tail) {
+                return out;
+            }
             let Some((heap, book)) = self.next.take() else {
                 // A miss is noted (and asks) only where a heap may be made: one noted past the
                 // bound would later exempt a heap of the other kind from its gate.
@@ -290,7 +344,7 @@ impl<H: Clone> Slabs<H> {
             };
             // The heap made ahead takes over; the last is let go (after the lock).
             out.gone = self.now.take().map(|n| n.heap);
-            let Some((at, end)) = fit(0, bytes) else { return out };
+            let Some((at, end)) = fit(0, bytes, heap_bytes) else { return out };
             counts.live.fetch_add(bytes, Relaxed);
             let placed = Placed {
                 book: book.clone(),
@@ -306,16 +360,16 @@ impl<H: Clone> Slabs<H> {
             out.ask = self.early_ask();
             return out;
         }
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, heap_bytes) {
             return out;
         }
         let Some(heap) = make() else { return out };
-        let Some((at, end)) = fit(0, bytes) else { return out };
+        let Some((at, end)) = fit(0, bytes, heap_bytes) else { return out };
         // The last heap is let go here, once the next is made: the copies in
         // it hold it. Its book goes now (an atomic); the heap after the lock.
         out.gone = self.now.take().map(|n| n.heap);
-        counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
+        counts.kept.fetch_add(heap_bytes, Relaxed);
+        let book = Arc::new(Book { counts, heap: heap_bytes });
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -332,8 +386,11 @@ impl<H: Clone> Slabs<H> {
 }
 
 /// By [`Pool`].
-static SLABS: [Mutex<Slabs<ID3D12Heap>>; POOLS] =
-    [Mutex::new(Slabs::new(&COUNTS[Pool::Card as usize])), Mutex::new(Slabs::new(&COUNTS[Pool::Shared as usize]))];
+static SLABS: [Mutex<Slabs<ID3D12Heap>>; POOLS] = [
+    Mutex::new(Slabs::new(&COUNTS[Pool::Card as usize], SMALL)),
+    Mutex::new(Slabs::new(&COUNTS[Pool::Shared as usize], SMALL)),
+    Mutex::new(Slabs::new(&COUNTS[Pool::CardLarge as usize], LARGE)),
+];
 
 /// A heap and an offset in it, never placed before, for a buffer of
 /// `size` bytes of `kind`, and the place to keep with the copy; `None` for a
@@ -347,7 +404,7 @@ pub(crate) fn place(size: u64, kind: CopyKind) -> Option<(ID3D12Heap, u64, Place
     if !ahead && kind != CopyKind::Owned {
         return None;
     }
-    let pool = Pool::of(kind);
+    let pool = Pool::of(kind, size);
     let p = pool.slabs().place(size, kind, || make(pool), ahead);
     // After the lock: asking takes no lock, and the heap let go goes to the
     // reaper, which releases it after the running submissions, off this
@@ -361,6 +418,8 @@ pub(crate) fn place(size: u64, kind: CopyKind) -> Option<(ID3D12Heap, u64, Place
         }
         Ask::No => {}
     }
+    // (Weighed as a small heap whatever its pool: the copies in it hold it,
+    // so this release seldom frees it.)
     if let Some(heap) = p.gone {
         crate::host::retire_release(HEAP as usize, heap);
     }
@@ -397,7 +456,7 @@ impl<H: Clone> Slabs<H> {
             _ if self.missed_owned => Some(Reason::OwnedMiss),
             _ if self.missed_other => Some(Reason::OtherMiss),
             None => Some(Reason::Prewarm),
-            Some(n) if n.next * 4 > HEAP * 3 => Some(Reason::Early),
+            Some(n) if n.next * 4 > self.shape.heap * 3 => Some(Reason::Early),
             Some(_) => None,
         }
     }
@@ -411,6 +470,12 @@ pub(crate) fn make_ahead() -> crate::ahead::Step {
 /// `crate::ahead`'s job `SharedCopiesHeap`: the next heap for mirrored copies.
 pub(crate) fn make_shared_ahead() -> crate::ahead::Step {
     make_ahead_in(Pool::Shared)
+}
+
+/// `crate::ahead`'s job `LargeCopiesHeap`: the next heap for the larger
+/// copies in the card's memory.
+pub(crate) fn make_large_ahead() -> crate::ahead::Step {
+    make_ahead_in(Pool::CardLarge)
 }
 
 /// The next heap of `pool`, made ahead and installed as `next`, if one is
@@ -428,6 +493,7 @@ pub(crate) fn make_shared_ahead() -> crate::ahead::Step {
 fn make_ahead_in(pool: Pool) -> crate::ahead::Step {
     use crate::ahead::Step;
     use crate::cardmem::Reserve;
+    let heap_bytes = pool.shape().heap;
     let Some(reason) = pool.slabs().wanted() else { return Step::Done };
     let reservation = if pool == Pool::Shared {
         if !crate::ahead::ram_ok() {
@@ -442,7 +508,7 @@ fn make_ahead_in(pool: Pool) -> crate::ahead::Step {
         // miss or the bound); at the start it is let go. Without figures nothing is waited for:
         // the copies are committed as before, and the next miss asks again.
         let wait = if reason == Reason::Prewarm { Step::Done } else { Step::Later };
-        match crate::cardmem::reserve(HEAP) {
+        match crate::cardmem::reserve(heap_bytes) {
             Reserve::Granted(r) => Some(r),
             Reserve::NoFigures => {
                 return Step::Done;
@@ -459,8 +525,8 @@ fn make_ahead_in(pool: Pool) -> crate::ahead::Step {
         if s.next.is_some() {
             Some(heap)
         } else {
-            pool.counts().kept.fetch_add(HEAP, Relaxed);
-            s.next = Some((heap, Arc::new(Book { counts: pool.counts() })));
+            pool.counts().kept.fetch_add(heap_bytes, Relaxed);
+            s.next = Some((heap, Arc::new(Book { counts: pool.counts(), heap: heap_bytes })));
             (s.missed_owned, s.missed_other) = (false, false);
             None
         }
@@ -485,7 +551,7 @@ fn make_ahead_in(pool: Pool) -> crate::ahead::Step {
 fn make(pool: Pool) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let (properties, priority) = match pool {
-        Pool::Card => (
+        Pool::Card | Pool::CardLarge => (
             D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             crate::residency::Priority::Elevated,
         ),
@@ -500,7 +566,7 @@ fn make(pool: Pool) -> Option<ID3D12Heap> {
         ),
     };
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: pool.shape().heap,
         Properties: properties,
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,

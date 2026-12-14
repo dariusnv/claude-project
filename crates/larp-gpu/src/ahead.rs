@@ -24,16 +24,18 @@ use std::time::{Duration, Instant};
 pub(crate) enum Job {
     /// The next heap for copies of title memory (`crate::ownedslab`): title threads wait for it.
     CopiesHeap = 0,
+    /// The next heap for the larger copies in the card's memory (`crate::ownedslab`).
+    LargeCopiesHeap = 1,
     /// The next heap for title buffers' mirrored copies (`crate::ownedslab`), in the PC's memory.
-    SharedCopiesHeap = 1,
+    SharedCopiesHeap = 2,
     /// The next upload arena of `crate::texevents`, placed in an upload heap there is.
-    Arena = 2,
+    Arena = 3,
     /// A heap of upload memory of `crate::heaps`, made ahead.
-    UploadHeap = 3,
+    UploadHeap = 4,
     /// An emptied upload heap released (`crate::heaps`), one a pass.
-    Release = 4,
+    Release = 5,
     /// Sample the host's RAM state (and trim kept upload heaps below its floor).
-    Stats = 5,
+    Stats = 6,
 }
 
 /// What a job did.
@@ -61,8 +63,9 @@ const OVERDUE_MS: u64 = 250;
 /// The jobs and what runs them, in priority order: copies first (title
 /// threads wait for them), then the storage workers' upload memory, then
 /// releases and figures.
-const JOBS: [(Job, fn() -> Step); 6] = [
+const JOBS: [(Job, fn() -> Step); 7] = [
     (Job::CopiesHeap, crate::ownedslab::make_ahead),
+    (Job::LargeCopiesHeap, crate::ownedslab::make_large_ahead),
     (Job::SharedCopiesHeap, crate::ownedslab::make_shared_ahead),
     (Job::Arena, crate::texevents::make_ahead),
     (Job::UploadHeap, crate::heaps::make_upload_ahead),
@@ -129,6 +132,7 @@ fn start() {
     want(Job::Stats);
     // The first heaps for copies, before the first burst of them.
     want(Job::CopiesHeap);
+    want(Job::LargeCopiesHeap);
     want(Job::SharedCopiesHeap);
 }
 

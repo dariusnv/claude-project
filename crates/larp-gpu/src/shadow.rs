@@ -208,6 +208,10 @@ struct Card {
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
     reserved: bool,
+    /// The card side's place in a heap shared with other copies
+    /// (`crate::ownedslab`), kept for its drop, which counts the bytes as
+    /// let go; `None`: a buffer committed on its own.
+    _slab: Option<crate::ownedslab::Placed>,
 }
 
 
@@ -276,15 +280,21 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
-/// A buffer of `size` bytes in the card's memory for a title buffer's
-/// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
-/// and below 1 GiB (the compare counts in 32 bits), and the
-/// host has what it takes (`Host::card_ready`).
 fn card_most() -> u64 {
     CARD_MOST
 }
 
-fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, bool)> {
+/// A buffer of `size` bytes in the card's memory for a title buffer's
+/// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
+/// and below 1 GiB (the compare counts in 32 bits), and the
+/// host has what it takes (`Host::card_ready`). With it, whether its bytes
+/// are of the room kept for the largest, and its place.
+///
+/// Up to 32 MiB it is placed in a heap shared with other copies, in a range
+/// never placed before (`crate::ownedslab`), so zeroed as a committed buffer
+/// is, with the same description and state (`Host::uav_buffer_from`); else,
+/// or with no room, it is committed, as before.
+fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, bool, Option<crate::ownedslab::Placed>)> {
     if len < CARD_LEAST || size >= 1 << 30 {
         return None;
     }
@@ -314,12 +324,29 @@ fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, bool)> {
         if reserved { *kept += size; }
         reserved
     };
-    let buffer = host.uav_buffer(size);
-    if buffer.is_none() {
-        release_card(size, reserved);
-        crate::cardmem::unplace(size);
-    }
-    buffer.map(|buffer| (buffer, reserved))
+    let mut slab = None;
+    let placed = crate::ownedslab::place(size, crate::ownedslab::CopyKind::CardSide).and_then(|(heap, offset, place)| {
+        let buffer = host.uav_buffer_from(&heap, offset, size).filter(|b| crate::ownedslab::hold(b, &heap))?;
+        slab = Some(place);
+        Some(buffer)
+    });
+    let buffer = match placed {
+        Some(buffer) => {
+            // Its bytes are its heap's, held against the budget when the heap
+            // was made: they are not counted a second time.
+            crate::cardmem::unplace(size);
+            Some(buffer)
+        }
+        None => {
+            let buffer = host.uav_buffer(size);
+            if buffer.is_none() {
+                release_card(size, reserved);
+                crate::cardmem::unplace(size);
+            }
+            buffer
+        }
+    };
+    buffer.map(|buffer| (buffer, reserved, slab))
 }
 
 /// The most bytes of windows outside buffers whose copies are buffers in
@@ -1878,10 +1905,11 @@ impl Shadow {
     /// apart from the copies of memory the GPU owns.
     ///
     /// With the thread that makes their heaps ahead (`crate::ahead`) it is
-    /// placed with other copies (`crate::ownedslab`), in a range
-    /// never placed before, so zeroed as a committed buffer is, and with the
-    /// same description and state (`Host::uav_buffer_from`); else, or where
-    /// there is no room, it is committed, as before.
+    /// placed with other copies (`crate::ownedslab`: up to 1 MiB with the
+    /// copies of memory the GPU owns, up to 32 MiB in the larger heaps), in
+    /// a range never placed before, so zeroed as a committed buffer is, and
+    /// with the same description and state (`Host::uav_buffer_from`); else,
+    /// or where there is no room, it is committed, as before.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
@@ -4207,7 +4235,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
         None => host.shared_buffer(size)?,
     };
     let (buffer, card) = match card_for(size, len) {
-        Some((on_card, reserved)) => {
+        Some((on_card, reserved, card_slab)) => {
             let card = Card {
                 staging: buffer,
                 before: Mutex::default(),
@@ -4215,6 +4243,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
                 sent: Mutex::default(),
                 size,
                 reserved,
+                _slab: card_slab,
             };
             (on_card, Some(card))
         }
