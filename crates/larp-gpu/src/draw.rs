@@ -2156,6 +2156,13 @@ fn root_at(sent: &mut Sent, list: &HostList, kind: Arg, gpu: Option<u64>, param:
     true
 }
 
+/// The size a vertex or index buffer view of `size` bytes is bound with:
+/// no more than the `left` bytes its host copy has from the view's address
+/// (larpcity@c0c3d19b, #6324).
+fn backed_view_size(size: u32, left: u64) -> u32 {
+    u32::try_from(left).map_or(size, |left| size.min(left))
+}
+
 /// A kind of root argument a bind sends a host list ([`Sent`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -3460,10 +3467,18 @@ impl State {
                     whole = false;
                     continue;
                 };
-                shadow.refresh(list, v.address, u64::from(v.size));
+                // Cut to the bytes the copy has from the address: a view
+                // longer than its buffer is invalid on the host. None
+                // there: left unbound, asked again by the next draw.
+                let size = backed_view_size(v.size, shadow.left(v.address));
+                if size == 0 {
+                    whole = false;
+                    continue;
+                }
+                shadow.refresh(list, v.address, u64::from(size));
                 *view = D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: v.size,
+                    SizeInBytes: size,
                     StrideInBytes: v.stride,
                 };
                 self.input_copies.push((false, shadow.clone()));
@@ -3492,10 +3507,17 @@ impl State {
             let Some(shadow) = self.memo.find(v.address, u64::from(v.size)) else {
                 return false;
             };
-            shadow.refresh(list, v.address, u64::from(v.size));
+            // Cut as a vertex view is; an address past the copy's end has
+            // no bytes any indexed draw can read: the draw is dropped.
+            let left = shadow.left(v.address);
+            if left == 0 {
+                return false;
+            }
+            let size = backed_view_size(v.size, left);
+            shadow.refresh(list, v.address, u64::from(size));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size,
+                SizeInBytes: size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
             if !index_view_match(self.host_input.index, view) {
