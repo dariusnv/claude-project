@@ -1049,6 +1049,13 @@ public:
     */
     HRESULT BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, DefragmentationContext** ppContext);
 
+    /** larp: a heap of the pool's block size with nothing in it is made and put in, unless the pool
+    has such a heap already or has no heap at all. The heap is made with the pool's lock not held, so
+    allocations and frees of the pool go on meanwhile (an allocation that makes a heap holds the lock
+    while it is made).
+    */
+    HRESULT AddEmptyBlock();
+
 protected:
     void ReleaseThis() override;
 

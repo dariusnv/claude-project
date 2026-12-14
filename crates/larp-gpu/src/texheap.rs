@@ -28,6 +28,20 @@
 //! have heaps of their own, so that their coming and going leaves the
 //! larger textures' heaps whole spaces.
 //!
+//! **A heap made ahead.** A texture that found no room made its heap on
+//! its own thread (the title's render thread, a storage worker), a driver
+//! call of milliseconds under the pool's lock, and the allocator let an
+//! emptied heap go a few frees later, so a pool at the edge of a heap made
+//! and released one again and again. Now each of the two pools of textures
+//! that are no targets keeps one heap with nothing in it: `crate::ahead`'s
+//! thread makes it ([`make_ahead`], asked every [`AHEAD_EVERY`] bytes
+//! placed) with the pool's lock not held, while the card's budget allows a
+//! heap, and the allocator no longer lets its one empty heap go while
+//! the card's use is under its budget (`d3d12ma/D3D12MemAlloc.cpp`,
+//! `larp:`). So up to [`BLOCK`] bytes a pool are held that no texture has
+//! asked for yet (the targets' pool too keeps the one heap that empties,
+//! made ahead or not).
+//!
 //! The layer lets a texture go only once the submissions that name
 //! it have finished, so a piece is not taken again while the card may use
 //! it. A piece holds what the texture before it held: the levels a
@@ -36,6 +50,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -61,6 +76,7 @@ unsafe extern "C" {
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_spare(heaps: *mut c_void, on_small: i32) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_allocation_size(device: *mut c_void, desc: *const D3D12_RESOURCE_DESC) -> u64;
 }
@@ -68,6 +84,12 @@ unsafe extern "C" {
 /// The size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
+/// The bytes of textures placed between two asks for a heap made ahead
+/// ([`make_ahead`]): a quarter of a heap, so the next is asked for while
+/// three quarters of the last are still free.
+const AHEAD_EVERY: u64 = BLOCK / 4;
+/// The bytes placed in the pools' heaps since the last ask.
+static PLACED: AtomicU64 = AtomicU64::new(0);
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -162,8 +184,33 @@ pub(crate) fn texture(
         });
         return None;
     }
+    // (2: a heap of its own, larger than the pools'.)
+    if how & 3 != 2 && PLACED.fetch_add(bytes, Relaxed) + bytes >= AHEAD_EVERY {
+        PLACED.store(0, Relaxed);
+        crate::ahead::want(crate::ahead::Job::TextureHeap);
+    }
     // SAFETY: a reference the call gave us.
     Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+}
+
+/// `crate::ahead`'s job `TextureHeap`: a heap with nothing in it for each
+/// of the two pools of textures that are no targets, where the pool has
+/// none (module comment). None is made while the card's budget allows no
+/// heap (`crate::cardmem::may_grow`): a texture then takes the free space
+/// there is, as before, and the next ask looks again.
+pub(crate) fn make_ahead() -> crate::ahead::Step {
+    use crate::ahead::Step;
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return Step::Done };
+    for on_small in [0, 1] {
+        if !crate::cardmem::may_grow(BLOCK) {
+            return Step::Done;
+        }
+        // SAFETY: the allocator is live for the run.
+        if unsafe { larp_d3d12ma_spare(allocator.0, on_small) }.is_err() {
+            return Step::Failed;
+        }
+    }
+    Step::Done
 }
 
 fn small_candidate(desc: &D3D12_RESOURCE_DESC) -> bool {

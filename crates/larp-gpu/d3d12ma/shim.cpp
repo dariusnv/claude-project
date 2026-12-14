@@ -1,5 +1,6 @@
 // The layer's use of D3D12 Memory Allocator (D3D12MemAlloc.h, D3D12MemAlloc.cpp: AMD's, v3.3.0, as
-// released but for one change, marked `larp:`, in `BlockMetadata_TLSF::CreateAllocationRequest`;
+// released but for the changes marked `larp:`: one in `BlockMetadata_TLSF::CreateAllocationRequest`,
+// and `Pool::AddEmptyBlock` with the empty block `BlockVector::Free` now leaves in place;
 // LICENSE.txt, NOTICES.txt), as C functions for `larp_gpu::texheap`.
 //
 // A texture is placed in a piece of a heap of one of three pools of the allocator's: by what the heap
@@ -246,6 +247,14 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     }
     *bytes = whole.SizeInBytes;
     return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
+}
+
+// A heap with nothing in it for the pool of the textures that are no targets (`on_small` 0) or of
+// those placed on 4 KiB (non-zero), unless the pool has one or has had no texture yet: the next
+// texture that finds no room in the pool's other heaps is placed in it, and its thread makes no heap.
+// `S_FALSE` where none was needed.
+extern "C" HRESULT larp_d3d12ma_spare(Heaps* heaps, BOOL on_small) {
+    return heaps->pools[on_small ? 2 : 0]->AddEmptyBlock();
 }
 
 // What the device answers `desc` takes (`allocation_info`, kept); `UINT64_MAX` if it would not say.

@@ -5820,6 +5820,8 @@ public:
 
     HRESULT CreateMinBlocks();
     bool IsEmpty();
+    // larp: see Pool::AddEmptyBlock.
+    HRESULT AddEmptyBlock();
 
     HRESULT Allocate(
         UINT64 size,
@@ -8736,7 +8738,13 @@ void BlockVector::Free(Allocation* hAllocation)
         }
         // pBlock didn't become empty, but we have another empty block - find and free that one.
         // (This is optional, heuristics.)
-        else if (m_HasEmptyBlock && blockCount > m_MinBlockCount)
+        // larp: only with the budget exceeded now. As released, any free that left its block with
+        // allocations deleted the last block here when that one was empty. With it the one empty
+        // block the vector keeps was gone a few frees after it emptied, or at the first free after
+        // AddEmptyBlock put it in, and the next allocation with no room made a heap again. Under the
+        // budget the empty block now stays until an allocation takes it; a second block that empties
+        // is still deleted above, so a vector still keeps one empty block at most.
+        else if (budgetExceeded && m_HasEmptyBlock && blockCount > m_MinBlockCount)
         {
             NormalBlock* pLastBlock = m_Blocks.back();
             if (pLastBlock->m_pMetadata->IsEmpty())
@@ -8756,6 +8764,50 @@ void BlockVector::Free(Allocation* hAllocation)
     {
         D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
     }
+}
+
+// larp: Pool::AddEmptyBlock. CreateBlock's steps, with the heap made between two holds of the lock.
+HRESULT BlockVector::AddEmptyBlock()
+{
+    UINT id;
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        // (Not the first block of a vector either: one nothing was allocated from has no use for it.)
+        if (m_HasEmptyBlock || m_Blocks.empty() || m_Blocks.size() >= m_MaxBlockCount)
+        {
+            return S_FALSE;
+        }
+        id = m_NextBlockId++;
+    }
+
+    NormalBlock* const pBlock = D3D12MA_NEW(m_hAllocator->GetAllocs(), NormalBlock)(
+        m_hAllocator,
+        this,
+        m_HeapProps,
+        m_HeapFlags,
+        m_PreferredBlockSize,
+        id);
+    HRESULT hr = pBlock->Init(m_Algorithm, m_ProtectedSession, m_DenyMsaaTextures);
+    if (FAILED(hr))
+    {
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlock);
+        return hr;
+    }
+    m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), m_ResidencyPriority);
+
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        if (!m_HasEmptyBlock && m_Blocks.size() < m_MaxBlockCount)
+        {
+            // At the back: the blocks are kept by their free size, ascending.
+            m_Blocks.push_back(pBlock);
+            m_HasEmptyBlock = true;
+            return S_OK;
+        }
+    }
+    // A block emptied while this one was made: that one is the vector's empty block.
+    D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlock);
+    return S_FALSE;
 }
 
 HRESULT BlockVector::CreateResource(
@@ -10192,6 +10244,12 @@ HRESULT Pool::BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, Defragment
     AllocatorPimpl* allocator = m_Pimpl->GetAllocator();
     *ppContext = D3D12MA_NEW(allocator->GetAllocs(), DefragmentationContext)(allocator, *pDesc, m_Pimpl->GetBlockVector());
     return S_OK;
+}
+
+HRESULT Pool::AddEmptyBlock()
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    return m_Pimpl->GetBlockVector()->AddEmptyBlock();
 }
 
 void Pool::ReleaseThis()

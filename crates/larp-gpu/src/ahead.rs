@@ -36,10 +36,13 @@ pub(crate) enum Job {
     UploadHeap = 5,
     /// A heap of the card's memory of `crate::heaps`, made ahead: recording threads wait for it.
     CardHeap = 6,
+    /// The next heap of the streamed textures' pools (`crate::texheap`): the thread that places a
+    /// texture waits for it.
+    TextureHeap = 7,
     /// An emptied upload heap released (`crate::heaps`), one a pass.
-    Release = 7,
+    Release = 8,
     /// Sample the host's RAM state (and trim kept upload heaps below its floor).
-    Stats = 8,
+    Stats = 9,
 }
 
 /// What a job did.
@@ -66,8 +69,8 @@ const OVERDUE_MS: u64 = 250;
 
 /// The jobs and what runs them, in priority order: copies first (title
 /// threads wait for them), then the storage workers' upload memory, the
-/// recording threads' heap in the card's memory, then releases and figures.
-const JOBS: [(Job, fn() -> Step); 9] = [
+/// recording threads' heap in the card's memory and the textures', then releases and figures.
+const JOBS: [(Job, fn() -> Step); 10] = [
     (Job::CopiesHeap, crate::ownedslab::make_ahead),
     (Job::LargeCopiesHeap, crate::ownedslab::make_large_ahead),
     (Job::SharedCopiesHeap, crate::ownedslab::make_shared_ahead),
@@ -75,6 +78,7 @@ const JOBS: [(Job, fn() -> Step); 9] = [
     (Job::Arena, crate::texevents::make_ahead),
     (Job::UploadHeap, crate::heaps::make_upload_ahead),
     (Job::CardHeap, crate::heaps::make_card_ahead),
+    (Job::TextureHeap, crate::texheap::make_ahead),
     (Job::Release, crate::heaps::release_one),
     (Job::Stats, sample),
 ];
