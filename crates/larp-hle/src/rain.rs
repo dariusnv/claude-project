@@ -58,6 +58,9 @@ struct State {
     next: Option<Instant>,
     /// The table the types below were changed in.
     table: usize,
+    /// Table pointer and count already scanned and patched; skipped on future
+    /// ticks while the spot-checked patched entry still holds its pointer.
+    patched_for: Option<(usize, usize)>,
     /// Each type changed: its index, its own settings and the ones put.
     changed: Vec<(usize, usize, usize)>,
     /// The table was not the one expected: nothing more is done.
@@ -66,7 +69,7 @@ struct State {
 
 impl State {
     const fn new() -> Self {
-        Self { next: None, table: 0, changed: Vec::new(), refused: false }
+        Self { next: None, table: 0, patched_for: None, changed: Vec::new(), refused: false }
     }
 }
 
@@ -122,9 +125,11 @@ pub(crate) unsafe fn tick(w: &Weather, base: usize) {
     if table != state.table {
         // A new table has every type's own settings.
         state.changed.clear();
+        state.patched_for = None;
         state.table = table;
     }
     if off {
+        state.patched_for = None;
         for (i, own, put) in std::mem::take(&mut state.changed) {
             let slot = table + i * TYPE_BYTES + TYPE_SETTINGS;
             if read::<8>(slot).map(usize::from_le_bytes) == Some(put) {
@@ -137,6 +142,20 @@ pub(crate) unsafe fn tick(w: &Weather, base: usize) {
     }
     if state.refused || table == 0 || count <= FIRST_CYCLE_TYPE || count > MAX_TYPES {
         return;
+    }
+    // Spot-check the first patched entry: catches an in-place table rebuild
+    // (e.g. on a save load that reuses the same address) with one 8-byte read
+    // while avoiding a full-table ReadProcessMemory scan + heap alloc every 3 s.
+    if let Some(&(i, _, put)) = state.changed.first() {
+        let intact = i < count
+            && read::<8>(table + i * TYPE_BYTES + TYPE_SETTINGS).map(usize::from_le_bytes) == Some(put);
+        if intact && state.patched_for == Some((table, count)) {
+            return;
+        }
+        if !intact {
+            state.changed.clear();
+            state.patched_for = None;
+        }
     }
     let mut types = vec![0; count * TYPE_BYTES];
     if !copy(table, &mut types) {
@@ -165,5 +184,8 @@ pub(crate) unsafe fn tick(w: &Weather, base: usize) {
         // weather update.
         unsafe { std::ptr::write_volatile((table + i * TYPE_BYTES + TYPE_SETTINGS) as *mut usize, put) };
         state.changed.push((i, own, put));
+    }
+    if !state.changed.is_empty() {
+        state.patched_for = Some((table, count));
     }
 }

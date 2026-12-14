@@ -306,10 +306,58 @@ struct Held {
     left: Option<(usize, usize)>,
 }
 
-/// Per context (its page state's address): the page it kept at its last
-/// keep-enqueue of the graphics queue and its cursor there, which is that
-/// page's mark until the page is released.
-static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
+/// One cache-line-isolated slot of [`LAST_KEPT_FAST`]: keyed by `cmdbuf`
+/// (claimed once via CAS), holding its last kept page's memory (0 = none)
+/// and cursor. Each graphics context is owned by one recording thread at a
+/// time, so per-slot atomics stay lock-free and avoid false sharing even if
+/// a context migrates across threads between kicks.
+#[repr(align(64))]
+struct LastKeptSlot {
+    cmdbuf: AtomicUsize,
+    memory: AtomicUsize,
+    cursor: AtomicUsize,
+}
+
+impl LastKeptSlot {
+    const fn new() -> Self {
+        Self {
+            cmdbuf: AtomicUsize::new(0),
+            memory: AtomicUsize::new(0),
+            cursor: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// 64 cache-line-aligned slots (4 KiB): covers far more than the title's
+/// ~9-12 graphics contexts without ever touching the overflow mutex.
+const LAST_KEPT_SLOTS: usize = 64;
+static LAST_KEPT_FAST: [LastKeptSlot; LAST_KEPT_SLOTS] = [const { LastKeptSlot::new() }; LAST_KEPT_SLOTS];
+
+/// Cold overflow for [`LAST_KEPT_FAST`] if more than 64 distinct `cmdbuf`
+/// addresses ever appear in a run.
+static LAST_KEPT_OVERFLOW: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
+
+fn last_kept_slot(cmdbuf: usize) -> Option<&'static LastKeptSlot> {
+    if cmdbuf == 0 {
+        return None;
+    }
+    let start = (cmdbuf.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) & (LAST_KEPT_SLOTS - 1);
+    for probe in 0..LAST_KEPT_SLOTS {
+        let slot = &LAST_KEPT_FAST[(start + probe) & (LAST_KEPT_SLOTS - 1)];
+        let owner = slot.cmdbuf.load(Ordering::Acquire);
+        if owner == cmdbuf {
+            return Some(slot);
+        }
+        if owner == 0 {
+            match slot.cmdbuf.compare_exchange(0, cmdbuf, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(slot),
+                Err(actual) if actual == cmdbuf => return Some(slot),
+                Err(_) => continue,
+            }
+        }
+    }
+    None
+}
 
 thread_local! {
     /// The pages [`enqueue_pages`] found freed on this thread, its buffer
@@ -515,7 +563,20 @@ fn keep_note(cmdbuf: usize) -> KeepNote {
 unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Held {
     // SAFETY: by the contract.
     let now = unsafe { kept(t, image, keeping.cmdbuf) };
-    let mut last = LAST_KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(slot) = last_kept_slot(keeping.cmdbuf) {
+        let prev_mem = slot.memory.load(Ordering::Acquire);
+        let prev_cur = slot.cursor.load(Ordering::Acquire);
+        let Some(now) = now else {
+            slot.memory.store(0, Ordering::Release);
+            slot.cursor.store(0, Ordering::Release);
+            return Held::default();
+        };
+        slot.cursor.store(now.cursor, Ordering::Release);
+        slot.memory.store(now.memory, Ordering::Release);
+        let before = (prev_mem != 0).then_some((prev_mem, prev_cur));
+        return Held { kept: now.memory, left: before.filter(|b| b.0 != now.memory) };
+    }
+    let mut last = LAST_KEPT_OVERFLOW.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(now) = now else {
         last.remove(&keeping.cmdbuf);
         return Held::default();
