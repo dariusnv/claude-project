@@ -124,13 +124,6 @@ pub(crate) struct Host {
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
-    /// Signalled on the graphics queue behind each send that maps chunks
-    /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
-    /// value signalled, and the value the copy queue was told to wait for
-    /// last ([`Host::copies_behind_tiles`]). Both under the submission lock.
-    tiles_fence: ID3D12Fence,
-    tiles_sent: std::sync::atomic::AtomicU64,
-    tiles_waited: std::sync::atomic::AtomicU64,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The size of a render target descriptor, for the slots of the
@@ -1391,7 +1384,6 @@ fn create() -> windows::core::Result<Host> {
             ..Default::default()
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -1413,9 +1405,6 @@ fn create() -> windows::core::Result<Host> {
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
-            tiles_fence,
-            tiles_sent: std::sync::atomic::AtomicU64::new(0),
-            tiles_waited: std::sync::atomic::AtomicU64::new(0),
             event,
             rtv_size,
             presenter: Mutex::new(None),
@@ -5323,10 +5312,6 @@ impl Host {
             }
             let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
             if total > 0 {
-                if !pieces.is_empty() {
-                    crate::sparse::send(self);
-                    self.copies_behind_tiles();
-                }
                 let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
                 for c in &pieces {
                     copies.push(CopyRef {
@@ -7242,46 +7227,6 @@ impl Host {
             mark_graphics_send();
         }
         send();
-    }
-
-    /// A send mapped chunks of the pieces' buffers on the graphics queue
-    /// (`crate::sparse::send`, under the submission lock): a fence of
-    /// their own is signalled behind them there, for the copy queue
-    /// ([`Host::copies_behind_tiles`]). The queues' own fences are left to
-    /// the submissions.
-    pub(crate) fn geometry_tiles_sent(&self) {
-        let value = self.tiles_sent.load(Ordering::Relaxed) + 1;
-        // SAFETY: our queue and a fence of ours.
-        if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Signal(&self.tiles_fence, value) } {
-            fail(format_args!("the tile mappings' fence could not be signalled on the graphics queue ({e})"));
-        }
-        self.tiles_sent.store(value, Ordering::Relaxed);
-    }
-
-    /// The copy queue runs nothing sent to it from here on before the
-    /// graphics queue has mapped every chunk of the pieces' buffers whose
-    /// mapping was sent to it so far: a wait on the copy queue for the mappings' fence,
-    /// unless it waits for that much already or the fence has reached it.
-    /// Under the submission lock, as the sends are. No queue waits for
-    /// what is sent after its own wait: the fence's signal is on the
-    /// graphics queue before this wait is on the copy queue, and a host
-    /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
-    /// signal the copy queue got before or gets behind this.
-    fn copies_behind_tiles(&self) {
-        let value = self.tiles_sent.load(Ordering::Relaxed);
-        if value <= self.tiles_waited.load(Ordering::Relaxed) {
-            return;
-        }
-        self.tiles_waited.store(value, Ordering::Relaxed);
-        // SAFETY: a plain query.
-        if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
-            return;
-        }
-        // SAFETY: our queue and a fence of ours, at a value whose signal is
-        // on the graphics queue.
-        if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
-            fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
-        }
     }
 
     /// The title's waits put a submission to host queue `queue` behind the
@@ -10110,12 +10055,27 @@ impl Host {
         map: bool,
         what: &str,
     ) -> Option<(ID3D12Resource, *mut u8)> {
+        self.committed_buffer_in(heap, D3D12_HEAP_FLAG_NONE, size, flags, state, map, what)
+    }
+
+    /// [`Host::committed_buffer`] with the heap's flags `heap_flags`.
+    #[allow(clippy::too_many_arguments)]
+    fn committed_buffer_in(
+        &self,
+        heap: D3D12_HEAP_PROPERTIES,
+        heap_flags: D3D12_HEAP_FLAGS,
+        size: u64,
+        flags: D3D12_RESOURCE_FLAGS,
+        state: D3D12_RESOURCE_STATES,
+        map: bool,
+        what: &str,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
         let desc = buffer_desc(size.max(1), flags);
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation of a buffer, and mapping of a CPU-visible one.
         let made = unsafe {
-            self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut buffer).and_then(|()| {
+            self.device.CreateCommittedResource(&heap, heap_flags, &desc, state, None, &mut buffer).and_then(|()| {
                 let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                 if map { b.Map(0, None, Some(&mut data)) } else { Ok(()) }
             })
@@ -10702,6 +10662,19 @@ impl Host {
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         self.committed_buffer(heap, size, flags, D3D12_RESOURCE_STATE_COMMON, false, "unordered-access buffer")
+            .map(|(b, _)| b)
+    }
+
+    /// [`Host::uav_buffer`] whose memory the host need not zero
+    /// (`D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`: "committed resources and heaps
+    /// are almost always zeroed upon creation", which the flag lets it leave
+    /// out), for a buffer whose bytes are written before they are read: its
+    /// making writes none of them.
+    pub(crate) fn uav_buffer_not_zeroed(&self, size: u64) -> Option<ID3D12Resource> {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let what = "unordered-access buffer";
+        self.committed_buffer_in(heap, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, size, flags, D3D12_RESOURCE_STATE_COMMON, false, what)
             .map(|(b, _)| b)
     }
 

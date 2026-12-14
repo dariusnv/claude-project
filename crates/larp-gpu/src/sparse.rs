@@ -1,6 +1,5 @@
 //! Buffers whose card memory follows their use: ray tracing's structure memory and positions'
-//! pool (`crate::rt`) and the buffers of streamed geometry's pieces (`crate::pieces`), named by
-//! addresses that must not change but used in a part of their size.
+//! pool (`crate::rt`), named by addresses that must not change but used in a part of their size.
 //!
 //! A [`Sparse`] is a D3D12 reserved buffer (`CreateReservedResource`): its address range is its
 //! whole size, and card memory is mapped into it chunk by chunk, a chunk a whole number of
@@ -43,22 +42,13 @@
 //! later, behind the mapping in the graphics queue's order or by the compute queue's wait for
 //! the sends.
 //!
-//! The pieces' buffers ([`Class::Geometry`]) are written from the copy queue (a piece's bytes
-//! going up, `Host::pieces_send`), which nothing above orders against the graphics queue. So
-//! every send that maps a chunk of theirs is followed by a signal of a fence of its own on the
-//! graphics queue (`Host::geometry_tiles_sent`), and the copy queue waits for it before the
-//! copies of that submission or any later one (`Host::copies_behind_tiles`): a copy into a
-//! piece runs with the piece's chunks mapped. An unmapping needs no such wait: a chunk is
-//! unmapped only when no piece holds it, and one a piece takes after that is mapped anew, behind
-//! the unmapping on the same queue. A copy queued for a piece released since
-//! may run with its chunk unmapped, and is dropped there: the card's tiled resources tier is
-//! 2 or above, where "writes to NULL mappings are discarded" and reads of them give zeros (a read
-//! rounded up past a piece's end may reach a chunk with no memory).
+//! Nothing here is written from the copy queue, which nothing above orders against the graphics
+//! queue: the buffers of streamed geometry's pieces (`crate::pieces`), which are, are committed
+//! whole.
 //!
 //! Lock order: [`SPARSE`] is taken under any of `crate::rt`'s locks (a span dropped with a
 //! structure's record, a range of the positions' pool, what a top level holds or what a heap
-//! slot shows, under the lock of what held it) and under `crate::pieces`' state (a piece's
-//! span dropped), never before one; under it only the heaps'
+//! slot shows, under the lock of what held it), never before one; under it only the heaps'
 //! lock is taken (a chunk's piece taken or given back), and under that the list of what was
 //! made (`crate::made`, a new heap). The submission lock is held around
 //! [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
@@ -75,17 +65,6 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
-
-/// What a buffer is for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Class {
-    /// The positions' pool.
-    Positions,
-    /// The title's structure memory.
-    Structures,
-    /// The buffers of streamed geometry's pieces.
-    Geometry,
-}
 
 /// A reserved buffer, mapped where it is used. Its memory is let go when the last holder drops
 /// it: the owner and every [`Span`] of it.
@@ -124,7 +103,6 @@ struct Chunk {
 struct Entry {
     resource: ID3D12Resource,
     chunk: u64,
-    class: Class,
     chunks: BTreeMap<u32, Chunk>,
     dead: bool,
 }
@@ -185,7 +163,7 @@ impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` where it cannot be made: the caller makes the
     /// buffer whole.
-    pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
+    pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
         if chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
@@ -205,7 +183,7 @@ impl Sparse {
             r.next += 1;
             r.buffers.insert(
                 id,
-                Entry { resource: resource.clone(), chunk, class, chunks: BTreeMap::new(), dead: false },
+                Entry { resource: resource.clone(), chunk, chunks: BTreeMap::new(), dead: false },
             );
             id
         };
@@ -371,8 +349,6 @@ pub(crate) fn send(host: &crate::host::Host) {
         return;
     }
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
-    // Whether a chunk of the pieces' buffers is among those mapped (module comment).
-    let mut geometry = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -385,7 +361,6 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             k.mapped = true;
-            geometry |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             maps.push(Op {
                 resource: e.resource.clone(),
@@ -442,9 +417,6 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     if !maps.is_empty() {
         host.tiles_send(false, |queue| update(queue, &mut maps));
-    }
-    if geometry {
-        host.geometry_tiles_sent();
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {

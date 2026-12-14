@@ -104,7 +104,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
 use crate::host::{HostList, host, transition};
-use crate::sparse::{Class, Span, Sparse};
+use crate::sparse::{Span, Sparse};
 
 /// The pool's size. Not measured: the triangles alive (a copy is 36 bytes a
 /// triangle).
@@ -235,7 +235,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
-    let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
+    let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     let pool = match &sparse {
         Some(s) => {
             s.resource().clone()
@@ -1116,7 +1116,7 @@ fn structure_buffer(size: u64, reserved: bool) -> Option<(ID3D12Resource, Option
     const STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     let mut aside = Vec::new();
     loop {
-        let sparse = if reserved { Sparse::new(size, BLOCK_CHUNK, STATE, Class::Structures) } else { None };
+        let sparse = if reserved { Sparse::new(size, BLOCK_CHUNK, STATE) } else { None };
         let made = match sparse {
             Some(s) => (s.resource().clone(), Some(s)),
             None => (buffer(size, STATE)?, None),
