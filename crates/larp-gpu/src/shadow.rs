@@ -3267,6 +3267,17 @@ struct Kept {
     class: Option<Arc<crate::bufobj::Object>>,
 }
 
+impl Kept {
+    #[inline]
+    fn answers(&self, opened: u64, address: u64, end: u64) -> bool {
+        self.opened == opened
+            && self.from <= address
+            && address < self.until
+            && end <= self.end
+            && self.class.as_ref().is_none_or(|o| o.in_class())
+    }
+}
+
 /// How a kept answer ([`Kept`]) holds its copy.
 enum KeptCopy {
     /// The fed heap's, counted on the thread alone ([`Found::Kept`]).
@@ -3324,15 +3335,32 @@ fn kept<R>(address: u64, end: u64, f: impl FnOnce(&KeptCopy) -> R) -> Option<R> 
     let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow(|(kept, _)| {
         kept.iter()
-            .find(|k| {
-                k.opened == opened
-                    && k.from <= address
-                    && address < k.until
-                    && end <= k.end
-                    && k.class.as_ref().is_none_or(|o| o.in_class())
-            })
+            .find(|k| k.answers(opened, address, end))
             .map(|k| f(&k.copy))
     })
+}
+
+/// One pass over a thread's kept answers for `[address, end)`: returns the
+/// copy of the first matching live answer; on a miss, drops any entries whose
+/// table generation ended.
+fn kept_answer(kept: &mut Vec<Kept>, opened: u64, address: u64, end: u64) -> Option<Found> {
+    let mut ended = false;
+    for k in kept.iter() {
+        if k.answers(opened, address, end) {
+            let found = match &k.copy {
+                KeptCopy::Fed(copy) => Some(Found::Kept(std::rc::Rc::clone(copy))),
+                KeptCopy::Regular(copy) => copy.upgrade().map(Found::Shared),
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        ended |= k.opened != opened;
+    }
+    if ended {
+        kept.retain(|k| k.opened == opened);
+    }
+    None
 }
 
 /// The calling thread keeps `answer`, and lets go the answers the table's
@@ -4010,23 +4038,12 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
         return crate::pieces::answer(address);
     }
     // A buffer asked about by the thread before, the table as it was then:
-    // the same copy, with no lock taken. (A weakly held copy is held by the
-    // table while it is as it was; if it is gone, the table is asked.)
-    let copy = kept(address, end, |copy| match copy {
-        KeptCopy::Fed(copy) => Some(Found::Kept(std::rc::Rc::clone(copy))),
-        KeptCopy::Regular(copy) => copy.upgrade().map(Found::Shared),
-    });
-    if let Some(copy) = copy.flatten() {
+    // the same copy, with no lock taken. On a miss, drops entries the table's
+    // change has ended in the same single TLS pass.
+    let opened = OPENED.load(Ordering::Acquire);
+    if let Some(copy) = KEPT_ANSWERS.with_borrow_mut(|(kept, _)| kept_answer(kept, opened, address, end)) {
         return Some(copy);
     }
-    // Not answered: the answers the table's change has ended go, with
-    // their copies, whatever this ask finds.
-    let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        if kept.iter().any(|k| k.opened != opened) {
-            kept.retain(|k| k.opened == opened);
-        }
-    });
     lookup(address, end).map(Found::Shared)
 }
 

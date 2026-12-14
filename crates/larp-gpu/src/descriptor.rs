@@ -509,8 +509,9 @@ impl View {
 /// without the address: as many as the title has kinds of textures and
 /// sizes of buffers, however often it moves them).
 struct Views {
-    /// Each entry's view and generation.
-    list: Vec<(View, u32)>,
+    /// How many entries there are; each one's view and generation are in
+    /// [`VIEW_LIST`].
+    len: u32,
     index: std::collections::BTreeMap<View, u32>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
@@ -527,8 +528,8 @@ struct Views {
     shapes: usize,
 }
 
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    list: Vec::new(),
+static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+    len: 0,
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
@@ -536,6 +537,76 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     asked_again: Vec::new(),
     shapes: 0,
 });
+
+/// Each [`Views`] entry's view and generation, sharded into cache-line-aligned
+/// stripes by entry (`i % VIEW_STRIPES`, slot `i / VIEW_STRIPES`). Mutated only
+/// under [`VIEWS`]' lock (taken first); [`view_at`] reads only its entry's
+/// stripe, avoiding a single shared lock's cache line bouncing across recording
+/// threads.
+static VIEW_LIST: ViewList = ViewList::new();
+
+const VIEW_STRIPES: usize = 64;
+
+#[repr(align(128))]
+struct ViewStripe(std::sync::RwLock<Vec<(View, u32)>>);
+
+struct ViewList([ViewStripe; VIEW_STRIPES]);
+
+impl ViewList {
+    const fn new() -> ViewList {
+        ViewList([const { ViewStripe(std::sync::RwLock::new(Vec::new())) }; VIEW_STRIPES])
+    }
+
+    fn read(&self, i: u32) -> (std::sync::RwLockReadGuard<'_, Vec<(View, u32)>>, usize) {
+        let stripe = &self.0[i as usize % VIEW_STRIPES].0;
+        (stripe.read().unwrap_or_else(|e| e.into_inner()), i as usize / VIEW_STRIPES)
+    }
+
+    fn write(&self, i: u32) -> (std::sync::RwLockWriteGuard<'_, Vec<(View, u32)>>, usize) {
+        let stripe = &self.0[i as usize % VIEW_STRIPES].0;
+        (stripe.write().unwrap_or_else(|e| e.into_inner()), i as usize / VIEW_STRIPES)
+    }
+
+    fn write_all(&self, entries: &[u32]) -> [Option<std::sync::RwLockWriteGuard<'_, Vec<(View, u32)>>>; VIEW_STRIPES] {
+        let mut wanted = [false; VIEW_STRIPES];
+        for &i in entries {
+            wanted[i as usize % VIEW_STRIPES] = true;
+        }
+        std::array::from_fn(|s| wanted[s].then(|| self.0[s].0.write().unwrap_or_else(|e| e.into_inner())))
+    }
+
+    fn at(&self, i: u32, generation: u32) -> Option<View> {
+        let (stripe, at) = self.read(i);
+        let (view, current) = stripe.get(at)?;
+        (*current == generation).then(|| view.clone())
+    }
+
+    fn get(&self, i: u32) -> Option<(View, u32)> {
+        let (stripe, at) = self.read(i);
+        stripe.get(at).cloned()
+    }
+
+    fn generation(&self, i: u32) -> u32 {
+        let (stripe, at) = self.read(i);
+        stripe[at].1
+    }
+
+    fn set_view(&self, i: u32, view: View) {
+        let (mut stripe, at) = self.write(i);
+        stripe[at].0 = view;
+    }
+
+    fn set_generation(&self, i: u32, generation: u32) {
+        let (mut stripe, at) = self.write(i);
+        stripe[at].1 = generation;
+    }
+
+    fn push(&self, i: u32, entry: (View, u32)) {
+        let (mut stripe, at) = self.write(i);
+        debug_assert_eq!(stripe.len(), at);
+        stripe.push(entry);
+    }
+}
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -680,7 +751,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
             n
         }
         Err(_) => {
-            VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -886,7 +957,7 @@ impl Views {
         while cap != 0 && self.ownerless.len() >= cap {
             let (i, generation) = self.ownerless.pop_front().expect("as long as cap");
             let (word, bit) = (i as usize / 64, 1u64 << (i % 64));
-            let current = self.list.get(i as usize).is_some_and(|&(_, g)| g == generation);
+            let current = VIEW_LIST.get(i).is_some_and(|(_, g)| g == generation);
             if current && self.asked_again.get(word).is_some_and(|bits| bits & bit != 0) {
                 self.asked_again[word] &= !bit;
                 self.ownerless.push_back((i, generation));
@@ -906,14 +977,14 @@ impl Views {
     /// frame, so telling the heap pass to remake them would null a slot
     /// the title has not replaced yet.
     fn free_ownerless(&mut self, i: u32, generation: u32) {
-        let Some((view, current)) = self.list.get(i as usize) else {
+        let Some((view, current)) = VIEW_LIST.get(i) else {
             return;
         };
-        if *current != generation || self.index.get(view) != Some(&i) {
+        if current != generation || self.index.get(&view) != Some(&i) {
             return;
         }
-        self.index.remove(view);
-        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        self.index.remove(&view);
+        VIEW_LIST.set_generation(i, ((generation + 1) & GENERATIONS).max(1));
         self.free.push(i);
     }
 
@@ -925,12 +996,14 @@ impl Views {
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
-                        self.list[i as usize].0 = view.clone();
+                        VIEW_LIST.set_view(i, view.clone());
                         i
                     }
                     None => {
-                        self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
+                        let i = self.len;
+                        VIEW_LIST.push(i, (view.clone(), 1));
+                        self.len += 1;
+                        i
                     }
                 };
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
@@ -940,7 +1013,7 @@ impl Views {
                 (i, true)
             }
         };
-        ([i, self.list[i as usize].1], fresh)
+        ([i, VIEW_LIST.generation(i)], fresh)
     }
 }
 
@@ -968,7 +1041,7 @@ fn words_for(view: &View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
 }
 
 impl View {
@@ -1374,16 +1447,20 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
-    // Under the views' lock, after the generation is changed: a record read
-    // after a count names no view this release ended at or before it.
+    // Under the views' lock and the entries' stripes, after the generation is
+    // changed: a record read after a count names no view this release ended at
+    // or before it.
+    let mut stripes = VIEW_LIST.write_all(&entries);
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
     let mut kept = Vec::new();
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
+        let stripe = stripes[i as usize % VIEW_STRIPES].as_mut().expect("taken by write_all");
+        let at = i as usize / VIEW_STRIPES;
+        let (view, generation) = stripe[at].clone();
         // Entries freed through a view's other resource may hold another
         // view by now.
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
@@ -1391,7 +1468,7 @@ pub(crate) fn forget(resource: usize) {
         }
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        stripe[at].1 = ((generation + 1) & GENERATIONS).max(1);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1409,6 +1486,7 @@ pub(crate) fn forget(resource: usize) {
     // Their kept views go now, with the locks let go (a making holds an
     // entry's lock and then takes the views').
     drop(ended);
+    drop(stripes);
     drop(views);
     stage::let_go_released(&kept);
 }
@@ -1417,11 +1495,7 @@ pub(crate) fn forget(resource: usize) {
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
-        0 => {
-            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
-        }
+        0 => VIEW_LIST.at(i, generation),
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
         _ => None,

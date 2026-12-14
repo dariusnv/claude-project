@@ -279,6 +279,32 @@ pub(crate) struct State {
     /// Per-`State` cache for [`State::table_lists`] across consecutive draws
     /// with unchanged pipeline, list, part, live serial, heap, epoch and counts.
     table_lists_cache: Vec<TableListsCache>,
+    /// The stages' own lists last put ([`OwnPut`], [`OWN_PUTS`] of them, and
+    /// the next slot to replace): a bind whose own lists' words match one under
+    /// the same stamp reuses where they lie in scratch memory.
+    own_puts: ([OwnPut; OWN_PUTS], usize),
+}
+
+/// Stamp under which scratch placements stand: `(part, list_id, live_serial, heap_key)`.
+type ListStamp = (u64, u64, u64, usize);
+
+const OWN_PUTS: usize = 4;
+
+#[derive(Default)]
+struct OwnPut {
+    stamp: ListStamp,
+    chunk: usize,
+    offset: u64,
+    words: Vec<u32>,
+}
+
+fn forget_own_puts((puts, next): &mut ([OwnPut; OWN_PUTS], usize)) {
+    use crate::host::Reuse;
+    for p in puts.iter_mut() {
+        p.stamp = Default::default();
+        p.words.reuse();
+    }
+    *next = 0;
 }
 
 /// Cached [`State::table_lists`] output for a `(compute, pso, plan_ptr)` stage.
@@ -453,6 +479,37 @@ impl Memo {
         }
     }
 
+    /// The count of changes moved from `self.seq` to `seq` in the same frame:
+    /// drops only the answers whose `[address, address + len.max(1))` a change
+    /// told in `(self.seq, seq]` met; drops all when there are many or the log
+    /// no longer holds every change since.
+    fn forget(&mut self, seq: u64) {
+        const MOST: u64 = 16;
+        if self.filled == 0 {
+            return;
+        }
+        if seq.wrapping_sub(self.seq) > MOST {
+            self.clear();
+            return;
+        }
+        match crate::descriptor::stage::changes_in(self.seq, seq) {
+            Some(changes) => {
+                let mut dropped = 0;
+                for slot in &mut self.slots {
+                    if slot.as_ref().is_some_and(|&(a, l, _)| {
+                        let end = a.saturating_add(l.max(1));
+                        changes.iter().any(|&(start, stop)| start < end && a < stop)
+                    }) {
+                        *slot = None;
+                        dropped += 1;
+                    }
+                }
+                self.filled -= dropped;
+            }
+            None => self.clear(),
+        }
+    }
+
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
     /// found and kept. Lent, not counted: the binds ask for every root view
     /// and table constant of every draw, and a count taken and given back
@@ -482,10 +539,13 @@ impl Memo {
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
         let frame = crate::frame::current();
-        if seq != self.seq || frame != self.frame {
+        if frame != self.frame {
             self.clear();
             self.seq = seq;
             self.frame = frame;
+        } else if seq != self.seq {
+            self.forget(seq);
+            self.seq = seq;
         }
         if self.slots.is_empty() {
             self.slots.resize_with(MEMO_SLOTS, || None);
@@ -547,6 +607,9 @@ struct TableScratch {
     selected: Vec<u32>,
     viewed: Vec<(u32, ResourceType)>,
     kinds: Vec<Option<ResourceType>>,
+    /// [`State::stage_lists`]: a table's unsigned twins ([`half_twins`]),
+    /// emptied after each bind so no view is held past it.
+    twins: Vec<(u32, View, View)>,
 }
 
 impl Scratch {
@@ -558,12 +621,13 @@ impl Scratch {
         constants.reuse();
         rtvs.reuse();
         if let Some(tables) = tables {
-            let TableScratch { words, starts, selected, viewed, kinds } = &mut **tables;
+            let TableScratch { words, starts, selected, viewed, kinds, twins } = &mut **tables;
             words.reuse();
             starts.reuse();
             selected.reuse();
             viewed.reuse();
             kinds.reuse();
+            twins.reuse();
         }
     }
 }
@@ -2452,6 +2516,7 @@ impl State {
             memory_ready_cache,
             tables_epoch,
             table_lists_cache,
+            own_puts,
         } = self;
         // A list cleared without its submission having run (a reset
         // before `tables_done`) still holds its dynamic slots: give
@@ -2524,6 +2589,7 @@ impl State {
         *memory_ready_cache = None;
         *tables_epoch = tables_epoch.wrapping_add(1);
         table_lists_cache.reuse();
+        forget_own_puts(own_puts);
     }
 
     /// Estimated retained element-capacity payload bytes after `clear`,
@@ -2591,6 +2657,7 @@ impl State {
             memory_ready_cache,
             tables_epoch: _,
             table_lists_cache,
+            own_puts,
         } = self;
         let mut bytes = std::mem::size_of::<Self>()
             + retained_vec_payload_bytes(compute)
@@ -2621,12 +2688,14 @@ impl State {
                     + retained_vec_payload_bytes(&t.words)
                     + retained_vec_payload_bytes(&t.starts)
                     + retained_vec_payload_bytes(&t.selected)
+                    + retained_vec_payload_bytes(&t.twins)
             })
             + retained_vec_payload_bytes(&memo.slots)
             + retained_vec_payload_bytes(input_copies)
             + memory_ready_cache.as_ref().map_or(0, crate::memory::ReadyCache::estimated_payload_bytes)
             + retained_vec_payload_bytes(table_lists_cache)
-            + table_lists_cache.iter().map(|c| retained_vec_payload_bytes(&c.starts)).sum::<usize>();
+            + table_lists_cache.iter().map(|c| retained_vec_payload_bytes(&c.starts)).sum::<usize>()
+            + own_puts.0.iter().map(|p| retained_vec_payload_bytes(&p.words)).sum::<usize>();
         for bits in [
             &seen.named,
             &seen.read,
@@ -4228,7 +4297,9 @@ impl State {
             return;
         }
         if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view, None);
+            if !matches!(view, View::Sampler(..) | View::ConsoleSampler(..)) {
+                readable(list, u.kind, &view, None);
+            }
         }
     }
 
@@ -4296,8 +4367,10 @@ impl State {
         let mut t = self.scratch.tables.take().unwrap_or_default();
         t.words.clear();
         t.starts.clear();
-        let TableScratch { words, starts, selected, viewed, kinds } = &mut *t;
-        let result = self.stage_lists(list, plan, compute, (words, starts, selected, viewed, kinds));
+        let TableScratch { words, starts, selected, viewed, kinds, twins } = &mut *t;
+        let result = self.stage_lists(list, plan, compute, (words, starts, selected, viewed, kinds, twins));
+        // Emptied here (even on early return): no view outlives the bind.
+        t.twins.clear();
         let post_live = self.live.serial();
         let handle = match result {
             Some((h, now_counts, cacheable)) => {
@@ -4364,12 +4437,13 @@ impl State {
         list: &HostList,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
-        (words, starts, selected, viewed, kinds): (
+        (words, starts, selected, viewed, kinds, twins): (
             &mut Vec<u32>,
             &mut Vec<Placed>,
             &mut Vec<u32>,
             &mut Vec<(u32, ResourceType)>,
             &mut Vec<Option<ResourceType>>,
+            &mut Vec<(u32, View, View)>,
         ),
     ) -> Option<(D3D12_GPU_DESCRIPTOR_HANDLE, Counts, bool)> {
         let Some(heap) = (match self.heaps[0] {
@@ -4498,11 +4572,10 @@ impl State {
             stood?;
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
-            let twins = if table_plan.half_dwords.is_empty() {
-                Vec::new()
-            } else {
-                half_twins(heap, table, &table_plan.half_dwords)
-            };
+            twins.clear();
+            if !table_plan.half_dwords.is_empty() {
+                half_twins(heap, table, &table_plan.half_dwords, twins);
+            }
             let built = self.built_ref(compute, at);
             if built.owed != 0 && built.owes_any(&reads) {
                 cacheable = false;
@@ -4570,9 +4643,35 @@ impl State {
             words.push(host.title_null());
             starts.push(Placed { slot: 0, source: Source::Own(0), len: 1, chunk: 0, offset: 0 });
         }
-        // The stage's own lists, together.
+        // The stage's own lists, together; where the same words were put
+        // already under the same stamp, reuse where they lie (no scratch
+        // written, and stable offsets) if every table's list lies in that chunk.
         if !words.is_empty() {
-            let (chunk, offset) = self.put(list, heap_key, host, words)?;
+            let stamp = (self.part, list.id(), self.live.serial(), heap_key);
+            let kept = self
+                .own_puts
+                .0
+                .iter()
+                .find(|p| {
+                    p.stamp == stamp
+                        && p.words[..] == words[..]
+                        && starts.iter().all(|s| matches!(s.source, Source::Own(_)) || s.chunk == p.chunk)
+                })
+                .map(|p| (p.chunk, p.offset));
+            let (chunk, offset) = match kept {
+                Some(place) => place,
+                None => {
+                    let place = self.put(list, heap_key, host, words)?;
+                    let (puts, next) = &mut self.own_puts;
+                    let p = &mut puts[*next];
+                    *next = (*next + 1) % OWN_PUTS;
+                    p.stamp = stamp;
+                    (p.chunk, p.offset) = place;
+                    p.words.clear();
+                    p.words.extend_from_slice(words);
+                    place
+                }
+            };
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
@@ -5873,8 +5972,8 @@ fn half_twins(
     heap: &crate::descriptor::Heap,
     table: u64,
     halves: &[u32],
-) -> Vec<(u32, View, View)> {
-    let mut twins = Vec::new();
+    twins: &mut Vec<(u32, View, View)>,
+) {
     for &dword in halves {
         let k = dword / 8;
         let handle = table + u64::from(k) * 32;
@@ -5895,7 +5994,6 @@ fn half_twins(
             twins.push((k, view, twin));
         }
     }
-    twins
 }
 
 /// The kind a list's entry is made readable as: its class in the table's

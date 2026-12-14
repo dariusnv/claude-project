@@ -2928,7 +2928,7 @@ struct Deferred {
     held: Vec<Box<dyn std::any::Any + Send>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
-    refreshed: FastSet<(usize, usize, usize)>,
+    refreshed: Refreshed,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -2964,6 +2964,50 @@ struct Deferred {
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
     ends_at_write: bool,
+}
+
+/// A refresh's key in [`Deferred::refreshed`]: host copy (its pointer),
+/// address, bytes (the top bit set for `Step::Exact`).
+type RefreshKey = (usize, usize, usize);
+
+/// The keys [`Refreshed`] keeps beside its set.
+const REFRESHED_RECENT: usize = 4;
+
+/// [`Deferred`]'s set of the ranges refreshed since the last title copy,
+/// with the last [`REFRESHED_RECENT`] keys asked of it kept beside the set:
+/// repeated asks of the same few ranges are answered without hashing into the set.
+#[derive(Default)]
+struct Refreshed {
+    set: FastSet<RefreshKey>,
+    recent: [Option<RefreshKey>; REFRESHED_RECENT],
+    next: usize,
+}
+
+impl Refreshed {
+    #[inline]
+    fn insert(&mut self, key: RefreshKey) -> bool {
+        if self.recent.contains(&Some(key)) {
+            return false;
+        }
+        let new = self.set.insert(key);
+        self.recent[self.next] = Some(key);
+        self.next = (self.next + 1) % REFRESHED_RECENT;
+        new
+    }
+
+    fn clear(&mut self) {
+        self.set.clear();
+        self.recent = [None; REFRESHED_RECENT];
+        self.next = 0;
+    }
+}
+
+impl Reuse for Refreshed {
+    fn reuse(&mut self) {
+        self.set.reuse();
+        self.recent = [None; REFRESHED_RECENT];
+        self.next = 0;
+    }
 }
 
 impl Deferred {
@@ -4626,7 +4670,11 @@ pub(crate) fn sent_apart(earlier: &[&HostList], next: &[&HostList]) -> bool {
 /// may write and that the title wrote since it was last copied. The
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
 /// the title's bytes there would reach the card a submission late.
-fn stale_under_flights(runs: &[&HostList]) -> bool {
+/// Where the title's bytes could not be put in beside the flights' writes
+/// (`Shadow::merge_under_writes`): the spans (copy, as in `Line::by_copy`;
+/// address, end) whose flights must land first. Every span is merged, not
+/// only those up to the first that could not be.
+fn stale_under_flights(runs: &[&HostList]) -> Vec<(usize, usize, usize)> {
     use std::sync::Arc;
     // Per copy, the span of what is refreshed (a flush brings that much
     // up to date at most).
@@ -4651,12 +4699,16 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
             }
         }
     }
-    // The title's bytes are put in beside the flights' writes; a settle is
+    // The title's bytes are put in beside the flights' writes; a wait is
     // still due where that could not be done. At most this many changed
     // runs go up to copies in the card's memory, each a copy of its own
     // there.
     let mut runs_left = 512;
-    spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
+    spans
+        .iter()
+        .filter(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
+        .map(|(shadow, from, to)| (Arc::as_ptr(shadow) as usize, *from, *to))
+        .collect()
 }
 
 /// A fence signal on a queue ([`Host::execute_late`]): goes behind the flights in the
@@ -4744,6 +4796,20 @@ pub(crate) fn settle_now() {
     // Held while settling: no submission starts meanwhile.
     let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     host.settle();
+}
+
+/// Waits for a title blocked on `fence` reaching `value`
+/// (`SetEventOnCompletion` without an event): only until the fence has reached
+/// `value` (or until the line is empty with nothing being landed), not until
+/// every unrelated flight has landed. The relay sets `Late::Signal` before
+/// taking `line()` and notifying `LINE_LANDED`, so a waiter that saw the old
+/// value under `line()` is woken.
+pub(crate) fn settle_for_fence_value(fence: crate::object::This, value: u64) {
+    let Some(host) = host() else {
+        return;
+    };
+    let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    relay_wait(|line| crate::fence::value(fence) >= value || (line.line.is_empty() && !line.settling));
 }
 
 /// The title makes its renderer's resources again for a new render size:
@@ -7491,6 +7557,10 @@ impl Host {
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
             *flying >= LATE_MOST
         };
+        // The flight and its writes are on the line (in `by_copy` for every
+        // range its shaders hold open): the next submission may begin instead
+        // of waiting behind this one's wait for fewer lists in the air.
+        drop(submitted);
         RELAY_MOVED.notify_one();
         if most {
             // Until there are fewer, not until there are none.
@@ -7501,7 +7571,6 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        drop(submitted);
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -7527,7 +7596,7 @@ impl Host {
             self.graphics_lists(&touch, 0);
         }
         let fence = {
-            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
+            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[Some(ID3D12CommandList::clone(&list.list))])
         };
         let fence = match fence {
             Ok(fence) => fence,
@@ -7738,11 +7807,18 @@ impl Host {
                     crate::watch::ask_once(ranges);
                 }
                 // Behind flights: the title wrote memory that a flight's shaders
-                // may write too, and this submission refreshes it. The flights
-                // are settled, and the asking made again: the copy-back wrote
-                // title memory, which other copies of it must see.
-                if behind && stale_under_flights(runs) {
-                    self.settle();
+                // may write too, and this submission refreshes it. Wait only
+                // until the flights writing those overlapping spans have landed,
+                // then ask again: the copy-back wrote title memory, which other
+                // copies of it must see.
+                let stale = if behind { stale_under_flights(runs) } else { Vec::new() };
+                if !stale.is_empty() {
+                    relay_wait(|line| {
+                        !line
+                            .by_copy
+                            .iter()
+                            .any(|&(owner, a, b)| stale.iter().any(|&(copy, from, to)| owner == copy && a < to && b > from))
+                    });
                     crate::watch::ask_once(ranges);
                 }
             });
@@ -7795,7 +7871,8 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                // Base interface via Deref (one AddRef), avoiding COM QueryInterface.
+                lists.push(Some(ID3D12CommandList::clone(&list.list)));
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -7857,7 +7934,9 @@ impl Host {
         // write follows them in the same submission.
         let flown = late;
         if flown && self.card_results_low() {
-            self.settle();
+            // Wait only until the compare results area frees up (the relay
+            // calls `card_done` before taking `line()` and notifying `LINE_LANDED`).
+            relay_wait(|line| !self.card_results_low() || (line.line.is_empty() && !line.settling));
         }
         // An object a list used under an open write lock: the title wrote
         // the bytes the list reads before it recorded the use, and the
@@ -8639,7 +8718,7 @@ impl HostList {
         self.closed_side(LEASE_PRELUDE);
         // The copies are held by the list's steps until it is reset.
         drop(fills);
-        list.cast().ok()
+        Some(ID3D12CommandList::clone(list))
     }
 
     /// A submission takes this host list for a title list holding `repeat`.
@@ -9002,7 +9081,7 @@ impl HostList {
             fail(format_args!("a host list of texture copies back did not record ({e})"));
         }
         self.closed_side(LEASE_BEHIND);
-        list.cast().ok()
+        Some(ID3D12CommandList::clone(list))
     }
 
     /// For `crate::copyback`: copies into textures' readback buffers

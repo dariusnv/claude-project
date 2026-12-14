@@ -208,7 +208,10 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
 }
 
 /// Splits `lists` into safe closed groups when worthwhile and sends each group
-/// through `Host::execute_late` as soon as it is prepared.
+/// through `Host::execute_late` as soon as it is prepared. Splits only while
+/// the target host queue has nothing in flight: with work already in flight the
+/// card is not idle waiting for the first draws, so splitting would only
+/// multiply the per-submit cost.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     let n = lists.len();
     // Whether the submission names a list twice: by a scan for a few lists,
@@ -220,21 +223,18 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
         named.sort_unstable();
         named.windows(2).any(|pair| pair[0] == pair[1])
     };
-    let bounds = if n < 2 || dup {
-        vec![0, n]
-    } else {
-        if !reaches_min_weight(lists) {
-            vec![0, n]
-        } else {
-            let (written, by_copy) = {
-                let line = super::line();
-                (line.written.clone(), line.by_copy.clone())
-            };
-            let sums: Vec<Summary> =
-                lists.iter().map(|&l| summary(crate::list::host_lists_of(l), Some((&written, &by_copy)))).collect();
-            plan_bounds(&sums)
-        }
+    if n < 2 || dup || host.has_flights(queue, 0) || !reaches_min_weight(lists) {
+        let (taken, order) = crate::list::detach(lists, !dup);
+        host.execute_late(taken, order, queue, [0; 2]);
+        return;
+    }
+    let (written, by_copy) = {
+        let line = super::line();
+        (line.written.clone(), line.by_copy.clone())
     };
+    let sums: Vec<Summary> =
+        lists.iter().map(|&l| summary(crate::list::host_lists_of(l), Some((&written, &by_copy)))).collect();
+    let bounds = plan_bounds(&sums);
     for pair in bounds.windows(2) {
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]], !dup);
         host.execute_late(taken, order, queue, [0; 2]);
