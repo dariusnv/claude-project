@@ -1649,13 +1649,15 @@ pub(crate) fn host_copy_stated(resource: This) -> bool {
         && hosted(resource, true).is_some()
 }
 
-/// The bytes the host allocates for a texture described by `desc`.
+/// The bytes the host allocates for a texture described by `desc`: the
+/// device's answer, asked once per description for the run
+/// (`crate::texheap::allocation_size`), not at every host texture.
 fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u64 {
     let Some(host) = crate::host::host() else {
         return 0;
     };
-    // SAFETY: a plain query on a live device.
-    unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
+    // (A description the device would not size counted as `u64::MAX` before too.)
+    crate::texheap::allocation_size(host, &desc).unwrap_or(u64::MAX)
 }
 
 impl HostTexture {
