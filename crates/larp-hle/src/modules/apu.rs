@@ -611,7 +611,7 @@ impl Converter {
         if self.pitch == 1.0 && target == 1.0 && ramp == 0.0 && self.pos.to_bits() == 0 && frames > 1 {
             let held = self.output.len() - self.output_head;
             let used = (frames - 1).min(max_samples.saturating_sub(held).div_ceil(channels));
-            Self::append_unity(&mut self.output, active, used * channels, channels);
+            self.output.extend_from_slice(&active[..used * channels]);
             self.input_head += used * channels;
             compact(&mut self.input, &mut self.input_head);
             return used;
@@ -660,14 +660,6 @@ impl Converter {
             };
         }
         (self.pos, self.pitch) = (pos, pitch);
-    }
-
-    /// [`Converter::run`]'s output for `samples` samples of `active` at
-    /// whole positions: its expression with a step of 0, so a NaN or a
-    /// signed zero comes out as it does there.
-    #[inline(never)]
-    fn append_unity(output: &mut Vec<f32>, active: &[f32], samples: usize, channels: usize) {
-        output.extend(active[..samples].iter().zip(&active[channels..]).map(|(&a, &b)| a + (b - a) * 0.0));
     }
 }
 
