@@ -394,8 +394,17 @@ pub(crate) fn send(host: &crate::host::Host) {
                 heap: Some((k.tiles.heap().clone(), (k.tiles.at() / TILE) as u32)),
             });
         }
+        // Scene transitions can make thousands of idle notices due together.
+        // Bound only optional idle eviction per submission; immediate maps and
+        // dead-buffer disposals stay unbounded, and `NEXT_SEND_US` below keeps
+        // any remaining due idle chunks scheduled for the next submission.
+        let mut notices = 0usize;
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if notices >= 512 || unmaps.len() >= 64 {
+                break;
+            }
+            notices += 1;
+            if at.saturating_add(IDLE_US) > now {
                 break;
             }
             idle.pop_front();
