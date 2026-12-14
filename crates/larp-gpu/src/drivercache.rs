@@ -23,6 +23,13 @@
 //! Pieces of [`PIECE`] bytes with a pause between keep page faults of other
 //! threads from waiting on the working set's lock for long.
 //!
+//! The views are asked about with `QueryVirtualMemoryInformation`
+//! ([`allocation`]), never with `VirtualQuery`: that one walks the pages
+//! from the address asked to the end of the view to see where their state
+//! changes, a quarter of a second of processor time on a cache file of
+//! 16 GiB the driver has read, and asking it before each of the 256 pieces
+//! made the pass over that one view about a minute of processor time.
+//!
 //! Ported from bandaid (`crates/larp-gpu/src/drivercache.rs`, from
 //! larp-dilih 1.1, its own work, GPL-3.0-or-later).
 //!
@@ -76,38 +83,69 @@ fn fresh(found: Vec<(usize, usize)>, done: &[usize]) -> Vec<(usize, usize)> {
     found.into_iter().filter(|v| !done.contains(&v.0)).collect()
 }
 
+/// The allocation `at` lies in: its base, its length, and whether it is a
+/// view of a file mapped as data. `None` for free memory. The system answers
+/// from its record of the allocation, in the same time whatever its length.
+fn allocation(at: usize) -> Option<(usize, usize, bool)> {
+    use windows_sys::Win32::System::Memory::{MemoryRegionInfo, QueryVirtualMemoryInformation, WIN32_MEMORY_REGION_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    /// `MappedDataFile` of the answer's flags.
+    const MAPPED_DATA_FILE: u32 = 1 << 1;
+    // SAFETY: plain data filled in by the query.
+    let mut info: WIN32_MEMORY_REGION_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut written = 0usize;
+    // SAFETY: our own process; valid out pointers, the first of the size given.
+    let ok = unsafe {
+        QueryVirtualMemoryInformation(
+            GetCurrentProcess(),
+            at as *const _,
+            MemoryRegionInfo,
+            (&raw mut info).cast(),
+            size_of_val(&info),
+            &mut written,
+        )
+    };
+    // SAFETY: the flags are a plain `u32` under either name of the union.
+    (ok != 0).then(|| (info.AllocationBase as usize, info.RegionSize, unsafe { info.Anonymous.Flags } & MAPPED_DATA_FILE != 0))
+}
+
 /// The views of the driver's shader cache in the process: base and length.
+/// The address space is gone through an allocation at a time, and free
+/// memory a region at a time.
 fn find() -> Vec<(usize, usize)> {
-    use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut views = Vec::new();
     let mut at = 0usize;
     let mut name = [0u16; 1024];
     loop {
-        // SAFETY: plain data filled in by the query.
-        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0 {
-            break;
-        }
-        let base = m.BaseAddress as usize;
-        // One entry per view: its first region (a view's regions share its allocation base).
-        if m.Type == MEM_MAPPED && m.AllocationBase as usize == base {
-            // SAFETY: our own process; `name` holds that many characters.
-            let n = unsafe {
-                K32GetMappedFileNameW(
-                    GetCurrentProcess(),
-                    base as *const _,
-                    name.as_mut_ptr(),
-                    name.len() as u32,
-                )
-            };
-            if n > 0 && is_driver_cache(&String::from_utf16_lossy(&name[..n as usize])) {
-                views.push((base, view_len(base)));
+        let next = if let Some((base, len, mapped_file)) = allocation(at) {
+            if mapped_file {
+                // SAFETY: our own process; `name` holds that many characters.
+                let n = unsafe {
+                    K32GetMappedFileNameW(
+                        GetCurrentProcess(),
+                        base as *const _,
+                        name.as_mut_ptr(),
+                        name.len() as u32,
+                    )
+                };
+                if n > 0 && is_driver_cache(&String::from_utf16_lossy(&name[..n as usize])) {
+                    views.push((base, len));
+                }
             }
-        }
-        match base.checked_add(m.RegionSize) {
+            base.checked_add(len)
+        } else {
+            // SAFETY: plain data filled in by the query.
+            let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0 {
+                break;
+            }
+            (m.BaseAddress as usize).checked_add(m.RegionSize)
+        };
+        match next {
             Some(next) if next > at => at = next,
             _ => break,
         }
@@ -115,42 +153,20 @@ fn find() -> Vec<(usize, usize)> {
     views
 }
 
-/// The length of the view at `base`: its regions while they share it as
-/// their allocation base.
-fn view_len(base: usize) -> usize {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-    let mut at = base;
-    loop {
-        // SAFETY: plain data filled in by the query.
-        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0
-            || m.AllocationBase as usize != base
-        {
-            return at - base;
-        }
-        at = m.BaseAddress as usize + m.RegionSize;
-    }
-}
-
 /// Takes `[base, base + len)` out of the working set, [`PIECE`] bytes at a
 /// time with `pause` between. Each piece is asked first whether it is still
 /// of the view at `base`: one the driver unmapped meanwhile, and memory
-/// mapped or allocated in its place, is left alone.
+/// mapped or allocated in its place, is left alone, and so is what lies past
+/// the end of a shorter view mapped there since.
 fn take_out(base: usize, len: usize, pause: Duration) {
-    use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery, VirtualUnlock};
+    use windows_sys::Win32::System::Memory::VirtualUnlock;
     let mut at = base;
     while at < base + len {
-        // SAFETY: plain data filled in by the query.
-        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0
-            || m.AllocationBase as usize != base
-            || m.Type != MEM_MAPPED
-        {
+        let Some((still, now, true)) = allocation(at) else { return };
+        if still != base {
             return;
         }
-        let n = PIECE.min(base + len - at);
+        let n = PIECE.min(base + len.min(now) - at);
         // SAFETY: a view of the process's own; on memory that is not locked the call
         // fails with ERROR_NOT_LOCKED and has taken the pages out of the working set.
         unsafe { VirtualUnlock(at as *const _, n) };
@@ -158,4 +174,3 @@ fn take_out(base: usize, len: usize, pause: Duration) {
         std::thread::sleep(pause);
     }
 }
-
