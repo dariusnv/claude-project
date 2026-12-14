@@ -3868,11 +3868,9 @@ impl State {
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
-        // The slots the title wrote, before entries, changes and the sweep
-        // add theirs ([`resolve_stale_taken_skip`]).
-        let mut written_slots = slots.clone();
-        written_slots.sort_unstable();
-        written_slots.dedup();
+        // The slots the title wrote (in order, each once), before entries,
+        // changes and the sweep add theirs ([`resolve_stale_taken_skip`]).
+        let written_slots = slots.clone();
         match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
                 for entry in entries {

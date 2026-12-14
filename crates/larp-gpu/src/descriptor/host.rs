@@ -101,8 +101,9 @@ pub(crate) struct HostHeap {
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
     /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// (by lists not yet reset): a bit a slot, 64 to a word, so the search
+    /// passes 64 taken slots at a step ([`free_run`]).
+    next: Mutex<(u32, Vec<u64>)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a taker needs, the search is not made.
     free: std::sync::atomic::AtomicU32,
@@ -128,17 +129,19 @@ pub(crate) struct HostHeap {
     /// buffer and mapping ([`Shifts`]). Every slot of the heap lies below
     /// that count.
     shifts: Option<(u64, std::sync::Arc<Shifts>)>,
-    /// Title slots holding buffer views. Such a view gets its host slot
-    /// (and its memory a host copy) only when something reads it: a draw
-    /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
-    /// buffers from the whole heap.
-    buffers: Mutex<std::collections::BTreeSet<u32>>,
-    /// Lock-free 1-bit-per-slot shadow of `buffers` membership so non-buffer
-    /// views skip locking `buffers` and `changed`.
+    /// Title slots holding buffer views, a bit a slot. Such a view gets its
+    /// host slot (and its memory a host copy) only when something reads it:
+    /// a draw through a table, or [`HostHeap::buffer_slots`] for shaders
+    /// that pick buffers from the whole heap. A slot's bit is changed by the
+    /// slot's maker alone ([`HostHeap::note_buffer`]), in one step that
+    /// leaves the word's other bits to their makers; no lock is taken.
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
-    /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<crate::host::FastSet<u32>>,
+    /// [`HostHeap::buffer_changes`] last took them, a bit a slot. A writer
+    /// sets its bit in one step and the pass takes a word in one step, so a
+    /// write is in the pass that takes it or stays for the next; the title's
+    /// threads share no lock at their writes.
+    changed: Box<[std::sync::atomic::AtomicU64]>,
 }
 
 /// The key in `made` of a slot that shows a view made from its record while
@@ -388,7 +391,13 @@ impl HostHeap {
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`.)
-            next: Mutex::new((0, (0..dynamic).map(|at| at < 1).collect())),
+            next: Mutex::new((0, {
+                let mut taken = vec![0u64; (dynamic as usize).div_ceil(64)];
+                if let Some(first) = taken.first_mut() {
+                    *first = 1;
+                }
+                taken
+            })),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(1)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if strides.is_some() {
@@ -399,11 +408,12 @@ impl HostHeap {
             },
             strides,
             shifts,
-            buffers: Mutex::default(),
             is_buffer: (0..(count as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-            changed: Mutex::default(),
+            changed: (0..(count as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
         };
         // A sampler heap's slots past the title's keep the plain sampler made
         // above: only the title's are made null.
@@ -494,7 +504,7 @@ impl HostHeap {
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        let found = if enough { free_run(taken, *next as usize, n) } else { None };
+        let found = if enough { free_run(taken, self.dynamic as usize, *next as usize, n) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -513,7 +523,7 @@ impl HostHeap {
             }
             return None;
         };
-        taken[first..first + n].fill(true);
+        take_run(taken, first, n);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % self.dynamic as usize) as u32;
         Some(self.dynamic_base + first as u32)
@@ -711,17 +721,34 @@ impl HostHeap {
         }
     }
 
-    /// The title slots that hold buffer views.
+    /// The title slots that hold buffer views, in order.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
-        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.iter().copied().collect()
+        let mut slots = Vec::new();
+        for (word, bits) in self.is_buffer.iter().enumerate() {
+            slots_of(word, bits.load(std::sync::atomic::Ordering::Relaxed), &mut slots);
+        }
+        slots
     }
 
     /// The title slots whose buffer view was written, or went, since the
-    /// last call.
+    /// last call, in order.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
-        let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        changed.drain().collect()
+        let mut slots = Vec::new();
+        for (word, bits) in self.changed.iter().enumerate() {
+            // (Read first: most words name nothing, and a word only read
+            // stays in every processor's cache.)
+            if bits.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                slots_of(word, bits.swap(0, std::sync::atomic::Ordering::AcqRel), &mut slots);
+            }
+        }
+        slots
+    }
+
+    /// Names title slot `index` to the next [`HostHeap::buffer_changes`].
+    fn name_changed(&self, index: u32) {
+        if let Some(bits) = self.changed.get((index as usize) >> 6) {
+            bits.fetch_or(1u64 << (index & 63), std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// The title gave title slot `index` back to its view pool
@@ -731,15 +758,8 @@ impl HostHeap {
     /// the pass over heap buffers clears it; when `queue_change` is false,
     /// `slotfree` defers clearing until `view_slot_returning`.
     pub(crate) fn buffer_slot_freed(&self, index: u32, queue_change: bool) {
-        let in_buffers = if queue_change {
-            self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
-        } else {
-            self.is_buffer_slot(index)
-        };
-        if in_buffers {
-            if queue_change {
-                self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
-            }
+        if queue_change && self.is_buffer_slot(index) {
+            self.name_changed(index);
         }
     }
 
@@ -796,46 +816,30 @@ impl HostHeap {
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
             wrote_wc = true;
         }
-        let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
-        let is_buffer = self
-            .is_buffer
-            .get(word)
-            .map(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0);
-        if stride.is_none() && is_buffer == Some(false) {
+        // (Every title slot has its bit: the bits are as many as `made`.)
+        let Some(bits) = self.is_buffer.get((index as usize) >> 6) else {
             return wrote_wc;
-        }
-        // Already one of `buffers`: the bit and the set change together,
-        // under the set's lock, and for one slot only by its maker.
-        if stride.is_some() && is_buffer == Some(true) {
-            if tell {
-                self.changed
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(index);
-            }
-            return wrote_wc;
-        }
-        let was = {
-            let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-            if stride.is_some() {
-                if let Some(w) = self.is_buffer.get(word) {
-                    w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
-                }
-                buffers.insert(index);
-                true
-            } else {
-                if let Some(w) = self.is_buffer.get(word) {
-                    w.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
-                }
-                buffers.remove(&index)
-            }
         };
-        if was && tell {
-            self.changed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(index);
+        // The slot's bit is its maker's alone (the slot's making lock is
+        // held), so what is read here stands until it is changed below; the
+        // change is one step, which leaves the word's other bits as their
+        // makers set them meanwhile.
+        let was = bits.load(std::sync::atomic::Ordering::Relaxed) & bit != 0;
+        match (stride.is_some(), was) {
+            // No buffer view before or now: nothing to record, and no
+            // write to a word the other slots' makers read.
+            (false, false) => return wrote_wc,
+            (true, false) => {
+                bits.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+            }
+            (false, true) => {
+                bits.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+            }
+            (true, true) => {}
+        }
+        if tell {
+            self.name_changed(index);
         }
         wrote_wc
     }
@@ -2981,7 +2985,7 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 /// resources there, which a later take here would retire from under it.
 /// Only slots that were taken are emptied.
 fn give_back<T>(
-    next: &Mutex<(u32, Vec<bool>)>,
+    next: &Mutex<(u32, Vec<u64>)>,
     kept: &[Mutex<Option<T>>],
     base: u32,
     dynamic: u32,
@@ -2992,20 +2996,19 @@ fn give_back<T>(
     let mut old = Vec::new();
     let mut guard = next.lock().unwrap_or_else(|e| e.into_inner());
     let end = at.saturating_add(n).min(dynamic) as usize;
-    if let Some(slots) = guard.1.get_mut(at as usize..end) {
-        let mut count = 0;
-        for (i, taken) in slots.iter_mut().enumerate() {
-            if !*taken {
-                continue;
-            }
+    if at as usize <= end {
+        let taken = &mut guard.1;
+        let (mut count, mut from) = (0, at as usize);
+        while let Some(slot) = first_slot(taken, from, end, true) {
             count += 1;
-            let index = (base as usize).saturating_add(at as usize + i);
-            if let Some(slot) = kept.get(index)
-                && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+            let index = (base as usize).saturating_add(slot);
+            if let Some(kept) = kept.get(index)
+                && let Some(resource) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()
             {
                 old.push(resource);
             }
-            *taken = false;
+            taken[slot >> 6] &= !(1u64 << (slot & 63));
+            from = slot + 1;
         }
         given(count);
     }
@@ -3074,34 +3077,68 @@ fn stride_table_word(view: Option<&View>, stride: Option<u32>) -> u32 {
     }
 }
 
-/// The first of `n` free slots in a row in `taken`, searched from `next`
-/// round the ring (a run does not wrap past the end).
-fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
-    let len = taken.len();
+/// The first of `n` free slots in a row among the `len` slots of `taken` (a
+/// bit a slot, set: taken), searched from `next` round the ring (a run does
+/// not wrap past the end): from `next` to the end, then from the start up
+/// to `n - 1` slots past `next`, so a free run that lies across `next` is
+/// found too. From `next == 0` the first part is the whole ring and there
+/// is nothing before `next` to come back for.
+fn free_run(taken: &[u64], len: usize, next: usize, n: usize) -> Option<usize> {
     if n == 0 || n > len {
         return None;
     }
-    let (mut run, mut last) = (0, usize::MAX);
-    for at in search_order(len, next, n) {
-        if at != last.wrapping_add(1) {
-            run = 0;
-        }
-        last = at;
-        run = if taken[at] { 0 } else { run + 1 };
-        if run == n {
-            return Some(at + 1 - n);
+    let next = next.min(len);
+    let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
+    free_run_in(taken, next, len, n).or_else(|| free_run_in(taken, 0, back, n))
+}
+
+/// The first of `n` free slots in a row that lie in `[from, to)`.
+fn free_run_in(taken: &[u64], from: usize, to: usize, n: usize) -> Option<usize> {
+    let mut at = from;
+    while at + n <= to {
+        match first_slot(taken, at, at + n, true) {
+            None => return Some(at),
+            // No run begins at or before a taken slot: on from the next
+            // free one after it.
+            Some(slot) => at = first_slot(taken, slot + 1, to, false)?,
         }
     }
     None
 }
 
-/// The slots [`free_run`] looks at, in order: from `next` to the end, then
-/// from the start up to `n - 1` slots past `next`, so a free run that lies
-/// across `next` is found too. From `next == 0` the first part is the whole
-/// ring and there is nothing before `next` to come back for.
-fn search_order(len: usize, next: usize, n: usize) -> impl Iterator<Item = usize> {
-    let next = next.min(len);
-    let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
-    (next..len).chain(0..back)
+/// The first slot in `[from, to)` that is taken (`set`) or, without `set`,
+/// free: a word of 64 slots a step.
+fn first_slot(taken: &[u64], from: usize, to: usize, set: bool) -> Option<usize> {
+    let mut at = from;
+    while at < to {
+        let word = taken[at >> 6];
+        let rest = (if set { word } else { !word }) >> (at & 63);
+        if rest != 0 {
+            let found = at + rest.trailing_zeros() as usize;
+            return (found < to).then_some(found);
+        }
+        at = (at | 63) + 1;
+    }
+    None
+}
+
+/// Marks the `n` slots from `first` taken.
+fn take_run(taken: &mut [u64], first: usize, n: usize) {
+    let (mut at, end) = (first, first + n);
+    while at < end {
+        let upto = ((at | 63) + 1).min(end);
+        let bits = upto - at;
+        taken[at >> 6] |= (if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 }) << (at & 63);
+        at = upto;
+    }
+}
+
+/// Adds the slots the set bits of `bits` name, word `word` of a set of a
+/// bit a title slot, to `slots`, in order.
+fn slots_of(word: usize, mut bits: u64, slots: &mut Vec<u32>) {
+    while bits != 0 {
+        slots.push((word as u32) << 6 | bits.trailing_zeros());
+        bits &= bits - 1;
+    }
 }
 
