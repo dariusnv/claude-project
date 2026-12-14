@@ -209,10 +209,6 @@
 //! on the card into a read-back buffer that the asking thread waits for. A
 //! texture with an object is refused there: its state between lists
 //! is the title's lists' to change.
-//!
-//! The arena pages that hold nothing but loaded textures' bytes are given
-//! up at the end of the place ([`placed_pages`], `crate::streamed::placed`):
-//! the ranges handed out on the placing thread are noted until then.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
@@ -1864,24 +1860,17 @@ struct Unsent {
 // (a buffer of its own, or a range of an arena that is cut once).
 unsafe impl Send for Unsent {}
 
-thread_local! {
-    /// The loaded textures handed out on this thread since its last place
-    /// ended ([`placed_pages`]): handle, memory, bytes.
-    static NOTES: std::cell::RefCell<Vec<(u64, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 /// A handle for loaded texture `l`: the bytes at `l.memory` are detiled by
 /// the full layout of `l.desc` (the levels and places the texture events
 /// take for the description, `crate::texevents::handle_shape`) into upload
 /// memory, whose upload is queued for a submission's drain; the handle
 /// shows that texture from now on, and its level set never changes. The
 /// texture rests in the shader-read and copy-source states
-/// (`crate::texevents::Hosted::for_loaded`). Its range is noted for this
-/// thread's place ([`placed_pages`]). Never 0.
+/// (`crate::texevents::Hosted::for_loaded`). Never 0.
 ///
 /// The detile runs off this thread where it can: the placing thread takes
-/// a snapshot of the bytes (the pages they lie in are given up to the
-/// system at the place's end, `crate::streamed::give_up`) and hands it to
+/// a snapshot of the bytes (so later chunk release or reuse cannot race
+/// with it) and hands it to
 /// the detile thread, so a world traversal's place no longer stalls on the
 /// swizzle. The handle is live and its texture shown at once, as before;
 /// its bytes arrive with a later drain than they used to — the same
@@ -2048,7 +2037,6 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             }
         }
     }
-    NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
     handle
 }
 
@@ -2755,46 +2743,4 @@ unsafe fn tight_upload(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_
         _mm_mfence();
     }
     out
-}
-
-/// At the end of a place on this thread (`crate::streamed::placed`, with
-/// the place's chunks, title addresses and bytes): the 4 KiB pages of the
-/// streaming arena that lie wholly inside the ranges of the loaded
-/// textures handed out on this thread since its last place, ranges that
-/// touch taken as one, sorted and apart. A range is taken only while its
-/// handle lives and when it lies inside one of the chunks and the arena;
-/// the thread's notes go here whatever they were.
-pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    const SMALL: usize = 4096;
-    let notes = NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()));
-    if notes.is_empty() {
-        return Vec::new();
-    }
-    let live: Vec<bool> = with_mips(|m| notes.iter().map(|&(h, ..)| record(m, h).is_some_and(|r| r.loaded.is_some())).collect());
-    let mut ranges = Vec::with_capacity(notes.len());
-    for (&(_, at, len), live) in notes.iter().zip(live) {
-        if !crate::pager::in_arena(at, len.max(1)) {
-            continue;
-        }
-        if !live || !chunks.iter().any(|&(c, n)| at >= c && at + len <= c + n) {
-            continue;
-        }
-        ranges.push((at, at + len));
-    }
-    ranges.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (a, b) in ranges {
-        match merged.last_mut() {
-            Some(last) if a <= last.1 => last.1 = last.1.max(b),
-            _ => merged.push((a, b)),
-        }
-    }
-    let pages: Vec<(usize, usize)> = merged
-        .into_iter()
-        .filter_map(|(a, b)| {
-            let (a, b) = (a.next_multiple_of(SMALL), b / SMALL * SMALL);
-            (a < b).then_some((a, b))
-        })
-        .collect();
-    pages
 }

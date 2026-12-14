@@ -26,9 +26,7 @@
 //! final range replaces it (the tiny slab handing a range to another
 //! resource), a release ends it, and so does a write of the layer's own
 //! (a buffer placed in a chunk keeps its file's bind flags, so the GPU may
-//! write one). The pages of a placed chunk that hold only loaded textures'
-//! bytes, which are on the card under their handles from the place on,
-//! have their content given up ([`placed`]). The pieces of the buffers whose memory lies
+//! write one). The pieces of the buffers whose memory lies
 //! in a chunk are released by the allocator, when the memory comes back to
 //! it (`crate::pager`, `crate::pieces`).
 //!
@@ -101,50 +99,12 @@ pub(crate) fn alias(at: usize) -> Option<usize> {
 /// Called by the front end's detour of
 /// `xmem_pager_writeback_ranges_if_unaliased_q`, on the thread whose place
 /// constructors ran.
-///
-/// **The loaded textures' pages.** The place's loaded textures were handed
-/// out with their bytes, detiled into upload memory then
-/// (`crate::mips::hand_out_loaded`), and noted for this thread. Here the
-/// 4 KiB pages that lie wholly inside those of this place's chunks
-/// (`crate::mips::placed_pages`) have their content given up to the system
-/// with the range left committed ([`give_up`]). Nothing reads such a page
-/// after the place: its bytes are textures', whose views and objects are
-/// the handles'; the write watch counts only writes; a final range is
-/// read only by a host copy that passes over it; a piece's system copy
-/// (`crate::pieces`) is a buffer's, and the page holds no buffer's byte. A
-/// later hand-out of the range writes it as ever.
 pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     note_windows(windows);
-    // In window A, where the title's memory is.
-    let given = crate::mips::placed_pages(chunks);
     for &(title, size) in chunks {
         let start = windows.bound(title);
         let Some(end) = start.checked_add(size) else { continue };
         crate::finals::make(Class::Streamed, start, end, title);
-    }
-    give_up(&given);
-}
-
-/// The content of `pages` (title memory, committed; sorted, apart) goes back
-/// to the system, the range left committed: `DiscardVirtualMemory`, which
-/// on Windows takes the pages out of the process's working set at once;
-/// where it refuses, `VirtualAlloc` with `MEM_RESET`.
-fn give_up(pages: &[(usize, usize)]) {
-    use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
-    if pages.is_empty() {
-        return;
-    }
-    for &(a, b) in pages {
-        let len = b - a;
-        // SAFETY: committed pages of a chunk the title just placed that
-        // hold only loaded textures' bytes, which are on the card now and
-        // which nothing reads here again (above).
-        let done = unsafe { DiscardVirtualMemory(a as *mut _, len) } == 0;
-        if done {
-            continue;
-        }
-        // SAFETY: as above; the protection is ignored for a reset.
-        unsafe { VirtualAlloc(a as *const _, len, MEM_RESET, PAGE_NOACCESS) };
     }
 }
 
