@@ -1066,6 +1066,9 @@ extern "system" fn submit(this: QueueRef) {
     };
     let mut lanes = scheduler.lock();
     lanes.submit(id);
+    // The workers are woken with the lanes' lock given back: woken under
+    // it, each of them met the lock still taken and slept a second time.
+    drop(lanes);
     scheduler.work.notify_all();
 }
 
