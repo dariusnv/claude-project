@@ -12396,32 +12396,28 @@ impl<'a> Lower<'a> {
     /// that lies at or below `RAW_MOST - 64`, and an offset past every host
     /// view (a raw view shows at most `CONSTANTS_REACH` bytes) wherever it
     /// lies above, as it does there. The base is shifted and bounded once,
-    /// and `k` added after. In compute programs: `base + shift`
-    /// wrap-checked, at most `RAW_MOST - 64`. Elsewhere, with no sum that
-    /// can wrap: `min(base, RAW_MOST - 64 - shift) + shift` (a shift lies
-    /// below `CONSTANTS_REACH`), which [`Shader::op`] is told is bounded.
+    /// and `k` added after, with no sum that can wrap:
+    /// `min(base, RAW_MOST - 64 - shift) + shift`, which [`Shader::op`] is
+    /// told is bounded. A shift lies below `CONSTANTS_REACH`: the host's
+    /// table of shifts holds 0, 4, 8, 12 or `SHIFT_STRUCTURE`, and a list
+    /// word names bytes the heap view shows (`HostHeap::heap_view`). For such
+    /// a shift this is `min(shifted(base, shift), RAW_MOST - 64)` at every
+    /// base: both are `base + shift` where that is at most the cap, and the
+    /// cap where the sum passes it or 2^32.
     fn shifted_at(&mut self, base: V, k: u32, shift: V) -> V {
         let c = self.cur;
         let cap = self.s.m.i32(RAW_MOST - 64);
         let i32t = self.s.t.i32;
-        let compute = self.s.threads.is_some();
-        let u = if compute {
-            let t = self.shifted(base, shift);
-            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[t, cap])
-        } else {
-            let room = self.s.m.bin(c, Bin::Sub, cap, shift);
-            let t = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[base, room]);
-            self.s.m.bin(c, Bin::Add, t, shift)
-        };
+        let room = self.s.m.bin(c, Bin::Sub, cap, shift);
+        let t = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[base, room]);
+        let u = self.s.m.bin(c, Bin::Add, t, shift);
         let at = if k == 0 {
             u
         } else {
             let k = self.s.m.i32(k);
             self.s.m.bin(c, Bin::Add, u, k)
         };
-        if !compute {
-            self.s.capped.insert(at);
-        }
+        self.s.capped.insert(at);
         at
     }
 
