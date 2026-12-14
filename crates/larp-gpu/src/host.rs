@@ -5171,12 +5171,14 @@ impl Host {
     /// A readback object's (`crate::copyback`) stays on the graphics queue
     /// behind every compute flight the card may still run: the layer copies
     /// it back behind its writers, and no rule of the title's read so far
-    /// orders a CPU write into it against that.
+    /// orders a CPU write into it against that. Those are given back, for
+    /// the caller to send once the submission's texture uploads are on the
+    /// graphics queue ([`Host::readback_send`]).
     ///
     /// Drains disjoint `pieces_send`, `small_send` (non-readback), and
     /// `heapfeed` copies into a single `copy_send_refs` submission with zero
     /// per-copy COM clones and batched retirement.
-    fn small_and_heap_send(&self, number: u64) {
+    fn small_and_heap_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
@@ -5254,6 +5256,14 @@ impl Host {
                 retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
             }
         }
+        owned
+    }
+
+    /// The readback objects' bytes [`Host::small_and_heap_send`] gave back
+    /// for submission `number`, in the order they were taken: on the
+    /// graphics queue, behind the submission's texture uploads as they
+    /// always were.
+    fn readback_send(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>) {
         if owned.is_empty() {
             return;
         }
@@ -7776,7 +7786,6 @@ impl Host {
         if flown && self.card_results_low() {
             self.settle();
         }
-        self.texture_send(this_submission);
         // An object a list used under an open write lock: the title wrote
         // the bytes the list reads before it recorded the use, and the
         // close that would send them up has not come or comes later. Its
@@ -7797,11 +7806,19 @@ impl Host {
                 }
             }
         }
-        self.small_and_heap_send(this_submission);
+        // The copy queue's uploads go first (larpcity #2253), ahead of the
+        // texture uploads, which read and write none of their buffers and
+        // queue none (a drain makes no buffer view and no buffer's copy,
+        // `HostHeap::make_from`): the copy queue runs them while the
+        // textures' lists are recorded, and the lists of this submission
+        // wait the less behind it ([`Host::behind_copies`]).
+        let readbacks = self.small_and_heap_send(this_submission);
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
-        // concurrently with sparse/card_before/Touch::of prep work.
+        // concurrently with texture/sparse/card_before/Touch::of prep work.
         self.signal_copies();
+        self.texture_send(this_submission);
+        self.readback_send(this_submission, readbacks);
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
