@@ -47,12 +47,16 @@ pub(crate) enum Work {
     Stall,
     /// Translating a shader that was not in the cache, on any thread.
     Translate,
+    /// A submission or a present waiting for the card: for the flights in
+    /// the air to land, or for a submission that is waited for to finish.
+    /// Not part of `submit` or `present`, inside which it runs.
+    Wait,
     /// The title sleeping on its frame clock: not the layer's work.
     Pace,
 }
-const WORKS: usize = 9;
+const WORKS: usize = 10;
 /// The layer's kinds of work in the order of the file's columns.
-const LAYER: [(Work, &str); 8] = [
+const LAYER: [(Work, &str); 9] = [
     (Work::Draw, "draw"),
     (Work::State, "state"),
     (Work::Copy, "copy"),
@@ -61,6 +65,7 @@ const LAYER: [(Work, &str); 8] = [
     (Work::Present, "present"),
     (Work::Stall, "stall"),
     (Work::Translate, "translate"),
+    (Work::Wait, "wait"),
 ];
 
 /// What is counted per frame. The rare ones, from `Stalls` on, are given

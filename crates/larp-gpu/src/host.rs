@@ -4808,6 +4808,10 @@ fn late_threads() {
 /// thread that lands flights never takes it.
 fn relay_wait(done: impl Fn(&Line) -> bool) {
     let mut line = line();
+    if done(&line) {
+        return;
+    }
+    let _time = crate::perf::time(crate::perf::Work::Wait);
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
@@ -7976,6 +7980,7 @@ impl Host {
                 });
                 match waited {
                     Ok(()) => {
+                        let _time = crate::perf::time(crate::perf::Work::Wait);
                         WaitForSingleObject(self.event, INFINITE);
                     }
                     // Not sent, or sent and not waited for: what follows
