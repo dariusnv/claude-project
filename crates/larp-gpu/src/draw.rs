@@ -998,7 +998,13 @@ impl EntryCache {
             let r0 = _mm_loadu_si128(record.as_ptr().cast());
             let r1 = _mm_loadu_si128(record.as_ptr().add(2).cast());
             let c = _mm_set_epi64x(0x9E37_79B9_7F4A_7C15u64 as i64, u64::from(class) as i64);
-            _mm_cvtsi128_si64(_mm_aesenc_si128(_mm_aesenc_si128(r0, r1), c)) as usize
+            let k = _mm_set_epi64x(0xBF58_476D_1CE4_E5B9u64 as i64, 0x94D0_49BB_1331_11EBu64 as i64);
+            // Mix both 16-byte halves in parallel so every byte of `record[0..4]`
+            // and `class` undergoes >= 2 full AES rounds before extracting byte 0.
+            let s0 = _mm_aesenc_si128(r0, c);
+            let s1 = _mm_aesenc_si128(r1, k);
+            let m = _mm_aesenc_si128(s0, s1);
+            _mm_cvtsi128_si64(_mm_aesenc_si128(m, c)) as usize
         };
         (h & (ENTRY_SETS - 1)) * 2
     }
