@@ -158,6 +158,23 @@ pub(crate) enum Bound {
     /// `crate::output_mode`) that keeps the count at or below [`PART`]:
     /// 57,600 tiles of 8 pixels at 2560x1440.
     Output = 4,
+    /// One of [`OVER`] whose record counts 16-pixel tiles of the render
+    /// size, eight groups each (the final gathers), at an output size that
+    /// does not bound it: as the title made it while every render size the
+    /// title was given in this run keeps the count at or below [`PART`]
+    /// ([`render_bounds`], asked at each dispatch), in parts from then on.
+    /// 51,360 at 1712x960, DLSS quality of 2560x1440.
+    Render = 5,
+}
+
+/// Whether a dispatch of a program of [`Bound::Render`] is executed as the
+/// title made it: eight groups for each 16-pixel tile of the largest render
+/// size the title was given so far (`crate::dlss::most_render_tiles`) are
+/// at most [`PART`]. No with no such size (the title's own upscaler, whose
+/// render size is not known here): in parts, as before. The record then is
+/// what the split would have made its first part, with an empty second.
+pub(crate) fn render_bounds() -> bool {
+    crate::dlss::most_render_tiles().is_some_and(|tiles| tiles.saturating_mul(8) <= u64::from(PART))
 }
 
 /// The programs whose indirect dispatches are executed in parts
@@ -298,11 +315,19 @@ const BOUNDED: &[(&str, Bound)] = &[
 /// Whether an indirect dispatch of program `hash` is executed as the title
 /// made it, and why: every program but those of [`OVER`] that this run's
 /// output size does not bound. Asked where a pipeline is made; the size is
-/// set before the title runs.
+/// set before the title runs. A final gather the output size does not bound
+/// is [`Bound::Render`]: decided at each dispatch.
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
     if let Ok(i) = OVER.binary_search_by(|(h, _)| (*h).cmp(hash)) {
-        let (width, height) = crate::output_mode::selected()?;
-        return (OVER[i].1.most(width, height)? <= u64::from(PART)).then_some(Bound::Output);
+        let over = OVER[i].1;
+        let by_output = crate::output_mode::selected()
+            .and_then(|(width, height)| over.most(width, height))
+            .is_some_and(|most| most <= u64::from(PART));
+        return match over {
+            _ if by_output => Some(Bound::Output),
+            Over::Gather => Some(Bound::Render),
+            _ => None,
+        };
     }
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
 }

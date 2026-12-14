@@ -5528,13 +5528,19 @@ impl State {
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
-        // (`crate::indirect::bounded` says no), else as the title made it.
+        // (`crate::indirect::bounded` says no, or says the render size
+        // bounds it and the render sizes of this run so far do not), else
+        // as the title made it.
         let (based, exempt) = match p.group {
             Some((base, bound)) if kind == DISPATCH && max == 1 && count.is_none() => (Some(base), bound),
             _ => (None, None),
         };
         let parts = based
-            .filter(|_| exempt.is_none())
+            .filter(|_| match exempt {
+                None => true,
+                Some(crate::indirect::Bound::Render) => !crate::indirect::render_bounds(),
+                Some(_) => false,
+            })
             .and_then(|base| Some((base, host_signature(DISPATCH, crate::indirect::PART_BYTES as u32)?)));
         let (split, at) = {
             args.refresh(list, arguments, len);

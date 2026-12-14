@@ -1599,7 +1599,12 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    map_upscaler_mode(picked, caps, larp_hle::dlss::answers())
+    let mode = map_upscaler_mode(picked, caps, larp_hle::dlss::answers());
+    // Any pick but FidelityFX renders at a size the layer did not give.
+    if mode != 7 {
+        larp_hle::dlss::render_size_unknown();
+    }
+    mode
 }
 
 /// The calling thread's block of the title's static thread-local data.

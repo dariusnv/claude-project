@@ -138,6 +138,7 @@ pub fn render_thread_hooked() {
 /// DLSS cannot answer in this run.
 pub fn not_used() {
     NOT_USED.store(true, Relaxed);
+    render_size_unknown();
 }
 
 /// What is asked for is taken while the title runs.
@@ -175,13 +176,21 @@ pub fn render_frame_begins() {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::mips::frame_reset();
-    TAKEN.store(asked_for(), Relaxed);
+    let asked = asked_for();
+    if upscaler_of(asked) == OWN {
+        render_size_unknown();
+    }
+    TAKEN.store(asked, Relaxed);
 }
 
 /// DLSS answers in place of the title's own upscaler (for the detour of its
 /// pick): the layer answers the title's FidelityFX path.
 pub fn answers() -> bool {
-    !NOT_USED.load(Relaxed) && upscaler_of(taken()) != OWN
+    let answers = !NOT_USED.load(Relaxed) && upscaler_of(taken()) != OWN;
+    if !answers {
+        render_size_unknown();
+    }
+    answers
 }
 
 /// The render size on the path DLSS answers for an output of `width` x
@@ -190,7 +199,36 @@ pub fn answers() -> bool {
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let (w, h) = scaled_render_size(width, height, f64::from(f32::from_bits(taken() as u32)));
     LAST_RENDER.store((w as u32 as u64) << 32 | h as u32 as u64, Relaxed);
+    // Before the title has the size: nothing is recorded at it yet.
+    let tiles = |side: i32| u64::from((side.max(0) as u32).div_ceil(GRID as u32));
+    MOST_TILES.fetch_max(tiles(w) * tiles(h), Relaxed);
     (w, h)
+}
+
+/// The most 16-pixel tiles ([`GRID`]) of a render size the title was given
+/// in this run ([`render_size`]): 0 before the first, and `u64::MAX` from
+/// the first time the title was left to a render size of its own
+/// ([`render_size_unknown`]).
+static MOST_TILES: AtomicU64 = AtomicU64::new(0);
+
+/// The title renders at a size of its own from here on, not known here: its
+/// own upscaler was asked for or taken, or its pick is not the FidelityFX
+/// path the layer answers (`apps/larp` `hooks.rs`, `upscaler_mode_picked`).
+/// Told before the title has the answer. For the rest of the run.
+pub fn render_size_unknown() {
+    MOST_TILES.store(u64::MAX, Relaxed);
+}
+
+/// The most 16-pixel tiles of the title's render size at any time of this
+/// run so far, where every render size it had is one the layer gave it;
+/// `None` before the first, and for the rest of the run once the title's
+/// own upscaler answered. It only grows: a list recorded at an earlier,
+/// smaller size is within it too.
+pub(crate) fn most_render_tiles() -> Option<u64> {
+    match MOST_TILES.load(Relaxed) {
+        0 | u64::MAX => None,
+        tiles => Some(tiles),
+    }
 }
 
 /// The render size the title was last given ([`render_size`]); 0 before the first.
