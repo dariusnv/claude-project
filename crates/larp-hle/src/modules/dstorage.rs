@@ -1198,7 +1198,7 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 }
 
 /// The most bytes of a read buffer a thread keeps for its next request.
-const SCRATCH_KEEP: usize = 4 << 20;
+const SCRATCH_KEEP: usize = 16 << 20;
 
 thread_local! {
     /// This thread's kept read buffers ([`Scratch`]): a request holds at most
@@ -1214,7 +1214,7 @@ thread_local! {
 /// instead, which is why every taker fills what it reads ([`read_from`]
 /// fills the whole or fails, [`inflate`] says how far it wrote). Buffers of
 /// up to [`SCRATCH_KEEP`] go back to the thread when the request ends; so a
-/// thread keeps at most twice that, and the 12 workers 96 MiB.
+/// thread keeps at most twice that, and the 12 workers 384 MiB.
 struct Scratch {
     bytes: Vec<u8>,
     len: usize,
