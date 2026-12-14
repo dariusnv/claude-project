@@ -192,6 +192,16 @@ impl Shape {
             start < to && start + self.len.max(1) > from
         }
     }
+
+    /// How far past its start the levels it shows reach: no range from
+    /// there on meets them ([`Shape::meets`]).
+    fn span(&self) -> u64 {
+        if self.runs.len() > 1 {
+            self.runs.iter().map(|&(at, len)| at + len).max().unwrap_or(0)
+        } else {
+            self.len.max(1)
+        }
+    }
 }
 
 /// The footprints of the subresources from `first` on of a texture with
@@ -859,6 +869,11 @@ struct Entry {
 #[derive(Default)]
 struct Registry {
     entries: BTreeMap<u64, Entry>,
+    /// How many entries reach how far past their start ([`Shape::span`]),
+    /// kept by [`Registry::insert_entry`] and [`Registry::remove_entry`]:
+    /// the furthest bounds where an entry that meets a range starts
+    /// ([`Registry::meeting`]).
+    spans: BTreeMap<u64, u32>,
     /// Title slots whose host slot shows a texture of the registry: by
     /// handle the view it was made from, and by address the handles and
     /// textures.
@@ -955,9 +970,30 @@ impl Registry {
     /// behind it (a mip handle's, [`handle_shows`]).
     fn remove_entry(&mut self, address: u64) {
         if let Some(e) = self.entries.remove(&address) {
+            self.span_left(e.shape.span());
             e.hosted.leave();
         }
         self.remove_waiting(address);
+    }
+
+    /// `entry` is the entry at `address` from here on; the one it replaces.
+    fn insert_entry(&mut self, address: u64, entry: Entry) -> Option<Entry> {
+        *self.spans.entry(entry.shape.span()).or_default() += 1;
+        let old = self.entries.insert(address, entry);
+        if let Some(old) = &old {
+            self.span_left(old.shape.span());
+        }
+        old
+    }
+
+    /// An entry reaching `span` left `entries`.
+    fn span_left(&mut self, span: u64) {
+        if let Some(n) = self.spans.get_mut(&span) {
+            *n -= 1;
+            if *n == 0 {
+                self.spans.remove(&span);
+            }
+        }
     }
 
     /// The entries waiting behind `address`'s leave the registry.
@@ -971,10 +1007,14 @@ impl Registry {
         }
     }
 
-    /// The starts of the entries whose range meets `[start, end)`.
+    /// The starts of the entries whose range meets `[start, end)`: of
+    /// those starting before it every one near enough to reach it, not
+    /// the nearest alone (one that ends before the range may start inside
+    /// another that reaches it).
     fn meeting(&self, start: u64, end: u64) -> Vec<u64> {
-        let before = self.entries.range(..start).next_back().filter(|(a, e)| e.shape.meets(**a, start, end)).map(|(a, _)| *a);
-        before.into_iter().chain(self.entries.range(start..end).map(|(a, _)| *a)).collect()
+        let reach = self.spans.last_key_value().map_or(0, |(span, _)| *span);
+        let before = self.entries.range(start.saturating_sub(reach)..start).filter(|(a, e)| e.shape.meets(**a, start, end)).map(|(a, _)| *a);
+        before.chain(self.entries.range(start..end).map(|(a, _)| *a)).collect()
     }
 }
 
@@ -1592,7 +1632,7 @@ pub(crate) fn placed(view: &View) {
         let mut replaced = None;
         if let Some(entry) = entry {
             late.hosted.enter();
-            replaced = r.entries.insert(address, entry);
+            replaced = r.insert_entry(address, entry);
             if let Some(old) = &replaced {
                 old.hosted.leave();
             }
@@ -2435,7 +2475,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
             r.waiting.entry(handle).or_default().push(entry);
             return false;
         }
-        if let Some(old) = r.entries.insert(handle, entry) {
+        if let Some(old) = r.insert_entry(handle, entry) {
             old.hosted.leave();
         }
         if let Some(passed) = r.waiting.remove(&handle) {
@@ -2492,7 +2532,7 @@ fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
     }
     // (A release takes those waiting with the entry. With no entry, this
     // is the handle's first texture.)
-    if let Some(old) = r.entries.insert(handle, entry) {
+    if let Some(old) = r.insert_entry(handle, entry) {
         old.hosted.leave();
     }
     true

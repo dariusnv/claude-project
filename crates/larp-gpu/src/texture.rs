@@ -134,16 +134,22 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     };
     let first = list.first_use(placed as usize);
     // Copied at the list's first use of the view and again after a write
-    // of the source in the list (its last use is then another than this
-    // read). The copy stands where the title reads the view: the source in
+    // of the source in the list: its last use is then another than this
+    // read, or, where a shader read it in between, the list's count of its
+    // writes another than at the last copy (`HostList::alias_behind`).
+    // The copy stands where the title reads the view: the source in
     // a layout shaders read it in, which holds a copy's read
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
-    if !first && !written {
+    let source_copy = crate::resource::host_side(source).map(|(copy, _)| copy);
+    let written = source_copy.as_ref().is_some_and(|copy| list.uses(source, copy, COPY_SOURCE));
+    let (alias_key, source_key) =
+        (std::ptr::from_ref(placed_host) as usize, source_copy.as_ref().map_or(0, |copy| std::sync::Arc::as_ptr(copy) as usize));
+    if !first && !written && !list.alias_behind(alias_key, source_key) {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
+    list.alias_copied(alias_key, source_key);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
