@@ -38,7 +38,8 @@
 //!   card's from its making to the end of the run (the card has 16 GB; the
 //!   buffers are as many as the most pieces alive at once needed, each
 //!   kept once made). Pieces are placed first fit, which keeps them low and
-//!   the buffers few. The memory is not zeroed at the making: a piece's
+//!   the buffers few. The memory (a large buffer's or a piece's own) is not
+//!   zeroed at the making: a piece's
 //!   bytes go up before anything reads them, and what lies past them is
 //!   another piece's or nothing's.
 //! - **A piece** is a range of one: on 256 bytes (a constant view's
@@ -522,7 +523,8 @@ impl State {
     fn new_buffer(&mut self, slots: u32, size: u64, made: Option<ID3D12Resource>) -> Option<u32> {
         let slot = self.slots_for(slots)?;
         let large = made.is_some();
-        let resource = made.or_else(|| crate::host::host()?.uav_buffer(size));
+        // (An own buffer's memory is not zeroed either: module comment.)
+        let resource = made.or_else(|| crate::host::host()?.uav_buffer_not_zeroed(size));
         let Some(resource) = resource else {
             said_once(&SAID_BUFFER, NO_BUFFER);
             return None;
