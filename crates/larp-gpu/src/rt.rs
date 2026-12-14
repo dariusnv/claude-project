@@ -1816,11 +1816,17 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
     // The compacted size when this copy compacts, read once (the card writes it), and the
     // bytes the copy needs: the map is not held over the title's arena entries ([`placed`]).
-    let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
+    // Also the bytes of a new range for the copy's positions, where the destination holds none
+    // that fits them (as chosen under the lock below).
+    let sized = map_read().as_ref().and_then(|m| {
+        let from = m.get(&source)?;
         let compact = (mode == COMPACT && from.compactable).then(|| from.compacted_size()).flatten();
-        (compact, compact.unwrap_or(from.size))
+        let new = from.range.as_ref().map(|f| f.len).filter(|&len| {
+            !m.get(&dest).is_some_and(|s| s.top == from.top && s.range.as_ref().is_some_and(|d| d.len >= len))
+        });
+        Some((compact, compact.unwrap_or(from.size), new))
     });
-    let Some((compact, size)) = sized else {
+    let Some((compact, size, new)) = sized else {
         let old = map().as_mut().and_then(|m| gone(m, dest));
         drop(old);
         return;
@@ -1836,6 +1842,10 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // What the copy takes of the map, under its lock; the copy is recorded with the lock let
         // go and mapped under it again (as in [`record_jobs`]: the title orders a free of `dest`
         // or `source` after its own use of them). A structure taken out drops with no lock held.
+        // A new range for the copy's positions is taken here, before the lock ([`allocate`] may
+        // map memory, as in [`record_jobs`]), used under it only if the destination still holds
+        // none that fits, and dropped after it if not.
+        let mut early = new.and_then(allocate);
         let taken = {
             let mut m = map();
             let m = m.get_or_insert_with(BTreeMap::new);
@@ -1861,7 +1871,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                         |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
                     let range = from_range.as_ref().and_then(|f| {
                         let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
-                        own.or_else(|| allocate(f.len))
+                        own.or_else(|| early.take_if(|r| r.len >= f.len)).or_else(|| allocate(f.len))
                     });
                     if top && from_range.is_some() && range.is_none() {
                         // No room for the instance array: no host structure.
@@ -1884,6 +1894,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         else {
             return;
         };
+        drop(early);
         let (resource, gpu) = (block, dest);
         let how = if compact.is_some() {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
