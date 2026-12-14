@@ -190,11 +190,25 @@ impl Staging {
                 .arenas
                 .iter()
                 .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
-            let Some(i) = free else {
+            if let Some(i) = free {
+                self.arenas[i].as_mut().unwrap().used = 0;
+                self.current = Some(i);
+            } else if let Some((i, _)) = self
+                .arenas
+                .iter()
+                .enumerate()
+                .filter_map(|(i, slot)| {
+                    let a = slot.as_ref()?;
+                    Some((i, ARENA.checked_sub(a.used)?.checked_sub(piece)?))
+                })
+                .min_by_key(|&(_, slack)| slack)
+            {
+                // Append only to virgin bytes past `a.used`; never rewind an
+                // in-flight arena while queued or in-flight copies read its prefix.
+                self.current = Some(i);
+            } else {
                 return Err(want(false));
-            };
-            self.arenas[i].as_mut().unwrap().used = 0;
-            self.current = Some(i);
+            }
         }
         Ok(self.cut_current(piece))
     }
