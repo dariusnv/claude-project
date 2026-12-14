@@ -107,6 +107,7 @@ struct PadState {
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[allow(dead_code)] // layout read by title code
 struct KeyState {
     scan_code: u32,
     code_point: u32,
@@ -120,19 +121,9 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 /// held on the host's keyboard and pads. While the menu takes the input the
 /// title gets pads at rest and no keys. F9 shows and hides the performance
 /// panel (`larp_gpu::hud`), which takes nothing from the title.
-fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
+fn menu_input(pads: &[Option<PadState>; PADS], f9: bool, key_held: u32) -> bool {
     use crate::settings as menu;
-    larp_gpu::hud::key(keys.iter().any(|k| k.virtual_key == 0x78));
-    // Virtual keys: F10, the arrows, Enter, Escape.
-    const KEYS: [(u8, u32); 7] = [
-        (0x79, menu::TOGGLE),
-        (0x26, menu::UP),
-        (0x28, menu::DOWN),
-        (0x25, menu::LEFT),
-        (0x27, menu::RIGHT),
-        (0x0D, menu::APPLY),
-        (0x1B, menu::CLOSE),
-    ];
+    larp_gpu::hud::key(f9);
     const BUTTONS: [(u32, u32); 6] = [
         (UP, menu::UP),
         (DOWN, menu::DOWN),
@@ -141,10 +132,7 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
         (A, menu::APPLY),
         (B, menu::CLOSE),
     ];
-    let mut held = KEYS
-        .iter()
-        .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
-        .fold(0, |all, (_, action)| all | action);
+    let mut held = key_held;
     let mut buttons = 0;
     for pad in pads.iter().flatten() {
         // View + Menu together are a pad's F10.
@@ -441,11 +429,11 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         let pads: [_; PADS] = std::array::from_fn(host::pad);
-        let keys = host::keys();
+        let (f9, key_held) = host::menu_keys(crate::settings::is_open());
         // The title gets pads at rest and no keys while the settings menu
         // or the pipeline progress screen has the input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
-        let events = self.state().poll(&self.devices, pads, keys, blocked);
+        let blocked = menu_input(&pads, f9, key_held) || larp_gpu::pipeline::holding_input();
+        let events = self.state().poll(&self.devices, pads, blocked);
         self.deliver(events);
     }
 
@@ -489,21 +477,21 @@ impl State {
         &mut self,
         devices: &[Device; DEVICES],
         mut pads: [Option<PadState>; PADS],
-        mut keys: Vec<KeyState>,
         blocked: bool,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
-            keys.clear();
         }
         // While no slot has a pad the title still finds one, at rest.
         let stand_in = pads.iter().all(Option::is_none).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([stand_in]).enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        // Keep the keyboard device registered with a single empty reading;
+        // the game is played on XInput and never receives host keys.
+        self.update(devices, KEYBOARD, Some(Value::Keys(Vec::new())), now, &mut events);
         events
     }
 
@@ -1077,9 +1065,7 @@ mod host {
     use std::sync::atomic::AtomicBool;
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
-    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
         XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
@@ -1195,29 +1181,32 @@ mod host {
         }
     }
 
-    /// Keys held down while our process has focus, none without it.
-    pub(super) fn keys() -> Vec<KeyState> {
+    /// Menu and HUD keys held while our process has focus: F9 and F10 always,
+    /// plus arrows, Enter and Escape only while the F10 settings menu is open.
+    pub(super) fn menu_keys(menu_open: bool) -> (bool, u32) {
         if !focused() {
-            return Vec::new();
+            return (false, 0);
         }
-        // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
-        let held = (0x08..=0xFE_u8)
-            .filter(|vk| !(0x10..=0x12).contains(vk))
-            // SAFETY: plain queries.
-            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-        key_states(held)
-    }
-
-    fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
-        held.map(|vk| KeyState {
-            // SAFETY: plain query.
-            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
-            virtual_key: vk,
-            // shortcut: no characters (code point 0);
-            // the title reads scan codes and virtual keys only.
-            ..Default::default()
-        })
-        .collect()
+        // SAFETY: plain queries.
+        let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+        let f9 = down(0x78);
+        let mut held = if down(0x79) { crate::settings::TOGGLE } else { 0 };
+        if menu_open {
+            const NAV: [(i32, u32); 6] = [
+                (0x26, crate::settings::UP),
+                (0x28, crate::settings::DOWN),
+                (0x25, crate::settings::LEFT),
+                (0x27, crate::settings::RIGHT),
+                (0x0D, crate::settings::APPLY),
+                (0x1B, crate::settings::CLOSE),
+            ];
+            for (vk, action) in NAV {
+                if down(vk) {
+                    held |= action;
+                }
+            }
+        }
+        (f9, held)
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
