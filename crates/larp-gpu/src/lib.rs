@@ -35,6 +35,7 @@ mod bufobj;
 pub mod slotfree;
 pub mod bvh;
 pub mod dlss;
+pub mod dlssfg;
 pub mod console;
 pub mod copyback;
 pub mod density;

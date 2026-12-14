@@ -39,7 +39,7 @@
 //! virtual functions ([`Map`]).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -348,7 +348,9 @@ const SET_U32: usize = 4;
 const SET_I32: usize = 3;
 const SET_F32: usize = 6;
 const SET_D3D12: usize = 1;
+const SET_POINTER: usize = 0;
 const GET_I32: usize = 11;
+const GET_U32: usize = 12;
 
 /// A parameter map of NGX's.
 #[derive(Clone, Copy)]
@@ -410,10 +412,25 @@ impl Map {
     pub(crate) fn get_i32(&self, name: &std::ffi::CStr) -> Option<i32> {
         self.get(GET_I32, name).map(|v| v as u32 as i32)
     }
+
+    pub(crate) fn get_u32(&self, name: &std::ffi::CStr) -> Option<u32> {
+        self.get(GET_U32, name).map(|v| v as u32)
+    }
+
+    /// A pointer NGX reads at the next evaluation (a matrix): `value` lives
+    /// until that returns.
+    pub(crate) fn set_pointer(&self, name: &std::ffi::CStr, value: *const c_void) {
+        // SAFETY: as `set_u32`.
+        let f: unsafe extern "C" fn(*mut Params, *const u8, *const c_void) =
+            unsafe { std::mem::transmute(self.slot(SET_POINTER)) };
+        // SAFETY: as `set_u32`.
+        unsafe { f(self.params, name.as_ptr().cast(), value) };
+    }
 }
 
 /// The core's functions and what init gave.
 pub(crate) struct Ngx {
+    pub(crate) capability: GetParams,
     pub(crate) allocate: GetParams,
     pub(crate) destroy: DestroyParams,
     pub(crate) create: CreateFeature,
@@ -427,6 +444,21 @@ unsafe impl Send for Ngx {}
 unsafe impl Sync for Ngx {}
 
 static NGX: OnceLock<Ngx> = OnceLock::new();
+
+/// The core, once [`prepare`] made it ready.
+pub(crate) fn ngx() -> Option<&'static Ngx> {
+    NGX.get()
+}
+
+/// What else of NGX's is on besides the upscaler, a bit each: one byte the
+/// answer to the title's upscaler dispatch ([`dispatch`]) and the present
+/// (`crate::host::Host::present`) each test once, and all that is left of
+/// such a thing while it is off.
+pub(crate) static EXTRAS: AtomicU8 = AtomicU8::new(0);
+
+/// [`EXTRAS`]: frame generation (`crate::dlssfg`), from when a count is
+/// asked for until the present that takes it down.
+pub(crate) const EXTRA_FRAMES: u8 = 1 << 0;
 
 /// NGX's calls are not thread-safe: every one goes under this.
 static LOCK: Mutex<()> = Mutex::new(());
@@ -599,6 +631,7 @@ pub fn prepare() -> Result<(), String> {
         ));
     }
     let _ = NGX.set(Ngx {
+        capability: get_capability,
         allocate,
         destroy,
         create,
@@ -986,6 +1019,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
+    // (The names below are the host copies' from here on.)
+    let title = (depth, vectors);
     crate::list::with_state(title_list, |list, state| {
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         // A resource the title named has no host copy: nothing is recorded,
@@ -1096,6 +1131,25 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         list.hold(Box::new(feature));
         if succeeded(result) {
             code = FFX_OK;
+            // Frame generation, while it is on, takes the frame's depth
+            // and motion vectors here.
+            if EXTRAS.load(Relaxed) & EXTRA_FRAMES != 0 {
+                crate::dlssfg::dispatched(list, &crate::dlssfg::Dispatched {
+                    depth: title.0,
+                    vectors: title.1,
+                    render,
+                    upscale,
+                    vectors_scale: scale,
+                    jitter,
+                    reset,
+                    // `cameraNear`, `cameraFar`, `cameraFovAngleVertical`.
+                    planes: [read(desc, 0x19C), read(desc, 0x1A0)],
+                    fov: read(desc, 0x1A4),
+                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                    vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                });
+            }
         } else {
             once_failed(&EVALUATE_FAILED, "evaluating", result);
         }

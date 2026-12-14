@@ -7517,8 +7517,16 @@ impl Host {
     /// list and does not reset it before the submission whose number comes
     /// back has finished ([`FINISHED`]).
     fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
-        late_threads();
         self.sweep(true);
+        self.fly_own(list, textures).0
+    }
+
+    /// [`Host::execute_own`] without the sweep before it, for a list of
+    /// frame generation's (`crate::dlssfg`), whose pacer sends between the
+    /// title's submissions: the submission's number, and the graphics
+    /// fence's value behind the list.
+    pub(crate) fn fly_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> (u64, u64) {
+        late_threads();
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let number = active.advance_started();
@@ -7557,13 +7565,35 @@ impl Host {
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
-        number
+        (number, fence)
+    }
+
+    /// The graphics queue's fence, signalled behind what goes to it, and
+    /// the value the card has reached.
+    pub(crate) fn graphics_fence(&self) -> &ID3D12Fence {
+        &self.fences[crate::queues::GRAPHICS]
+    }
+
+    pub(crate) fn graphics_done(&self) -> u64 {
+        // SAFETY: a plain query.
+        unsafe { self.graphics_fence().GetCompletedValue() }
+    }
+
+    /// Presents `swap_chain` for frame generation (`crate::dlssfg`), whose
+    /// pacer presents from its own thread while the title's threads send
+    /// lists: in turn with the submissions, since a present works on the
+    /// graphics queue too. Not from inside a submission.
+    pub(crate) fn present_in_turn(&self, swap_chain: &IDXGISwapChain3) {
+        let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the caller's swap chain, whose current buffer a list on
+        // the queue has written.
+        let _ = unsafe { swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING) };
     }
 
     /// Runs [`sweep`] outside `self.submitted.lock()` before a submission starts:
     /// immediately when no flights are in the air, or after [`SWEEP_SETTLE_MS`]
     /// while flights stay in the air.
-    fn sweep(&self, late: bool) {
+    pub(crate) fn sweep(&self, late: bool) {
         tick();
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -10223,6 +10253,13 @@ impl Host {
         // otherwise it is drawn through `planes`.
         let whole = own == (width, height);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        // Frame generation, while it is on (`crate::dlssfg`): the picture
+        // is shown by it, behind the frames generated before it.
+        if crate::dlss::EXTRAS.load(Ordering::Relaxed) & crate::dlss::EXTRA_FRAMES != 0
+            && self.present_generated(&mut presenter, shown, &over, (width, height), format, whole)
+        {
+            return Some(());
+        }
         // The window the swap chain was made for can be destroyed after it
         // (#1325: the title's first window went at frame 3 and another took
         // its place). Presents to a dead window show nothing, so the visible
@@ -10353,6 +10390,37 @@ impl Host {
             }
             Some(())
         }
+    }
+
+    /// [`Host::present`] with frame generation on: true if it showed the
+    /// picture. Where the swap chain is not there yet or is about to be
+    /// made again (another window, size or format), frame generation lets
+    /// go of it and the plain present makes it.
+    #[cold]
+    fn present_generated(
+        &self,
+        presenter: &mut Option<Presenter>,
+        shown: &crate::resource::HostTexture,
+        over: &[crate::dlssfg::Over],
+        (width, height): (u32, u32),
+        format: DXGI_FORMAT,
+        whole: bool,
+    ) -> bool {
+        let Some(p) = presenter.as_mut().filter(|p| window_alive(p.hwnd) && (p.width, p.height, p.format) == (width, height, format))
+        else {
+            crate::dlssfg::before_resize();
+            return false;
+        };
+        if !crate::dlssfg::present(self, &p.swap_chain, shown, over, [width, height], format, whole) {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if now.saturating_duration_since(p.sampled) >= std::time::Duration::from_secs(5) {
+            p.sampled = now;
+            // The memory worker's figures, sampled off this thread.
+            crate::ahead::sample_soon();
+        }
+        true
     }
 
     fn presenter(

@@ -1041,6 +1041,29 @@ impl AudioMixUnlock {
     }
 }
 
+/// The title's viewport records (`g_frame_viewports_q`), from which its
+/// post-processing pass takes the planes and the field of view it gives
+/// its upscaler: the camera of the frame being drawn, for frame generation
+/// (`larp_gpu::dlssfg`).
+#[derive(Debug, Clone, Copy)]
+pub struct Viewports {
+    /// Offset in the image of the records, and the size of one.
+    pub table: usize,
+    pub record: usize,
+    /// Offsets in the image of the two indices of the record in use (two
+    /// dwords): the first for a thread whose flags have none of
+    /// `thread_mask`, the second for the others (the threads that draw).
+    pub index: [usize; 2],
+    /// The thread's flags in the title's static TLS block.
+    pub thread_flags: usize,
+    pub thread_mask: u32,
+    /// In a record: the camera matrix (sixteen floats: the rows right, up,
+    /// back and position in the world), and the near and far distance, the
+    /// vertical field of view in degrees and the aspect (four floats).
+    pub camera: usize,
+    pub perspective: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1082,6 +1105,7 @@ pub struct Hooks {
     pub record_set_guard: Option<RecordSetGuard>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
+    pub viewports: Option<Viewports>,
     /// `xmem_alloc_wc_256_or_break(size) -> address`: a block of ray-tracing structure memory
     /// from the write-combined heap (it calls `xmem_alloc_bvh_q(size, 1)` and breaks on a null
     /// return). Its callers: the structure arena's block (`xmem_bvh_arena_create_q`), each top
@@ -1458,6 +1482,17 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
     }),
     subrender: Some(&crate::subrender::SUBRENDER),
+    viewports: Some(Viewports {
+        // g_frame_viewports_q; g_frame_render_thread +0x58 and +0x5C, as
+        // pass_postfx_chain_q picks between them.
+        table: 0xA94_BBB0,
+        record: 0x730,
+        index: [0xA21_0D10, 0xA21_0D14],
+        thread_flags: 0x12D8,
+        thread_mask: 0x26,
+        camera: 0xC0,
+        perspective: 0x6D0,
+    }),
     capacities: Some(Capacities {
         wc_heap: [(0x618_6268, 0x4FD0_0000), (0x618_62B8, 0x8970_0000)],
         wc_heap_allocator: 0x71C_2808,

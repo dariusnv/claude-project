@@ -209,7 +209,11 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     for (symbol, entry) in imports {
         image.hook_import(DLL, symbol, entry)?;
     }
-    crate::hooks::upscaler_mode(image.base(), &mode);
+    // The title's camera, for frame generation (off until asked for in
+    // the settings menu).
+    if crate::hooks::upscaler_mode(image.base(), &mode) {
+        crate::hooks::camera_source(hash, image.base());
+    }
     Ok(())
 }
 
