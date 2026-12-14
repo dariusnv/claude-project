@@ -44,7 +44,11 @@
 //! at once in the last [`MOST_HELD`] to twice that ([`Most`]), so a burst of
 //! uploads that comes again (streaming after a turn of the camera or a zoom)
 //! finds the heaps of the last one. The host's RAM floor still takes them
-//! ([`trim_one`]).
+//! ([`trim_one`]). A heap that goes, of any kind, is released by
+//! `crate::ahead`'s thread, not by the thread that found it empty (the one
+//! that submits, or one that destroys a buffer): at most [`HANDED_MOST`]
+//! wait for it, and one beyond them is released where it was found
+//! ([`release`]).
 //!
 //! **Heaps made ahead.** Where no heap of upload memory, or of the card's
 //! memory, has a free piece of [`MOST`] bytes left, the next one is made by
@@ -510,8 +514,8 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
     Step::Done
 }
 
-/// Upload heaps handed to the thread of memory made ahead for their release, and those it is
-/// releasing now. A leaf lock.
+/// Emptied heaps of any kind handed to the thread of memory made ahead for their release, and
+/// those it is releasing now. A leaf lock.
 struct Handed {
     queue: Vec<ID3D12Heap>,
     releasing: usize,
@@ -519,7 +523,7 @@ struct Handed {
 
 static HANDED: Mutex<Handed> = Mutex::new(Handed { queue: Vec::new(), releasing: 0 });
 
-/// At most this many upload heaps wait for their release or are being released (512 MiB).
+/// At most this many heaps wait for their release or are being released (512 MiB).
 const HANDED_MOST: usize = 4;
 
 fn handed() -> std::sync::MutexGuard<'static, Handed> {
@@ -531,7 +535,7 @@ fn has_slot(h: &Handed) -> bool {
     h.queue.len() + h.releasing < HANDED_MOST
 }
 
-/// An emptied upload heap, out of `POOLS` (the caller let the lock go): to the thread of memory
+/// An emptied heap, out of `POOLS` (the caller let the lock go): to the thread of memory
 /// made ahead if it runs and has a slot, released here otherwise (as before).
 fn hand_or_release(heap: ID3D12Heap) {
     let left = if crate::ahead::running() {
@@ -562,7 +566,7 @@ impl Drop for Slot {
     }
 }
 
-/// `crate::ahead`'s job: one upload heap handed over is released; more to do while others wait.
+/// `crate::ahead`'s job: one heap handed over is released; more to do while others wait.
 pub(crate) fn release_one() -> crate::ahead::Step {
     let heap = {
         let mut h = handed();
@@ -573,6 +577,22 @@ pub(crate) fn release_one() -> crate::ahead::Step {
     let _slot = Slot;
     drop(heap);
     if handed().queue.is_empty() { crate::ahead::Step::Done } else { crate::ahead::Step::More }
+}
+
+/// An emptied heap of `kind` goes back to the host, with no lock held. The host's release of a
+/// heap is a driver call of tens of milliseconds, and the threads that get here are the one that
+/// submits ([`trim_idle`], from `host::sweep`) and whichever destroys a buffer ([`put_back`]): so
+/// the heap is handed to the thread of memory made ahead ([`hand_or_release`]; vodka v0.7.3
+/// `8ae22b02`, which hands every kind's heaps to a thread of their own, where only upload
+/// memory's were). `short`: the host refused a heap of the kind of late, so the memory is given
+/// back before the caller returns, as before, and the make allowed again finds it; upload
+/// memory's are handed over all the same, as they were.
+fn release(kind: usize, heap: ID3D12Heap, short: bool) {
+    if short && kind != Kind::Upload as usize {
+        drop(heap);
+    } else {
+        hand_or_release(heap);
+    }
 }
 
 /// Under the host's RAM floor: one empty upload heap beyond the kind's one spare is taken out and
@@ -703,13 +723,15 @@ fn put_back_locked<H>(
 /// empty heaps but the spare go at once, not after the hold: the title's
 /// own memory needs the room more than the next buffers do. A card heap
 /// released here lets the kind be made again at once, as one released by
-/// [`put_back`] does. Skips a kind whose lock is contended.
+/// [`put_back`] does. Skips a kind whose lock is contended. The heaps
+/// taken out are released by the thread of memory made ahead ([`release`]):
+/// this runs on the thread that submits.
 pub(crate) fn trim_idle() {
     let mut now = None;
     // Asked before any pool's lock is taken.
     let card_over = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
     for kind in 0..POOLS.len() {
-        let released = {
+        let (released, short) = {
             let Ok(mut pool) = POOLS[kind].try_lock() else { continue };
             if pool.heaps.iter().filter(|h| h.as_ref().is_some_and(Heap::empty)).count() <= 1 {
                 continue;
@@ -717,17 +739,14 @@ pub(crate) fn trim_idle() {
             let now = *now.get_or_insert_with(std::time::Instant::now);
             let hold = if kind == Kind::Card as usize && card_over { std::time::Duration::ZERO } else { PC_EMPTY_HOLD };
             let released = take_expired_extra_empty(&mut pool, kind, now, hold);
+            let short = pool.refused_at.is_some();
             if kind == Kind::Card as usize && !released.is_empty() {
                 pool.refused_at = None;
             }
-            released
+            (released, short)
         };
         for h in released {
-            if kind == Kind::Upload as usize {
-                hand_or_release(h.heap);
-            } else {
-                drop(h);
-            }
+            release(kind, h.heap, short);
         }
     }
 }
@@ -737,23 +756,20 @@ pub(crate) fn trim_idle() {
 /// `put_back` or periodic [`trim_idle`]); a `Kind::Card` heap it leaves empty
 /// beyond [`CARD_EMPTY_MOST`] empty ones is released at once.
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
-    let released = {
+    let (released, short) = {
         let mut pool = pool(kind);
         let released = put_back_locked(&mut pool, kind, heap, at, len, std::time::Instant::now);
         // Memory given back to the host: a heap of the kind may be made again at once.
+        let short = pool.refused_at.is_some();
         if !released.is_empty() {
             pool.refused_at = None;
         }
-        released
+        (released, short)
     };
     // Released outside the lock (the host's release of the heap waits in the
-    // driver): an upload heap by the thread of memory made ahead where it runs.
+    // driver), by the thread of memory made ahead where it runs.
     for h in released {
-        if kind == Kind::Upload as usize {
-            hand_or_release(h.heap);
-        } else {
-            drop(h.heap);
-        }
+        release(kind, h.heap, short);
     }
 }
 

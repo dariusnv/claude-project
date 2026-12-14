@@ -39,7 +39,7 @@ pub(crate) enum Job {
     /// The next heap of the streamed textures' pools (`crate::texheap`): the thread that places a
     /// texture waits for it.
     TextureHeap = 7,
-    /// An emptied upload heap released (`crate::heaps`), one a pass.
+    /// An emptied buffer heap released (`crate::heaps`), one a pass.
     Release = 8,
     /// Sample the host's RAM state (and trim kept upload heaps below its floor).
     Stats = 9,
