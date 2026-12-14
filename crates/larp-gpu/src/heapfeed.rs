@@ -809,6 +809,19 @@ pub fn written(address: usize, len: usize) {
             let (from, to) = (address.max(start), end.min(stop));
             let mut own = [(0, 0); OWN_MOST];
             let pieces = match own_now(&mut own) {
+                // Clear of the card's own ranges, as nearly every
+                // announcement is: its bytes go as one piece, with no list
+                // of pieces made. (The list came back from `outside` as one
+                // 64-byte load of what 8-byte stores had just written, which
+                // waits for every store before it to reach memory, the
+                // title's own of the range among them: 0.7 ms a frame
+                // summed over the job threads at that one load.)
+                Some(n) if own[..n].iter().all(|&(a, b)| to <= a || from >= b) => {
+                    take(from, (mapped + (from - start)) as *mut u8, to - from);
+                    // SAFETY: a plain store fence ([`write_through`]).
+                    unsafe { core::arch::x86_64::_mm_sfence() };
+                    return;
+                }
                 Some(n) => outside(from, to, &own[..n]),
                 None => outside(from, to, &feed().cards_own),
             };
