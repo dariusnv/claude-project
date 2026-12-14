@@ -56,6 +56,9 @@
 //! alive and [`SLACK`]) and their next heap made ahead. Their heaps take none
 //! of the card's budget; none is made below the host's RAM floor
 //! (`crate::ahead::ram_ok`), where each copy is committed, as before.
+//! A mirrored copy over [`LARGEST`], up to 32 MiB, was still committed: those
+//! are placed in a second pool of the PC's memory ([`Pool::SharedLarge`]) of
+//! the larger heaps' shape ([`LARGE`]), under the same rules.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -85,7 +88,7 @@ struct Shape {
 /// Of the copies of [`LARGEST`] or less. (One that does not fit leaves less
 /// than its own bytes unused: the heap placed in is always let go for it.)
 const SMALL: Shape = Shape { heap: HEAP, largest: LARGEST, tail: LARGEST };
-/// Of the larger copies in the card's memory ([`Pool::CardLarge`]): a heap
+/// Of the larger copies ([`Pool::CardLarge`], [`Pool::SharedLarge`]): a heap
 /// holds two of the largest, and an eighth of it at most is left unused.
 const LARGE: Shape = Shape { heap: 64 << 20, largest: 32 << 20, tail: 8 << 20 };
 
@@ -118,14 +121,18 @@ enum Pool {
     /// The card's memory, in larger heaps ([`LARGE`]): the card's sides of
     /// big title buffers' copies, and buffer objects' copies over [`LARGEST`].
     CardLarge = 2,
+    /// The PC's memory as [`Pool::Shared`]'s, in larger heaps ([`LARGE`]):
+    /// title buffers' mirrored copies over [`LARGEST`].
+    SharedLarge = 3,
 }
-const POOLS: usize = 3;
+const POOLS: usize = 4;
 
 impl Pool {
     /// The pool a copy of `size` bytes of `kind` is placed in.
     fn of(kind: CopyKind, size: u64) -> Pool {
         match kind {
-            CopyKind::Mirrored => Pool::Shared,
+            CopyKind::Mirrored if size <= LARGEST => Pool::Shared,
+            CopyKind::Mirrored => Pool::SharedLarge,
             CopyKind::Owned => Pool::Card,
             CopyKind::Uploaded if size <= LARGEST => Pool::Card,
             CopyKind::Uploaded | CopyKind::CardSide => Pool::CardLarge,
@@ -135,8 +142,14 @@ impl Pool {
     fn shape(self) -> Shape {
         match self {
             Pool::Card | Pool::Shared => SMALL,
-            Pool::CardLarge => LARGE,
+            Pool::CardLarge | Pool::SharedLarge => LARGE,
         }
+    }
+
+    /// Whether its heaps are in the PC's memory: none of the card's budget,
+    /// and none made below the host's RAM floor.
+    fn in_pc_memory(self) -> bool {
+        matches!(self, Pool::Shared | Pool::SharedLarge)
     }
 
     fn counts(self) -> &'static Counts {
@@ -153,6 +166,7 @@ impl Pool {
             Pool::Card => crate::ahead::Job::CopiesHeap,
             Pool::Shared => crate::ahead::Job::SharedCopiesHeap,
             Pool::CardLarge => crate::ahead::Job::LargeCopiesHeap,
+            Pool::SharedLarge => crate::ahead::Job::SharedLargeCopiesHeap,
         }
     }
 }
@@ -397,6 +411,7 @@ static SLABS: [Mutex<Slabs<ID3D12Heap>>; POOLS] = [
     Mutex::new(Slabs::new(&COUNTS[Pool::Card as usize], SMALL)),
     Mutex::new(Slabs::new(&COUNTS[Pool::Shared as usize], SMALL)),
     Mutex::new(Slabs::new(&COUNTS[Pool::CardLarge as usize], LARGE)),
+    Mutex::new(Slabs::new(&COUNTS[Pool::SharedLarge as usize], LARGE)),
 ];
 
 /// A heap and an offset in it, never placed before, for a buffer of
@@ -485,6 +500,12 @@ pub(crate) fn make_large_ahead() -> crate::ahead::Step {
     make_ahead_in(Pool::CardLarge)
 }
 
+/// `crate::ahead`'s job `SharedLargeCopiesHeap`: the next heap for mirrored
+/// copies over [`LARGEST`].
+pub(crate) fn make_shared_large_ahead() -> crate::ahead::Step {
+    make_ahead_in(Pool::SharedLarge)
+}
+
 /// The next heap of `pool`, made ahead and installed as `next`, if one is
 /// still wanted and may be made.
 ///
@@ -502,7 +523,7 @@ fn make_ahead_in(pool: Pool) -> crate::ahead::Step {
     use crate::cardmem::Reserve;
     let heap_bytes = pool.shape().heap;
     let Some(reason) = pool.slabs().wanted() else { return Step::Done };
-    let reservation = if pool == Pool::Shared {
+    let reservation = if pool.in_pc_memory() {
         if !crate::ahead::ram_ok() {
             return Step::Done;
         }
@@ -562,7 +583,7 @@ fn make(pool: Pool) -> Option<ID3D12Heap> {
             D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             crate::residency::Priority::Elevated,
         ),
-        Pool::Shared => (
+        Pool::Shared | Pool::SharedLarge => (
             D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_CUSTOM,
                 CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,

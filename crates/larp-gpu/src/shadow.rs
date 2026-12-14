@@ -4407,8 +4407,9 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// for a big one with `cards`, a buffer in the card's memory that shaders
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 ///
-/// The buffer in the PC's memory, of 1 MiB or less, is placed in a heap
-/// shared with other such copies, in a range never placed before
+/// The buffer in the PC's memory, of 32 MiB or less, is placed in a heap
+/// shared with other such copies (those of 1 MiB or less in heaps of their
+/// own), in a range never placed before
 /// (`crate::ownedslab`): zeroed, as the committed one is, of the same
 /// description, state and memory, and mapped whole
 /// (`Host::shared_buffer_from`). Else, or with no room, it is committed.
