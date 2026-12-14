@@ -22,7 +22,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -1131,7 +1130,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<(), HRESULT>
             Some(read_file_bytes(request).map_err(|hr| fail(hr))?)
         } else { None };
         return into_destination(request, into, size, |out| {
-            if let Some(data) = &bytes { out.copy_from_slice(data); }
+            if let Some(data) = &bytes { out.copy_from_slice(&data[..]); }
             else { read_from(request, out)?; }
             Ok(size)
         })
@@ -1195,15 +1194,98 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
+/// The most bytes of a read buffer a thread keeps for its next request.
+const SCRATCH_KEEP: usize = 4 << 20;
+
+thread_local! {
+    /// This thread's kept read buffers ([`Scratch`]): a request holds at most
+    /// two at once, its source and what zlib inflates it to before BCPack.
+    static SCRATCH: std::cell::RefCell<[Vec<u8>; 2]> = const { std::cell::RefCell::new([Vec::new(), Vec::new()]) };
+}
+
+/// A request's read buffer: `len` bytes its taker writes before it reads
+/// them, in a buffer this thread kept from an earlier request where one is
+/// long enough (larpcity #6506's reuse, without its process-wide budget).
+/// A request made and zeroed its buffers anew, megabytes of them at a time
+/// while the title streams; a kept buffer holds an earlier request's bytes
+/// instead, which is why every taker fills what it reads ([`read_from`]
+/// fills the whole or fails, [`inflate`] says how far it wrote). Buffers of
+/// up to [`SCRATCH_KEEP`] go back to the thread when the request ends; so a
+/// thread keeps at most twice that, and the 12 workers 96 MiB.
+struct Scratch {
+    bytes: Vec<u8>,
+    len: usize,
+}
+
+impl Scratch {
+    fn take(len: usize) -> Scratch {
+        let kept = SCRATCH.try_with(|kept| {
+            // The shorter of those long enough: the longer stays for a longer ask.
+            let mut kept = kept.borrow_mut();
+            let i = (0..2).filter(|&i| kept[i].len() >= len).min_by_key(|&i| kept[i].len())?;
+            Some(std::mem::take(&mut kept[i]))
+        });
+        match kept {
+            Ok(Some(bytes)) => Scratch { bytes, len },
+            _ => Scratch { bytes: vec![0; len], len },
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if self.bytes.is_empty() || self.bytes.len() > SCRATCH_KEEP {
+            return;
+        }
+        let bytes = std::mem::take(&mut self.bytes);
+        let _ = SCRATCH.try_with(|kept| {
+            // In place of the shorter of the two kept, if it is shorter.
+            let mut kept = kept.borrow_mut();
+            let i = usize::from(kept[1].len() < kept[0].len());
+            if kept[i].len() < bytes.len() {
+                kept[i] = bytes;
+            }
+        });
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes[..self.len]
+    }
+}
+
+/// A compressed request's source: the title's memory, or a buffer of ours.
+enum Source {
+    Title(&'static [u8]),
+    Ours(Scratch),
+}
+
+impl std::ops::Deref for Source {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Source::Title(bytes) => bytes,
+            Source::Ours(bytes) => bytes,
+        }
+    }
+}
+
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<Source, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr))?;
-        packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        let mut packed = Scratch::take(request.intermediate_size as usize);
+        packed.len = inflate(&source, &mut packed).map_err(|hr| fail(request, hr))?;
+        return Ok(Source::Ours(packed));
     }
     Ok(source)
 }
@@ -1275,10 +1357,10 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
 /// Reads `request.source_size` bytes from `request.source` (`File`) after checking
 /// the requested `[offset, offset + source_size)` lies within the file's length so
 /// past-EOF requests never allocate multi-GiB scratch buffers before failing.
-fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
+fn read_file_bytes(request: &Request) -> Result<Scratch, HRESULT> {
     let size = request.source_size as usize;
     if size == 0 {
-        return Ok(Vec::new());
+        return Ok(Scratch { bytes: Vec::new(), len: 0 });
     }
     // SAFETY: a file object we created; `QueuedRequest` holds a reference on
     // it until the request finishes.
@@ -1291,21 +1373,21 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     {
         return Err(END_OF_FILE);
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = Scratch::take(size);
     read_from(request, &mut bytes)?;
     Ok(bytes)
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<Source, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(Source::Title(bytes));
     }
-    Ok(Cow::Owned(read_file_bytes(request)?))
+    Ok(Source::Ours(read_file_bytes(request)?))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
