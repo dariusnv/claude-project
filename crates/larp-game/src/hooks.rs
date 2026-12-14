@@ -260,13 +260,11 @@ pub struct Capacities {
     /// heap's size, +88 the bytes handed out (what its entry +0x60
     /// returns), +128 the largest allocation made.
     pub wc_heap_allocator: usize,
-    /// `xmem_extheap_alloc_vfn(allocator, size, align) -> address` and
-    /// `xmem_extheap_free_vfn(allocator, address)`: the two entries of the
-    /// allocator's class (the heap's object and the ray-tracing structure
-    /// arena's) that every allocation and every free of the heap ends in;
-    /// the alloc returns 0 when no range fits, the free takes no size.
+    /// `xmem_extheap_alloc_vfn(allocator, size, align) -> address`: the entry
+    /// of the allocator's class (the heap's object and the ray-tracing
+    /// structure arena's) that every allocation of the heap ends in; returns
+    /// 0 when no range fits.
     pub wc_heap_alloc: Function,
-    pub wc_heap_free: Function,
     /// The alias pool's count of 64 KiB pages, Series S then Series X: the
     /// instruction that loads it (`mov eax, imm32`, `mov esi, imm32`, in
     /// the pool's page allocation called from `rdev_graphics_init_q`), its
@@ -1502,8 +1500,6 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
             rip_relative: &[],
         },
-        // Three pushes and the frame's allocation.
-        wc_heap_free: Function { rva: 0x53E_A000, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
         alias_pages: [(0x1D4_88AC, 0xB8, 0x1290), (0x1D4_88B1, 0xBE, 0x2C60)],
         alias_page_table: 0x75E_AEE0,
         alias_page_table_uses: [

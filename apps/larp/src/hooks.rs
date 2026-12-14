@@ -119,13 +119,13 @@ const WC_HEAP: u64 = 0xF000_0000;
 /// (2 GiB): the title turns the count into bytes in 32 bits.
 const ALIAS_PAGES: u32 = 0x8000;
 
-/// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
+/// `xmem_extheap_alloc_vfn` as it was.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
-static WC_HEAP_FREE: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `xmem_extheap_alloc_vfn(allocator, size, align)`: the
-/// function as it was, then the pages of what it handed out are committed
-/// if the allocator is the write-combined heap's (`larp_gpu::wcdemand`).
+/// function as it was, then any uncommitted pages of what it handed out
+/// are committed if the allocator is the write-combined heap's
+/// (`larp_gpu::wcdemand`).
 extern "system" fn wc_heap_alloc(allocator: u64, size: u64, align: u64) -> u64 {
     // SAFETY: the function as it was, with its arguments.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
@@ -133,16 +133,6 @@ extern "system" fn wc_heap_alloc(allocator: u64, size: u64, align: u64) -> u64 {
     let at = original(allocator, size, align);
     larp_hle::wcdemand::allocated(allocator as usize, at as usize, size as usize);
     at
-}
-
-/// In place of `xmem_extheap_free_vfn(allocator, address)`: the pages only
-/// this allocation holds are given back, then the function as it was.
-extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
-    larp_hle::wcdemand::freeing(allocator as usize, at as usize);
-    // SAFETY: the function as it was, with its arguments; its `rax` is passed back.
-    let original: extern "system" fn(u64, u64) -> u64 =
-        unsafe { std::mem::transmute(WC_HEAP_FREE.load(Ordering::Acquire)) };
-    original(allocator, at)
 }
 
 /// Gives the title's write-combined heap and its alias pool room past the
@@ -165,34 +155,18 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
         return;
     };
-    // The heap committed as it is used: both entries hooked, or the heap
+    // The heap committed as it is used: alloc entry hooked, or the heap
     // stays the title's own commit (at the size patched below).
-    let entries = [
-        ("xmem_extheap_alloc_vfn", c.wc_heap_alloc, wc_heap_alloc as *const () as usize, &WC_HEAP_ALLOC),
-        ("xmem_extheap_free_vfn", c.wc_heap_free, wc_heap_free as *const () as usize, &WC_HEAP_FREE),
-    ];
-    // SAFETY: the image is mapped at `base`; each entry's bytes are read.
-    let differs = entries
-        .iter()
-        .find(|(_, f, ..)| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry);
-    match differs {
-        Some((name, f, ..)) => tracing::warn!("hook: {name} at title+{:#x} is not the code the table names", f.rva),
-        None => {
-            // SAFETY: the table is for this exact image (its hash), mapped at `base`, its
-            // entries compared above, and no title code runs yet. The alloc's detour goes
-            // first: alone it commits pages that are committed already.
-            let placed = entries.iter().all(|&(name, f, hook, original)| {
-                match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-                    Ok(()) => true,
-                    Err(e) => {
-                        tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
-                        false
-                    }
-                }
-            });
-            if placed {
-                larp_hle::wcdemand::arm(base + c.wc_heap_allocator);
-            }
+    let f = c.wc_heap_alloc;
+    // SAFETY: the image is mapped at `base`; the entry's bytes are read.
+    if unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry {
+        tracing::warn!("hook: xmem_extheap_alloc_vfn at title+{:#x} is not the code the table names", f.rva);
+    } else {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`, its
+        // entry compared above, and no title code runs yet.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, wc_heap_alloc as *const () as usize, &WC_HEAP_ALLOC) } {
+            Ok(()) => larp_hle::wcdemand::arm(base + c.wc_heap_allocator),
+            Err(e) => tracing::warn!("hook: xmem_extheap_alloc_vfn at title+{:#x} not placed: {e}", f.rva),
         }
     }
     // SAFETY (every patch below): the table is for this exact image (its
