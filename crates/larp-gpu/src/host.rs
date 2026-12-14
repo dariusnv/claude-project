@@ -1033,6 +1033,21 @@ pub(crate) fn started() -> u64 {
 }
 
 
+/// [`retire`] for the upload buffers a drain's copies read, each held once.
+/// The copies of a streaming burst are cut from a few upload buffers (an
+/// arena of `crate::texevents` holds hundreds), and each copy names its
+/// buffer: retired one by one, a burst's thousands of copies took the retire
+/// lock once each for the same few buffers. One reference holds a buffer as
+/// well as many: the others are dropped here, and the buffers go as one
+/// entry.
+fn retire_each_once(buffers: impl IntoIterator<Item = ID3D12Resource>) {
+    let mut seen = FastSet::default();
+    let once: Vec<ID3D12Resource> = buffers.into_iter().filter(|b| seen.insert(b.as_raw() as usize)).collect();
+    if !once.is_empty() {
+        retire(once);
+    }
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -5581,11 +5596,7 @@ impl Host {
             keep_small(number, (lease, list), Vec::new());
         }
         // Until this submission has finished (it is counted started).
-        for upload in drained.uploads {
-            if let Some(buffer) = upload.buffer() {
-                retire(buffer);
-            }
-        }
+        retire_each_once(drained.uploads.into_iter().filter_map(|upload| upload.buffer()));
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
@@ -5781,9 +5792,7 @@ impl Host {
         let handles: Vec<u64> = shows.iter().map(|(handle, _)| *handle).collect();
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
-        for buffer in buffers {
-            retire(buffer);
-        }
+        retire_each_once(buffers);
         drop(seen);
         drop(ops);
         let (slots, created) = crate::texevents::mip_slots_to_remake(&handles);
