@@ -69,6 +69,8 @@ pub(crate) struct Shader {
     /// Whether this compute shader is one of the ray-tracing structure builder's
     /// ([`of_builder`]), cached once on first pipeline creation.
     builder: OnceLock<bool>,
+    /// Whether its code can store anything ([`Shader::stores_anything`]).
+    stores_any: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -101,6 +103,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 quad: OnceLock::new(),
                 rules: OnceLock::new(),
                 builder: OnceLock::new(),
+                stores_any: OnceLock::new(),
             })
         })
         .clone()
@@ -146,6 +149,19 @@ impl Translated {
 }
 
 impl Shader {
+    /// Whether its code can store anything a later pass, a later frame or
+    /// the title's CPU may read: a store or atomic to a buffer, to title
+    /// memory by address, or to a texture through unordered access
+    /// ([`classify_stores`]); true when its code is not known. From the
+    /// translation when that is made, else from the console programs alone,
+    /// so asking makes no translation.
+    pub(crate) fn stores_anything(&self) -> bool {
+        *self.stores_any.get_or_init(|| match self.translated.get() {
+            Some(Some(t)) => t.stores || t.stores_by_address || t.stores_images,
+            _ => container_stores(&self.container),
+        })
+    }
+
     /// The digest of the rules by hash that apply to its program
     /// (`larp_shader::emit::rules_for`), made on first use from its
     /// container's console programs. (A made stage's name is not a hash; it
@@ -250,7 +266,26 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         quad: OnceLock::new(),
         rules: OnceLock::new(),
         builder: OnceLock::new(),
+        stores_any: OnceLock::new(),
     }))
+}
+
+/// [`Shader::stores_anything`] of a container not translated: whether its
+/// console programs can store anything ([`classify_stores`]); true when
+/// they cannot be read, as [`translate`] takes a container without them.
+fn container_stores(container: &[u8]) -> bool {
+    use larp_shader::{Container, FourCC};
+    let Ok(c) = Container::parse(container) else {
+        return true;
+    };
+    let Some(part) = c.part(FourCC::DXIL) else {
+        return true;
+    };
+    let Ok(programs) = larp_shader::native_programs(part.data) else {
+        return true;
+    };
+    let (stores, stores_by_address, stores_images) = classify_stores(&programs);
+    stores || stores_by_address || stores_images
 }
 
 /// For a program that does not translate, what its replacement binds when

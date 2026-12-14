@@ -173,6 +173,10 @@ pub(crate) struct Pending {
     /// to [`Pending::lasting`] is not lost frame after frame (#335); another
     /// ask in that same frame does not wait again (larpcity #1642).
     dropped_frame: AtomicU64,
+    /// When ([`crate::host::now_ms`]) a draw with this cold pipeline was
+    /// first skipped while a worker made it ([`skips_new`]); `u64::MAX`
+    /// before that.
+    skipped_since: AtomicU64,
     /// Set (`SeqCst`) immediately after [`made`] is populated, paired with
     /// [`Pending::waiters`] so [`notify_done`] skips locking [`DONE`] with zero
     /// missed wakeups.
@@ -225,6 +229,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+            skipped_since: AtomicU64::new(u64::MAX),
             done: AtomicBool::new(false),
             waiters: AtomicU32::new(0),
             base: None,
@@ -249,6 +254,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+            skipped_since: AtomicU64::new(u64::MAX),
             done: AtomicBool::new(false),
             waiters: AtomicU32::new(0),
             base: Some(base.clone()),
@@ -631,6 +637,65 @@ fn note_dropped(dropped: &AtomicU64, frame: u64) {
     });
 }
 
+/// How long draws with a cold non-storing graphics pipeline may be skipped
+/// from its first skip before falling back to [`effective_wait_budget`].
+const SKIP_NEW_LIMIT_MS: u64 = 2000;
+
+/// Per-frame wait budget (all threads) for cold pipelines on their first ask
+/// so a driver-cache hit (~1 ms) still draws in the same frame.
+const SKIP_NEW_WAIT: Duration = Duration::from_millis(4);
+
+/// Waits up to [`SKIP_NEW_WAIT`] per title frame (shared across threads,
+/// counting time spent at the queue lock) for a worker to finish `p`.
+fn wait_skip_new(p: &Pending, frame: u64, asked: Instant) {
+    static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
+    run_with_frame_budget(&SPENT, SKIP_NEW_WAIT, frame, |left| {
+        let _time = crate::perf::timed(crate::perf::Work::Stall, crate::perf::Count::Stalls);
+        until_made(p, left.saturating_sub(asked.elapsed()));
+    });
+}
+
+/// Whether skipping a draw with `p` is allowed at `now_ms` when its first
+/// skip was `first_ms` (`u64::MAX`: none yet) and skips last `limit_ms`.
+fn skip_window_open(first_ms: u64, now_ms: u64, limit_ms: u64) -> bool {
+    first_ms == u64::MAX || now_ms.saturating_sub(first_ms) < limit_ms
+}
+
+/// Whether a draw with `p` (not made yet) may be skipped while a worker
+/// compiles it for the first time: in play (after render phases are built,
+/// not held at menu, with workers running), not a quad variant (already
+/// handled by `SkipQuadVariant`), new to the cache (neither warmed nor in
+/// the warm manifest), not lasting, and no shader stage can store to
+/// buffers, textures or title memory by address.
+fn skips_new(p: &Pending) -> bool {
+    if p.base.is_some() || holding_input() || !PHASES_DONE.load(Ordering::Relaxed) || !workers() {
+        return false;
+    }
+    if !may_skip(p) {
+        return false;
+    }
+    skip_window_open(p.skipped_since.load(Ordering::Relaxed), crate::host::now_ms(), SKIP_NEW_LIMIT_MS)
+}
+
+/// Whether a draw with `p` is eligible to be skipped while compiled for the
+/// first time: not lasting, not warmed, no shader stage stores outside its
+/// render targets, and no blob is named by the warm manifest. Note: render
+/// target / depth outputs consumed by a later pass or draws inside an open
+/// occlusion query are still skipped while compiling, which is why this
+/// patch is OWNER / A/B-only.
+fn may_skip(p: &Pending) -> bool {
+    !p.lasting()
+        && !p.warmed.load(Ordering::Relaxed)
+        && !p.shaders.iter().any(|s| s.stores_anything())
+        && super::manifest::expected(&p.key).is_none()
+}
+
+/// Records the first skip timestamp for `p` to start its skip window.
+fn note_skipped(p: &Pending) {
+    let now = crate::host::now_ms();
+    let _ = p.skipped_since.compare_exchange(u64::MAX, now, Ordering::Relaxed, Ordering::Relaxed);
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
@@ -655,6 +720,24 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
     }
     let asked = Instant::now();
     start(p, REQUESTED);
+    if skips_new(p) {
+        // New to the cache: a worker makes it, asked ahead of the queue
+        // (`start` above). On the first ask, wait briefly (shared 4 ms per
+        // frame) so a pipeline in the driver's own cache (~1 ms) draws in
+        // the same frame; on a real first compile, skip without stalling
+        // later frames until the worker finishes or the window expires.
+        if p.skipped_since.load(Ordering::Relaxed) == u64::MAX {
+            wait_skip_new(p, frame, asked);
+        }
+        if let Some(made) = p.made.get_cloned() {
+            if made.is_some() {
+                lru_record(p, frame);
+            }
+            return made;
+        }
+        note_skipped(p);
+        return None;
+    }
     match budgeted_wait(p.lasting(), p.base.is_some(), effective_wait_budget(p, frame)) {
         BudgetedWait::SkipQuadVariant => {}
         BudgetedWait::Wait(budget) => {
