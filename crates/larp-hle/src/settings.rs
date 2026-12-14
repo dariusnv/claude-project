@@ -178,6 +178,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::CrowdDensity => larp_gpu::density::set(larp_gpu::density::Group::Crowd, value),
         Target::TrafficDensity => larp_gpu::density::set(larp_gpu::density::Group::Traffic, value),
         Target::Vignette => larp_gpu::set_vignette(value != Some(0.0)),
+        Target::DepthOfField => larp_gpu::set_depth_of_field(value != Some(0.0)),
         Target::HeatHaze => HEAT_HAZE_OFF.store(value == Some(0.0), Ordering::Relaxed),
         Target::AimVignette => {
             AIM_VIGNETTE_OFF.store(value == Some(0.0), Ordering::Relaxed);
@@ -469,6 +470,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::Vignette
+            | Target::DepthOfField
             | Target::HeatHaze
             | Target::AimVignette
             | Target::FilmGrain
@@ -510,6 +512,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::Vignette
+            | Target::DepthOfField
             | Target::HeatHaze
             | Target::AimVignette
             | Target::FilmGrain

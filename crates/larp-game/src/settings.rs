@@ -42,6 +42,9 @@ pub enum Target {
     /// The title's vignette in its composite pixel programs
     /// (`larp_shader::emit::set_vignette`): 0 skipped, 1 kept.
     Vignette,
+    /// The title's depth of field in its pixel and compute programs
+    /// (`larp_shader::emit::set_depth_of_field`): 0 everything in focus, 1 kept.
+    DepthOfField,
     /// The title's heat haze (`apps/larp` `hooks.rs` `heat_haze`): 0 never
     /// active, 1 as the title decides.
     HeatHaze,
@@ -82,7 +85,7 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Reflex => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
-            Target::ReactiveMask | Target::Vignette | Target::HeatHaze | Target::AimVignette | Target::FilmGrain
+            Target::ReactiveMask | Target::Vignette | Target::DepthOfField | Target::HeatHaze | Target::AimVignette | Target::FilmGrain
             | Target::LensFlare | Target::WeatherFix | Target::RainFix | Target::SkipIntro => Some("on"),
         }
     }
@@ -99,6 +102,7 @@ impl Target {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::Vignette
+            | Target::DepthOfField
             | Target::HeatHaze
             | Target::AimVignette
             | Target::FilmGrain
@@ -194,7 +198,7 @@ impl Setting {
             "upscaler" | "upscaler_mode" | "dlss_reactive_mask" | "reflex" | "scaling_mode" | "taa" | "motion_blur" | "motion_blur_limit"
             | "motion_blur_scale" | "gamma" | "sync_interval" | "desired_fps" | "graphics_quality_preset"
             | "async_compute_enabled" | "damage_models_enabled" | "texture_upgrades_a_frame" | "sharpen_intensity"
-            | "transfer_queues_enabled" | "texture_level_bias" | "crowd_density" | "traffic_density" | "vignette" | "heat_haze"
+            | "transfer_queues_enabled" | "texture_level_bias" | "crowd_density" | "traffic_density" | "vignette" | "depth_of_field" | "heat_haze"
             | "aim_vignette" | "film_grain" | "lens_flare" | "weather_fix" | "rain_fix" | "skip_intro" => None,
             // Lower is more detail.
             "decoration_texture_shift" | "lens_flares_screen_res_div_exponent" | "small_cull_threshold" | "vrs_enabled" => {
@@ -423,6 +427,15 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::Vignette,
         choices: SWITCH,
         when: When::Start("the composite shaders are translated once, at their first use"),
+    },
+    Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of field",
+        about: "The title's depth of field, the blur of what the camera has out of focus: off keeps everything in focus (the passes still run, with nothing to blur).",
+        target: Target::DepthOfField,
+        choices: SWITCH,
+        when: When::Start("the depth of field's shaders are translated once, at their first use"),
     },
     Setting {
         key: "heat_haze",

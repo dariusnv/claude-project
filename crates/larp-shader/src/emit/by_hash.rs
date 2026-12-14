@@ -13,7 +13,9 @@
 //!   program like any other. The key is the length and FNV-1a of the code, the only bytes
 //!   that path holds. Code replaced to keep more in LDS than the title's build of the program
 //!   allocates gets its LDS by the same key ([`LDS_BYTES`]), and, while the F10 `vignette`
-//!   option is off, the composite programs' vignette guard always skips ([`NO_VIGNETTE`]).
+//!   option is off, the composite programs' vignette guard always skips ([`NO_VIGNETTE`]);
+//!   while the F10 `depth_of_field` option is off, the depth of field's circle of confusion is
+//!   0 ([`NO_DOF`]).
 //! - Lowering rules ([`Rules`], [`TABLE`]): what the lowering does differently for the
 //!   program ([`rules`], entered in `emit` for every form tried). The key is the first 8
 //!   bytes of the BLAKE3 hash of the container's `DXIL` part (the console code and its stage
@@ -91,6 +93,41 @@ fn vignette_guard(code: &[u8]) -> Option<usize> {
     (code.get(at..at + 4)? == VIGNETTE_GUARD.to_le_bytes()).then_some(at)
 }
 
+/// The depth of field's circle-of-confusion clamps, which become 0 while it is off
+/// ([`set_depth_of_field`]): (the code's length, its FNV-1a, the byte offsets of the clamps).
+const NO_DOF: &[(usize, u64, &[usize])] = include!("by_hash/no_dof.rs");
+
+/// A clamp's first dword, `v_med3_f32` with no modifier (its low byte the destination), and
+/// its literal, 23.0.
+const DOF_CLAMP: (u32, u32) = (0xD557_0000, 0x41B8_0000);
+
+static DOF_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the programs keep the title's depth of field (the F10 `depth_of_field` option, set
+/// at the start before any translation; on unless set off).
+pub fn set_depth_of_field(on: bool) {
+    DOF_OFF.store(!on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the depth of field is kept ([`set_depth_of_field`]).
+pub fn depth_of_field() -> bool {
+    !DOF_OFF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The byte offsets of the circle-of-confusion clamps to make 0 in a program's code as stored,
+/// while the depth of field is off: one of [`NO_DOF`], where the code holds each clamp there.
+fn dof_clamps(code: &[u8]) -> Option<&'static [usize]> {
+    if depth_of_field() {
+        return None;
+    }
+    let len = code.len();
+    let at = NO_DOF.iter().filter(|e| e.0 == len).find(|e| e.1 == code_key(code))?.2;
+    let word = |at: usize| Some(u32::from_le_bytes(code.get(at..at + 4)?.try_into().ok()?));
+    at.iter()
+        .all(|&at| word(at).is_some_and(|w| w & 0xFFFF_FF00 == DOF_CLAMP.0) && word(at + 8) == Some(DOF_CLAMP.1))
+        .then_some(at)
+}
+
 /// The rules of [`CODE`] for a program's GFX10 code as stored, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
@@ -104,6 +141,7 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 pub(crate) fn replace_code(code: &mut [u8]) {
     let rules: Vec<&Code> = code_rules(code).collect();
     let vignette = vignette_guard(code);
+    let dof = dof_clamps(code);
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
@@ -112,6 +150,15 @@ pub(crate) fn replace_code(code: &mut [u8]) {
     }
     if let Some(at) = vignette {
         code[at..at + 4].copy_from_slice(&VIGNETTE_SKIPPED.to_le_bytes());
+    }
+    // Each clamp, `v_med3_f32 coc, x, low, 23.0` (three dwords), becomes `v_mov_b32 coc, 0`
+    // and two `s_nop`: everything is in focus.
+    for &at in dof.into_iter().flatten() {
+        let coc = u32::from_le_bytes(code[at..at + 4].try_into().expect("4 bytes")) & 0xFF;
+        let mov = 0x7E00_0280 | (coc << 17);
+        for (i, word) in [mov, S_NOP, S_NOP].into_iter().enumerate() {
+            code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
+        }
     }
 }
 
@@ -547,6 +594,11 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
     if let Some(at) = program.and_then(|p| vignette_guard(&p.code)) {
         f.u64(11);
         f.usize(at);
+    }
+    // [`NO_DOF`], by the same code, while the depth of field is off
+    if let Some(at) = program.and_then(|p| dof_clamps(&p.code)) {
+        f.u64(12);
+        f.list(at, |f, &at| f.usize(at));
     }
     // [`LDS_BYTES`], by the same code
     if let Some(bytes) = program.and_then(|p| lds_rule(&p.code)) {

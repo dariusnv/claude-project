@@ -40,6 +40,7 @@ The menu shows the options of `settings.ini` in two groups. The header shows the
 | Temporal anti-aliasing (`taa`) | 0, 1, 2 | at once; leave at `default` with DLSS |
 | Motion blur (`motion_blur`), its limit and scale | off/on; 4 to 32; 0.25 to 2 | at once |
 | Vignette (`vignette`) | off, on; default `on` (the game's darkening toward the screen's edges; off skips it) | next start |
+| Depth of field (`depth_of_field`) | off, on; default `on` (the game's blur of what is out of focus; off keeps everything in focus) | next start |
 | Heat haze (`heat_haze`) | off, on; default `on` (the game's shimmer of hot air; off never renders it) | at once |
 | Aim vignette (`aim_vignette`) | off, on; default `on` (the game's dark vignette when aiming or moving fast; off skips it and the exposure shift that comes with it) | at once |
 | Film grain (`film_grain`) | off, on; default `on` (the game's film grain; off sets its strength to 0) | at once |
@@ -69,7 +70,7 @@ upscaler_mode = native
 frame_rate = 60
 ```
 
-`default` (or a missing line) keeps the game's own value, or larp's own default for the upscaler, the DLSS mode, Reflex, the vignette, the aim vignette, the heat haze, the film grain, the lens flare, the weather fix, the rain fix and the intro skip. The menu changes only the line of the option it sets, and keeps your comments. Unknown keys and values are reported in the log and ignored.
+`default` (or a missing line) keeps the game's own value, or larp's own default for the upscaler, the DLSS mode, Reflex, the vignette, the depth of field, the aim vignette, the heat haze, the film grain, the lens flare, the weather fix, the rain fix and the intro skip. The menu changes only the line of the option it sets, and keeps your comments. Unknown keys and values are reported in the log and ignored.
 
 ## 3. The performance panel (F9)
 

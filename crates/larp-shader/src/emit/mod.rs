@@ -99,7 +99,7 @@
 mod alike;
 mod bitcode;
 pub(crate) mod by_hash;
-pub use by_hash::{rules_for, set_vignette, vignette};
+pub use by_hash::{depth_of_field, rules_for, set_depth_of_field, set_vignette, vignette};
 pub mod sites;
 mod container;
 mod counted;
