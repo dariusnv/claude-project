@@ -38,6 +38,7 @@
 //! view): a dirty-page mask written by the shader would bound both.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
@@ -138,11 +139,37 @@ unsafe impl Send for Memory {}
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
 /// What a draw binds.
+#[derive(Clone)]
 pub(crate) struct Ready {
     pub(crate) directory: u64,
     pub(crate) faults: u64,
     /// The view heap slot of the null view; copy `n`'s view is `n` further.
     pub(crate) base: u32,
+}
+
+/// Moves at each new frame and at every hand-out or give-back of a copy
+/// number (`Memory::handed` / `Memory::take_back`): [`ready_cached`] may
+/// reuse an answer only while this has not moved.
+static MEMORY_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Per-`State` cache for [`ready_cached`], cleared on `State::clear()`.
+pub(crate) struct ReadyCache {
+    list_id: u64,
+    heap_key: usize,
+    frame: u64,
+    epoch: u64,
+    writes: bool,
+    addresses: Vec<u64>,
+    constants: Vec<u32>,
+    ready: Ready,
+}
+
+impl ReadyCache {
+    pub(crate) fn estimated_payload_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.addresses.capacity().saturating_mul(std::mem::size_of::<u64>())
+            + self.constants.capacity().saturating_mul(std::mem::size_of::<u32>())
+    }
 }
 
 /// A directory offset that fits the entry's 32 bits, or `None` where the
@@ -199,29 +226,30 @@ impl Memory {
 
     /// Gives the page of `address` its copy, if it has none and the memory
     /// is the title's. A page that has one is noted used this frame.
-    fn map(&mut self, address: u64) {
+    /// Returns `true` if a copy number could not be allocated (retryable).
+    fn map(&mut self, address: u64) -> bool {
         let page = address / PAGE;
         // The last entry stays empty: addresses past the directory read it.
         if page >= u64::from(MEMORY_PAGES) - 1 {
-            return;
+            return false;
         }
         let n = self.copy_number(page);
         if n != 0 {
             if let Some(Some(c)) = self.copies.get(usize::from(n) - 1) {
                 c_used(c, self.now);
             }
-            return;
+            return false;
         }
         let start = page * PAGE;
         // A shader's pointer, or a constant taken for an address, may be
         // anything: only memory the title has.
         if self.refused.contains(&page) {
-            return;
+            return false;
         }
         // A piece's address is no memory of the process's (`crate::pieces`).
         if !crate::pieces::holds(start) && !crate::texture::committed(start as *const u8, PAGE as usize) {
             self.refused.insert(page);
-            return;
+            return false;
         }
         // The copy a root view at that address would get; a buffer that
         // ends inside the page is passed over for what holds all of it.
@@ -231,13 +259,13 @@ impl Memory {
             .or_else(|| crate::shadow::find(start, PAGE).filter(whole))
         else {
             self.refused.insert(page);
-            return;
+            return false;
         };
         // SAFETY: a live buffer.
         let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
             self.refused.insert(page);
-            return;
+            return false;
         }
         // A buffer of pieces: the section around the page.
         let section = shadow.pieces_buffer().then(|| {
@@ -258,9 +286,10 @@ impl Memory {
                              numbered copy was named in the last frames); its pages read zeros"
                         )
                     });
-                    return;
+                    return true;
                 };
                 self.handed += 1;
+                MEMORY_GEN.fetch_add(1, Ordering::Release);
                 self.by_shadow.insert(
                     key,
                     CopyNumber::try_from(n).expect("copy index is bounded by COPIES"),
@@ -303,7 +332,7 @@ impl Memory {
         let offset = shadow.offset_in(start).unwrap_or(0) - section.map_or(0, |s| s.0);
         if self.copy_number(page) == 0 {
             let Some(off) = directory_offset(offset) else {
-                return;
+                return false;
             };
             self.fill(
                 page,
@@ -317,6 +346,7 @@ impl Memory {
         if let Some(Some(c)) = self.copies.get(n) {
             c_used(c, self.now);
         }
+        false
     }
 
     /// Copy number for a directory page (0: no copy).
@@ -400,6 +430,7 @@ impl Memory {
         self.by_shadow.remove(&c.key());
         self.free
             .push(CopyNumber::try_from(n).expect("copy index is bounded by COPIES"));
+        MEMORY_GEN.fetch_add(1, Ordering::Release);
         Some(c)
     }
 
@@ -425,10 +456,11 @@ impl Memory {
     }
 
     /// What a dispatch names: the copy around `address` and the 4 MiB
-    /// after it.
-    fn name(&mut self, address: u64) {
-        self.map(address);
-        self.map((address & !(CELL - 1)) + CELL);
+    /// after it. Returns `true` if copy-number allocation failed (retryable).
+    fn name(&mut self, address: u64) -> bool {
+        let a = self.map(address);
+        let b = self.map((address & !(CELL - 1)) + CELL);
+        a || b
     }
 }
 
@@ -457,27 +489,88 @@ pub(crate) fn forget_heap(host: &HostHeap) {
 /// has its view in `heap`'s run and is brought up to date when `list` is
 /// submitted (and, with `writes`, copied back after). None if the host
 /// cannot hold it; the draw is then dropped.
-pub(crate) fn ready(
+/// Cached wrapper around [`ready`] that skips locking `MEMORY` when
+/// `(list.id(), heap, frame, MEMORY_GEN, addresses, constants)` and write
+/// coverage are unchanged. `MEMORY_GEN` is read before `ready` runs, so a
+/// hand-out during it leaves the entry already behind.
+pub(crate) fn ready_cached(
     list: &HostList,
     heap: &HostHeap,
     addresses: &[u64],
     constants: &[u32],
     writes: bool,
+    cache: &mut Option<ReadyCache>,
 ) -> Option<Ready> {
+    let list_id = list.id();
+    let heap_key = std::ptr::from_ref(heap) as usize;
+    let frame = crate::frame::current();
+    let epoch = MEMORY_GEN.load(Ordering::Acquire);
+    if let Some(c) = cache.as_ref()
+        && c.list_id == list_id
+        && c.heap_key == heap_key
+        && c.frame == frame
+        && c.epoch == epoch
+        && (c.writes || !writes)
+        && c.addresses == addresses
+        && c.constants == constants
+    {
+        return Some(c.ready.clone());
+    }
+    let (ready, retryable) = ready_inner(list, heap, addresses, constants, writes);
+    let r = ready?;
+    if !retryable {
+        if let Some(c) = cache.as_mut() {
+            c.list_id = list_id;
+            c.heap_key = heap_key;
+            c.frame = frame;
+            c.epoch = epoch;
+            c.writes = writes;
+            c.addresses.clear();
+            c.addresses.extend_from_slice(addresses);
+            c.constants.clear();
+            c.constants.extend_from_slice(constants);
+            c.ready = r.clone();
+        } else {
+            *cache = Some(ReadyCache {
+                list_id,
+                heap_key,
+                frame,
+                epoch,
+                writes,
+                addresses: addresses.to_vec(),
+                constants: constants.to_vec(),
+                ready: r.clone(),
+            });
+        }
+    }
+    Some(r)
+}
+
+fn ready_inner(
+    list: &HostList,
+    heap: &HostHeap,
+    addresses: &[u64],
+    constants: &[u32],
+    writes: bool,
+) -> (Option<Ready>, bool) {
     let mut guard = memory();
     if guard.is_none() {
         *guard = Memory::new();
     }
-    let m = guard.as_mut()?;
+    let Some(m) = guard.as_mut() else {
+        return (None, false);
+    };
     let frame = crate::frame::current();
     m.now = frame;
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
+        MEMORY_GEN.fetch_add(1, Ordering::Release);
     }
+    let mut retryable = false;
     for &address in addresses {
-        m.name(address);
+        retryable |= m.name(address);
     }
     // A title address in two constants (low dword, then bits 32 to 39), or
     // in one in 256-byte units. A constant that only looks like one names
@@ -487,21 +580,25 @@ pub(crate) fn ready(
             && (1..=0xFF).contains(&high)
             && c >= 0x1_0000
         {
-            m.name(u64::from(c) | u64::from(high) << 32);
+            retryable |= m.name(u64::from(c) | u64::from(high) << 32);
         }
         if c >= 0x0100_0000 {
-            m.name(u64::from(c) << 8);
+            retryable |= m.name(u64::from(c) << 8);
         }
     }
     let key = std::ptr::from_ref(heap) as usize;
     if !m.heaps.contains_key(&key) {
         // Held for the heap's life: not given back with a list's slots.
-        let base = heap.dynamic(COPIES + 1)?;
+        let Some(base) = heap.dynamic(COPIES + 1) else {
+            return (None, retryable);
+        };
         heap.null_raw_uav_at(base);
         m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
     }
     let (handed, copies) = (m.handed, &m.copies);
-    let run = m.heaps.get_mut(&key)?;
+    let Some(run) = m.heaps.get_mut(&key) else {
+        return (None, retryable);
+    };
     if run.handed != handed {
         // Slots of numbers handed out (or given back) since: the copy that
         // has the number now, or the null view.
@@ -574,6 +671,6 @@ pub(crate) fn ready(
         list.keep(&m.directory.0);
         list.keep(&m.faults.0);
     }
-    Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+    (Some(Ready { directory: m.directory.2, faults: m.faults.2, base }), retryable)
 }
 

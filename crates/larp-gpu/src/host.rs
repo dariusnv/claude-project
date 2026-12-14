@@ -1602,6 +1602,11 @@ pub(crate) struct HostList {
     /// True when `away` may be non-empty, so `own_back` skips locking `away`
     /// on lists that never moved an owned texture.
     has_away: std::sync::atomic::AtomicBool,
+    /// True when `deferred.open_uses` may be non-empty, so `take_open_uses`
+    /// skips locking `deferred` on lists with zero open write-lock uses.
+    has_open_uses: std::sync::atomic::AtomicBool,
+    /// Lock-free flag for [`HostList::end_at_write`] / [`HostList::ends_at_write`].
+    has_ends_at_write: std::sync::atomic::AtomicBool,
     /// True after a buffer/global barrier was recorded on the list, so
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
@@ -1659,7 +1664,7 @@ pub(crate) struct HostList {
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
-    card_reads: Mutex<Vec<(usize, usize, usize)>>,
+    card_reads: Held<(usize, usize, usize)>,
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
@@ -3628,9 +3633,9 @@ impl Touch {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
                 add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
             });
-            for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            list.card_reads.each(|&(shadow, from, end)| {
                 add(&mut t.steps, shadow, from, end);
-            }
+            });
         }
         // The layer's own: a texture taken to a copy layout and back.
         for &key in &noted.moves {
@@ -3641,7 +3646,9 @@ impl Touch {
             t.card.extend(plan.ranges.iter().map(|r| Arc::as_ptr(&r.shadow) as usize));
         }
         for ranges in t.reads.values_mut().chain(t.writes.values_mut()).chain(t.steps.values_mut()) {
-            *ranges = crate::shadow::joined(std::mem::take(ranges));
+            if ranges.len() > 1 {
+                *ranges = crate::shadow::joined(std::mem::take(ranges));
+            }
         }
         t
     }
@@ -5111,6 +5118,8 @@ impl Host {
             entries: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
+            has_open_uses: std::sync::atomic::AtomicBool::new(false),
+            has_ends_at_write: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
             rt_owed: std::sync::atomic::AtomicBool::new(false),
             rt_run: Mutex::default(),
@@ -5126,7 +5135,7 @@ impl Host {
             leases: Mutex::new([lease, None, None]),
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
-            card_reads: Mutex::default(),
+            card_reads: Held::default(),
             repeat: std::sync::atomic::AtomicU8::new(0),
             card_fills: Mutex::default(),
             card_declared: Held::default(),
@@ -5229,75 +5238,100 @@ impl Host {
         } else {
             Vec::new()
         };
-        let (owned, up): (Vec<_>, Vec<_>) = owned_all
-            .into_iter()
-            .partition(|send| send.copy.readback().is_some());
         let heap = if crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
             None
         };
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
-        if total > 0 {
-            if !pieces.is_empty() {
-                crate::sparse::send(self);
-                self.copies_behind_tiles();
-            }
-            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
-            for c in &pieces {
-                copies.push(CopyRef {
-                    to: &c.to,
-                    from: &c.from,
-                    offset: c.offset,
-                    at: c.at,
-                    len: c.len,
-                });
-            }
-            for send in &up {
-                // (A buffer object's close: the parts that changed.)
-                for (at, offset, len) in send.copies() {
-                    copies.push(CopyRef { to: &send.copy.buffer, from: &send.upload, offset, at, len });
+        if pieces.is_empty() && owned_all.is_empty() && heap.as_ref().is_none_or(|(q, _)| q.is_empty()) {
+            return Vec::new();
+        }
+        thread_local! {
+            static SEND_SCRATCH: std::cell::RefCell<(
+                Vec<crate::shadow::OwnedSend>,
+                Vec<crate::shadow::OwnedSend>,
+                Vec<ID3D12Resource>,
+                Vec<std::sync::Arc<crate::shadow::Shadow>>,
+            )> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
+        }
+        SEND_SCRATCH.with(|cell| {
+            let (owned, up, retired_up, retired_shadows) = &mut *cell.borrow_mut();
+            owned.clear();
+            up.clear();
+            retired_up.clear();
+            retired_shadows.clear();
+            for send in owned_all {
+                if send.copy.readback().is_some() {
+                    owned.push(send);
+                } else {
+                    up.push(send);
                 }
             }
-            if let Some((ref queued, ref buffer)) = heap {
-                for q in queued {
+            let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+            if total > 0 {
+                if !pieces.is_empty() {
+                    crate::sparse::send(self);
+                    self.copies_behind_tiles();
+                }
+                let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+                for c in &pieces {
                     copies.push(CopyRef {
-                        to: buffer,
-                        from: &q.buffer,
-                        offset: q.offset,
-                        at: q.at,
-                        len: q.len,
+                        to: &c.to,
+                        from: &c.from,
+                        offset: c.offset,
+                        at: c.at,
+                        len: c.len,
                     });
                 }
-            }
-            self.copy_send_refs(number, &copies);
-            drop(copies);
-            let mut retired_bytes: usize = pieces
-                .iter()
-                .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
-            let mut retired_up: Vec<ID3D12Resource> = Vec::new();
-            let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> =
-                Vec::with_capacity(up.len());
-            for send in up {
-                if send.own_buffer() {
-                    retired_bytes = retired_bytes.saturating_add(send.len as usize);
-                    retired_up.extend(send.upload.into_owned());
-                }
-                retired_shadows.push(send.copy);
-            }
-            if let Some((queued, _buffer)) = heap {
-                for q in queued {
-                    if q.arena.is_none() {
-                        retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                        retired_up.extend(q.buffer.into_owned());
+                for send in &*up {
+                    // (A buffer object's close: the parts that changed.)
+                    for (at, offset, len) in send.copies() {
+                        copies.push(CopyRef { to: &send.copy.buffer, from: &send.upload, offset, at, len });
                     }
                 }
+                if let Some((ref queued, ref buffer)) = heap {
+                    for q in queued {
+                        copies.push(CopyRef {
+                            to: buffer,
+                            from: &q.buffer,
+                            offset: q.offset,
+                            at: q.at,
+                            len: q.len,
+                        });
+                    }
+                }
+                self.copy_send_refs(number, &copies);
+                drop(copies);
+                let mut retired_bytes: usize = pieces
+                    .iter()
+                    .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
+                for send in up.drain(..) {
+                    if send.own_buffer() {
+                        retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                        retired_up.extend(send.upload.into_owned());
+                    }
+                    retired_shadows.push(send.copy);
+                }
+                if let Some((queued, _buffer)) = heap {
+                    for q in queued {
+                        if q.arena.is_none() {
+                            retired_bytes = retired_bytes.saturating_add(q.len as usize);
+                            retired_up.extend(q.buffer.into_owned());
+                        }
+                    }
+                }
+                if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
+                    retire_release(
+                        retired_bytes,
+                        (pieces, std::mem::take(retired_up), std::mem::take(retired_shadows)),
+                    );
+                }
             }
-            if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
-                retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
+            if up.capacity() > 256 {
+                up.shrink_to(256);
             }
-        }
-        owned
+            std::mem::take(owned)
+        })
     }
 
     /// The readback objects' bytes [`Host::small_and_heap_send`] gave back
@@ -8239,6 +8273,8 @@ impl HostList {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
+        self.has_open_uses.store(false, Ordering::Relaxed);
+        self.has_ends_at_write.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
         self.rt_owed.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
@@ -8248,7 +8284,7 @@ impl HostList {
             self.twin_lately.store(0, Ordering::Relaxed);
         }
         self.pass_state.store(false, Ordering::Relaxed);
-        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.card_reads.clear();
         self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_declared.clear();
         self.card_closed.clear();
@@ -8766,7 +8802,7 @@ impl HostList {
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
-            self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
+            self.card_reads.push((
                 std::ptr::from_ref(shadow) as usize,
                 address as usize,
                 (address + len) as usize,
@@ -9026,12 +9062,14 @@ impl HostList {
     /// (`crate::list`'s cut there): its submission signals the host queue's
     /// fence behind it, and the write counts from that signal.
     pub(crate) fn end_at_write(&self) {
+        self.has_ends_at_write.store(true, Ordering::Release);
         self.deferred().ends_at_write = true;
     }
 
     /// Whether [`HostList::end_at_write`] was said since the list's reset.
+    #[inline]
     pub(crate) fn ends_at_write(&self) -> bool {
-        self.deferred().ends_at_write
+        self.has_ends_at_write.load(Ordering::Acquire)
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
@@ -9173,13 +9211,19 @@ impl HostList {
         let mut d = self.deferred();
         if !d.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object)) {
             d.open_uses.push(object.clone());
+            self.has_open_uses.store(true, Ordering::Release);
         }
     }
 
     /// The buffer objects noted by [`HostList::note_open_use`] since the
     /// reset, taken (at the list's submission).
     pub(crate) fn take_open_uses(&self) -> Vec<std::sync::Arc<crate::bufobj::Object>> {
-        std::mem::take(&mut self.deferred().open_uses)
+        if !self.has_open_uses.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut d = self.deferred();
+        self.has_open_uses.store(false, Ordering::Release);
+        std::mem::take(&mut d.open_uses)
     }
 
     /// What the list's refreshes are at: its number and how often

@@ -1205,6 +1205,7 @@ pub(crate) struct Quick {
 /// answers for it or it carries the slot of a view of per-frame memory
 /// whose set still has it: one load each. (A bind whose list named the
 /// slot already names it so; the first use in a list asks [`take`].)
+#[inline]
 pub(crate) fn quick(r: &Record) -> Option<Quick> {
     match r.generation >> KIND_SHIFT {
         0 => {
@@ -1432,6 +1433,7 @@ pub(crate) enum Got {
 /// being recorded, which is live ([`Live::begin`]): what it gives stands until that
 /// list ends. Nothing is taken for the list: no lock of what is found, no
 /// reference count. `quick`: what [`quick`] gave for `r`, if it was asked.
+#[inline]
 pub(crate) fn take(r: &Record, quick: Option<&Quick>) -> Got {
     match r.generation >> KIND_SHIFT {
         0 => take_kept(r.i, r.generation),
@@ -1632,6 +1634,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
 /// ([`PLACED_TABLE`]), found, or with `make` made now, as [`take_kept`]
 /// does a table entry's; by the record's words ([`take_placed`]) if it
 /// carries no entry or one that ended.
+#[inline]
 fn take_entry(r: &Record, make: bool) -> Got {
     let Some((i, generation)) = carried_entry(r) else {
         return take_placed(r.i, r.generation, make);

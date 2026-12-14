@@ -62,7 +62,7 @@ fn emit(
     info: impl Fn(usize) -> Info,
     copy: impl FnMut(usize, u64),
 ) {
-    if run.len() > 2 {
+    if run.len() > 1 {
         run.sort_unstable_by_key(|&i| {
             let c = info(i);
             (c.0, c.1, c.2)

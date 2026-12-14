@@ -271,6 +271,56 @@ pub(crate) struct State {
     /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
     /// on an untouched spare state can skip a redundant [`State::clear`].
     recycled_clean: bool,
+    /// Per-`State` cache for [`crate::memory::ready_cached`].
+    memory_ready_cache: Option<crate::memory::ReadyCache>,
+    /// Incremented whenever bound heaps, root tables, root bindings, or list
+    /// parts change on this `State`.
+    tables_epoch: u64,
+    /// Per-`State` cache for [`State::table_lists`] across consecutive draws
+    /// with unchanged pipeline, list, part, live serial, heap, epoch and counts.
+    table_lists_cache: Vec<TableListsCache>,
+}
+
+/// Cached [`State::table_lists`] output for a `(compute, pso, plan_ptr)` stage.
+struct TableListsCache {
+    compute: bool,
+    pso: usize,
+    plan_ptr: usize,
+    list_id: u64,
+    part: u64,
+    live_serial: u64,
+    heap: usize,
+    tables_epoch: u64,
+    counts: Counts,
+    handle: D3D12_GPU_DESCRIPTOR_HANDLE,
+    starts: Vec<Placed>,
+}
+
+impl TableListsCache {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        compute: bool,
+        pso: usize,
+        plan_ptr: usize,
+        list_id: u64,
+        part: u64,
+        live_serial: u64,
+        heap: usize,
+        tables_epoch: u64,
+        counts: Counts,
+    ) -> bool {
+        self.compute == compute
+            && self.pso == pso
+            && self.plan_ptr == plan_ptr
+            && self.list_id == list_id
+            && self.part == part
+            && self.live_serial == live_serial
+            && self.heap == heap
+            && self.tables_epoch == tables_epoch
+            && self.counts == counts
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1055,6 +1105,7 @@ enum At {
 /// root parameter, the list's words (the table's, or the stage's own: the
 /// table's with unsigned twins in place, or longer than the table), and
 /// where they lie.
+#[derive(Clone, Copy)]
 struct Placed {
     slot: u8,
     source: Source,
@@ -2398,6 +2449,9 @@ impl State {
             input_copies,
             host_input,
             recycled_clean: _,
+            memory_ready_cache,
+            tables_epoch,
+            table_lists_cache,
         } = self;
         // A list cleared without its submission having run (a reset
         // before `tables_done`) still holds its dynamic slots: give
@@ -2467,6 +2521,9 @@ impl State {
         *input_index = None;
         input_copies.reuse();
         host_input.clear();
+        *memory_ready_cache = None;
+        *tables_epoch = tables_epoch.wrapping_add(1);
+        table_lists_cache.reuse();
     }
 
     /// Estimated retained element-capacity payload bytes after `clear`,
@@ -2531,6 +2588,9 @@ impl State {
             shown_slots: _,
             root_fills: _,
             table_slab: _,
+            memory_ready_cache,
+            tables_epoch: _,
+            table_lists_cache,
         } = self;
         let mut bytes = std::mem::size_of::<Self>()
             + retained_vec_payload_bytes(compute)
@@ -2563,7 +2623,10 @@ impl State {
                     + retained_vec_payload_bytes(&t.selected)
             })
             + retained_vec_payload_bytes(&memo.slots)
-            + retained_vec_payload_bytes(input_copies);
+            + retained_vec_payload_bytes(input_copies)
+            + memory_ready_cache.as_ref().map_or(0, crate::memory::ReadyCache::estimated_payload_bytes)
+            + retained_vec_payload_bytes(table_lists_cache)
+            + table_lists_cache.iter().map(|c| retained_vec_payload_bytes(&c.starts)).sum::<usize>();
         for bits in [
             &seen.named,
             &seen.read,
@@ -2727,6 +2790,7 @@ impl State {
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
         self.heap_tables = Default::default();
+        self.tables_epoch = self.tables_epoch.wrapping_add(1);
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
@@ -2837,10 +2901,12 @@ impl State {
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
         }
         set(self.roots(compute), slot, Root::Table(handle));
+        self.tables_epoch = self.tables_epoch.wrapping_add(1);
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
         set(self.roots(compute), slot, Root::View(address, size));
+        self.tables_epoch = self.tables_epoch.wrapping_add(1);
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
@@ -2856,6 +2922,7 @@ impl State {
             }
             c[offset as usize..end].copy_from_slice(values);
         }
+        self.tables_epoch = self.tables_epoch.wrapping_add(1);
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
@@ -3046,6 +3113,7 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.mark_used();
         self.part += 1;
+        self.tables_epoch = self.tables_epoch.wrapping_add(1);
         for block in &mut self.upload_blocks.blocks {
             block.copy = None;
         }
@@ -3217,7 +3285,14 @@ impl State {
                 _ => {}
             }
         }
-        let ready = crate::memory::ready(list, heap, &addresses, &constants, writes);
+        let ready = crate::memory::ready_cached(
+            list,
+            heap,
+            &addresses,
+            &constants,
+            writes,
+            &mut self.memory_ready_cache,
+        );
         self.scratch.addresses = addresses;
         self.scratch.constants = constants;
         ready
@@ -4183,11 +4258,87 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let plan_ptr = std::ptr::from_ref(plan) as usize;
+        let pso = self.host_pipeline;
+        let list_id = list.id();
+        let part = self.part;
+        let live_serial = self.live.serial();
+        let view_heap = self.heaps[0];
+        if live_serial != 0
+            && view_heap != 0
+            && self.seen.live == live_serial
+            && self.seen.list == list_id
+            && !self.table_lists_cache.is_empty()
+        {
+            let now_counts = {
+                let moved = crate::descriptor::stage::moved();
+                self.seen.refreshes_now(list);
+                self.seen.textures_now(list);
+                self.seen.objects_now();
+                Counts {
+                    moved,
+                    buffers: self.seen.buffers_emptied,
+                    textures: self.seen.textures_emptied,
+                    objects: self.seen.objects_emptied,
+                }
+            };
+            if let Some(cached) = self.table_lists_cache.iter().find(|c| {
+                c.matches(compute, pso, plan_ptr, list_id, part, live_serial, view_heap, self.tables_epoch, now_counts)
+            }) {
+                let mut t = self.scratch.tables.take().unwrap_or_default();
+                t.starts.clear();
+                t.starts.extend_from_slice(&cached.starts);
+                let handle = cached.handle;
+                self.scratch.tables = Some(t);
+                return Some(handle);
+            }
+        }
         let mut t = self.scratch.tables.take().unwrap_or_default();
         t.words.clear();
         t.starts.clear();
         let TableScratch { words, starts, selected, viewed, kinds } = &mut *t;
-        let handle = self.stage_lists(list, plan, compute, (words, starts, selected, viewed, kinds));
+        let result = self.stage_lists(list, plan, compute, (words, starts, selected, viewed, kinds));
+        let post_live = self.live.serial();
+        let handle = match result {
+            Some((h, now_counts, cacheable)) => {
+                if cacheable && post_live != 0 && view_heap != 0 {
+                    if let Some(slot) = self
+                        .table_lists_cache
+                        .iter_mut()
+                        .find(|c| c.compute == compute && c.pso == pso && c.plan_ptr == plan_ptr)
+                    {
+                        slot.list_id = list_id;
+                        slot.part = part;
+                        slot.live_serial = post_live;
+                        slot.heap = view_heap;
+                        slot.tables_epoch = self.tables_epoch;
+                        slot.counts = now_counts;
+                        slot.handle = h;
+                        slot.starts.clear();
+                        slot.starts.extend_from_slice(&t.starts);
+                    } else {
+                        if self.table_lists_cache.len() >= 8 {
+                            self.table_lists_cache.remove(0);
+                        }
+                        self.table_lists_cache.push(TableListsCache {
+                            compute,
+                            pso,
+                            plan_ptr,
+                            list_id,
+                            part,
+                            live_serial: post_live,
+                            heap: view_heap,
+                            tables_epoch: self.tables_epoch,
+                            counts: now_counts,
+                            handle: h,
+                            starts: t.starts.clone(),
+                        });
+                    }
+                }
+                Some(h)
+            }
+            None => None,
+        };
         self.scratch.tables = Some(t);
         handle
     }
@@ -4220,7 +4371,7 @@ impl State {
             &mut Vec<(u32, ResourceType)>,
             &mut Vec<Option<ResourceType>>,
         ),
-    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+    ) -> Option<(D3D12_GPU_DESCRIPTOR_HANDLE, Counts, bool)> {
         let Some(heap) = (match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
@@ -4251,6 +4402,7 @@ impl State {
                 objects: self.seen.objects_emptied,
             }
         };
+        let mut cacheable = true;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -4262,6 +4414,7 @@ impl State {
             // is a sampler heap: the table is of the view heap exactly
             // when it lies in it.)
             let Some(first) = heap.index(table) else {
+                cacheable = false;
                 for u in &table_plan.used {
                     self.table_entry(list, u, compute, false);
                 }
@@ -4282,7 +4435,10 @@ impl State {
                     return None;
                 }
                 Described::Transient(_) => At::Slot(slot),
-                Described::Persistent(i) => At::Persistent(i),
+                Described::Persistent(i) => {
+                    cacheable = false;
+                    At::Persistent(i)
+                }
             };
             // The entries the stage reads beside those it names: those it
             // moves halves through (a range of several views names only its
@@ -4348,6 +4504,9 @@ impl State {
                 half_twins(heap, table, &table_plan.half_dwords)
             };
             let built = self.built_ref(compute, at);
+            if built.owed != 0 && built.owes_any(&reads) {
+                cacheable = false;
+            }
             let len = built.words.len();
             // The entries the stage takes as slots alone (`takes_slots`):
             // each with the class the layout names it as.
@@ -4365,6 +4524,9 @@ impl State {
                             ))
                         }),
                 );
+            }
+            if !twins.is_empty() || !viewed.is_empty() {
+                cacheable = false;
             }
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
@@ -4471,7 +4633,7 @@ impl State {
             // The one word stands for the view: no table reads it.
             starts.clear();
         }
-        Some(host.gpu_handle(view))
+        Some((host.gpu_handle(view), now, cacheable))
     }
 
     /// Makes `built` the list of the view table at `table`, descriptor
@@ -5945,6 +6107,7 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 /// gets its refresh step, which stands until the list's refreshes are
 /// emptied. Shaders' writes through a copy whose writes do not stay are
 /// declared at every use.
+#[inline]
 fn readable(
     list: &HostList,
     kind: ResourceType,
