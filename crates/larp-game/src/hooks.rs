@@ -1166,6 +1166,10 @@ pub struct Hooks {
     /// skipped. The layer's `aim_vignette` option writes `new` while it is off and `old` while
     /// it is on (`apps/larp` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<[Load; 2]>,
+    /// The title's weather and season state, which the layer's weather fix
+    /// looks at from the entry of the title's weather update
+    /// (`larp_hle::weather`).
+    pub weather: Option<Weather>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1824,6 +1828,73 @@ const HOOKS: &[Hooks] = &[Hooks {
             new: &[0xA8, 0x40, 0x0F, 0x94, 0xC1, 0x08, 0xD9, 0xF6, 0xC1, 0x01, 0xEB, 0x43],
         },
     ]),
+    // larpcity/larp crates/larp-hle/src/weather.rs (v1.3.1, e04f8f0a on main), each
+    // instruction and entry read again in this image.
+    weather: Some(Weather {
+        // push rsi; sub rsp, 50h.
+        update: Function { rva: 0x237_0F50, entry: &[0x56, 0x48, 0x83, 0xEC, 0x50], rip_relative: &[] },
+        // push rsi; sub rsp, 40h; vmovups ymm0, [rcx].
+        hold_expired: Function { rva: 0x237_10A0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x40, 0xC5, 0xFC, 0x10, 0x01], rip_relative: &[] },
+        // sub rsp, 28h; vxorps xmm1, xmm1, xmm1; mov ecx, -1; mov r8b, 1; mov dword [forced], ...
+        clear_forced: Function {
+            rva: 0x237_0E70,
+            entry: &[0x48, 0x83, 0xEC, 0x28, 0xC5, 0xF0, 0x57, 0xC9, 0xB9, 0xFF, 0xFF, 0xFF, 0xFF, 0x41, 0xB0, 0x01, 0xC7, 0x05],
+            rip_relative: &[],
+        },
+        // push rsi; movzx r9d, word [set count].
+        set_cycle_by_hash: Function { rva: 0x237_0890, entry: &[0x56, 0x44, 0x0F, 0xB7, 0x0D], rip_relative: &[] },
+        weather_lock: 0xAB4_5E60,
+        lock: 0x4B40,
+        unlock: 0x4D9_DAB0,
+        over_type: 0xAB4_61B0,
+        hold_until: 0xAB4_61C8,
+        forced_type: 0xAB4_61CC,
+        frozen: 0xAB4_61D0,
+        transition_from: 0xAB4_61E8,
+        sets: 0xAB4_6538,
+        set_count: 0xAB4_6540,
+        active_set: 0xAB4_6548,
+        active_cycle: 0xAB4_654C,
+        clock: 0xAB5_CDC0,
+        flags_capacity: 0x9DF_7A28,
+        flags_used: 0x9DF_7A2C,
+        flags_entries: 0x9DF_7A30,
+        uses: &[
+            RipUse { rva: 0x237_0F62, len: 7, op: &[0x80, 0x3D], target: 0xAB4_61D0 }, // the update's frozen test
+            RipUse { rva: 0x237_0F9B, len: 7, op: &[0x83, 0x3D], target: 0xAB4_61CC }, // the update's forced type test
+            RipUse { rva: 0x237_0976, len: 6, op: &[0x8B, 0x05], target: 0xAB4_61E8 }, // the scripted transition read
+            RipUse { rva: 0x237_0FA8, len: 6, op: &[0x8B, 0x05], target: 0xAB4_6548 }, // the update's active set read
+            RipUse { rva: 0x237_0FAE, len: 7, op: &[0x48, 0x8B, 0x0D], target: 0xAB4_6538 }, // the update's season sets read
+            RipUse { rva: 0x237_0FB5, len: 6, op: &[0x8B, 0x15], target: 0xAB4_654C }, // the update's active cycle read
+            RipUse { rva: 0x236_FB3C, len: 7, op: &[0x0F, 0xB7, 0x15], target: 0xAB4_6540 }, // the season set count read
+            RipUse { rva: 0x237_0891, len: 8, op: &[0x44, 0x0F, 0xB7, 0x0D], target: 0xAB4_6540 }, // set-cycle-by-hash's count
+            RipUse { rva: 0x237_089E, len: 7, op: &[0x4C, 0x8B, 0x15], target: 0xAB4_6538 }, // set-cycle-by-hash's sets
+            RipUse { rva: 0x237_1038, len: 8, op: &[0xC5, 0xFC, 0x10, 0x05], target: 0xAB5_CDC0 }, // the update's clock read
+            RipUse { rva: 0x237_104C, len: 5, op: &[0xE8], target: 0x237_10A0 }, // the update's expired hold test
+            RipUse { rva: 0x237_1055, len: 10, op: &[0xC7, 0x05], target: 0xAB4_61C8 }, // the update's expired hold clear
+            RipUse { rva: 0x237_10DF, len: 6, op: &[0x8B, 0x35], target: 0xAB4_61C8 }, // the expired hold test's read
+            RipUse { rva: 0x237_0E80, len: 10, op: &[0xC7, 0x05], target: 0xAB4_61CC }, // the release's forced type write
+            RipUse { rva: 0x237_0E8F, len: 7, op: &[0xC6, 0x05], target: 0xAB4_61D0 }, // the release's frozen write
+            RipUse { rva: 0x237_1B69, len: 6, op: &[0x8B, 0x0D], target: 0xAB4_61B0 }, // the timed transition's type read
+            RipUse { rva: 0x1AC_662F, len: 7, op: &[0x44, 0x8B, 0x05], target: 0x9DF_7A28 }, // the flag lookup's capacity
+            RipUse { rva: 0x1AC_6642, len: 7, op: &[0x48, 0x8B, 0x05], target: 0x9DF_7A30 }, // the flag lookup's entries
+            RipUse { rva: 0x3B2_6D10, len: 6, op: &[0xFF, 0x05], target: 0x9DF_7A2C }, // the flag insert's count
+            RipUse { rva: 0x4C3_9B00, len: 7, op: &[0x48, 0x8D, 0x0D], target: 0xAB4_5E60 }, // a caller's weather lock
+            RipUse { rva: 0x4C3_9B07, len: 5, op: &[0xE8], target: 0x4B40 }, // its lock call
+            RipUse { rva: 0x4C3_9B46, len: 5, op: &[0xE8], target: 0x237_0890 }, // its set-cycle-by-hash call
+            RipUse { rva: 0x4C3_9B59, len: 5, op: &[0xE9], target: 0x4D9_DAB0 }, // its unlock jump
+        ],
+        // The release's `mov dword [forced], -1` and `mov byte [frozen], 0` immediates.
+        release_writes: [(0x237_0E86, &[0xFF; 4]), (0x237_0E95, &[0])],
+        season_hashes: [0x3EAC_282A, 0x6A4F_DBC9, 0x91F6_D955, 0x6C51_F409],
+        story: [
+            (0x9817_5B29, 0x6C51_F409, 0xB0F3_4E0C, "autumn, cycle 0"),
+            (0x47B0_3A5C, 0x91F6_D955, 0xE402_EEEA, "summer, cycle 0"),
+            (0x35C1_167E, 0x6A4F_DBC9, 0x6F9D_6D8A, "spring, cycle 1"),
+            (0x63F7_F2EB, 0x6A4F_DBC9, 0x011C_FBC6, "spring, cycle 0"),
+            (0x0161_2DBB, 0x3EAC_282A, 0xD74C_17E3, "winter, cycle 1"),
+        ],
+    }),
     // vodka (skuza-oss) 225e47f8, from larpcity/larp PR #2563. Read in this
     // image: four leaves that load a global and multiply it by others
     // (`vmovss xmm0, [rip+disp32]` first), and one with a frame that reads
@@ -1861,6 +1932,78 @@ pub struct Population {
     pub vehicle_density: Function,
     /// Parked vehicles.
     pub vehicle_parked_density: Function,
+}
+
+/// An instruction of the title with a 32-bit displacement right after its
+/// first bytes (a RIP-relative operand or a `call`/`jmp rel32`): it must
+/// start with `op` and reach `target`.
+#[derive(Debug, Clone, Copy)]
+pub struct RipUse {
+    pub rva: usize,
+    pub len: usize,
+    pub op: &'static [u8],
+    pub target: usize,
+}
+
+/// The title's weather and season state (`larp_hle::weather`). The title
+/// picks each in-game day's weather from the active cycle of the active
+/// season set (four sets of up to eight cycles), unless a script forces a
+/// type, freezes the weather or holds it until a time.
+#[derive(Debug, Clone, Copy)]
+pub struct Weather {
+    /// `CWeather::UpdateDynamic()`, run on the title's update thread: the
+    /// fix looks at the state from its entry.
+    pub update: Function,
+    /// `hold_expired(clock) -> bool`: a hold is set and its end is before
+    /// the clock with the weather's day and time offsets.
+    pub hold_expired: Function,
+    /// `clear_forced_weather()`: the title's release of a forced type, which
+    /// also ends a freeze.
+    pub clear_forced: Function,
+    /// `set_cycle_by_hash(set, cycle)`: the title's season switch, called
+    /// under the weather lock.
+    pub set_cycle_by_hash: Function,
+    /// The weather lock (recursive), its take and its release (functions
+    /// that take it).
+    pub weather_lock: usize,
+    pub lock: usize,
+    pub unlock: usize,
+    /// i32: the type a timed transition heads for, -1 none.
+    pub over_type: usize,
+    /// i32: the end of a timed hold, seconds since 1970 in game time, 0 none.
+    pub hold_until: usize,
+    /// i32: the type a script forced, -1 none.
+    pub forced_type: usize,
+    /// u8: the weather frozen by a script.
+    pub frozen: usize,
+    /// i32: the type a scripted transition comes from, -1 none.
+    pub transition_from: usize,
+    /// The season sets (pointer; 24 bytes each: the hash, the cycles at +8,
+    /// their count at +0x10 as u16; a cycle is 40 bytes, its hash first),
+    /// their count (u16), and the active set and cycle (u32 indices).
+    pub sets: usize,
+    pub set_count: usize,
+    pub active_set: usize,
+    pub active_cycle: usize,
+    /// The in-game clock: eight i32 (weekday, day, month 0-11, year, hour,
+    /// minute, second, millisecond).
+    pub clock: usize,
+    /// The story flags: capacity (u32, a power of two), count used (u32),
+    /// and the entries (pointer; 12 bytes each, the flag's hash first, at
+    /// `hash & (capacity - 1)` and probed on, 0 empty).
+    pub flags_capacity: usize,
+    pub flags_used: usize,
+    pub flags_entries: usize,
+    /// Instructions of the title that use the addresses above, compared
+    /// before the hook is placed.
+    pub uses: &'static [RipUse],
+    /// Bytes of the release that must be what the fix takes it to write.
+    pub release_writes: [(usize, &'static [u8]); 2],
+    /// The season sets' name hashes, in the year's order.
+    pub season_hashes: [u32; 4],
+    /// The story chapters, latest first: the flag's hash, the season set's
+    /// and the cycle's hash, a name (ZiZc3's VI-Patch's mapping).
+    pub story: [(u32, u32, u32, &'static str); 5],
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.

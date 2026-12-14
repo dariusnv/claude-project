@@ -48,6 +48,9 @@ pub enum Target {
     /// The title's dark vignette when aiming or moving fast (`apps/larp`
     /// `hooks.rs` `aim_vignette`): 0 skipped, 1 kept.
     AimVignette,
+    /// The layer's fix of the title's stuck weather and season
+    /// (`larp_hle::weather`): 0 off, 1 on.
+    WeatherFix,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -69,7 +72,7 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Reflex => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
-            Target::ReactiveMask | Target::Vignette | Target::HeatHaze | Target::AimVignette => Some("on"),
+            Target::ReactiveMask | Target::Vignette | Target::HeatHaze | Target::AimVignette | Target::WeatherFix => Some("on"),
         }
     }
 
@@ -86,7 +89,8 @@ impl Target {
             | Target::TrafficDensity
             | Target::Vignette
             | Target::HeatHaze
-            | Target::AimVignette => false,
+            | Target::AimVignette
+            | Target::WeatherFix => false,
         }
     }
 }
@@ -176,7 +180,7 @@ impl Setting {
             | "motion_blur_scale" | "gamma" | "sync_interval" | "desired_fps" | "graphics_quality_preset"
             | "async_compute_enabled" | "damage_models_enabled" | "texture_upgrades_a_frame" | "sharpen_intensity"
             | "transfer_queues_enabled" | "texture_level_bias" | "crowd_density" | "traffic_density" | "vignette" | "heat_haze"
-            | "aim_vignette" => None,
+            | "aim_vignette" | "weather_fix" => None,
             // Lower is more detail.
             "decoration_texture_shift" | "lens_flares_screen_res_div_exponent" | "small_cull_threshold" | "vrs_enabled" => {
                 Some(-v)
@@ -420,6 +424,15 @@ pub const SETTINGS: &[Setting] = &[
         label: "Aim vignette",
         about: "The title's dark vignette when aiming or moving fast, which also moves the spot the exposure is metered on: off skips both, as when standing still.",
         target: Target::AimVignette,
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "weather_fix",
+        page: Page::Picture,
+        label: "Weather fix",
+        about: "Moves a season stuck in the first chapter's winter on to the story's, lets go of weather a script left forced, and clears expired holds, so showers and storms come back; off leaves the weather to the game (a season already moved stays).",
+        target: Target::WeatherFix,
         choices: SWITCH,
         when: When::Now,
     },

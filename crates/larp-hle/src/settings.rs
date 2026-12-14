@@ -185,6 +185,7 @@ fn ours(target: Target, value: Option<f64>) {
                 switch(value != Some(0.0));
             }
         }
+        Target::WeatherFix => crate::weather::set(value != Some(0.0)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -442,7 +443,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TrafficDensity
             | Target::Vignette
             | Target::HeatHaze
-            | Target::AimVignette => None,
+            | Target::AimVignette
+            | Target::WeatherFix => None,
         }
     }
 }
@@ -478,7 +480,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TrafficDensity
             | Target::Vignette
             | Target::HeatHaze
-            | Target::AimVignette => {}
+            | Target::AimVignette
+            | Target::WeatherFix => {}
         }
     }
 }

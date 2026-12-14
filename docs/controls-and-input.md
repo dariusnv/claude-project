@@ -42,6 +42,7 @@ The menu shows the options of `settings.ini` in two groups. The header shows the
 | Vignette (`vignette`) | off, on; default `on` (the game's darkening toward the screen's edges; off skips it) | next start |
 | Heat haze (`heat_haze`) | off, on; default `on` (the game's shimmer of hot air; off never renders it) | at once |
 | Aim vignette (`aim_vignette`) | off, on; default `on` (the game's dark vignette when aiming or moving fast; off skips it and the exposure shift that comes with it) | at once |
+| Weather fix (`weather_fix`) | off, on; default `on` (the game keeps its season in the first chapter's winter and some weather a script forced; on moves the season on to the story's chapter, only forward, lets go of forced weather left after a save or a whole in-game day, and clears expired holds, so showers and storms come back; a season already moved stays when you turn it off) | at once |
 | Gamma (`gamma`) | 0 to 30 (the game's default 15 is gamma 2.4) | at once |
 | Sync interval (`sync_interval`) | 1 to 4 | at once; only matters while the frame-rate cap is 0 |
 | Crowd density (`crowd_density`), traffic density (`traffic_density`) | 0% to 150% (0, 10, 25, 40, 50, 65, 75, 85, 100, 125, 150); default 100% | at once if a density other than 100% was set at the start, else next start |
@@ -64,7 +65,7 @@ upscaler_mode = native
 frame_rate = 60
 ```
 
-`default` (or a missing line) keeps the game's own value, or larp's own default for the upscaler, the DLSS mode, Reflex, the vignette, the aim vignette and the heat haze. The menu changes only the line of the option it sets, and keeps your comments. Unknown keys and values are reported in the log and ignored.
+`default` (or a missing line) keeps the game's own value, or larp's own default for the upscaler, the DLSS mode, Reflex, the vignette, the aim vignette, the heat haze and the weather fix. The menu changes only the line of the option it sets, and keeps your comments. Unknown keys and values are reported in the log and ignored.
 
 ## 3. The performance panel (F9)
 
