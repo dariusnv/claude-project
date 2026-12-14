@@ -3842,9 +3842,12 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        // The newest frame passed, plus one (0: none yet). A list of an older
+        // frame that comes late does not run the pass again, nor sets the
+        // mark back so that the newer frame's next list runs it twice.
+        static FRAME: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) == frame {
+        if FRAME.fetch_max(frame + 1, Ordering::Relaxed) > frame {
             return Some(gpu);
         }
         // Per host heap: what each slot's buffer view reads, kept from pass
