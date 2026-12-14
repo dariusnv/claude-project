@@ -202,9 +202,11 @@ extern "system" fn create_queue(
     )
 }
 
-/// The title asks for 32 MiB and stops if this fails.
+/// The title asks for 32 MiB and stops if this fails. Floor at [`STAGING`]
+/// so our 12 workers are not throttled by the console's 32 MiB cap during
+/// streaming bursts.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = u64::from(size);
+    let effective = u64::from(size).max(STAGING);
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
     }
@@ -362,8 +364,9 @@ struct Scheduler {
 /// console's: about 10x per level, counted against request sizes.
 const PRIORITY_CLASSES: usize = 4;
 const COST: [u64; PRIORITY_CLASSES] = [1000, 100, 10, 1];
-/// The console's default staging buffer.
-const STAGING: u64 = 32 << 20;
+/// Staging budget floor for our 32 GiB RAM / NVMe setup (4x the console's
+/// 32 MiB default, sized for [`WORKERS`] = 12 concurrent reads).
+const STAGING: u64 = 128 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
