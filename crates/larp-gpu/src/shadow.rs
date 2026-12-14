@@ -1490,27 +1490,33 @@ pub(crate) fn let_go_idle() {
     // it goes after the shortest wait, whatever the PC's memory says.
     let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
     let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
+    let idle = |s: &Arc<Shadow>| {
+        // A window of memory the GPU owns holds its bytes alone: kept.
+        let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
+        !s.owned
+            && Arc::strong_count(s) == 1
+            && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+            && crate::host::references(&s.buffer) == 1
+    };
+    // Looked for under the read lock, which the recording threads' asks
+    // share ([`loose`]): most looks find none, and the map is then never
+    // locked against them.
+    let found: Vec<(u64, u64)> = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        map.iter().filter(|(_, s)| idle(s)).map(|(key, _)| *key).collect()
+    };
+    if found.is_empty() {
+        return;
+    }
     let gone: Vec<Arc<Shadow>> = {
-        // Held from the look to the removal: `loose` inserts under write lock too.
+        // Asked again under the write lock, held from that look to the
+        // removal: an ask since the first look may have taken the window,
+        // and `loose` inserts under the write lock too.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        if map.is_empty() {
-            LOOSE_LEN.store(0, Ordering::Release);
-            return;
-        }
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                // A window of memory the GPU owns holds its bytes alone:
-                // kept.
-                let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
-                !s.owned
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
+        let gone: Vec<Arc<Shadow>> = found
+            .into_iter()
+            .filter_map(|key| if map.get(&key).is_some_and(&idle) { map.remove(&key) } else { None })
             .collect();
-        let gone: Vec<Arc<Shadow>> = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
         LOOSE_LEN.store(map.len(), Ordering::Release);
         gone
     };
