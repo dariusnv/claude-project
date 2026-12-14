@@ -242,9 +242,12 @@ fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
 const SINGLES: u32 = larp_shader::emit::SINGLE_SLOTS;
 
 /// The dynamic slots of a view heap that are never handed out: the heap
-/// view's, the constants' windows and the null constant buffer view behind
-/// them (`larp_shader::emit::null_constants_slot`).
-const FIXED: u32 = larp_shader::emit::CONSTANT_WINDOWS + 2;
+/// view's, the constants' windows, the null constant buffer view behind
+/// them (`larp_shader::emit::null_constants_slot`) and the typed null
+/// buffer views (`larp_shader::emit::NULL_BUFFERS`).
+const FIXED: u32 =
+    larp_shader::emit::NULL_BUFFERS_PAST_HEAP_VIEW + larp_shader::emit::NULL_BUFFERS.len() as u32;
+const _: () = assert!(FIXED <= SINGLES);
 
 /// The windows of the heap view's constant buffer views
 /// (`larp_shader::emit::CONSTANT_WINDOW`) that show all their 64 KiB in a
@@ -443,6 +446,7 @@ impl HostHeap {
             // through one of these slots is a constant buffer view.
             let first = larp_shader::emit::constant_window_slot();
             (first..=larp_shader::emit::null_constants_slot()).for_each(|slot| h.null_constants_at(slot));
+            h.null_buffers();
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
         }
@@ -489,6 +493,18 @@ impl HostHeap {
             }
         }
         Ok(())
+    }
+
+    /// Makes the null buffer views (`larp_shader::emit::NULL_BUFFERS`) in
+    /// their slots past the null constant buffer view: what a buffer access
+    /// through a title slot that holds no buffer view reads instead
+    /// (`larp_shader::emit::null_buffer_slot`). The slots are never handed
+    /// out.
+    fn null_buffers(&self) {
+        let first = self.dynamic_base + larp_shader::emit::NULL_BUFFERS_PAST_HEAP_VIEW;
+        for (k, view) in larp_shader::emit::NULL_BUFFERS.into_iter().enumerate() {
+            null_buffer_of(view, self.cpu(first + k as u32));
+        }
     }
 
     /// A plain point sampler at slot `index`, for sampler slots without a
@@ -2953,22 +2969,75 @@ fn null_uav_buffer_raw(view: &View) -> bool {
 /// class of the view's format ([`null_uav_format`]).
 fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     if null_uav_buffer_raw(view) {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_UAV {
-                    NumElements: 1,
-                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                    ..Default::default()
-                },
-            },
-        }
+        null_raw_uav_desc()
     } else {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: null_uav_format(unordered_format(view)),
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
+        null_typed_uav_desc(null_uav_format(unordered_format(view)))
+    }
+}
+
+/// A null raw unordered buffer view.
+fn null_raw_uav_desc() -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                NumElements: 1,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+/// A null typed unordered buffer view of `format`.
+fn null_typed_uav_desc(format: DXGI_FORMAT) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        ..Default::default()
+    }
+}
+
+/// A null typed buffer shader resource view of `format`.
+fn null_typed_buffer_view_desc(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        ..Default::default()
+    }
+}
+
+/// The null buffer view `view` at `at` ([`HostHeap::null_buffers`]): a raw
+/// one as [`null_buffer_view`] and [`null_uav_buffer_desc`] make theirs,
+/// a typed one in R32 of its channels. The raw read-only one is made over
+/// the buffer of zeros (`crate::shadow::zeros_buffer`), which nothing
+/// writes; the unordered ones keep no resource, so a store or an atomic
+/// through them is dropped.
+fn null_buffer_of(view: larp_shader::emit::NullBuffer, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    use larp_shader::emit::NullChannels;
+    let Some(host) = host() else { return };
+    let format = match view.channels {
+        NullChannels::Raw => None,
+        NullChannels::Unsigned => Some(DXGI_FORMAT_R32_UINT),
+        NullChannels::Signed => Some(DXGI_FORMAT_R32_SINT),
+        NullChannels::Float => Some(DXGI_FORMAT_R32_FLOAT),
+    };
+    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+    unsafe {
+        if view.unordered {
+            let desc = format.map_or_else(null_raw_uav_desc, null_typed_uav_desc);
+            host.device.CreateUnorderedAccessView(
+                None::<&ID3D12Resource>,
+                None::<&ID3D12Resource>,
+                Some(&desc),
+                at,
+            );
+        } else {
+            let desc = format.map_or_else(null_buffer_view_desc, null_typed_buffer_view_desc);
+            let zeros = format.is_none().then(crate::shadow::zeros_buffer).flatten();
+            host.device.CreateShaderResourceView(zeros, Some(&desc), at);
         }
     }
 }

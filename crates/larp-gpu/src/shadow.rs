@@ -4060,6 +4060,17 @@ pub(crate) fn in_null_page(address: u64) -> bool {
 /// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
 /// or `None` if it could not be made.
 pub(crate) fn zeros() -> Option<u64> {
+    kept_zeros().map(|z| z.1)
+}
+
+/// The buffer of [`zeros`] itself, for a view that is made over it, or
+/// `None` if it could not be made.
+pub(crate) fn zeros_buffer() -> Option<&'static ID3D12Resource> {
+    kept_zeros().map(|z| &z.0)
+}
+
+/// The buffer of [`zeros`] and its GPU address, the one copy the layer keeps.
+fn kept_zeros() -> Option<&'static (ID3D12Resource, u64)> {
     static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
     ZEROS
         .get_or_init(|| {
@@ -4070,7 +4081,6 @@ pub(crate) fn zeros() -> Option<u64> {
             Some((buffer, gpu))
         })
         .as_ref()
-        .map(|z| z.1)
 }
 
 /// The innermost title buffer holding `[address, end)`, found in O(log n)
