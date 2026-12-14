@@ -84,7 +84,7 @@ static LRU_ENTRIES: Mutex<Vec<LruEntry>> = Mutex::new(Vec::new());
 
 /// The most graphics pipelines kept before the coldest go (the owner's
 /// machine has 32 GiB of RAM).
-const LRU_MAX_GRAPHICS_PSOS: usize = 4096;
+const LRU_MAX_GRAPHICS_PSOS: usize = 8192;
 
 fn lru_record(p: &Arc<Pending>, frame: u64) {
     let prev = p.last_lru_frame.load(Ordering::Relaxed);
@@ -467,7 +467,7 @@ fn retain_built_graphics(
 
 fn refresh_drawn_commit_guard() {
     let commit_low = SystemCommit::sample().is_some_and(|commit| drawn_commit_headroom_low(commit.headroom()));
-    let ram_low = !crate::host::host_ram_ok();
+    let ram_low = !crate::host::host_ram_ok_for(crate::ahead::available_ram());
     let frame = crate::frame::current();
     if commit_low || ram_low {
         lru_evict_cold(1024, frame);

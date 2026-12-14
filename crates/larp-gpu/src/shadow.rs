@@ -305,8 +305,9 @@ fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, bool, Option<crate::
     }
     // Below the host RAM floor (Kelvaroq 0091/0099, ported) a new card
     // copy is not made either: the copy stays on the host. Uploads that
-    // return host memory are never gated on this.
-    if !crate::host::host_ram_ok() {
+    // return host memory are never gated on this. Read from `ahead`'s
+    // off-thread sample so card creation makes no kernel syscall.
+    if !crate::host::host_ram_ok_for(crate::ahead::available_ram()) {
         return None;
     }
     // Only while the card has room by the layer's budget
@@ -767,8 +768,8 @@ fn pooled(n: usize) -> Vec<u8> {
     v
 }
 
-/// Maximum total capacity (64 MiB) and single-buffer ceiling retained in [`POOL`].
-const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
+/// Maximum total capacity (256 MiB) and single-buffer ceiling retained in [`POOL`].
+const SNAPSHOT_POOL_KEPT: usize = 256 << 20;
 
 /// Returns a snapshot buffer to the pool: refuses zero-capacity buffers and
 /// single buffers larger than [`SNAPSHOT_POOL_KEPT`], keeps at most 8 buffers
@@ -1494,7 +1495,7 @@ pub(crate) fn let_go_idle() {
     if LOOSE_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let idle_ms = crate::host::ram_idle_ms(crate::ahead::available_ram());
     // With the card's memory at its target, a window whose copy is in
     // it goes after the shortest wait, whatever the PC's memory says.
     let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());

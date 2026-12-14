@@ -260,9 +260,12 @@ const RETRIES: u32 = 3;
 
 // ---- The host's RAM, sampled off the lock-holding threads.
 
-/// Whether the host's free RAM is above its floor (`crate::host::host_ram_ok`)
+/// Whether the host's free RAM is above its floor (`crate::host::host_ram_ok_for`)
 /// at the last sample: no until the first.
 static RAM_OK: AtomicBool = AtomicBool::new(false);
+
+/// Last sampled available physical RAM in bytes (`u64::MAX` = not sampled or unknown).
+static AVAIL_PHYS: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// [`RAM_OK`]: for decisions made under a lock, where the system call is
 /// not made.
@@ -270,9 +273,19 @@ pub(crate) fn ram_ok() -> bool {
     RAM_OK.load(Relaxed)
 }
 
+/// Last sampled available physical RAM in bytes, read off the lock-holding
+/// and frame-submitting threads (`None` before the first sample or if the
+/// OS query failed).
+pub(crate) fn available_ram() -> Option<u64> {
+    let v = AVAIL_PHYS.load(Relaxed);
+    (v != u64::MAX).then_some(v)
+}
+
 /// Samples the RAM state; returns whether it went from not ok to ok.
 fn sample_ram() -> bool {
-    let ok = crate::host::host_ram_ok();
+    let avail = crate::host::available_physical_ram();
+    AVAIL_PHYS.store(avail.unwrap_or(u64::MAX), Relaxed);
+    let ok = crate::host::host_ram_ok_for(avail);
     !RAM_OK.swap(ok, Relaxed) && ok
 }
 

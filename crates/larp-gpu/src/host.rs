@@ -944,17 +944,11 @@ const HOST_RAM_FLOOR_MB: u64 = 768;
 
 /// Whether new host copies may be made with `avail` bytes of free
 /// physical RAM: always when RAM could not be asked (an unanswerable host
-/// counts as room, as in Kelvaroq's gate).
-fn host_ram_ok_for(avail: Option<u64>, floor_mb: u64) -> bool {
-    avail.map_or(true, |a| (a >> 20) >= floor_mb)
-}
-
-/// Whether a new host copy may be made now: [`host_ram_ok_for`] at the
-/// run's floor and the RAM available at this moment. Consulted only
-/// where a copy is *optional* (a card-side shadow copy): paths that
+/// counts as room, as in Kelvaroq's gate). Consulted only where a copy is
+/// *optional* (a card-side shadow copy, or cold PSO eviction): paths that
 /// return host memory (uploads) are never gated on it.
-pub(crate) fn host_ram_ok() -> bool {
-    host_ram_ok_for(available_physical_ram(), HOST_RAM_FLOOR_MB)
+pub(crate) fn host_ram_ok_for(avail: Option<u64>) -> bool {
+    avail.map_or(true, |a| (a >> 20) >= HOST_RAM_FLOOR_MB)
 }
 
 /// How many references are held on a host object (its COM count): ours
