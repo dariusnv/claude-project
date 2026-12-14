@@ -4288,6 +4288,7 @@ fn lds_left_out(
     st: &Structured,
     all: &[bool],
     meet: Option<&[Meetings]>,
+    sides: &[(Atom, u32)],
 ) -> LdsLeft {
     let n = p.blocks.len().min(st.exits.len()).min(all.len());
     let none = Meetings::default();
@@ -4295,6 +4296,16 @@ fn lds_left_out(
     // each access in such a block gets its own meeting ([`Lower::inst`], `lds_barrier`)
     let own = |b: usize| meet.is_none() || all[b];
     let consts = constant_word_values(p, st);
+    // The side ([`lane_sides`]) whose lanes alone run instruction `i` of block `b`, by its guard
+    // or by what holds on entering the block; none if not known.
+    let memo: std::cell::RefCell<HashMap<(Bool, Atom), bool>> = Default::default();
+    let side = |b: usize, i: usize| -> Option<u32> {
+        let memo = &mut *memo.borrow_mut();
+        [st.guards[b][i], st.reach.get(b).copied()]
+            .into_iter()
+            .flatten()
+            .find_map(|c| sides.iter().find(|&&(a, _)| holds_only_with(st, c, a, memo)).map(|&(_, side)| side))
+    };
     // the instructions of a whole-wave section past its first, which `Lower::inst` does not
     // lower (no meeting is made for them)
     let inside: Vec<HashSet<usize>> = (0..n)
@@ -4328,21 +4339,37 @@ fn lds_left_out(
         // wrote, or the atomic it applied.
         let mut last_const_write: Option<u32> = None;
         let mut last_comm_atomic: Option<&'static str> = None;
+        // Since the last meeting kept (or the program's start): the side whose lanes alone ran
+        // every LDS access (inner none: not one side's; outer none: not known, the accesses
+        // before this block count).
+        let mut run: Option<Option<u32>> = None;
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             let lowered = !inside[b].contains(&i);
             match lds_use(inst) {
                 LdsUse::Write => {
+                    let h = if lowered && own(b) { side(b, i) } else { None };
+                    let alone = h.is_some() && run == Some(h);
                     let (word, op) = if lowered && own(b) {
                         let word = same_const_full_ds_write(b, inst, st.guards[b][i], &consts);
                         (word, if word.is_none() { returnless_comm_lds_atomic(inst) } else { None })
                     } else {
                         (None, None)
                     };
-                    let run = (word.is_some() && last_const_write == word) || (op.is_some() && last_comm_atomic == op);
-                    if lowered && own(b) && (!touched || run) && let Some(l) = left.as_deref_mut() {
+                    let run_same = (word.is_some() && last_const_write == word) || (op.is_some() && last_comm_atomic == op);
+                    let plain = !touched || run_same;
+                    let out = lowered && own(b) && (plain || alone);
+                    if out && let Some(l) = left.as_deref_mut() {
                         l.writes.insert((b, i));
                     }
-                    (last_const_write, last_comm_atomic) = (word, op);
+                    if lowered && own(b) && (!out || !touched) {
+                        // (its meeting kept, or nothing at all since the last one kept)
+                        run = Some(h);
+                    } else if run != Some(h) || h.is_none() {
+                        run = Some(None);
+                    }
+                    // (left out as one half's alone: other accesses of that half may lie
+                    // before it, so no run of like writes starts here)
+                    (last_const_write, last_comm_atomic) = if out && !plain { (None, None) } else { (word, op) };
                     // Always dirty: a later read keeps its barrier.
                     dirty = true;
                     touched = true;
@@ -4351,12 +4378,19 @@ fn lds_left_out(
                     if !dirty && let Some(l) = left.as_deref_mut() {
                         l.reads.insert((b, i));
                     }
+                    let h = side(b, i);
+                    if dirty {
+                        run = Some(h);
+                    } else if run != Some(h) || h.is_none() {
+                        run = Some(None);
+                    }
                     dirty = false;
                     touched = true;
                     (last_const_write, last_comm_atomic) = (None, None);
                 }
                 LdsUse::Read => {
                     touched = true;
+                    run = Some(None);
                     (last_const_write, last_comm_atomic) = (None, None);
                 }
                 LdsUse::Barrier => {
@@ -4540,6 +4574,66 @@ fn half_lane(p: &Program, native: &crate::native::NativeProgram) -> Option<Value
 /// atoms of their results.
 fn half_atoms(p: &Program, lane: Value) -> (Vec<Atom>, Vec<Atom>) {
     let (mut lower, mut upper) = (Vec::new(), Vec::new());
+    for (atom, test, k) in lane_tests(p, lane, 64) {
+        match test {
+            "lt" if k <= 32 => lower.push(atom),
+            "le" if k <= 31 => lower.push(atom),
+            "eq" if k <= 31 => lower.push(atom),
+            "eq" => upper.push(atom),
+            "gt" if k >= 31 => upper.push(atom),
+            "ge" if k >= 32 => upper.push(atom),
+            _ => {}
+        }
+    }
+    (lower, upper)
+}
+
+/// The thread's number on entry (`v0`) of a console wave64 compute program whose thread group
+/// is one row of console waves (N x 1 x 1, N a multiple of 64), and N: thread `t` is lane
+/// `t % 64` of console wave `t / 64`.
+fn group_thread(p: &Program, native: &crate::native::NativeProgram) -> Option<(Value, u32)> {
+    let StageIo::Cs(cs) = &native.io else { return None };
+    if !native.wave64 || cs.threads[0] < 64 || cs.threads[0] % 64 != 0 || cs.threads[1] != 1 || cs.threads[2] != 1 {
+        return None;
+    }
+    p.inputs.iter().find(|i| i.0 == Reg::V(0)).map(|i| (i.1, cs.threads[0]))
+}
+
+/// The compares of the thread number `lane` of a group of `group` threads ([`group_thread`])
+/// that only threads of one side pass, each with its side. Within one console wave the threads
+/// of a side are in one host wave, which runs them in step as the console runs the wave;
+/// threads of two console waves have no order on the console either.
+///
+/// `relabelled`: the thread numbers are the console's by host wave ([`Lower::console_thread`]:
+/// each host wave holds a 32-aligned run of them). Side 0 is then the lower halves of the
+/// console waves (`== k` with `k % 64` up to 31, `< k` for `k` up to 32) and side 1 the upper
+/// halves (`== k` otherwise; `> k` and `>= k` from 32 on only with the group one console wave).
+/// Else the host says which threads share a wave, and a side is one thread: `2 + k` for `== k`.
+fn lane_sides(p: &Program, lane: Value, group: u32, relabelled: bool) -> Vec<(Atom, u32)> {
+    lane_tests(p, lane, group)
+        .into_iter()
+        .filter_map(|(atom, test, k)| {
+            let side = match test {
+                "eq" if !relabelled => 2 + k,
+                "lt" if !relabelled && k == 1 => 2,
+                "le" if !relabelled && k == 0 => 2,
+                _ if !relabelled => return None,
+                "lt" if k <= 32 => 0,
+                "le" if k <= 31 => 0,
+                "eq" => u32::from(k % 64 > 31),
+                "gt" if group == 64 && k >= 31 => 1,
+                "ge" if group == 64 && k >= 32 => 1,
+                _ => return None,
+            };
+            Some((atom, side))
+        })
+        .collect()
+}
+
+/// The 32-bit compares of the thread number `lane` with a constant below `group`: the atom of
+/// each result, the test with `lane` on its left, and the constant.
+fn lane_tests(p: &Program, lane: Value, group: u32) -> Vec<(Atom, &'static str, u32)> {
+    let mut tests = Vec::new();
     for inst in p.blocks.iter().flat_map(|b| &b.insts) {
         let Fields::Valu(v) = &inst.fields else { continue };
         let name = inst.name();
@@ -4549,8 +4643,8 @@ fn half_atoms(p: &Program, lane: Value) -> (Vec<Atom>, Vec<Atom>) {
             continue;
         }
         let k = |o: &Operand| match *o {
-            Operand::Const(c) => crate::resource::inline(c).filter(|&k| k < 64),
-            Operand::Literal(x) if x < 64 => Some(x),
+            Operand::Const(c) => crate::resource::inline(c).filter(|&k| k < group),
+            Operand::Literal(x) if x < group => Some(x),
             _ => None,
         };
         let is_lane = |o: &Operand| matches!(*o, Operand::Vector { reg, .. } if inst.read(Reg::V(reg)) == Some(lane));
@@ -4564,24 +4658,19 @@ fn half_atoms(p: &Program, lane: Value) -> (Vec<Atom>, Vec<Atom>) {
                 (Some(k), "eq") => ("eq", k),
                 _ => continue,
             },
-            [a, b] if is_lane(a) => match k(b) {
-                Some(k) => (test, k),
-                None => continue,
+            [a, b] if is_lane(a) => match (k(b), test) {
+                (Some(k), "lt") => ("lt", k),
+                (Some(k), "gt") => ("gt", k),
+                (Some(k), "le") => ("le", k),
+                (Some(k), "ge") => ("ge", k),
+                (Some(k), "eq") => ("eq", k),
+                _ => continue,
             },
             _ => continue,
         };
-        let low = match test {
-            "lt" if k <= 32 => true,
-            "le" if k <= 31 => true,
-            "eq" => k <= 31,
-            "gt" if k >= 31 => false,
-            "ge" if k >= 32 => false,
-            _ => continue,
-        };
-        let atoms = inst.writes.iter().filter(|w| matches!(w.0, Reg::S(_))).map(|w| Atom::Lane(w.1));
-        if low { lower.extend(atoms) } else { upper.extend(atoms) }
+        tests.extend(inst.writes.iter().filter(|w| matches!(w.0, Reg::S(_))).map(|w| (Atom::Lane(w.1), test, k)));
     }
-    (lower, upper)
+    tests
 }
 
 /// Whether `b` holds only in lanes where `a` does.
@@ -5197,7 +5286,9 @@ impl<'a> Lower<'a> {
                                     Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
                                     None => (&all[..], None),
                                 };
-                                lds_left = lds_left_out(p, x.st, blocks, meet);
+                                let sides = group_thread(p, x.native)
+                                    .map_or(Vec::new(), |(v, n)| lane_sides(p, v, n, console_lanes));
+                                lds_left = lds_left_out(p, x.st, blocks, meet, &sides);
                             }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
