@@ -2960,10 +2960,6 @@ struct Deferred {
     /// Fills of table constant views done at the list's close instead of
     /// as steps (`crate::fillclose`).
     at_close: crate::fillclose::AtClose,
-    /// The list ends at a bottom-of-pipe value write that a queue may wait
-    /// for (`crate::list`'s cut at such a write): its submission signals
-    /// the host queue's fence right behind it ([`Host::submit`]).
-    ends_at_write: bool,
 }
 
 /// A refresh's key in [`Deferred::refreshed`]: host copy (its pointer),
@@ -3042,7 +3038,6 @@ impl Deferred {
             indirect_used,
             open_uses,
             at_close,
-            ends_at_write,
         } = self;
         copies.reuse();
         ask_spans.reuse();
@@ -3063,7 +3058,6 @@ impl Deferred {
         *indirect_used = 0;
         open_uses.reuse();
         at_close.reuse();
-        *ends_at_write = false;
     }
 
     /// Merges adjacent/overlapping `Step::Refresh` ranges within barrier-free
@@ -7558,9 +7552,12 @@ impl Host {
             *flying >= LATE_MOST
         };
         // The flight and its writes are on the line (in `by_copy` for every
-        // range its shaders hold open): the next submission may begin instead
-        // of waiting behind this one's wait for fewer lists in the air.
-        drop(submitted);
+        // range its shaders hold open): under the cap the next submission
+        // may begin at once. At the cap this one keeps the lock through its
+        // wait, so only one submission is ever past LATE_MOST, as before.
+        if !most {
+            drop(submitted);
+        }
         RELAY_MOVED.notify_one();
         if most {
             // Until there are fewer, not until there are none.
@@ -9142,7 +9139,6 @@ impl HostList {
     /// fence behind it, and the write counts from that signal.
     pub(crate) fn end_at_write(&self) {
         self.has_ends_at_write.store(true, Ordering::Release);
-        self.deferred().ends_at_write = true;
     }
 
     /// Whether [`HostList::end_at_write`] was said since the list's reset.

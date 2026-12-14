@@ -2974,13 +2974,19 @@ impl State {
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
+        // The table cache reads only the table slots: it goes stale only when
+        // one stops being a table.
+        let was_table = matches!(self.roots(compute).get(slot as usize), Some(Root::Table(_)));
         set(self.roots(compute), slot, Root::View(address, size));
-        self.tables_epoch = self.tables_epoch.wrapping_add(1);
+        if was_table {
+            self.tables_epoch = self.tables_epoch.wrapping_add(1);
+        }
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
         let roots = self.roots(compute);
         let s = slot as usize;
+        let was_table = matches!(roots.get(s), Some(Root::Table(_)));
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
             set(roots, slot, Root::Constants(Vec::new()));
         }
@@ -2991,7 +2997,9 @@ impl State {
             }
             c[offset as usize..end].copy_from_slice(values);
         }
-        self.tables_epoch = self.tables_epoch.wrapping_add(1);
+        if was_table {
+            self.tables_epoch = self.tables_epoch.wrapping_add(1);
+        }
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
@@ -4598,7 +4606,9 @@ impl State {
                         }),
                 );
             }
-            if !twins.is_empty() || !viewed.is_empty() {
+            // (A table with 16-bit views is never reused as built: its twins
+            // are asked again at every bind, as the fast path above does.)
+            if !twins.is_empty() || !viewed.is_empty() || !table_plan.half_dwords.is_empty() {
                 cacheable = false;
             }
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
