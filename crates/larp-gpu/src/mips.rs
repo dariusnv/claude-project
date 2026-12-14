@@ -2446,7 +2446,12 @@ pub(crate) fn sent(handles: &[u64]) {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return,
     };
-    let m = g.get_or_insert_with(Mips::default);
+    mark_sent(g.get_or_insert_with(Mips::default), &mut later);
+}
+
+/// Marks the handles in `later` sent, in their order, under the handles'
+/// lock (`m`).
+fn mark_sent(m: &mut Mips, later: &mut Vec<u64>) {
     for handle in later.drain(..) {
         if let Some(r) = record(m, handle)
             && let Some(l) = r.loaded.as_mut()
@@ -2458,7 +2463,10 @@ pub(crate) fn sent(handles: &[u64]) {
 }
 
 /// The handles [`sent`] found the handles' lock taken for, in their order.
-/// Taken by the submitting thread alone, and before the handles' lock.
+/// [`sent`] takes it before trying the handles' lock (never waiting for
+/// that one); [`level_image`] takes it under the handles' lock, so a reader
+/// never reads a drained handle's upload memory after title lists may have
+/// written its texture on the card.
 static SENT_LATER: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 /// A reader's plain image of title level `level` of loaded handle
@@ -2490,6 +2498,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         let (planned_shape, planned_hosted) = shown?;
         let plan = plan(&planned_shape, &planned_hosted, level)?;
         let looked = with_mips(|m| -> Result<Option<Got>, Option<Arc<Land>>> {
+            mark_sent(m, &mut SENT_LATER.lock().unwrap_or_else(|e| e.into_inner()));
             let Some(r) = record(m, handle) else { return Ok(None) };
             let Some(l) = r.loaded.as_ref() else {
                 return Ok(None);
