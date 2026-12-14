@@ -999,7 +999,9 @@ fn workers() -> &'static Workers {
 }
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
-/// of them are done. The jobs copy and compare memory; they do not panic.
+/// of them are done. A job that panics ends the run with a report
+/// (`crate::host::fail`): on a kept thread it would otherwise die silently
+/// and leave this one waiting for it forever.
 fn wide(jobs: Vec<Job>) {
     if jobs.len() < 2 {
         for job in jobs {
@@ -1016,7 +1018,14 @@ fn wide(jobs: Vec<Job>) {
             .map(|job| {
                 let left = left.clone();
                 Box::new(move || {
-                    job();
+                    if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+                        let what = e
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| e.downcast_ref::<String>().cloned())
+                            .unwrap_or_default();
+                        crate::host::fail(format_args!("a host copy job panicked: {what}"));
+                    }
                     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
                     *n -= 1;
                     if *n == 0 {
