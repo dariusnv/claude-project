@@ -4,11 +4,11 @@ FPS in the same benchmark on the same PC (Ryzen 7 7800X3D, RTX 5080, 2560×1440,
 
 | | before | now |
 |---|---|---|
-| Downtown, street level | 51.9 fps (19.40 ms) | 62.7 fps (16.02 ms) |
-| GPU time per frame there | 19.19 ms | 15.75 ms |
-| Fast drive at 180 km/h, CPU alone (1280×720) | 53.0 fps (18.87 ms) | 55.1 fps (18.16 ms) |
+| Downtown, street level | 51.9 fps (19.40 ms) | 62.7 fps (15.96 ms) |
+| GPU time per frame there | 19.19 ms | 15.13 ms |
+| Fast drive at 180 km/h, CPU alone (1280×720) | 53.0 fps (18.87 ms) | 54.6 fps (18.32 ms) |
 
-Both: 2026-12-14, 500 commits in; downtown is the mean of two runs.
+Both: 2026-12-14, 542 commits in; downtown is the mean of two runs.
 
 ## Before you try to build or run this
 
