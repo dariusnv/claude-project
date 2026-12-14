@@ -36,6 +36,7 @@ The menu shows the options of `settings.ini` in two groups. The header shows the
 | DLSS mode (`upscaler_mode`) | native (DLAA), ultra quality, quality, balanced, performance, ultra performance; default `performance` | at once |
 | DLSS reactive mask (`dlss_reactive_mask`) | off, on; default `on` (DLSS gets the game's mask of fog, particles and water, where the new frame is to win over the frames before; off leaves them to DLSS alone) | at once |
 | NVIDIA Reflex (`reflex`) | off, on, boost; default `off` (on costs 3 to 6 fps while the card is the limit) | at once |
+| DLSS frame generation (`frame_generation`) | off, 2x, 3x, 4x; default `off` (frames generated between the game's own; needs DLSS as the upscaler and `nvngx_dlssg.dll` beside `larp.exe` or in the DLSS folder; never more frames than the screen's refresh rate takes, so with a 90 cap 2x needs a 180 Hz screen) | at once |
 | Render scale, the game's own (`scaling_mode`) | 1/1 to 29/30 | at once; not used while DLSS upscales |
 | Temporal anti-aliasing (`taa`) | 0, 1, 2 | at once; leave at `default` with DLSS |
 | Motion blur (`motion_blur`), its limit and scale | off/on; 4 to 32; 0.25 to 2 | at once |
@@ -70,7 +71,7 @@ upscaler_mode = native
 frame_rate = 60
 ```
 
-`default` (or a missing line) keeps the game's own value, or larp's own default for the upscaler, the DLSS mode, Reflex, the vignette, the depth of field, the aim vignette, the heat haze, the film grain, the lens flare, the weather fix, the rain fix and the intro skip. The menu changes only the line of the option it sets, and keeps your comments. Unknown keys and values are reported in the log and ignored.
+`default` (or a missing line) keeps the game's own value, or larp's own default for the upscaler, the DLSS mode, Reflex, frame generation, the vignette, the depth of field, the aim vignette, the heat haze, the film grain, the lens flare, the weather fix, the rain fix and the intro skip. The menu changes only the line of the option it sets, and keeps your comments. Unknown keys and values are reported in the log and ignored.
 
 ## 3. The performance panel (F9)
 

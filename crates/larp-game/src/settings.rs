@@ -33,6 +33,9 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// DLSS frame generation (`larp_gpu::dlssfg`): how many frames are
+    /// generated to each of the title's, 0 none.
+    FrameGeneration,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS.
     Upscaler,
@@ -83,7 +86,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("dlss"),
             Target::UpscalerScale => Some("performance"),
-            Target::Reflex => Some("off"),
+            Target::Reflex | Target::FrameGeneration => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::ReactiveMask | Target::Vignette | Target::DepthOfField | Target::HeatHaze | Target::AimVignette | Target::FilmGrain
             | Target::LensFlare | Target::WeatherFix | Target::RainFix | Target::SkipIntro => Some("on"),
@@ -97,6 +100,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::FrameGeneration
             | Target::Upscaler
             | Target::ReactiveMask
             | Target::CrowdDensity
@@ -195,7 +199,7 @@ impl Setting {
             // The layer's upscaler is ranked apart (`larp_hle::settings`);
             // the others are a matter of taste, of pacing, or of the work's
             // order on the card, or have no reader.
-            "upscaler" | "upscaler_mode" | "dlss_reactive_mask" | "reflex" | "scaling_mode" | "taa" | "motion_blur" | "motion_blur_limit"
+            "upscaler" | "upscaler_mode" | "dlss_reactive_mask" | "reflex" | "frame_generation" | "scaling_mode" | "taa" | "motion_blur" | "motion_blur_limit"
             | "motion_blur_scale" | "gamma" | "sync_interval" | "desired_fps" | "graphics_quality_preset"
             | "async_compute_enabled" | "damage_models_enabled" | "texture_upgrades_a_frame" | "sharpen_intensity"
             | "transfer_queues_enabled" | "texture_level_bias" | "crowd_density" | "traffic_density" | "vignette" | "depth_of_field" | "heat_haze"
@@ -355,6 +359,15 @@ pub const SETTINGS: &[Setting] = &[
         about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. While the card is the limit it costs frame rate (3 to 6 fps downtown), so it is off unless asked for.",
         target: Target::Reflex,
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "frame_generation",
+        page: Page::Picture,
+        label: "DLSS frame generation",
+        about: "One, two or three frames are generated between each two of the game's (2x, 3x, 4x) and shown in step, never more than the screen's refresh rate takes; the pad is felt a frame later. It needs DLSS as the upscaler and the model nvngx_dlssg.dll beside larp.exe or in its dlss folder. Off costs nothing.",
+        target: Target::FrameGeneration,
+        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
         when: When::Now,
     },
     Setting {
