@@ -58,6 +58,11 @@ enum Val {
 }
 
 pub(crate) struct Lowered {
+    /// A group of one console wave as two host waves that share its group memory, with more
+    /// than one `ds_add_rtn_u32` / `ds_sub_rtn_u32`: the console's one wave draws from every
+    /// counter in the same lane order, the two host waves in whichever order they get to each
+    /// (`super::emit_forms`).
+    pub split_counters: bool,
     pub dxil: Vec<u8>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
@@ -684,8 +689,8 @@ struct Lower<'a> {
     mbcnt_lo_all: HashMap<V, bool>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
-    /// A group barrier before every LDS access (a console wave run as two host waves), but where
-    /// `lds_left` leaves it out.
+    /// A group barrier before every LDS access (a console wave run as two host waves, or as the
+    /// lane pairs of one host wave), but where `lds_left` leaves it out.
     split_lds: bool,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and where the host waves meet at its start and before its exit ([`lds_meetings`]).
@@ -5203,10 +5208,28 @@ impl<'a> Lower<'a> {
                     || reads_mask_as_data(x.st, i)
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
+                || !x.st.wide.is_empty()
+                // (lane pairs: a thread's two lanes take their thread numbers from the host
+                // lane, which the pairing names for each; the group's own thread id it refuses)
+                || LANE_PAIRS.get();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.group_threads();
             let one_wave = group <= wave;
+            // Lane pairs of a group of one console wave with group memory: the group is one
+            // host wave of 32 threads, and the host keeps no order between the threads of a
+            // wave (the console runs its wave's lanes in step, and its compiler leaves the
+            // barriers out). So the threads meet as the two host waves of the other form do:
+            // before every LDS access but those `lds_left_out` shows to need none. A side
+            // there is one console lane, not a half of the wave: one thread makes that lane's
+            // accesses one after the other, and what another thread loads at a read only that
+            // lane is in EXEC for, its guard drops. (A meeting the lowering cannot put where
+            // every thread passes it, the pairing refuses.)
+            if wave == 64 && LANE_PAIRS.get() && one_wave && s.lds_dwords > 0 {
+                split_lds = true;
+                let all = fixed.whole_blocks(x.st).map_or_else(|| vec![true; p.blocks.len()], <[bool]>::to_vec);
+                let sides = group_thread(p, x.native).map_or(Vec::new(), |(v, n)| lane_sides(p, v, n, false));
+                lds_left = lds_left_out(p, x.st, &all, None, &sides);
+            }
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
             // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
@@ -6319,6 +6342,12 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
+        let counters = || {
+            let insts = self.x.p.blocks.iter().flat_map(|b| &b.insts);
+            insts.filter(|i| matches!(i.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32")).count()
+        };
+        let split_counters =
+            self.halves.is_some() && self.split_lds && super::one_console_wave(self.x.native) && counters() >= 2;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
@@ -6329,6 +6358,7 @@ impl<'a> Lower<'a> {
             self.s.finish()
         };
         Ok(Lowered {
+            split_counters,
             wave_size,
             cmp_samplers,
             root_srvs,
@@ -10147,6 +10177,17 @@ impl<'a> Lower<'a> {
         if matches!(op.as_str(), "max_f32" | "min_f32") {
             return Err("an LDS float minimum or maximum");
         }
+        if LANE_PAIRS.get() && matches!(name, "ds_add_rtn_u32" | "ds_sub_rtn_u32") {
+            let Some(Operand::Vector { reg: at, .. }) = *addr else { return Err("an LDS address") };
+            if !self.one_address(b, i, at) {
+                return Err("lane pairs: a group-memory counter not at one constant address");
+            }
+            let r = self.lds_counter(name == "ds_sub_rtn_u32", p, v0, guard);
+            if let Some(reg) = dst_reg {
+                self.write(inst, Reg::V(reg), r, guard);
+            }
+            return Ok(());
+        }
         let at = self.begin_guarded(guard);
         let r = match rmw {
             Some(Rmw::Add) if super::by_hash::current_lowering().exchanged_adds => self.lds_exchanged_add(p, v0),
@@ -10162,6 +10203,60 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, None);
         }
         Ok(())
+    }
+
+    /// Whether VGPR `reg` holds one constant in every lane that runs instruction `i` of block
+    /// `b`: a `v_mov_b32` of a constant earlier in the block wrote what the instruction reads,
+    /// under the same guard.
+    fn one_address(&self, b: usize, i: usize, reg: u8) -> bool {
+        let (insts, guards) = (&self.x.p.blocks[b].insts, &self.x.st.guards[b]);
+        let Some(v) = insts[i].read(Reg::V(reg)) else { return false };
+        insts[..i].iter().rposition(|m| m.writes.iter().any(|w| w.1 == v)).is_some_and(|j| {
+            insts[j].name() == "v_mov_b32"
+                && guards[j] == guards[i]
+                && matches!(&insts[j].fields, Fields::Valu(m) if m.dpp.is_none() && m.sdwa.is_none()
+                    && matches!(m.src[..], [Operand::Const(_) | Operand::Literal(_)]))
+        })
+    }
+
+    /// `ds_add_rtn_u32` / `ds_sub_rtn_u32` (`sub`) of lane pairs, on the one LDS dword at `p`
+    /// that every lane in EXEC (`guard`) names ([`Self::one_address`]), with `amount`: the
+    /// value a lane gets back, the lanes drawing in the order of their numbers.
+    ///
+    /// The console's wave serves the lanes of one instruction in one order, the same at every
+    /// counter, so what a lane draws from two counters belongs together (CS_Visibility,
+    /// 369cbe906ea72764: an emitter's rank at 0x390 and the start of its particles at 0x3a8).
+    /// The host keeps no order between the threads of a wave at an atomic. So no lane draws for
+    /// itself: the wave sums the amounts, the first lane in EXEC adds the sum to the dword in
+    /// one atomic, and each lane gets what the dword held with the amounts of the lanes before
+    /// it (a prefix sum, which the wave makes in lane order). One thread touches the dword,
+    /// and it is a lane in EXEC, as `lds_left_out` takes the instruction's accesses to be.
+    fn lds_counter(&mut self, sub: bool, p: V, amount: V, guard: Option<V>) -> V {
+        use super::bitcode::Rmw;
+        let (c, i32t) = (self.cur, self.s.t.i32);
+        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+        let (amount, here) = match guard {
+            Some(g) => (self.s.m.select(c, g, amount, zero), self.s.m.select(c, g, one, zero)),
+            None => (amount, one),
+        };
+        // (a sum, of unsigned numbers)
+        let (k0, k1) = (self.s.m.i8(0), self.s.m.i8(1));
+        self.s.flags |= flags::WAVE_OPS;
+        let before = self.s.op(c, "wavePrefixOp.i32", Attr::NoUnwind, i32t, 121, &[amount, k0, k1]);
+        let total = self.s.op(c, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[amount, k0, k1]);
+        let ahead = self.s.op(c, "wavePrefixOp.i32", Attr::NoUnwind, i32t, 121, &[here, k0, k1]);
+        let first = self.s.m.cmp(c, pred::EQ, ahead, zero);
+        let first = match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, first),
+            None => first,
+        };
+        let at = self.begin_guarded(Some(first));
+        let old = self.s.m.atomic(self.cur, if sub { Rmw::Sub } else { Rmw::Add }, p, total);
+        let old = self.end_guarded(at, &[(old, zero)])[0];
+        // (what the one lane found, for all)
+        let c = self.cur;
+        let held = self.s.op(c, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[old, k0, k1]);
+        self.s.m.bin(c, if sub { Bin::Sub } else { Bin::Add }, held, before)
     }
 
     /// `ds_add_u32` on the LDS dword at `p` with `data`, as a compare-exchange

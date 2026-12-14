@@ -381,8 +381,101 @@ pub fn emit(
     })
 }
 
-/// [`emit`]: the forms tried.
+thread_local! {
+    /// The digests (bytes 4..20 of the container) of the forms finished on this thread since
+    /// [`emit_forms`] began that have `lower::Lowered::split_counters`.
+    static SPLIT_COUNTER_FORMS: std::cell::RefCell<Vec<[u8; 16]>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether `native` is a console wave64 compute program whose thread group is one wave.
+fn one_console_wave(native: &NativeProgram) -> bool {
+    native.wave64 && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.group_threads() == 64)
+}
+
+/// Whether `p` has code that moves values between lanes (DPP rows, `ds_swizzle`, permutes,
+/// lane reads and writes). Lane pairs draw dark tile-sized blocks for the six tiled shadow
+/// programs that have such code (`by_hash::STRIPPED_GONE`; why is still open), so
+/// [`emit_forms`] pairs no program with it.
+fn moves_lanes(p: &ir::Program) -> bool {
+    p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        let n = i.name();
+        n.starts_with("ds_swizzle")
+            || n.contains("permute")
+            || n.starts_with("v_permlane")
+            || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+            || matches!(&i.fields, crate::gfx10::Fields::Valu(v) if v.dpp.is_some())
+    })
+}
+
+/// Whether `a` and `b` ask the same of the pipeline that runs them.
+fn same_bindings(a: &HostShader, b: &HostShader) -> bool {
+    fn rest(s: &HostShader) -> impl PartialEq + '_ {
+        let HostShader {
+            stage,
+            dxil: _,
+            user_data,
+            samplers,
+            static_samplers,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            half_views,
+            constant_reads,
+            slot_views,
+        } = s;
+        (stage, user_data, samplers, static_samplers, root_cbvs, root_srvs, root_uavs, half_views, constant_reads, slot_views)
+    }
+    rest(a) == rest(b)
+}
+
+/// [`emit`]: the forms tried ([`tried_forms`]), and the program as lane pairs
+/// ([`lane_pairs`]) where the form taken runs a group of one console wave as two host waves
+/// that each take old values from more than one counter of group memory
+/// (`lower::Lowered::split_counters`). The console's one wave draws from every counter in the
+/// same lane order; two host waves draw in whichever order they get to each. CS_Visibility
+/// (369cbe906ea72764) gives each visible particle emitter its rank from one counter (0x390)
+/// and the start of its particles from the next (0x3a8) and packs both into one sort key
+/// (0x3d0): with the halves in one order at the first counter and the other at the second, an
+/// emitter's rank and start no longer belong together. As lane pairs the group is one host
+/// wave, whose sums give every such counter out in lane order (`lower::Lower::lds_counter`).
+/// The host keeps no order between the threads of that wave either, so the pairs meet at
+/// group barriers before their group-memory accesses as the two host waves do
+/// (`lower::Lower::split_lds`).
+///
+/// Only for a program no [`by_hash`] rule names (a rule is a form chosen by hand) and without
+/// code that moves values between lanes ([`moves_lanes`]), and only where the pairs bind what
+/// the form taken binds. Otherwise, and where the pairing is refused, the form taken stays:
+/// so with a counter whose address the lanes compute, which the wave's sums cannot give out
+/// in lane order (six of the eleven programs with several counters: CS_Emit_Dynamic_Model
+/// and its variants take one from each slot of a table, 407eca669212d400 at 0x190c).
+/// (After vodka v0.7.1 and larpcity PR #6712, which pair with no barrier and plain atomics.)
 fn emit_forms(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    // the rules of this one program, for every form of it tried below
+    let _rules = by_hash::enter(by_hash::rules(c));
+    let _hash = by_hash::enter_hash(by_hash::hash(c));
+    // and its lowering details by its own hash ([`by_hash::Lowering`])
+    let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    SPLIT_COUNTER_FORMS.with_borrow_mut(Vec::clear);
+    let taken = tried_forms(c, native, p, st, io, res)?;
+    let split_counters = SPLIT_COUNTER_FORMS.with_borrow(|all| all.iter().any(|d| taken.dxil.get(4..20) == Some(&d[..])));
+    if !split_counters || by_hash::rule(c).is_some() || moves_lanes(p) {
+        return Ok(taken);
+    }
+    match lane_pairs(c, native, p) {
+        Ok((paired, wave)) if wave != Some(64) && same_bindings(&paired, &taken) => Ok(paired),
+        _ => Ok(taken),
+    }
+}
+
+/// [`emit_forms`]: the forms tried.
+fn tried_forms(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -392,11 +485,6 @@ fn emit_forms(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
-    // the rules of this one program, for every form of it tried below
-    let _rules = by_hash::enter(by_hash::rules(c));
-    let _hash = by_hash::enter_hash(by_hash::hash(c));
-    // and its lowering details by its own hash ([`by_hash::Lowering`])
-    let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
@@ -593,7 +681,7 @@ fn emit_forms(
                 ir::note_still_wide();
             } else {
                 let (again, wide) =
-                    ir::without_stall_guard(|| emit_forms(c, native, p, st, io, res));
+                    ir::without_stall_guard(|| tried_forms(c, native, p, st, io, res));
                 if again.is_ok() && !wide {
                     return again;
                 }
@@ -894,9 +982,9 @@ fn inner_lane_branches(
 /// names a vertex past the declared count and is culled.
 const CORNER_INDEX_MASK: u32 = 0x3FF;
 
-/// A console wave64 compute program for a host of 32-lane waves, exact and without a group
-/// barrier in its body: the program as the console runs it, each host thread running two
-/// console lanes.
+/// A console wave64 compute program for a host of 32-lane waves, exact and with no group
+/// barrier for its wave-wide values: the program as the console runs it, each host thread
+/// running two console lanes.
 ///
 /// Every branch on a lane mask is taken by the whole wave ([`structure::structure_wide`]
 /// with all of them), so the lanes of a wave stay together from the first instruction to the
@@ -908,7 +996,8 @@ const CORNER_INDEX_MASK: u32 = 0x3FF;
 ///
 /// For a thread group of whole console waves that uses no group memory (the console waves of
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
+/// threads), and for a group of one console wave with or without it (the group is one host
+/// wave, whose threads meet at group barriers before their accesses of that memory).
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
@@ -1010,6 +1099,11 @@ fn emit_program(
         mesh_stride,
     };
     let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    if l.split_counters
+        && let Some(digest) = l.dxil.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok())
+    {
+        SPLIT_COUNTER_FORMS.with_borrow_mut(|all| all.push(digest));
+    }
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
