@@ -653,11 +653,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
         }
         return cached;
     }
+    let asked = Instant::now();
     start(p, REQUESTED);
     match budgeted_wait(p.lasting(), p.base.is_some(), effective_wait_budget(p, frame)) {
         BudgetedWait::SkipQuadVariant => {}
         BudgetedWait::Wait(budget) => {
-            wait_budgeted(p, frame, budget);
+            wait_budgeted(p, frame, budget, asked);
             if p.made.is_none() {
                 note_dropped(&p.dropped_frame, frame);
             }
@@ -830,7 +831,7 @@ fn until_made(p: &Pending, left: Duration) {
 }
 
 fn until_made_in(p: &Pending, left: Duration, done: &(Mutex<()>, Condvar), mut boost: impl FnMut(&Pending)) {
-    if p.is_done() {
+    if left.is_zero() || p.is_done() {
         return;
     }
     let started = Instant::now();
@@ -1227,14 +1228,19 @@ fn run_with_frame_budget(
 
 /// Waits up to `budget` per title frame (shared across all threads) for a
 /// worker to finish `p`, never calling `make_here()` on the title thread.
-fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
+/// The time since `asked` counts against the wait: putting the pipeline
+/// ahead of the queue ([`start`]) takes the queue's lock, which a worker
+/// (below normal priority, so set aside with it held when every core is
+/// busy) may keep for milliseconds, and the wait began whole after that
+/// (vodka PR #1762: 7 ms at the queue and a 12 ms wait made 19 ms).
+fn wait_budgeted(p: &Pending, frame: u64, budget: Duration, asked: Instant) {
     if budget.is_zero() {
         return;
     }
     static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
         let _time = crate::perf::timed(crate::perf::Work::Stall, crate::perf::Count::Stalls);
-        until_made(p, left);
+        until_made(p, left.saturating_sub(asked.elapsed()));
     });
 }
 
