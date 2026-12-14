@@ -2283,18 +2283,20 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
     if set as usize >= sets {
         return result;
     }
-    let mut present = Vec::with_capacity(planes);
-    for plane in 0..planes {
+    let mut present = [0usize; 8];
+    let mut count = 0usize;
+    for plane in 0..planes.min(present.len()) {
         // SAFETY: as above: the set's planes, 16 bytes each.
         let (buffer, allocate) = unsafe {
             let at = p.add(sets_at + set_stride * set as usize + plane_stride * plane);
             (at.cast::<u64>().read_unaligned(), at.add(8).cast::<u32>().read_unaligned())
         };
         if allocate != 0 && buffer != 0 {
-            present.push(buffer as usize);
+            present[count] = buffer as usize;
+            count += 1;
         }
     }
-    larp_hle::texevents::video_written(pager_windows(), &present);
+    larp_hle::texevents::video_written(pager_windows(), &present[..count]);
     result
 }
 
