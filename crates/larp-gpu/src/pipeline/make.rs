@@ -364,6 +364,10 @@ impl Pending {
             return false;
         }
         self.warmed.store(true, Ordering::Relaxed);
+        // Let go after all (low commit headroom, or retention paused): a
+        // later creation of its key is as any other released one's, left
+        // to its first draw, not made again from its blob.
+        self.world.store(false, Ordering::Relaxed);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
         true
     }
