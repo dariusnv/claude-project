@@ -1032,6 +1032,39 @@ pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
 }
 
+/// The fewest slots [`make_slots`] shares with a second thread: fewer cost
+/// less than the thread's turn.
+const SLOTS_SHARED_FEWEST: usize = 64;
+
+/// Makes the host slots at `handles` with `make`, a drain's on the
+/// submitting thread (vodka #949, larpcity #5698): a drain made 150 to 800
+/// of them in a frame the title streamed in, one after another, the card
+/// idle meanwhile. From [`SLOTS_SHARED_FEWEST`] on, one of the kept threads
+/// (`crate::shadow::wide_run`) makes them too: each of the two takes the
+/// next slot of the list, and this returns when all are made, so every slot
+/// is made before anything the submission sends after, as before. Each is
+/// made from its record under its slot's lock, as any thread's making is
+/// (`crate::descriptor::host::HostHeap::make_from`).
+fn make_slots(handles: Vec<u64>, make: fn(u64)) {
+    if handles.len() < SLOTS_SHARED_FEWEST {
+        for handle in handles {
+            make(handle);
+        }
+        return;
+    }
+    let shared = std::sync::Arc::new((handles, std::sync::atomic::AtomicUsize::new(0)));
+    let job = || {
+        let shared = shared.clone();
+        Box::new(move || {
+            while let Some(&handle) = shared.0.get(shared.1.fetch_add(1, Ordering::Relaxed)) {
+                make(handle);
+            }
+        }) as Box<dyn FnOnce() + Send>
+    };
+    // (This thread runs the first and, if no kept thread took it, the second.)
+    crate::shadow::wide_run(vec![job(), job()]);
+}
+
 
 /// [`retire`] for the upload buffers a drain's copies read, each held once.
 /// The copies of a streaming burst are cut from a few upload buffers (an
@@ -5606,9 +5639,7 @@ impl Host {
         }
         // Until this submission has finished (it is counted started).
         retire_each_once(drained.uploads.into_iter().filter_map(|upload| upload.buffer()));
-        for handle in drained.mirrors {
-            crate::descriptor::mirror_now(handle);
-        }
+        make_slots(drained.mirrors, crate::descriptor::mirror_now);
         closed
     }
 
@@ -5805,9 +5836,7 @@ impl Host {
         drop(seen);
         drop(ops);
         let (slots, created) = crate::texevents::mip_slots_to_remake(&handles);
-        for slot in slots {
-            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-        }
+        make_slots(slots, |slot| crate::descriptor::remake(slot, crate::descriptor::host::By::Drain));
         // Slots made null from a handle's record before its first texture.
         for slot in created {
             crate::descriptor::mirror_now(slot);
