@@ -143,7 +143,10 @@ impl ImportResolver for WithTitleDlls<'_> {
 }
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
-    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
+    // `path` is named by the BLAKE3 hash of `bytes` and published via atomic
+    // write-tmp + rename, so an existing file of matching length is already
+    // exact; skip re-reading ~150+ MiB from disk on every launch.
+    if std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64) {
         return Ok(());
     }
     let tmp = path.with_extension("tmp");

@@ -25,9 +25,12 @@ pub struct PreparedImage {
 }
 
 impl PreparedImage {
-    /// File name for the patched copy, unique per original build.
+    /// File name for the patched copy, keyed by the BLAKE3 hash of the
+    /// prepared bytes so any change to either the original image or
+    /// `prepare()` gets its own cached file.
     pub fn file_name(&self) -> String {
-        format!("larp-image-{}.dll", &self.original_hash.to_hex()[..16])
+        let prepared_hash = blake3::hash(&self.bytes);
+        format!("larp-image-{}.dll", &prepared_hash.to_hex()[..16])
     }
 }
 
