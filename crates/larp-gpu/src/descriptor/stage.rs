@@ -541,7 +541,15 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 /// not on the thread that records or submits. The staging slots of the
 /// views are given back under one lock of the heap's free list.
 fn let_go(ready: Vec<Ended>) {
-    if ready.len() >= REAPED_FROM {
+    // A set counts by its views: each takes a null write when it goes.
+    let views: usize = ready
+        .iter()
+        .map(|e| match e {
+            Ended::Kept(_) => 1,
+            Ended::Set(inner) => inner.framed.len().max(1),
+        })
+        .sum();
+    if views >= REAPED_FROM {
         crate::host::reap_now(0, Batched(ready));
     } else {
         drop_batched(ready);
