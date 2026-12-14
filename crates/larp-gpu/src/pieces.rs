@@ -163,13 +163,20 @@ pub fn not_reserved(len: usize) {
     );
 }
 
-/// Whether `[at, at + len)` starts in the range of pieces' addresses.
+/// Whether `at` is in the range of pieces' addresses.
 #[inline]
 pub fn holds(at: u64) -> bool {
     let (base, size) = (RANGE[0].load(Relaxed), RANGE[1].load(Relaxed));
     at.wrapping_sub(base) < size
 }
 
+/// Whether `[start, end)` has a byte in the range of pieces' addresses: it
+/// starts there, or starts below it and runs into it.
+#[inline]
+pub(crate) fn meets(start: u64, end: u64) -> bool {
+    let (base, size) = (RANGE[0].load(Relaxed), RANGE[1].load(Relaxed));
+    size != 0 && start < end && end > base && start < base.saturating_add(size)
+}
 
 struct Piece {
     /// Which making this is (a copy queued for an older one is dropped).

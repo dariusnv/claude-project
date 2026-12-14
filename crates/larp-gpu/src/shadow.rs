@@ -3776,8 +3776,12 @@ pub(crate) fn has_registered(address: u64, len: u64) -> bool {
 /// ask that uses the copy and lets it go.
 pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     let end = address.checked_add(len.max(1))?;
-    // A piece's address (`crate::pieces`): its buffer's host copy object.
-    if crate::pieces::holds(address) {
+    // A piece's address (`crate::pieces`): its buffer's host copy object. An
+    // ask that starts below the pieces' range and runs into it has no answer:
+    // the range is only reserved, never title memory, and a window made over
+    // it would hold zeros there and be copied whole at every refresh (it
+    // spans two reservations, which the write watch does not answer for).
+    if crate::pieces::meets(address, end) {
         return crate::pieces::answer(address);
     }
     // A buffer asked about by the thread before, the table as it was then:
