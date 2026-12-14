@@ -12,9 +12,9 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
-use std::thread::ThreadId;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::{Thread, ThreadId};
 use std::time::{Duration, Instant};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
@@ -343,6 +343,10 @@ pub struct Hub {
     /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
     /// the high's.
     rumble: [AtomicU64; PADS],
+    /// Set by `set_rumble` and cleared by the rumble thread so idle periods
+    /// park with zero wakeups.
+    rumble_pending: AtomicBool,
+    rumble_thread: OnceLock<Thread>,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -374,6 +378,8 @@ impl Hub {
             },
             devices: std::array::from_fn(Device::new),
             rumble: [const { AtomicU64::new(0) }; PADS],
+            rumble_pending: AtomicBool::new(false),
+            rumble_thread: OnceLock::new(),
             state: Mutex::new(State {
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -402,12 +408,15 @@ impl Hub {
                 hub.poll();
             }
         });
-        std::thread::spawn(move || {
+        let rumble = std::thread::spawn(move || {
             loop {
-                std::thread::sleep(POLL);
+                while !hub.rumble_pending.swap(false, Ordering::AcqRel) {
+                    std::thread::park();
+                }
                 hub.rumble();
             }
         });
+        let _ = hub.rumble_thread.set(rumble.thread().clone());
         hub
     }
 
@@ -415,7 +424,7 @@ impl Hub {
     /// time, the newest per pad.
     fn rumble(&self) {
         for (slot, wanted) in self.rumble.iter().enumerate() {
-            let wanted = wanted.swap(0, Ordering::Relaxed);
+            let wanted = wanted.swap(0, Ordering::Acquire);
             if wanted & RUMBLE_SET != 0 {
                 host::rumble(slot, (wanted >> 16) as u16, wanted as u16);
             }
@@ -921,7 +930,13 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // the rumble thread, which sets the newest on the host. The title calls
     // this from its input update, and the host's call can block.
     let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
-    device.hub().rumble[device.index].store(wanted, Ordering::Relaxed);
+    let hub = device.hub();
+    hub.rumble[device.index].store(wanted, Ordering::Release);
+    if !hub.rumble_pending.swap(true, Ordering::AcqRel)
+        && let Some(thread) = hub.rumble_thread.get()
+    {
+        thread.unpark();
+    }
 }
 
 const RUMBLE_SET: u64 = 1 << 32;
@@ -1062,8 +1077,6 @@ pub(crate) fn module() -> HleModule {
 
 /// Host input: XInput pads, the keyboard while our process has focus.
 mod host {
-    use std::sync::atomic::AtomicBool;
-
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::Input::XboxController::{
@@ -1081,11 +1094,16 @@ mod host {
     use super::*;
 
     /// Asking XInput about an empty slot is slow (up to 67 ms),
-    /// so a thread of its own does it, this often
-    /// ([`empty_slots`]); the poll thread asks only about slots with a pad.
+    /// so a thread of its own does it ([`empty_slots`]); the poll thread asks
+    /// only about slots with a pad. Rechecks every 1 s when no pad is
+    /// connected (or right after disconnect), and every 5 s once a pad is
+    /// connected so a pad plugged into another slot is still found while
+    /// cutting steady-state empty-slot driver probes by 80%.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
+    const EMPTY_SLOT_IDLE_RECHECK: Duration = Duration::from_secs(5);
     /// Per host slot: a pad was there when it was last asked about.
     static CONNECTED: [AtomicBool; PADS] = [const { AtomicBool::new(false) }; PADS];
+    static EMPTY_THREAD: OnceLock<Thread> = OnceLock::new();
 
     /// Asks XInput about every slot that had no pad when last asked.
     fn empty_slots() {
@@ -1141,12 +1159,18 @@ mod host {
         static EMPTY: std::sync::Once = std::sync::Once::new();
         EMPTY.call_once(|| {
             empty_slots();
-            std::thread::spawn(|| {
+            let handle = std::thread::spawn(|| {
                 loop {
-                    std::thread::sleep(EMPTY_SLOT_RECHECK);
+                    let wait = if CONNECTED.iter().any(|c| c.load(Ordering::Relaxed)) {
+                        EMPTY_SLOT_IDLE_RECHECK
+                    } else {
+                        EMPTY_SLOT_RECHECK
+                    };
+                    std::thread::park_timeout(wait);
                     empty_slots();
                 }
             });
+            let _ = EMPTY_THREAD.set(handle.thread().clone());
         });
         if !CONNECTED[slot].load(Ordering::Relaxed) {
             return None;
@@ -1155,6 +1179,9 @@ mod host {
         // SAFETY: room for the state.
         if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
             CONNECTED[slot].store(false, Ordering::Relaxed);
+            if let Some(thread) = EMPTY_THREAD.get() {
+                thread.unpark();
+            }
             return None;
         }
         Some(convert(&state.Gamepad))
