@@ -1,23 +1,20 @@
-use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
-
-use crate::Converter;
 
 /// Identifies one conversion result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
-    /// The key of the input that is `parts` one after the other.
-    pub fn new(converter: &dyn Converter, parts: &[&[u8]]) -> Self {
+    /// The key of what the conversion `id`, at `version` of it, makes of the input that is
+    /// `parts` one after the other.
+    pub fn new(id: &str, version: u32, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
-        h.update(converter.id().as_bytes());
+        h.update(id.as_bytes());
         h.update(&[0]);
-        h.update(&converter.version().to_le_bytes());
+        h.update(&version.to_le_bytes());
         for part in parts {
             h.update(part);
         }
@@ -49,29 +46,19 @@ impl Cache {
         self.root.join(&hex[..2]).join(&hex[2..])
     }
 
-    /// Returns the cached output for the input that is `parts` one after the
-    /// other, converting it first if needed.
-    pub fn get_or_convert(&self, converter: &dyn Converter, parts: &[&[u8]]) -> Result<PathBuf> {
-        let key = CacheKey::new(converter, parts);
-        let path = self.path_for(&key);
-        let found = path.is_file();
-        if found {
-            return Ok(path);
-        }
-        // Skip the registry on hits; coalesce only concurrent misses for this path.
-        let flight = Flight::new(&path);
-        let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
-        if path.is_file() {
-            return Ok(path.clone());
-        }
-        let output = converter
-            .convert(&parts.concat())
-            .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+    /// The folder the entries are under.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Keeps `output` as the entry of `key`, in place of what is there.
+    pub fn store(&self, key: &CacheKey, output: &[u8]) -> Result<PathBuf> {
+        let path = self.path_for(key);
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
         // Write-then-rename so readers never see partial output. A stale
         // `.tmp-*` leftover from a previously crashed process must not
-        // poison the conversion: retry with a fresh name on AlreadyExists.
+        // keep the entry from being written: retry with a fresh name on AlreadyExists.
         let tmp;
         let mut file = loop {
             let candidate = tempfile_in(dir);
@@ -88,64 +75,19 @@ impl Cache {
                 Err(e) => return Err(e.into()),
             }
         };
-        let written = file.write_all(&output);
+        let written = file.write_all(output);
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
         if published.is_err() {
             let _ = std::fs::remove_file(&tmp);
-            // A concurrent process may have published the same key while we
-            // converted. If the destination now exists, treat it as a hit.
+            // Another process may have published the same key meanwhile. If the
+            // destination now exists, the entry is kept.
             if path.is_file() {
-                return Ok(path.clone());
+                return Ok(path);
             }
         }
         published?;
-        Ok(path.clone())
-    }
-}
-
-type FlightMap = HashMap<PathBuf, Arc<Mutex<()>>>;
-
-fn flights() -> &'static Mutex<FlightMap> {
-    static FLIGHTS: OnceLock<Mutex<FlightMap>> = OnceLock::new();
-    FLIGHTS.get_or_init(Mutex::default)
-}
-
-struct Flight<'a> {
-    path: &'a Path,
-    lock: Option<Arc<Mutex<()>>>,
-}
-
-impl<'a> Flight<'a> {
-    fn new(path: &'a Path) -> Self {
-        let mut active = flights().lock().unwrap_or_else(|e| e.into_inner());
-        let lock = match active.get(path) {
-            Some(lock) => Arc::clone(lock),
-            None => Arc::clone(active.entry(path.to_path_buf()).or_default()),
-        };
-        Self {
-            path,
-            lock: Some(lock),
-        }
-    }
-
-    fn lock(&self) -> &Mutex<()> {
-        self.lock.as_deref().expect("live flight")
-    }
-}
-
-impl Drop for Flight<'_> {
-    fn drop(&mut self) {
-        let mut active = flights().lock().unwrap_or_else(|e| e.into_inner());
-        // Release our Arc under the registry lock, otherwise two departing callers
-        // could both see a remaining caller and neither remove the entry.
-        drop(self.lock.take());
-        if active
-            .get(self.path)
-            .is_some_and(|lock| Arc::strong_count(lock) == 1)
-        {
-            active.remove(self.path);
-        }
+        Ok(path)
     }
 }
 

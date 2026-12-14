@@ -4,20 +4,10 @@
 //! writes into the user's cache. Nothing produced here is ever committed:
 //! derived data is still game data.
 //!
-//! The unit of work is a [`Converter`]: bytes in, bytes out, deterministic.
-//! Results are stored in a content-addressed [`Cache`] keyed by converter
-//! id, converter version and input bytes, so re-running the pipeline after
-//! a game update or a converter fix only redoes what changed.
+//! Results are stored in a content-addressed [`Cache`] keyed by the
+//! conversion's name, its version and the input bytes, so that after a game
+//! update or a fix to a conversion only what changed is made again.
 
 mod cache;
 
 pub use cache::{Cache, CacheKey};
-
-/// A deterministic transformation of one input into one output.
-pub trait Converter: Send + Sync {
-    /// Stable identifier, e.g. `"texture.detile"`. Part of the cache key.
-    fn id(&self) -> &'static str;
-    /// Bump whenever the output for a given input changes.
-    fn version(&self) -> u32;
-    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>>;
-}

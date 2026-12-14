@@ -7,7 +7,8 @@
 //! through a rebuild, and a rule by hash edited, added or removed translates
 //! again only the programs it applies to. Entries go through
 //! `larp-pipeline`'s content-addressed cache, which writes them
-//! atomically; an entry that does not read back is translated again.
+//! atomically; an entry that does not read back is translated again, and a
+//! translation whose entry cannot be written is used all the same.
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
@@ -16,7 +17,7 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::{Cache, CacheKey};
 use larp_shader::emit::{HostShader, StaticSampler, UserData};
 use larp_shader::{HwStage, RootType};
 
@@ -102,57 +103,36 @@ fn timed(c: &[u8], translate: impl Fn(&[u8]) -> Result<HostShader, String>) -> R
     translate(c)
 }
 
-/// The cache entry's converter: the build, rules and
-/// container in ([`KEYED`] bytes before the container), the encoded
-/// translation out.
-struct Translate<F> {
-    /// The converter's name: the translation or its quad mask variant.
-    id: &'static str,
-    translate: F,
-}
-
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
-    fn id(&self) -> &'static str {
-        self.id
-    }
-    fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
-    }
-    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
-        Ok(encode(&shader))
-    }
-}
-
-/// The key's bytes before the container: the build and the rules.
-const KEYED: usize = 32 + 32;
-
 /// `rules`: the digest of the rules by hash that apply to the
-/// container's program (`larp_shader::emit::rules_for`).
+/// container's program (`larp_shader::emit::rules_for`). The entry's key: `id` (the
+/// translation or its quad mask variant), the build, the rules and the container.
 fn cached(
     cache: &Cache,
     id: &'static str,
     build: &[u8; 32],
     rules: &[u8; 32],
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    translate: impl Fn(&[u8]) -> Result<HostShader, String>,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &rules[..], container];
-    let converter = Translate {
-        id,
-        translate,
-    };
-    for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        if let Some(shader) = std::fs::read(&path).ok().and_then(decode) {
-            return Ok(shader);
-        }
-        let _ = std::fs::remove_file(&path);
+    // Version 1 did not distinguish translations made for 32-lane hosts.
+    let key = CacheKey::new(id, 2, &[&build[..], &rules[..], container]);
+    if let Some(shader) = std::fs::read(cache.path_for(&key)).ok().and_then(decode) {
+        return Ok(shader);
     }
-    (converter.translate)(container)
+    // The translation is the caller's whether or not its entry can be written: a shader
+    // without one has its pipelines' draws dropped until the game ends (`pipeline`), and a
+    // write may fail for a moment (a full disk, a scanner holding the file).
+    let shader = translate(container)?;
+    let entry = encode(&shader);
+    if crate::cache_space::admit(cache.root(), entry.len())
+        && let Err(e) = cache.store(&key, &entry)
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(error = %format!("{e:#}"), "shader cache: an entry was not written, the translation is used without it")
+        });
+    }
+    Ok(shader)
 }
 
 const MAGIC: &[u8; 4] = b"VSH2";

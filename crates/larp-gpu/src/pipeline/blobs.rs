@@ -221,6 +221,9 @@ impl Pack {
         if !replace && self.state.read().unwrap_or_else(|e| e.into_inner()).known.contains_key(&key) {
             return true;
         }
+        if !crate::cache_space::admit(&self.dir, HEADER + blob.len()) {
+            return false;
+        }
         let Ok(len_u32) = u32::try_from(blob.len()) else { return false };
         let shard = key[0] & ((PACK_SHARDS - 1) as u8);
         let hdr = header(blob);
