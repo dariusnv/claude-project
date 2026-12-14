@@ -540,6 +540,8 @@ fn pipeline_in<T>(
     if kind != "compute" && skip_if_on_disk_in(store, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
+    // The driver's background threads run while it makes the pipeline.
+    let _creating = crate::bgidle::creating();
     let replace = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
             match create(Some(&blob)) {

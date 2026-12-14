@@ -211,6 +211,7 @@ impl Pass {
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 ..Default::default()
             };
+            let _creating = crate::bgidle::creating();
             device.CreateGraphicsPipelineState(&desc)
         }
     }

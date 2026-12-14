@@ -839,8 +839,11 @@ fn make_feature(
         map.set_u32(hint, preset);
     }
     let mut handle = std::ptr::null_mut();
+    // The feature makes its own pipelines.
+    let creating = crate::bgidle::creating();
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list, NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
+    drop(creating);
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };

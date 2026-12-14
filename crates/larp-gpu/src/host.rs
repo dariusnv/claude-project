@@ -1844,6 +1844,7 @@ pub(crate) fn compute_pipeline(
     root: &ID3D12RootSignature,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let code = compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
+    let _creating = crate::bgidle::creating();
     // SAFETY: the code and the root signature live through the call.
     unsafe {
         device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -1938,6 +1939,7 @@ impl PlanePass {
                 },
                 ..Default::default()
             };
+            let _creating = crate::bgidle::creating();
             let pipeline: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
             Ok((root, pipeline))
         }
