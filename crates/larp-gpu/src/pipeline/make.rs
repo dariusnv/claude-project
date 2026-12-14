@@ -1372,8 +1372,12 @@ static AVAILABLE: Condvar = Condvar::new();
 /// changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
-    // to release the pipeline it is making ([`Pending::make`]).
-    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
+    // to release the pipeline it is making ([`Pending::make`]). Not an ask
+    // that finds it asked for already: the push would change nothing then,
+    // and every later draw of a pipeline not made yet asks again.
+    let state = p.queue_state.load(Ordering::Relaxed);
+    let nothing_to_do = if priority == REQUESTED { state == REQUESTED } else { state >= priority };
+    if nothing_to_do {
         return;
     }
     if !workers() {
