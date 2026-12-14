@@ -690,12 +690,27 @@ impl Lanes {
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
+        // Start long >=4 MiB ZLIB inflates ahead of smaller reads within each
+        // status-bounded sub-batch so worker threads overlap them instead of
+        // waiting on a long inflate at the tail of the batch.
+        let mut early = lane.reads.len();
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, into)),
-                Command::Status(status) => lane.statuses.push_back((seq, status)),
+                Command::Read(request, into) => {
+                    let long = request.options & ZLIB != 0 && request.destination_size >= 4 << 20;
+                    let tail = lane.reads.len();
+                    lane.reads.push_back((seq, request, into));
+                    if long {
+                        lane.reads.swap(early, tail);
+                        early += 1;
+                    }
+                }
+                Command::Status(status) => {
+                    early = lane.reads.len();
+                    lane.statuses.push_back((seq, status));
+                }
             }
         }
         lane.flush();
