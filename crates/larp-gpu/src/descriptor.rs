@@ -596,8 +596,9 @@ const _: () = assert!(cfg!(target_feature = "vaes") && cfg!(target_feature = "av
 #[inline]
 fn shape_hash(shape: &Shape) -> u64 {
     use std::arch::x86_64::{
-        _mm_aesenc_si128, _mm_cvtsi128_si64, _mm_extract_epi64, _mm256_aesenc_epi128,
-        _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_set_epi64x,
+        _mm_aesenc_si128, _mm_cvtsi128_si64, _mm_extract_epi64, _mm_xor_si128,
+        _mm256_aesenc_epi128, _mm256_castsi256_si128, _mm256_extracti128_si256,
+        _mm256_loadu_si256, _mm256_set_epi64x, _mm256_xor_si256,
     };
     let p1 = shape.1.as_ptr().cast::<u8>();
     let p2 = shape.2.as_ptr().cast::<u8>();
@@ -608,20 +609,32 @@ fn shape_hash(shape: &Shape) -> u64 {
         let b0 = _mm256_loadu_si256(p2.cast());
         let a1 = _mm256_loadu_si256(p1.add(24).cast());
         let b1 = _mm256_loadu_si256(p2.add(24).cast());
-        let seed = _mm256_set_epi64x(
+        let seed0 = _mm256_set_epi64x(
             0x9E37_79B9_7F4A_7C15u64 as i64,
             0xBF58_476D_1CE4_E5B9u64 as i64,
             0x94D0_49BB_1331_11EBu64 as i64,
             u64::from(shape.0) as i64,
         );
-        let s0 = _mm256_aesenc_epi128(a0, seed);
-        let s1 = _mm256_aesenc_epi128(b0, a1);
-        let s2 = _mm256_aesenc_epi128(s0, b1);
-        let s3 = _mm256_aesenc_epi128(s2, s1);
-        let lo = _mm256_castsi256_si128(s3);
-        let hi = _mm256_extracti128_si256::<1>(s3);
-        let fin = _mm_aesenc_si128(lo, hi);
-        _mm_cvtsi128_si64(fin) as u64 ^ _mm_extract_epi64::<1>(fin) as u64
+        let seed1 = _mm256_set_epi64x(
+            0x517C_C1B7_2722_0A95u64 as i64,
+            0x2545_F491_4F6C_DD1Du64 as i64,
+            0xD1B5_4A32_D192_ED03u64 as i64,
+            0xA076_1D64_78BD_642Fu64 as i64,
+        );
+        // Two parallel 256-bit VAES chains so every input vector undergoes >= 2
+        // full AES rounds before the 128-bit cross-lane fold, followed by two
+        // 128-bit AES rounds for full diffusion into both top-23 and low-9 bits.
+        let s0 = _mm256_aesenc_epi128(a0, seed0);
+        let s1 = _mm256_aesenc_epi128(b0, seed1);
+        let s0 = _mm256_aesenc_epi128(s0, a1);
+        let s1 = _mm256_aesenc_epi128(s1, b1);
+        let m = _mm256_aesenc_epi128(s0, s1);
+        let m = _mm256_aesenc_epi128(m, _mm256_xor_si256(a1, b1));
+        let lo = _mm256_castsi256_si128(m);
+        let hi = _mm256_extracti128_si256::<1>(m);
+        let f1 = _mm_aesenc_si128(lo, hi);
+        let f2 = _mm_aesenc_si128(f1, _mm_xor_si128(lo, hi));
+        _mm_cvtsi128_si64(f2) as u64 ^ _mm_extract_epi64::<1>(f2) as u64
     }
 }
 
