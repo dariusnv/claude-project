@@ -804,15 +804,17 @@ impl Xma {
     }
 
     /// Fill enabled contexts one block per round, releasing the voice's
-    /// lock between blocks. Reuse the worker's list between passes.
-    fn pump(&self, busy: &mut Vec<u32>) {
+    /// lock between blocks. Reuse the worker's list between passes. Returns
+    /// whether any context was enabled (active or drained).
+    fn pump(&self, busy: &mut Vec<u32>) -> bool {
         if self.array == 0 {
-            return;
+            return false;
         }
         busy.clear();
         busy.extend((0..self.slots.len() as u32).filter(|&i| {
             self.slots[i as usize].state.load(Ordering::Acquire) != SLOT_INACTIVE
         }));
+        let any_enabled = !busy.is_empty();
         while !busy.is_empty() {
             busy.retain(|&index| {
                 let Some(context) = self.context(index) else {
@@ -844,6 +846,7 @@ impl Xma {
                 more
             });
         }
+        any_enabled
     }
 }
 
@@ -1079,14 +1082,18 @@ fn wake_decoder() {
                 let mut busy = Vec::new();
                 loop {
                     DIRTY.store(false, Ordering::SeqCst);
-                    xma().pump(&mut busy);
+                    let any_enabled = xma().pump(&mut busy);
                     if DIRTY.load(Ordering::Acquire) {
                         continue;
                     }
                     PARKED.store(true, Ordering::SeqCst);
                     if !DIRTY.load(Ordering::SeqCst) {
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        if any_enabled {
+                            // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                            std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        } else {
+                            std::thread::park();
+                        }
                     }
                     PARKED.store(false, Ordering::Release);
                 }
