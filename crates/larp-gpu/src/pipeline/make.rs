@@ -167,11 +167,12 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
+    /// The newest frame a budgeted wait dropped a draw or dispatch with this
+    /// pipeline in ([`NO_DROPPED_FRAME`]: none yet). A later frame's ask
+    /// waits longer ([`effective_wait_budget`]), so a one-time draw unknown
+    /// to [`Pending::lasting`] is not lost frame after frame (#335); another
+    /// ask in that same frame does not wait again (larpcity #1642).
+    dropped_frame: AtomicU64,
     /// Set (`SeqCst`) immediately after [`made`] is populated, paired with
     /// [`Pending::waiters`] so [`notify_done`] skips locking [`DONE`] with zero
     /// missed wakeups.
@@ -223,7 +224,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
-            dropped_once: AtomicBool::new(false),
+            dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
             done: AtomicBool::new(false),
             waiters: AtomicU32::new(0),
             base: None,
@@ -247,7 +248,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
-            dropped_once: AtomicBool::new(false),
+            dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
             done: AtomicBool::new(false),
             waiters: AtomicU32::new(0),
             base: Some(base.clone()),
@@ -597,15 +598,37 @@ fn notify_done(p: &Pending) {
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
-fn effective_wait_budget(p: &Pending) -> Option<Duration> {
+/// [`Pending::dropped_frame`] of a pipeline no budgeted wait has dropped.
+const NO_DROPPED_FRAME: u64 = u64::MAX;
+
+/// How long an ask in frame `frame` may wait for `p` (none: without a
+/// limit): 6 ms at first; 20 ms in a frame after one whose wait dropped it;
+/// nothing more in the frame that dropped it (or one before it, for a
+/// thread still recording that). The second draw of a frame with a
+/// pipeline its first draw had waited 6 ms for and dropped waited the 14 ms
+/// more of the longer budget in that same frame: 26 frames of the owner's
+/// 3.4 hours in the city stalled 9 to 21 ms that way, four of them past
+/// 33 ms.
+fn effective_wait_budget(p: &Pending, frame: u64) -> Option<Duration> {
     if holding_input() || p.computes() || p.lasting() {
         return None;
     }
-    if p.dropped_once.load(Ordering::Relaxed) {
-        Some(Duration::from_millis(20))
+    let dropped = p.dropped_frame.load(Ordering::Relaxed);
+    Some(Duration::from_millis(if dropped == NO_DROPPED_FRAME {
+        6
+    } else if frame <= dropped {
+        0
     } else {
-        Some(Duration::from_millis(6))
-    }
+        20
+    }))
+}
+
+/// A budgeted wait in frame `frame` ended with the pipeline not made: its
+/// [`Pending::dropped_frame`] is the newest such frame.
+fn note_dropped(dropped: &AtomicU64, frame: u64) {
+    let _ = dropped.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |at| {
+        (at == NO_DROPPED_FRAME || frame > at).then_some(frame)
+    });
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
@@ -631,12 +654,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
         return cached;
     }
     start(p, REQUESTED);
-    match budgeted_wait(p.lasting(), p.base.is_some(), effective_wait_budget(p)) {
+    match budgeted_wait(p.lasting(), p.base.is_some(), effective_wait_budget(p, frame)) {
         BudgetedWait::SkipQuadVariant => {}
         BudgetedWait::Wait(budget) => {
             wait_budgeted(p, frame, budget);
             if p.made.is_none() {
-                p.dropped_once.store(true, Ordering::Relaxed);
+                note_dropped(&p.dropped_frame, frame);
             }
         }
         BudgetedWait::DefaultPath => wait_for(p),
