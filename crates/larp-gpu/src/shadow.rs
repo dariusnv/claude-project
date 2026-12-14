@@ -4187,9 +4187,25 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// 256 bytes fit; shaders write some buffers, so not upload memory), and,
 /// for a big one with `cards`, a buffer in the card's memory that shaders
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
+///
+/// The buffer in the PC's memory, of 1 MiB or less, is placed in a heap
+/// shared with other such copies, in a range never placed before
+/// (`crate::ownedslab`): zeroed, as the committed one is, of the same
+/// description, state and memory, and mapped whole
+/// (`Host::shared_buffer_from`). Else, or with no room, it is committed.
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
-    let (buffer, data) = host()?.shared_buffer(size)?;
+    let host = host()?;
+    let mut slab = None;
+    let placed = crate::ownedslab::place(size, crate::ownedslab::CopyKind::Mirrored).and_then(|(heap, offset, place)| {
+        let made = host.shared_buffer_from(&heap, offset, size).filter(|(b, _)| crate::ownedslab::hold(b, &heap))?;
+        slab = Some(place);
+        Some(made)
+    });
+    let (buffer, data) = match placed {
+        Some(made) => made,
+        None => host.shared_buffer(size)?,
+    };
     let (buffer, card) = match card_for(size, len) {
         Some((on_card, reserved)) => {
             let card = Card {
@@ -4208,6 +4224,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.card = card;
+    shadow.slab = slab;
     Some(shadow)
 }
 

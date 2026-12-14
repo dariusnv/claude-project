@@ -24,14 +24,16 @@ use std::time::{Duration, Instant};
 pub(crate) enum Job {
     /// The next heap for copies of title memory (`crate::ownedslab`): title threads wait for it.
     CopiesHeap = 0,
+    /// The next heap for title buffers' mirrored copies (`crate::ownedslab`), in the PC's memory.
+    SharedCopiesHeap = 1,
     /// The next upload arena of `crate::texevents`, placed in an upload heap there is.
-    Arena = 1,
+    Arena = 2,
     /// A heap of upload memory of `crate::heaps`, made ahead.
-    UploadHeap = 2,
+    UploadHeap = 3,
     /// An emptied upload heap released (`crate::heaps`), one a pass.
-    Release = 3,
+    Release = 4,
     /// Sample the host's RAM state (and trim kept upload heaps below its floor).
-    Stats = 4,
+    Stats = 5,
 }
 
 /// What a job did.
@@ -59,8 +61,9 @@ const OVERDUE_MS: u64 = 250;
 /// The jobs and what runs them, in priority order: copies first (title
 /// threads wait for them), then the storage workers' upload memory, then
 /// releases and figures.
-const JOBS: [(Job, fn() -> Step); 5] = [
+const JOBS: [(Job, fn() -> Step); 6] = [
     (Job::CopiesHeap, crate::ownedslab::make_ahead),
+    (Job::SharedCopiesHeap, crate::ownedslab::make_shared_ahead),
     (Job::Arena, crate::texevents::make_ahead),
     (Job::UploadHeap, crate::heaps::make_upload_ahead),
     (Job::Release, crate::heaps::release_one),
@@ -124,8 +127,9 @@ fn start() {
     let _ = now_ms();
     WORKER.get_or_init(|| std::thread::Builder::new().name("larp-gpu-ahead".into()).spawn(run).ok().map(|h| h.thread().clone()));
     want(Job::Stats);
-    // The first heap for copies, before the first burst of them.
+    // The first heaps for copies, before the first burst of them.
     want(Job::CopiesHeap);
+    want(Job::SharedCopiesHeap);
 }
 
 /// What runs next.

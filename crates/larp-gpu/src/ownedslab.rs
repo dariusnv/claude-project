@@ -36,13 +36,24 @@
 //! an owned copy's miss takes no budget, as when it was made inline; the
 //! others are held against the card's budget for copies while they are made
 //! (`crate::cardmem::reserve`).
+//!
+//! **Mirrored copies.** A title buffer's mirrored copy (`crate::shadow`'s
+//! `mirrored`) of [`LARGEST`] or less was a committed buffer too, in the PC's
+//! memory that the CPU maps, made at the first look that needed it: by the
+//! hundred in the frames of a streaming burst (aiming in, zooming). They are
+//! placed the same way in heaps of their own ([`Pool::Shared`]): system memory
+//! as `Host::shared_buffer`'s, made zeroed, a range never placed twice, with
+//! counts and a bound of their own (the heaps kept within twice the copies
+//! alive and [`SLACK`]) and their next heap made ahead. Their heaps take none
+//! of the card's budget; none is made below the host's RAM floor
+//! (`crate::ahead::ram_ok`), where each copy is committed, as before.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap,
+    D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_L0, ID3D12Heap,
 };
 
 /// The bytes of a heap.
@@ -55,17 +66,53 @@ const ALIGN: u64 = 1 << 16;
 const SLACK: u64 = 64 << 20;
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
-/// (with the one placed in now).
-#[derive(Default)]
+/// (with the one placed in now), of one pool.
 struct Counts {
     live: AtomicU64,
     kept: AtomicU64,
 }
 
-static COUNTS: Counts = Counts {
-    live: AtomicU64::new(0),
-    kept: AtomicU64::new(0),
-};
+/// By [`Pool`].
+static COUNTS: [Counts; POOLS] = [const { Counts { live: AtomicU64::new(0), kept: AtomicU64::new(0) } }; POOLS];
+
+/// The heaps copies are placed in, by the memory they are in: each pool has
+/// its heaps, its counts (so its own bound) and its job of `crate::ahead`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+enum Pool {
+    /// The card's memory: copies of memory the GPU owns and of buffer objects.
+    Card = 0,
+    /// The PC's memory that the CPU maps, as `Host::shared_buffer`'s: title
+    /// buffers' mirrored copies.
+    Shared = 1,
+}
+const POOLS: usize = 2;
+
+impl Pool {
+    /// The pool a copy of `kind` is placed in.
+    fn of(kind: CopyKind) -> Pool {
+        match kind {
+            CopyKind::Owned | CopyKind::Uploaded => Pool::Card,
+            CopyKind::Mirrored => Pool::Shared,
+        }
+    }
+
+    fn counts(self) -> &'static Counts {
+        &COUNTS[self as usize]
+    }
+
+    fn slabs(self) -> std::sync::MutexGuard<'static, Slabs<ID3D12Heap>> {
+        SLABS[self as usize].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The job of `crate::ahead` that makes its next heap.
+    fn job(self) -> crate::ahead::Job {
+        match self {
+            Pool::Card => crate::ahead::Job::CopiesHeap,
+            Pool::Shared => crate::ahead::Job::SharedCopiesHeap,
+        }
+    }
+}
 
 /// A heap's share of `Counts::kept`, given back when the last copy in it
 /// and the heap's turn as the one placed in are over.
@@ -129,18 +176,20 @@ struct Slabs<H> {
     /// The early ask (the heap placed in three quarters used) was made for
     /// this `now`.
     early_asked: bool,
-    /// A copy of each kind did not fit and nothing was ahead, since the last
-    /// heap made ahead was installed.
+    /// A copy of memory the GPU owns, and one of another kind, did not fit
+    /// and nothing was ahead, since the last heap made ahead was installed.
     missed_owned: bool,
-    missed_uploaded: bool,
+    missed_other: bool,
 }
 
-/// Whose copy is placed: of memory the GPU owns (`Shadow::owned_copy`), or
-/// of a buffer object (`Shadow::uploaded_copy`).
+/// Whose copy is placed: of memory the GPU owns (`Shadow::owned_copy`), of
+/// a buffer object (`Shadow::uploaded_copy`), or a title buffer's mirrored
+/// copy in the PC's memory (`crate::shadow`'s `mirrored`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum CopyKind {
     Owned,
     Uploaded,
+    Mirrored,
 }
 
 /// Whether a placement asks for a heap made ahead, and how: an owned copy's
@@ -165,14 +214,16 @@ struct Placing<H> {
 }
 
 impl<H: Clone> Slabs<H> {
-    const EMPTY: Self = Slabs {
-        counts: &COUNTS,
-        now: None,
-        next: None,
-        early_asked: false,
-        missed_owned: false,
-        missed_uploaded: false,
-    };
+    const fn new(counts: &'static Counts) -> Self {
+        Slabs {
+            counts,
+            now: None,
+            next: None,
+            early_asked: false,
+            missed_owned: false,
+            missed_other: false,
+        }
+    }
 
     /// Whether a heap may be made, by the copies alive and the heaps kept.
     fn may_grow(&self) -> bool {
@@ -226,13 +277,14 @@ impl<H: Clone> Slabs<H> {
                 // A miss is noted (and asks) only where a heap may be made: one noted past the
                 // bound would later exempt a heap of the other kind from its gate.
                 if self.may_grow() {
-                    match kind {
-                        CopyKind::Owned => self.missed_owned = true,
-                        CopyKind::Uploaded => self.missed_uploaded = true,
+                    if kind == CopyKind::Owned {
+                        self.missed_owned = true;
+                    } else {
+                        self.missed_other = true;
                     }
                     out.ask = if kind == CopyKind::Owned { Ask::Now } else { Ask::Plain };
                 } else {
-                    (self.missed_owned, self.missed_uploaded) = (false, false);
+                    (self.missed_owned, self.missed_other) = (false, false);
                 }
                 return out;
             };
@@ -279,27 +331,33 @@ impl<H: Clone> Slabs<H> {
     }
 }
 
-static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::EMPTY);
-
-fn slabs() -> std::sync::MutexGuard<'static, Slabs<ID3D12Heap>> {
-    SLABS.lock().unwrap_or_else(|e| e.into_inner())
-}
+/// By [`Pool`].
+static SLABS: [Mutex<Slabs<ID3D12Heap>>; POOLS] =
+    [Mutex::new(Slabs::new(&COUNTS[Pool::Card as usize])), Mutex::new(Slabs::new(&COUNTS[Pool::Shared as usize]))];
 
 /// A heap and an offset in it, never placed before, for a buffer of
 /// `size` bytes of `kind`, and the place to keep with the copy; `None` for a
 /// copy to commit on its own.
+///
+/// Only an owned copy's heap is ever made on the thread that places it (with
+/// no thread of `crate::ahead`, as before it): without that thread the
+/// copies of the other kinds are committed.
 pub(crate) fn place(size: u64, kind: CopyKind) -> Option<(ID3D12Heap, u64, Placed)> {
     let ahead = crate::ahead::running();
-    let p = slabs().place(size, kind, make, ahead);
+    if !ahead && kind != CopyKind::Owned {
+        return None;
+    }
+    let pool = Pool::of(kind);
+    let p = pool.slabs().place(size, kind, || make(pool), ahead);
     // After the lock: asking takes no lock, and the heap let go goes to the
     // reaper, which releases it after the running submissions, off this
     // thread, where this was its last reference.
     match p.ask {
         Ask::Now => {
-            crate::ahead::want_now(crate::ahead::Job::CopiesHeap);
+            crate::ahead::want_now(pool.job());
         }
         Ask::Plain => {
-            crate::ahead::want(crate::ahead::Job::CopiesHeap);
+            crate::ahead::want(pool.job());
         }
         Ask::No => {}
     }
@@ -309,14 +367,14 @@ pub(crate) fn place(size: u64, kind: CopyKind) -> Option<(ID3D12Heap, u64, Place
     p.placed
 }
 
-/// Why a heap is made ahead, and so whether it is held against the card's
-/// budget: a heap after an owned copy's miss is not (it was made on the
-/// placing thread with no budget before; a committed copy would take the
-/// same bytes); the others are, whole, while being made.
+/// Why a heap is made ahead, and so whether one in the card's memory is
+/// held against the card's budget: a heap after an owned copy's miss is not
+/// (it was made on the placing thread with no budget before; a committed
+/// copy would take the same bytes); the others are, whole, while being made.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Reason {
     OwnedMiss,
-    UploadedMiss,
+    OtherMiss,
     Prewarm,
     Early,
 }
@@ -332,12 +390,12 @@ impl<H: Clone> Slabs<H> {
             return None;
         }
         if !self.may_grow() {
-            (self.missed_owned, self.missed_uploaded) = (false, false);
+            (self.missed_owned, self.missed_other) = (false, false);
             return None;
         }
         match &self.now {
             _ if self.missed_owned => Some(Reason::OwnedMiss),
-            _ if self.missed_uploaded => Some(Reason::UploadedMiss),
+            _ if self.missed_other => Some(Reason::OtherMiss),
             None => Some(Reason::Prewarm),
             Some(n) if n.next * 4 > HEAP * 3 => Some(Reason::Early),
             Some(_) => None,
@@ -345,19 +403,38 @@ impl<H: Clone> Slabs<H> {
     }
 }
 
-/// `crate::ahead`'s job: the next heap for copies, made ahead and installed
-/// as `next`, if one is still wanted and may be made.
+/// `crate::ahead`'s job `CopiesHeap`: the next heap in the card's memory.
+pub(crate) fn make_ahead() -> crate::ahead::Step {
+    make_ahead_in(Pool::Card)
+}
+
+/// `crate::ahead`'s job `SharedCopiesHeap`: the next heap for mirrored copies.
+pub(crate) fn make_shared_ahead() -> crate::ahead::Step {
+    make_ahead_in(Pool::Shared)
+}
+
+/// The next heap of `pool`, made ahead and installed as `next`, if one is
+/// still wanted and may be made.
 ///
-/// After a buffer object's copy missed, early, and at the start, a heap is
-/// held against the card's budget while it is made
+/// In the card's memory: after a buffer object's copy missed, early, and at
+/// the start, a heap is held against the card's budget while it is made
 /// (`crate::cardmem::reserve`); a refusal waits but at the start, where the
 /// ask is let go. After an owned copy's miss, only the bound of the heaps
 /// kept applies, as before.
-pub(crate) fn make_ahead() -> crate::ahead::Step {
+///
+/// In the PC's memory: the bound of the heaps kept, and none below the
+/// host's RAM floor (the ask is let go: the copies are committed, as before,
+/// and the next miss asks again).
+fn make_ahead_in(pool: Pool) -> crate::ahead::Step {
     use crate::ahead::Step;
     use crate::cardmem::Reserve;
-    let Some(reason) = slabs().wanted() else { return Step::Done };
-    let reservation = if reason == Reason::OwnedMiss {
+    let Some(reason) = pool.slabs().wanted() else { return Step::Done };
+    let reservation = if pool == Pool::Shared {
+        if !crate::ahead::ram_ok() {
+            return Step::Done;
+        }
+        None
+    } else if reason == Reason::OwnedMiss {
         None
     } else {
         // A refusal waits (the ask kept) after a miss and early on (`wanted` says early only
@@ -376,15 +453,15 @@ pub(crate) fn make_ahead() -> crate::ahead::Step {
         }
     };
     // (`reservation` is given back if this returns or unwinds before the commit.)
-    let Some(heap) = make() else { return Step::Failed };
+    let Some(heap) = make(pool) else { return Step::Failed };
     let surplus = {
-        let mut s = slabs();
+        let mut s = pool.slabs();
         if s.next.is_some() {
             Some(heap)
         } else {
-            COUNTS.kept.fetch_add(HEAP, Relaxed);
-            s.next = Some((heap, Arc::new(Book { counts: &COUNTS })));
-            (s.missed_owned, s.missed_uploaded) = (false, false);
+            pool.counts().kept.fetch_add(HEAP, Relaxed);
+            s.next = Some((heap, Arc::new(Book { counts: pool.counts() })));
+            (s.missed_owned, s.missed_other) = (false, false);
             None
         }
     };
@@ -402,14 +479,29 @@ pub(crate) fn make_ahead() -> crate::ahead::Step {
     Step::Done
 }
 
-fn make() -> Option<ID3D12Heap> {
+/// A heap of `pool`, made zeroed (no flag asks the host to leave it as it
+/// was), in the memory and at the residency priority of the committed
+/// buffers its copies were (`Host::uav_buffer`, `Host::shared_buffer`).
+fn make(pool: Pool) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
+    let (properties, priority) = match pool {
+        Pool::Card => (
+            D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            crate::residency::Priority::Elevated,
+        ),
+        Pool::Shared => (
+            D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+            crate::residency::Priority::Low,
+        ),
+    };
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
-        Properties: D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        },
+        Properties: properties,
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
@@ -417,7 +509,7 @@ fn make() -> Option<ID3D12Heap> {
     // SAFETY: plain creation.
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
     let heap = made.ok().and(heap)?;
-    crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
+    crate::residency::set_heap(&host.device, &heap, priority);
     Some(heap)
 }
 

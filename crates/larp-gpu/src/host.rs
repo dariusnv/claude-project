@@ -10447,6 +10447,29 @@ impl Host {
         self.committed_buffer(heap, size, flags, D3D12_RESOURCE_STATE_COMMON, true, "shared buffer")
     }
 
+    /// A buffer as [`Host::shared_buffer`]'s of `size` bytes (same
+    /// description and state, mapped whole) placed at byte `from` (a multiple
+    /// of 64 KiB) of `heap`, a heap of the same memory
+    /// (`crate::ownedslab`): it takes no memory of its own and shows the
+    /// heap's bytes from `from` on. `None` where the host places or maps
+    /// none: the caller commits one.
+    pub(crate) fn shared_buffer_from(&self, heap: &ID3D12Heap, from: u64, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let desc = buffer_desc(size.max(1), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let mut buffer: Option<ID3D12Resource> = None;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: plain creation in a live heap the CPU maps, and the buffer mapped whole.
+        let made = unsafe {
+            self.device.CreatePlacedResource(heap, from, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer).and_then(|()| {
+                let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                b.Map(0, None, Some(&mut data))
+            })
+        };
+        match made {
+            Ok(()) if !data.is_null() => buffer.map(|b| (b, data.cast())),
+            _ => None,
+        }
+    }
+
     /// A buffer in the card's memory that the CPU maps (write-combined, over
     /// the bus: the CPU should write it and not read it) and shaders read,
     /// (a GPU upload heap: the owner's card has Resizable BAR). Starts in the
