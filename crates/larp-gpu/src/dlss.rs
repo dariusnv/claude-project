@@ -174,6 +174,7 @@ pub fn render_frame_begins() {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    crate::mips::frame_reset();
     TAKEN.store(asked_for(), Relaxed);
 }
 

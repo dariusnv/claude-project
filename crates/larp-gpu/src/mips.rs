@@ -175,7 +175,9 @@
 //! kept after). Looked
 //! at once a frame, where a texture is kept or a submission is sent
 //! ([`submission`]); the bytes dropped count as free until their textures
-//! can have gone. Nothing a user holds is dropped. The title's pool count never holds a kept texture: the release
+//! can have gone. The budget is the only bound, and at the title's frame
+//! reset all of the kept side goes ([`frame_reset`]). Nothing a user holds
+//! is dropped. The title's pool count never holds a kept texture: the release
 //! counts as before.
 //!
 //! **Loaded handles.** A third kind beside the two above: a loaded
@@ -1532,8 +1534,9 @@ struct Store<T = Arc<Hosted>> {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
-    /// The kept-side ceiling at that look (zero without a budget).
-    limit: u64,
+    /// The free space that look asks of the host textures' heaps, which
+    /// every keep of the frame holds to; none: no budget, nothing is kept.
+    asked: Option<u64>,
 }
 
 impl<T> Default for Store<T> {
@@ -1546,7 +1549,7 @@ impl<T> Default for Store<T> {
             kept_bytes: 0,
             going: VecDeque::new(),
             looked: None,
-            limit: 0,
+            asked: None,
         }
     }
 }
@@ -1680,8 +1683,11 @@ impl<T: StoreTexture> Store<T> {
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. The card is queried once a frame. The ceiling is enforced
-    /// at every keep because a frame can release tens of textures.
+    /// is kept. The card is queried once a frame; what it asked is held to
+    /// at every keep, because a frame can release tens of textures. The
+    /// budget is the only bound: a ceiling of 128 to 512 MiB beside it had
+    /// textures the card had room for dropped, to be read, detiled and
+    /// uploaded again where the title came back to them (larpcity #2784).
     fn trim(&mut self) {
         self.trim_with(crate::frame::current(), crate::cardmem::figures, crate::texheap::bytes);
     }
@@ -1695,26 +1701,21 @@ impl<T: StoreTexture> Store<T> {
         if self.kept.is_empty() {
             return;
         }
-        if self.looked == Some(frame) {
-            self.trim_to_limit(frame);
-            return;
+        if self.looked != Some(frame) {
+            self.looked = Some(frame);
+            let finished = crate::host::finished();
+            self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+            self.asked = figures().map(|f| f.used.saturating_add(f.reserve()).saturating_sub(f.target()));
         }
-        self.looked = Some(frame);
-        let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some(f) = figures() else {
-            self.limit = 0;
-            self.trim_to_limit(frame);
+        let Some(asked) = self.asked else {
+            while self.drop_oldest(frame).is_some() {}
             return;
         };
-        self.limit = kept_limit(f.target());
-        self.trim_to_limit(frame);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
         let Some([heaps, taken]) = texheap_bytes() else { return };
+        let going: u64 = self.going.iter().map(|g| g.2).sum();
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
@@ -1722,12 +1723,11 @@ impl<T: StoreTexture> Store<T> {
         }
     }
 
-    fn trim_to_limit(&mut self, frame: u64) {
-        while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
-                break;
-            }
-        }
+    /// Every kept texture leaves the store, and the card is looked at again
+    /// at the next keep or submission.
+    fn empty(&mut self, frame: u64) {
+        while self.drop_oldest(frame).is_some() {}
+        self.looked = None;
     }
 
     /// The least recently kept texture leaves the store: its bytes, none
@@ -1741,17 +1741,12 @@ impl<T: StoreTexture> Store<T> {
     }
 }
 
-/// The ceiling of kept mip levels for a budget of the card's memory
-/// (`target`).
-fn kept_limit(target: u64) -> u64 {
-    (target / 24).clamp(128 << 20, 512 << 20)
-}
-
 /// The store's look at the card's memory once a frame (`Host::mips_send`),
 /// skipping per-submission mutex contention when nothing was queued since.
 /// The submitting thread does not wait for the handles' lock here: while a
 /// title thread or the texture pool holds it, the look is left to the next
-/// submission (the ceiling is kept at every keep as well, [`Store::release`]).
+/// submission (what the last look asked is held to at every keep as well,
+/// [`Store::release`]).
 pub(crate) fn submission() {
     static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
@@ -1765,6 +1760,15 @@ pub(crate) fn submission() {
     };
     LAST_TRIM_FRAME.store(frame, std::sync::atomic::Ordering::Relaxed);
     g.get_or_insert_with(Mips::default).store.trim();
+}
+
+/// The title's frame reset begins (`crate::dlss::resetting`): it makes its
+/// render targets and the upscaler's resources again, at once, more than
+/// the frame's look at the card's memory left room for with the kept
+/// textures up to the budget. They go first (larpcity #2784).
+pub(crate) fn frame_reset() {
+    let frame = crate::frame::current();
+    with_mips(|m| m.store.empty(frame));
 }
 
 
