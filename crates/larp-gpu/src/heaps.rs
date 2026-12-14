@@ -584,7 +584,8 @@ pub(crate) fn release_one() -> crate::ahead::Step {
 /// submits ([`trim_idle`], from `host::sweep`) and whichever destroys a buffer ([`put_back`]): so
 /// the heap is handed to the thread of memory made ahead ([`hand_or_release`]; vodka v0.7.3
 /// `8ae22b02`, which hands every kind's heaps to a thread of their own, where only upload
-/// memory's were). `short`: the host refused a heap of the kind of late, so the memory is given
+/// memory's were). `short`: the host refused a heap of the kind of late (or the card is over its
+/// target and the heap is card memory), so the memory is given
 /// back before the caller returns, as before, and the make allowed again finds it; upload
 /// memory's are handed over all the same, as they were.
 fn release(kind: usize, heap: ID3D12Heap, short: bool) {
@@ -739,7 +740,9 @@ pub(crate) fn trim_idle() {
             let now = *now.get_or_insert_with(std::time::Instant::now);
             let hold = if kind == Kind::Card as usize && card_over { std::time::Duration::ZERO } else { PC_EMPTY_HOLD };
             let released = take_expired_extra_empty(&mut pool, kind, now, hold);
-            let short = pool.refused_at.is_some();
+            // Over the card's target, card memory comes back before the caller returns too
+            // (vodka 8ae22b02 does not defer then either).
+            let short = pool.refused() || (kind == Kind::Card as usize && card_over);
             if kind == Kind::Card as usize && !released.is_empty() {
                 pool.refused_at = None;
             }
@@ -760,12 +763,17 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let mut pool = pool(kind);
         let released = put_back_locked(&mut pool, kind, heap, at, len, std::time::Instant::now);
         // Memory given back to the host: a heap of the kind may be made again at once.
-        let short = pool.refused_at.is_some();
+        let short = pool.refused();
         if !released.is_empty() {
             pool.refused_at = None;
         }
         (released, short)
     };
+    // Over the card's target, card memory comes back before the caller returns too.
+    let short = short
+        || (kind == Kind::Card as usize
+            && !released.is_empty()
+            && crate::cardmem::figures().is_some_and(|f| f.used > f.target()));
     // Released outside the lock (the host's release of the heap waits in the
     // driver), by the thread of memory made ahead where it runs.
     for h in released {
