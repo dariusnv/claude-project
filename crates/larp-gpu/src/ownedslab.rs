@@ -297,8 +297,11 @@ impl<H: Clone> Slabs<H> {
     /// here: a copy that does not fit the heap placed in goes to the heap
     /// made ahead, or, with none, is committed and asks for one (the heap
     /// placed in stays, for smaller copies). A copy that does not fit while
-    /// more than the shape's `tail` of the heap placed in is unused is
-    /// committed too, and the heap stays. Without, a heap is made by
+    /// more than the shape's `tail` of the heap placed in is unused goes to
+    /// the heap made ahead when one is ready; with none it is committed, the
+    /// heap stays, and one is asked for (once per heap, as the early ask), so
+    /// a run of big copies is not committed until smaller ones fill the
+    /// heap. Without, a heap is made by
     /// `make` when the last does not hold the copy, as before.
     fn place(&mut self, size: u64, kind: CopyKind, make: impl FnOnce() -> Option<H>, ahead: bool) -> Placing<H> {
         let mut out = Placing { placed: None, gone: None, ask: Ask::No };
@@ -324,7 +327,11 @@ impl<H: Clone> Slabs<H> {
             return out;
         }
         if ahead {
-            if self.now.as_ref().is_some_and(|n| heap_bytes - n.next > tail) {
+            if self.next.is_none() && self.now.as_ref().is_some_and(|n| heap_bytes - n.next > tail) {
+                if !self.early_asked && self.may_grow() {
+                    self.early_asked = true;
+                    out.ask = Ask::Plain;
+                }
                 return out;
             }
             let Some((heap, book)) = self.next.take() else {
