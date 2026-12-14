@@ -344,7 +344,13 @@ impl Pending {
         let keep_finished = compute
             || (made.is_some()
                 && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard));
-        if made.is_none() || !self.release_if_unasked(keep_finished) {
+        let kept = made.is_none() || !self.release_if_unasked(keep_finished);
+        // A worker binds a graphics pipeline it keeps on its own list before
+        // any draw can have it, so the driver's work at a pipeline's first
+        // bind is not a recorder's in a frame (`super::firstbind`). Its
+        // list is reset when this returns, after the waiting are told.
+        let _first_bind = if kept { made.as_ref().and_then(super::firstbind::bind) } else { None };
+        if kept {
             let _ = self.made.set(made);
             self.done.store(true, Ordering::SeqCst);
         } else {
@@ -1390,6 +1396,7 @@ fn workers() -> bool {
             let builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             let spawned = builder.spawn(move || {
                     register_worker(i);
+                    super::firstbind::own_thread();
                     // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
                     // worker past them has its own, which no waiter raises by.
                     let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
