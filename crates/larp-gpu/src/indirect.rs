@@ -12,7 +12,7 @@
 //! copies do: what orders the record's write before the split's read is the
 //! title's barrier to execute-indirect, widened to the split's compute read
 //! (`crate::barriers` `Read::widen`), and the split's write before the fetch
-//! one global barrier after it (`crate::barriers::Wait::ClampAfter`).
+//! one buffer barrier on its scratch buffer (`crate::barriers::Wait::ClampAfter`).
 //!
 //! A record that is not one-dimensional, or asks more than [`SPLIT`] parts
 //! hold, is clamped to 65,535 groups in each dimension, and one over 2^20
@@ -130,7 +130,7 @@ pub(crate) fn bound_split(list: &HostList, (src, offset): (&ID3D12Resource, u64)
         list.list.SetComputeRootUnorderedAccessView(1, dst_gpu);
         list.list.Dispatch(1, 1, 1);
     }
-    crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+    crate::barriers::wait_buffers(list, crate::barriers::Wait::ClampAfter, &[&dst]);
     Some((dst, at))
 }
 

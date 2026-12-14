@@ -868,6 +868,7 @@ pub(crate) fn wait_buffers(
             pBufferBarriers: entries.as_ptr().cast(),
         },
     };
+    list.noted_barrier();
     // SAFETY: an open list; `BufferBarrier` matches `D3D12_BUFFER_BARRIER`
     // layout (checked at compile time) and `buffers` outlive the call.
     unsafe { list.list7.Barrier(&[group]) };
