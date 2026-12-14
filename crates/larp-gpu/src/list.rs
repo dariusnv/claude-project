@@ -1127,16 +1127,6 @@ fn host_barrier(
     }
 }
 
-/// An unordered access barrier on every resource: earlier shader writes
-/// finish before later work reads or writes.
-const UAV_BARRIER: Barrier = Barrier {
-    kind: 2,
-    flags: 0,
-    first: std::ptr::null(),
-    second: 0,
-    last: 0,
-};
-
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _time = perf::time(Work::Copy);
@@ -1165,9 +1155,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             }));
             crate::barriers::title_transitions(list, transitions);
         });
-        if on_buffer {
-            host.push(UAV_BARRIER);
-        }
         if !host.is_empty() {
             list.noted_barrier();
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -1183,11 +1170,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
         }
-        // The unordered access barrier orders shader writes before later
-        // unordered access, not before a read through a constant buffer view
-        // (a table's constants at fixed offsets,
-        // `larp_shader::emit::CONSTANT_WINDOW`): every access before every
-        // access, behind it.
+        // Buffers have host copies, not resources the legacy barrier can
+        // name: `sync_wait` emits a global FULL enhanced barrier
+        // (SYNC_ALL/ACCESS_COMMON -> SYNC_ALL/ACCESS_COMMON), ordering all
+        // prior shader writes before later UAV, SRV and constant-buffer
+        // reads (`larp_shader::emit::CONSTANT_WINDOW`).
         if on_buffer {
             crate::barriers::sync_wait(list);
         }
