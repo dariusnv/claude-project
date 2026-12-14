@@ -2421,21 +2421,41 @@ pub(crate) fn object_gone(handle: u64) {
 /// (`Host::mips_send`, after its list is on the graphics queue), in its
 /// order under one lock: a loaded handle's levels are read on the card
 /// from here on ([`level_image`]), and its upload memory goes.
+///
+/// The submitting thread does not wait for the handles' lock here
+/// (larpcity #5698): the title's threads and the storage workers take it,
+/// most of those workers below normal priority, and one that is put off its
+/// core while it holds the lock kept the submission standing. Where the
+/// lock is taken the handles wait in [`SENT_LATER`] for the next call that
+/// finds it free (every submission calls this). Until then [`level_image`]
+/// reads such a handle's levels from its upload memory, as before the
+/// drain: its [`Unsent`] keeps that memory mapped, and no other upload is
+/// cut from a range of it (an arena's ranges are cut once).
 pub(crate) fn sent(handles: &[u64]) {
-    if handles.is_empty() {
+    let mut later = SENT_LATER.lock().unwrap_or_else(|e| e.into_inner());
+    later.extend_from_slice(handles);
+    if later.is_empty() {
         return;
     }
-    with_mips(|m| {
-        for &handle in handles {
-            if let Some(r) = record(m, handle)
-                && let Some(l) = r.loaded.as_mut()
-            {
-                l.unsent = None;
-                l.sent = true;
-            }
+    let mut g = match MIPS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let m = g.get_or_insert_with(Mips::default);
+    for handle in later.drain(..) {
+        if let Some(r) = record(m, handle)
+            && let Some(l) = r.loaded.as_mut()
+        {
+            l.unsent = None;
+            l.sent = true;
         }
-    });
+    }
 }
+
+/// The handles [`sent`] found the handles' lock taken for, in their order.
+/// Taken by the submitting thread alone, and before the handles' lock.
+static SENT_LATER: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 /// A reader's plain image of title level `level` of loaded handle
 /// `handle`'s texture: tight rows (of blocks), slices in order. From its
