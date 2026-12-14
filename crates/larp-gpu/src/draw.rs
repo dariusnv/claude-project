@@ -3689,10 +3689,9 @@ impl State {
             }
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = self.single(key.0, host) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
                     let offset = s.offset(*a);
                     // Raw views start on 16 bytes: from the 16 bytes
