@@ -1761,6 +1761,29 @@ pub(crate) struct Rect {
     bottom: i32,
 }
 
+/// Normalizes a single full-surface clear rectangle on a 1-mip `TEXTURE2D`
+/// to `None` so D3D12 / NVIDIA can take the hardware fast-clear path instead
+/// of rasterizing a scissor-rect clear quad.
+fn whole_clear<'a>(
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    rects: Option<&'a [windows::Win32::Foundation::RECT]>,
+) -> Option<&'a [windows::Win32::Foundation::RECT]> {
+    let Some([r]) = rects else { return rects };
+    if r.left != 0 || r.top != 0 || r.right <= 0 || r.bottom <= 0 {
+        return rects;
+    }
+    // SAFETY: `texture` is a live D3D12 resource held by the clear call.
+    let d = unsafe { texture.GetDesc() };
+    if d.Dimension == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.MipLevels == 1
+        && d.Width == r.right as u64
+        && d.Height == r.bottom as u32
+    {
+        return None;
+    }
+    rects
+}
+
 extern "system" fn clear_rtv(
     this: This,
     handle: u64,
@@ -1787,6 +1810,7 @@ extern "system" fn clear_rtv(
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
     });
+    let rects = whole_clear(texture, rects);
     const RENDER_TARGET: u32 = 0x4;
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
@@ -1823,6 +1847,7 @@ extern "system" fn clear_dsv(
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
     });
+    let rects = whole_clear(texture, rects);
     const DEPTH_WRITE: u32 = 0x10;
     uses(list, record.resource, DEPTH_WRITE);
     let clear_flags = flags as i32 & 3;
