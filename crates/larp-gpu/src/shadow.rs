@@ -142,8 +142,9 @@ pub(crate) struct Shadow {
     slab: Option<crate::ownedslab::Placed>,
     /// Its uploads of title memory ([`owned_upload`]) one at a time, in the
     /// order they take it, so that a later upload holds later bytes. Taken
-    /// after the table's lock and before [`OWNED_SENDS`].
-    upload_order: Mutex<()>,
+    /// after the table's lock and before [`OWNED_SENDS`]. Under it: what a
+    /// buffer object's copy keeps from one upload to the next ([`Last`]).
+    upload_order: Mutex<Last>,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -1408,6 +1409,8 @@ fn changed_runs(now: &[u8], was: &[u8], mut run: impl FnMut(usize, usize)) {
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        // A buffer object's bytes kept between its uploads, counted off.
+        self.upload_order.get_mut().unwrap_or_else(|e| e.into_inner()).forget();
         // Never counted (`Shadow::pieces`).
         if self.pieces {
             return;
@@ -1710,7 +1713,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
-            upload_order: Mutex::new(()),
+            upload_order: Mutex::new(Last::default()),
         }
     }
 
@@ -3449,9 +3452,11 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
 }
 
 /// A write lock on the buffer object `object` (`crate::bufobj`) closed:
-/// the whole object goes up from title memory to its copy, ordered before
-/// the next submission ([`owned_sends`]); before its first use nothing
-/// does (that use reads title memory).
+/// its bytes go up from title memory to its copy, ordered before the next
+/// submission ([`owned_sends`]): the whole object at the first close, and
+/// from then on the parts the title changed since the last upload
+/// ([`changed`]). Before its first use nothing does (that use reads title
+/// memory).
 pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufobj::Closed {
     let start = object.start as u64;
     let shadow = {
@@ -3548,14 +3553,18 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
 }
 
 /// An upload of title memory to a copy in the card's memory, waiting for
-/// the next submission ([`owned_sends`]): the caller copies `len` bytes
-/// from `offset` in `upload` to the start of `copy` ahead of the
-/// submission's lists.
+/// the next submission ([`owned_sends`]): the caller makes its copies
+/// ([`OwnedSend::copies`]) out of the `len` bytes from `offset` in `upload`
+/// ahead of the submission's lists.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: crate::staging::UploadBuffer,
     pub(crate) offset: u64,
     pub(crate) len: u64,
+    /// The parts of `copy` those bytes are, one after the other in
+    /// `upload`: where each begins in `copy` and its bytes ([`changed`]).
+    /// Empty: all of them go to the start of `copy`.
+    parts: Vec<(u64, u64)>,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
@@ -3566,6 +3575,151 @@ impl OwnedSend {
     pub(crate) fn own_buffer(&self) -> bool {
         self.arena.is_none()
     }
+
+    /// The copies it is, in the order of their bytes: where each begins in
+    /// `copy`, where its bytes begin in `upload`, and how many they are.
+    pub(crate) fn copies(&self) -> impl Iterator<Item = (u64, u64, u64)> + '_ {
+        let whole = self.parts.is_empty().then_some((0, self.offset, self.len));
+        let mut from = self.offset;
+        whole.into_iter().chain(self.parts.iter().map(move |&(at, len)| {
+            let offset = from;
+            from += len;
+            (at, offset, len)
+        }))
+    }
+}
+
+/// What a buffer object's copy keeps from one upload to the next, under
+/// its upload lock (`Shadow::upload_order`), so that a close of a write
+/// lock sends up only what the title changed ([`changed`]; larpcity #3900).
+#[derive(Default)]
+struct Last {
+    /// The object's bytes as its copy on the card has them once every
+    /// upload queued so far has run. None: not kept (before the object's
+    /// first close, out of the class or of the sizes kept, past
+    /// [`LAST_ALL`], given up), and an upload sends the whole object.
+    bytes: Option<Vec<u8>>,
+    /// The uploads in a row that found most of the object changed.
+    whole: u8,
+}
+
+impl Last {
+    /// The bytes are kept no more: the next upload sends the whole object.
+    fn forget(&mut self) {
+        if let Some(bytes) = self.bytes.take() {
+            LAST_BYTES.fetch_sub(bytes.len() as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The smallest and the largest buffer object whose bytes are kept between
+/// its uploads.
+const LAST_LEAST: u64 = 256;
+const LAST_MOST: u64 = 8 << 20;
+/// The most bytes kept so for all buffer objects; one past it is sent whole
+/// at every close, as before.
+const LAST_ALL: u64 = 256 << 20;
+/// The bytes kept so now.
+static LAST_BYTES: AtomicU64 = AtomicU64::new(0);
+/// The bytes compared at once: a part sent up is a run of these blocks.
+const LAST_BLOCK: usize = 256;
+/// Title memory is read this many bytes at a time for the compare (a
+/// multiple of [`LAST_BLOCK`]; each thread that closes locks keeps one).
+const LAST_READ: usize = 64 << 10;
+/// More parts than this go up as one, from the first's start to the last's
+/// end.
+const LAST_PARTS: usize = 32;
+/// After this many uploads in a row that found three quarters of an object
+/// changed, its bytes are kept no more: the title rewrites it whole.
+const LAST_WHOLE: u8 = 8;
+
+/// What goes up of the copy `shadow` at this upload, `last` being what it
+/// keeps (its upload lock held): the parts of a buffer object the title
+/// changed since its last upload, as where each begins in the copy and its
+/// bytes, in order and apart. Their bytes are in `last.bytes` from here on.
+/// None: the whole copy, read from title memory by the caller.
+///
+/// A buffer object of the class is written by the CPU alone (anything else
+/// takes it out of the class, `crate::bufobj`), and every upload of its
+/// copy is queued under the copy's upload lock, in order. So the copy on
+/// the card, once the uploads queued have run, holds the bytes of the last
+/// upload, and bytes equal to those need not go up again. The whole object
+/// went up at every close: 16.6 MB a frame in 73 uploads on upstream's
+/// measure, of which 0.5 MB had changed.
+///
+/// The first close keeps the object's bytes and sends them whole (an object
+/// written once keeps nothing). A later one reads title memory
+/// [`LAST_READ`] bytes at a time, compares it with the bytes kept by
+/// [`LAST_BLOCK`], and takes each block that differs into the bytes kept;
+/// blocks a block apart or less are one part. Nothing changed: no parts,
+/// and nothing goes up.
+fn changed(shadow: &Shadow, last: &mut Last) -> Option<Vec<(u64, u64)>> {
+    let object = shadow.uploaded.as_ref()?;
+    if last.whole == LAST_WHOLE || !object.in_class() || !(LAST_LEAST..=LAST_MOST).contains(&shadow.len) {
+        last.forget();
+        return None;
+    }
+    let (start, len) = (shadow.start as *const u8, shadow.len as usize);
+    let Some(kept) = last.bytes.as_mut() else {
+        if LAST_BYTES.fetch_add(len as u64, Ordering::Relaxed) + len as u64 > LAST_ALL {
+            LAST_BYTES.fetch_sub(len as u64, Ordering::Relaxed);
+            return None;
+        }
+        let mut bytes = Vec::new();
+        if !crate::host::read_title_into(start, &mut bytes, len) {
+            LAST_BYTES.fetch_sub(len as u64, Ordering::Relaxed);
+            return None;
+        }
+        last.bytes = Some(bytes);
+        return Some(vec![(0, len as u64)]);
+    };
+    thread_local! {
+        static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut parts: Vec<(u64, u64)> = Vec::new();
+    let mut differ = 0;
+    let read = READ.with(|read| {
+        let mut read = read.borrow_mut();
+        read.resize(LAST_READ, 0);
+        for at in (0..len).step_by(LAST_READ) {
+            let n = (len - at).min(LAST_READ);
+            let (now, kept) = (&mut read[..n], &mut kept[at..at + n]);
+            if !crate::host::read_title(start.wrapping_add(at), now) {
+                return false;
+            }
+            if now == kept {
+                continue;
+            }
+            for from in (0..n).step_by(LAST_BLOCK) {
+                let to = (from + LAST_BLOCK).min(n);
+                if now[from..to] == kept[from..to] {
+                    continue;
+                }
+                kept[from..to].copy_from_slice(&now[from..to]);
+                differ += to - from;
+                let (from, to) = ((at + from) as u64, (at + to) as u64);
+                match parts.last_mut() {
+                    Some(part) if from <= part.0 + part.1 + LAST_BLOCK as u64 => part.1 = to - part.0,
+                    _ => parts.push((from, to - from)),
+                }
+            }
+        }
+        true
+    });
+    if !read {
+        // A page that cannot be read: the bytes kept are part new, part
+        // old, and the whole object goes up as it did (zeros for it).
+        last.forget();
+        return None;
+    }
+    let most = differ * 4 >= len * 3;
+    last.whole = if most { last.whole + 1 } else { 0 };
+    if most || parts.len() > LAST_PARTS {
+        let (from, to) = (parts[0].0, parts.last().map_or(0, |part| part.0 + part.1));
+        parts.clear();
+        parts.push((from, to - from));
+    }
+    Some(parts)
 }
 
 /// The uploads waiting, and the upload memory they are cut from.
@@ -3649,15 +3803,28 @@ fn first_sends(
 /// piece, which is the caller's alone until it is queued (its arena is not
 /// used again meanwhile, `crate::staging`). Upload memory is made with
 /// [`OWNED_SENDS`] let go: the submitting thread waits for that lock.
+///
+/// Of a buffer object's copy only the parts the title changed since its
+/// last upload go up ([`changed`]), found under the copy's lock before
+/// anything is cut: nothing, where nothing changed.
 fn owned_upload(shadow: &Arc<Shadow>) {
-    let _order = shadow.upload_order.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = shadow.upload_order.lock().unwrap_or_else(|e| e.into_inner());
+    let parts = changed(shadow, &mut last);
+    let len = match &parts {
+        Some(parts) if parts.is_empty() => return,
+        Some(parts) => parts.iter().map(|part| part.1).sum(),
+        None => shadow.len,
+    };
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        match sends.staging.cut_from(shadow.len, &mut made) {
+        match sends.staging.cut_from(len, &mut made) {
             Ok(piece) => {
                 drop(sends);
-                let send = owned_bytes(piece, shadow);
+                let send = match parts {
+                    Some(parts) => owned_parts(piece, shadow, last.bytes.as_deref().unwrap_or_default(), parts),
+                    None => owned_bytes(piece, shadow),
+                };
                 queue_send(OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()), send);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
@@ -3669,6 +3836,8 @@ fn owned_upload(shadow: &Arc<Shadow>) {
                 match want.make() {
                     Some(m) => made = Some(m),
                     None => {
+                        // The bytes kept hold what did not go up.
+                        last.forget();
                         no_upload(shadow);
                         return;
                     }
@@ -3739,7 +3908,23 @@ fn owned_bytes(piece: crate::staging::Piece, shadow: &Arc<Shadow>) -> OwnedSend 
             }
         }
     }
-    OwnedSend { copy: shadow.clone(), upload, offset, len, arena }
+    OwnedSend { copy: shadow.clone(), upload, offset, len, parts: Vec::new(), arena }
+}
+
+/// The parts `parts` of the copy `shadow` (where each begins and its
+/// bytes, [`changed`]), out of the object's bytes `bytes`, into `piece`
+/// one after the other (it has room for them all): the upload to queue.
+fn owned_parts(piece: crate::staging::Piece, shadow: &Arc<Shadow>, bytes: &[u8], parts: Vec<(u64, u64)>) -> OwnedSend {
+    let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+    let mut len = 0;
+    for &(at, n) in &parts {
+        let part = &bytes[at as usize..(at + n) as usize];
+        // SAFETY: the upload memory's mapping, which holds the parts' bytes
+        // one after the other; nothing else writes the piece.
+        unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), data.add(len as usize), part.len()) };
+        len += n;
+    }
+    OwnedSend { copy: shadow.clone(), upload, offset, len, parts, arena }
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a

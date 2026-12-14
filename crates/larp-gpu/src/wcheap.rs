@@ -456,9 +456,9 @@ pub fn unlocking(lock: Lock) {
         crate::copyback::readbacks::closing(&rb);
         return;
     }
-    // A buffer object of `crate::bufobj`: the whole object goes up from
-    // title memory, whether the lock's opening was seen or not; before its
-    // first use nothing does.
+    // A buffer object of `crate::bufobj`: what the title changed of it goes
+    // up from title memory, whether the lock's opening was seen or not;
+    // before its first use nothing does.
     if lock.mode != 1
         && let Some(object) = lock_object(&lock)
     {

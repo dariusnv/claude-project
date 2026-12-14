@@ -22,10 +22,11 @@
 //! copy is made at its first use (a bind, view or copy that finds it by
 //! address), in the card's memory, shaped as the copy of memory the GPU
 //! owns, and title memory's bytes go up to it ahead of the next
-//! submission; the whole object goes up again at each close of a write
-//! lock on it (`tex_unlock` at entry, mode other than read), seen opened or
-//! not. Nothing asks the write watch, refreshes, snapshots, compares or
-//! writes back for it. Its range is not the GPU's: title memory stays the
+//! submission; at each close of a write lock on it (`tex_unlock` at entry,
+//! mode other than read), seen opened or not, the parts of it the title
+//! changed since its last upload go up again (`crate::shadow::changed`; the
+//! whole object at the first close). Nothing asks the write watch,
+//! refreshes, snapshots or writes back for it. Its range is not the GPU's: title memory stays the
 //! truth, for the title and for the layer's own readers of it. A list
 //! that reads it while a write lock on it is open is noted
 //! (`crate::host::HostList::note_open_use`), and the object's bytes as

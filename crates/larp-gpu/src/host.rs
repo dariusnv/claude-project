@@ -5210,13 +5210,10 @@ impl Host {
                 });
             }
             for send in &up {
-                copies.push(CopyRef {
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                });
+                // (A buffer object's close: the parts that changed.)
+                for (at, offset, len) in send.copies() {
+                    copies.push(CopyRef { to: &send.copy.buffer, from: &send.upload, offset, at, len });
+                }
             }
             if let Some((ref queued, ref buffer)) = heap {
                 for q in queued {
@@ -5277,7 +5274,9 @@ impl Host {
             (|| -> windows::core::Result<()> {
                 scoped_uav_barriers(&list, owned.iter().map(|send| &send.copy.buffer));
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &*send.upload, send.offset, send.len);
+                    for (at, offset, len) in send.copies() {
+                        list.CopyBufferRegion(&send.copy.buffer, at, &*send.upload, offset, len);
+                    }
                 }
                 (|| -> windows::core::Result<()> {
                     list.Close()?;
