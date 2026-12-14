@@ -78,15 +78,15 @@
 //! (`shader_replace`, `positions` in its `.views`) reads both through root UAVs
 //! ([`SLOT_POOL`], [`SLOT_INSTANCES`]).
 //!
-//! **Memory where it is used.** The blocks of the title's structure memory and the positions'
-//! pool are named by addresses that must not change, and are used in a small part of their
-//! size: each is a reserved buffer whose memory is mapped chunk by chunk where it is used
-//! (`crate::sparse`), made whole where that cannot be. What names bytes of one holds the span
-//! of those bytes for as long as it does, so a chunk is not unmapped under it: a structure's
-//! record ([`Structure`]), the top levels built over it ([`Holds`]), every list that builds into
-//! it, copies from or into it, or binds a top level (the list's holds, until its reset), and a
-//! view-heap slot that shows a top level ([`Shown`]); a range of the pool, which its holders
-//! hold ([`Range`]). A list recorded before a fill's builds and run behind them traces
+//! **Memory where it is used.** The blocks of the title's structure memory are named by
+//! addresses that must not change, and are used in a small part of their size: each is a
+//! reserved buffer whose memory is mapped chunk by chunk where it is used (`crate::sparse`),
+//! made whole where that cannot be. What names bytes of one holds the span of those bytes for
+//! as long as it does, so a chunk is not unmapped under it: a structure's record
+//! ([`Structure`]), the top levels built over it ([`Holds`]), every list that builds into it,
+//! copies from or into it, or binds a top level (the list's holds, until its reset), and a
+//! view-heap slot that shows a top level ([`Shown`]). (The positions' pool is committed whole:
+//! [`make_copies`].) A list recorded before a fill's builds and run behind them traces
 //! structures it holds no span of ([`structure`] binds the record of the build before): such a
 //! list is of the frame of that fill, and the title gives a structure's memory back two fills
 //! after its last request at the earliest,
@@ -109,10 +109,6 @@ use crate::sparse::{Span, Sparse};
 /// The pool's size. Not measured: the triangles alive (a copy is 36 bytes a
 /// triangle).
 const POOL_MB: u64 = 512;
-
-/// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
-/// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
-const POOL_CHUNK: u64 = 1 << 20;
 
 /// A chunk of a block of the title's structure memory where it is a reserved buffer: one tile
 /// (where the title's allocators put a structure in a block was not read).
@@ -228,25 +224,16 @@ fn make_ready() -> Option<Ready> {
 /// The pool (in unordered access for good: it is written on some lists and read on others,
 /// on both queues, and no list knows at its recording what state another left it in; a buffer
 /// is promoted to it from the common state at its first use in a list) and its passes. The
-/// pool is a reserved buffer ([`Sparse`], chunks of [`POOL_CHUNK`]): a run uses what its
-/// triangles need of it, and its offsets stay where they are. Where one cannot be made it is
-/// made whole.
+/// pool is committed whole, [`POOL_MB`] of the card's 16 GB from the start: a range of it
+/// costs no queue operation and no lock but the pool's own.
 fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
-    let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    let pool = match &sparse {
-        Some(s) => {
-            s.resource().clone()
-        }
-        None => {
-            buffer(size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?
-        }
-    };
+    let pool = buffer(size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
-    *ranges() = Some(Pool::new(size, sparse));
+    *ranges() = Some(Pool::new(size));
     Some(Copies { _pool: pool, gpu, triangles, copy, instances })
 }
 
@@ -257,9 +244,8 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
 /// structure it belongs to, the top levels built while it was alive, and each list that wrote
 /// or bound it (until that list is reset), as for a structure's buffer. Those are every list
 /// that names its bytes (a pass that writes it, a copy from or into it, a bind of the top level
-/// whose array it is or whose instances' copies it holds), so the range holds the span of its
-/// bytes in a reserved pool ([`Span`]): they are mapped while it lives. A pass writes a copy or
-/// an array before anything reads it, so a chunk mapped anew holds nothing that is read.
+/// whose array it is or whose instances' copies it holds). A pass writes a copy or an array
+/// before anything reads it.
 ///
 /// A copy: dword 0 the geometries G, dwords 1 to G the first triangle of each geometry, dword
 /// G + 1 the triangles; from byte 4 (G + 2) 36 bytes a triangle, its three vertices' float3 in
@@ -269,8 +255,6 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
 pub(crate) struct Range {
     at: u64,
     len: u64,
-    /// Its bytes' memory in a reserved pool ([`allocate`]); `None` in a whole one.
-    span: Option<Span>,
 }
 
 impl Drop for Range {
@@ -333,23 +317,18 @@ impl Runs {
 
 /// The pool's free ranges by offset.
 struct Pool {
-    /// The pool's buffer where it is reserved.
-    sparse: Option<Arc<Sparse>>,
     free: Runs,
 }
 
 impl Pool {
-    fn new(size: u64, sparse: Option<Arc<Sparse>>) -> Pool {
-        Pool {
-            sparse,
-            free: Runs::new(size),
-        }
+    fn new(size: u64) -> Pool {
+        Pool { free: Runs::new(size) }
     }
 
     /// The first free range of `len` bytes (a multiple of 16).
     fn take(&mut self, len: u64) -> Option<Range> {
         let at = self.free.take(len)?;
-        Some(Range { at, len, span: None })
+        Some(Range { at, len })
     }
 
     /// `r`'s bytes free again, joined with the free ranges beside them.
@@ -360,30 +339,15 @@ impl Pool {
 
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 
-/// The pool's ranges (taken inside [`map`]'s lock where both are held, never the reverse; the
-/// reserved pool's lock, `crate::sparse`, is taken after this one, never before).
+/// The pool's ranges (taken inside [`map`]'s lock where both are held, never the reverse).
 fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
     POOL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A range of `len` bytes (on 16), or `None` when the pool has no room. In a reserved pool the
-/// range takes the span of its bytes now (memory for its chunks that have none): where no heap
-/// memory can be had it is refused as with no room.
+/// A range of `len` bytes (on 16), or `None` when the pool has no room.
 fn allocate(len: u64) -> Option<Arc<Range>> {
     let len = len.max(16).next_multiple_of(16);
-    let (taken, sparse) = {
-        let mut p = ranges();
-        let p = p.as_mut()?;
-        (p.take(len), p.sparse.clone())
-    };
-    // (a range refused here drops, outside the pool's lock, and gives its bytes back)
-    let r = taken.and_then(|mut r| {
-        if let Some(s) = &sparse {
-            r.span = Some(s.span(r.at, r.len)?);
-        }
-        Some(Arc::new(r))
-    });
-    r
+    ranges().as_mut()?.take(len).map(Arc::new)
 }
 
 /// The triangles of a geometry as the host builds it (D3D12's primitive indices run below it).

@@ -1,5 +1,5 @@
-//! Buffers whose card memory follows their use: ray tracing's structure memory and positions'
-//! pool (`crate::rt`), named by addresses that must not change but used in a part of their size.
+//! Buffers whose card memory follows their use: the blocks of ray tracing's structure memory
+//! (`crate::rt`), named by addresses that must not change but used in a part of their size.
 //!
 //! A [`Sparse`] is a D3D12 reserved buffer (`CreateReservedResource`): its address range is its
 //! whole size, and card memory is mapped into it chunk by chunk, a chunk a whole number of
@@ -44,11 +44,11 @@
 //!
 //! Nothing here is written from the copy queue, which nothing above orders against the graphics
 //! queue: the buffers of streamed geometry's pieces (`crate::pieces`), which are, are committed
-//! whole.
+//! whole, as the positions' pool is.
 //!
 //! Lock order: [`SPARSE`] is taken under any of `crate::rt`'s locks (a span dropped with a
-//! structure's record, a range of the positions' pool, what a top level holds or what a heap
-//! slot shows, under the lock of what held it), never before one; under it only the heaps'
+//! structure's record, what a top level holds or what a heap slot shows, under the lock of
+//! what held it), never before one; under it only the heaps'
 //! lock is taken (a chunk's piece taken or given back), and under that the list of what was
 //! made (`crate::made`, a new heap). The submission lock is held around
 //! [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
