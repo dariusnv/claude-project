@@ -5,7 +5,9 @@
 //! title Begin or End the host query open on the host list is ended, and if
 //! title queries are still open a new one is begun, so at most one host
 //! occlusion query is active at a time although the title nests them
-//! (Vulkan forbids two active queries of one type). Each segment's count is
+//! (Vulkan forbids two active queries of one type). A segment no title draw
+//! has reached the host in is not ended there while queries stay open: it
+//! goes on for them. Each segment's count is
 //! added to every title query that was open for it when the list has run
 //! (a segment no title draw reached the host in counts nothing, and is not);
 //! the title's `ResolveQueryData` stores the answers into its buffer when
@@ -304,6 +306,20 @@ impl Queries {
         }
     }
 
+    /// At a title Begin or End: ends the open segment, unless no title draw
+    /// has reached the host in it. Such a segment has counted nothing (every
+    /// title draw on the host is counted for its list, and the layer's own
+    /// draws run [`outside`]), so it goes on for the queries open after the
+    /// boundary ([`Queries::begin_segment`] begins none over it): a host
+    /// query ended, another begun and a slot fewer where two boundaries
+    /// have no draw between them.
+    fn cut_segment(&mut self, list: &crate::host::HostList) {
+        if self.segment.is_some() && list.queries().counts().1 == self.segment_from {
+            return;
+        }
+        self.end_segment(list);
+    }
+
     /// Query `o` is no longer open: its slot list, emptied, is kept for the
     /// next one begun.
     fn spare(spare: &mut Vec<Vec<u32>>, o: Open) {
@@ -314,9 +330,15 @@ impl Queries {
         }
     }
 
-    /// Begins a segment for the open queries, if there are any.
+    /// Begins a segment for the open queries, if there are any and none is
+    /// open for them; with no query open, a segment left open at the
+    /// boundary ([`Queries::cut_segment`]) ends.
     fn begin_segment(&mut self, list: &crate::host::HostList) {
         if self.open.is_empty() {
+            self.end_segment(list);
+            return;
+        }
+        if self.segment.is_some() {
             return;
         }
         let slot = self.used;
@@ -405,7 +427,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
     let mut q = list.queries().state();
     list.queries().touched.store(true, Ordering::Relaxed);
     q.hold(&heap.answers);
-    q.end_segment(list);
+    q.cut_segment(list);
     // Begun again while open: what it counted so far is not its answer.
     if let Some(at) = q.open.iter().position(|o| Arc::ptr_eq(&o.answers, &heap.answers) && o.index == index) {
         let o = q.open.remove(at);
@@ -447,7 +469,7 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
             list.defer_write(heap.answers.answer(index) as *mut u8, crate::queue::Written::Own(OLD), 8);
         }
         Some(at) => {
-            q.end_segment(list);
+            q.cut_segment(list);
             let mut o = q.open.remove(at);
             o.count(list);
             q.flush(list, &mut o);
