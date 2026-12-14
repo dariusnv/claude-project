@@ -154,9 +154,210 @@ fn writes_uav(fields: &Fields, name: &str) -> bool {
     uav && (name.contains("store") || name.contains("atomic"))
 }
 
-/// DXIL barrier mode: group synchronization, plus a UAV memory fence for writes.
-const fn barrier_mode(writes_uavs: bool) -> u32 {
-    if writes_uavs { 1 | 2 | 8 } else { 1 | 8 }
+/// DXIL barrier mode: group synchronization, plus a UAV memory fence when needed.
+const fn barrier_mode(uav_fence: bool) -> u32 {
+    if uav_fence { 1 | 2 | 8 } else { 1 | 8 }
+}
+
+/// Whether `src` may refer to a UAV resource (`ResourceType::Uav`).
+fn source_has_uav(
+    src: &Source,
+    scalar: &HashMap<Site, Address>,
+    native: &NativeProgram,
+    depth: u8,
+) -> bool {
+    if depth == 0 {
+        return true;
+    }
+    match src {
+        Source::Phi { args, .. } => {
+            args.iter().any(|a| source_has_uav(a, scalar, native, depth - 1))
+        }
+        Source::LanePhi { args, .. } => args
+            .iter()
+            .flatten()
+            .any(|a| source_has_uav(a, scalar, native, depth - 1)),
+        Source::Built { address, .. } => native.layout.get(address.param).is_some_and(|rp| {
+            native
+                .used
+                .iter()
+                .find(|u| u.root == RootType::Descriptor && u.user_data == rp.user_data)
+                .is_some_and(|u| u.kind == ResourceType::Uav)
+        }),
+        Source::Loaded { load, first } => {
+            let Some(a) = scalar.get(load) else {
+                return false;
+            };
+            let Some(rp) = native.layout.get(a.param) else {
+                return false;
+            };
+            if rp.root != RootType::Table {
+                return false;
+            }
+            let dword = (a.offset / 4) + u32::from(*first);
+            native
+                .used
+                .iter()
+                .filter(|u| {
+                    u.root == RootType::Table
+                        && u.user_data == rp.user_data
+                        && u.table_offset_dwords <= dword
+                })
+                .max_by_key(|u| u.table_offset_dwords)
+                .is_some_and(|u| u.kind == ResourceType::Uav)
+        }
+        Source::Constant(_) => false,
+    }
+}
+
+/// Whether an instruction reads a UAV (for WAR ordering across `s_barrier`).
+fn reads_uav(
+    inst: &Inst,
+    site: Site,
+    scalar: &HashMap<Site, Address>,
+    descriptors: &HashMap<(Site, bool), &Source>,
+    native: &NativeProgram,
+) -> bool {
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Smem { .. } => scalar.get(&site).is_some_and(|a| a.param == MEMORY),
+        Fields::Flat { lds: false, .. } if name.starts_with("global_") => {
+            !writes_uav(&inst.fields, name)
+                && scalar.get(&site).is_none_or(|a| a.param != CODE)
+        }
+        Fields::Image { .. } if name.starts_with("image_load") => descriptors
+            .get(&(site, false))
+            .is_some_and(|src| source_has_uav(src, scalar, native, 8)),
+        Fields::Buffer { .. }
+            if !writes_uav(&inst.fields, name)
+                && name != "buffer_gl0_inv"
+                && name != "buffer_gl1_inv" =>
+        {
+            descriptors
+                .get(&(site, false))
+                .is_some_and(|src| source_has_uav(src, scalar, native, 8))
+        }
+        _ => false,
+    }
+}
+
+/// The `s_barrier` sites `(block, inst)` that need `UAV_FENCE_GLOBAL` (`1 | 2 | 8`).
+///
+/// An emitted `s_barrier` fences UAV memory when either:
+/// - a UAV write (`writes_uav`) can reach it since entry or the previous fenced
+///   `s_barrier` (RAW / WAW / inter-group publish, including across loop back-edges), or
+/// - a UAV read (`reads_uav`) can reach it since entry or the previous fenced
+///   `s_barrier` and a UAV write is reachable strictly after it (WAR).
+///
+/// Otherwise the barrier only orders thread-group execution and LDS (`1 | 8`).
+fn uav_fenced_barriers(
+    p: &Program,
+    scalar: &HashMap<Site, Address>,
+    descriptors: &HashMap<(Site, bool), &Source>,
+    native: &NativeProgram,
+    no_barrier: &HashSet<usize>,
+) -> HashSet<Site> {
+    let n = p.blocks.len();
+    let has_barrier = (0..n).any(|b| {
+        !no_barrier.contains(&b)
+            && p.blocks[b]
+                .insts
+                .iter()
+                .any(|inst| matches!(inst.fields, Fields::Sopp { .. }) && inst.name() == "s_barrier")
+    });
+    if !has_barrier {
+        return HashSet::new();
+    }
+
+    // Backward reachability of any UAV write after a block's exit / inside a block.
+    let mut write_in = vec![false; n];
+    let mut write_out = vec![false; n];
+    let block_writes: Vec<bool> = (0..n)
+        .map(|b| p.blocks[b].insts.iter().any(|inst| writes_uav(&inst.fields, inst.name())))
+        .collect();
+    loop {
+        let mut changed = false;
+        for b in (0..n).rev() {
+            let out = p.blocks[b].exit.successors().into_iter().any(|s| write_in[s]);
+            let inp = block_writes[b] || out;
+            if out != write_out[b] || inp != write_in[b] {
+                write_out[b] = out;
+                write_in[b] = inp;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let last_write: Vec<Option<usize>> = (0..n)
+        .map(|b| {
+            p.blocks[b]
+                .insts
+                .iter()
+                .rposition(|inst| writes_uav(&inst.fields, inst.name()))
+        })
+        .collect();
+
+    // Forward fixpoint: `(dirty_write, dirty_read)` reaching the entry of each block.
+    let mut state_in = vec![(false, false); n];
+    loop {
+        let mut changed = false;
+        for b in 0..n {
+            let (mut dw, mut dr) = state_in[b];
+            let skip = no_barrier.contains(&b);
+            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                if writes_uav(&inst.fields, inst.name()) {
+                    dw = true;
+                } else if reads_uav(inst, (b, i), scalar, descriptors, native) {
+                    dr = true;
+                } else if !skip
+                    && matches!(inst.fields, Fields::Sopp { .. })
+                    && inst.name() == "s_barrier"
+                {
+                    let write_after = write_out[b] || last_write[b].is_some_and(|w| w > i);
+                    if dw || (dr && write_after) {
+                        dw = false;
+                        dr = false;
+                    }
+                }
+            }
+            for s in p.blocks[b].exit.successors() {
+                let (sw, sr) = &mut state_in[s];
+                if (dw && !*sw) || (dr && !*sr) {
+                    *sw |= dw;
+                    *sr |= dr;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut fenced = HashSet::new();
+    for b in 0..n {
+        if no_barrier.contains(&b) {
+            continue;
+        }
+        let (mut dw, mut dr) = state_in[b];
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            if writes_uav(&inst.fields, inst.name()) {
+                dw = true;
+            } else if reads_uav(inst, (b, i), scalar, descriptors, native) {
+                dr = true;
+            } else if matches!(inst.fields, Fields::Sopp { .. }) && inst.name() == "s_barrier" {
+                let write_after = write_out[b] || last_write[b].is_some_and(|w| w > i);
+                if dw || (dr && write_after) {
+                    fenced.insert((b, i));
+                    dw = false;
+                    dr = false;
+                }
+            }
+        }
+    }
+    fenced
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
@@ -671,8 +872,8 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
-    /// The program writes UAVs: barriers fence them too.
-    writes_uavs: bool,
+    /// `s_barrier` sites that need `UAV_FENCE_GLOBAL` (`uav_fenced_barriers`).
+    uav_barriers: HashSet<Site>,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -5452,6 +5653,11 @@ impl<'a> Lower<'a> {
                 s.lds_dwords = slot + 2;
             }
         }
+        let uav_barriers = if fixed.writes_uavs {
+            uav_fenced_barriers(p, &fixed.scalar, &fixed.descriptors, x.native, &no_barrier)
+        } else {
+            HashSet::new()
+        };
         let own_bits: super::own_bits::OwnBits = match &exchange {
             Some((_, false, _)) if !LOCAL_WAVES.get() => {
                 super::own_bits::find(p, x.st)
@@ -5512,7 +5718,7 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
-            writes_uavs: fixed.writes_uavs,
+            uav_barriers,
             src0: None,
             console_lanes,
             split_lds,
@@ -10381,15 +10587,15 @@ impl<'a> Lower<'a> {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
-                // Thread-group sync with a shared-memory fence, and a UAV
-                // fence when the program writes UAVs (the waits before an
-                // s_barrier make those writes visible on the console).
+                // Thread-group sync with a shared-memory fence, plus a UAV
+                // fence only where a prior UAV write (or a prior UAV read with
+                // a later UAV write) can reach this barrier (`uav_fenced_barriers`).
                 // Every one waits for the group (bit 0). A wait that some
                 // thread of the group never reaches is undefined on the
                 // host, and NVIDIA's waits for every thread; the console's
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
-                let mode = barrier_mode(self.writes_uavs);
+                let mode = barrier_mode(self.uav_barriers.contains(&(b, i)));
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
