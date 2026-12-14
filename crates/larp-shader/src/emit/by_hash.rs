@@ -435,6 +435,17 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// [`Rule::WaveWide`] programs with a range of code `[from, to)` (byte offsets of block
+/// starts) where each host wave of 32 takes the counts and ballots of lane masks and the
+/// lane reads and writes of its own lanes (`Lower::in_local_body`): no exchange and no group
+/// barrier for them, so no branch around that code is taken by the whole console wave.
+/// First-lane reads stay the console wave's, and outside the range the program is as the
+/// rule makes it. Not exact: what a half-wave's own answer changes is with the entries.
+/// An entry needs: no number made from those values inside the range read outside it (the
+/// two host waves would go different ways where they must meet), and every loop inside it
+/// bounded by numbers from outside.
+const LOCAL_WAVE_BODY: &[(u64, usize, usize)] = include!("by_hash/local_wave_body.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -456,6 +467,8 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
+    /// [`LOCAL_WAVE_BODY`]: the range.
+    pub local_wave_body: Option<(usize, usize)>,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -476,6 +489,7 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        local_wave_body: LOCAL_WAVE_BODY.iter().find(|e| e.0 == h).map(|e| (e.1, e.2)),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
@@ -495,6 +509,7 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             bounded_scalar_reads: false,
+            local_wave_body: None,
             uint_buffer: None,
         }) };
 }
@@ -634,7 +649,7 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer,
+            bounded_scalar_reads, local_wave_body, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -658,6 +673,11 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
         // as it was.
         if bounded_scalar_reads {
             f.u64(10);
+        }
+        if let Some((from, to)) = local_wave_body {
+            f.u64(13);
+            f.usize(from);
+            f.usize(to);
         }
     }
     if idle_lds_reads_of(h) {
