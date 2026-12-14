@@ -174,9 +174,14 @@ fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
     if !writing.load(Acquire) {
         return false;
     }
+    // The one writer waits only on an empty queue ([`write`]), under this
+    // lock: an entry put behind others wakes nobody.
+    let wake = queue.is_empty();
     queue.push_back(entry);
     drop(queue);
-    store.wake.notify_one();
+    if wake {
+        store.wake.notify_one();
+    }
     true
 }
 
