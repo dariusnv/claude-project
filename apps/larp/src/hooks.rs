@@ -60,19 +60,13 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
-/// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
-/// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
-/// remain unused in this pool (Issues #7 & #14).
+/// Computes the 2 MiB-aligned UI memory pool size for two `w x h` interface
+/// plane surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`,
+/// 128x128 px/tile) UI targets. The title asserts at `+0x247AF2D` that at most
+/// `0x1FFFFF` bytes remain unused in this pool (Issues #7 & #14).
 pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
-    ui_pool_bytes_for_layout((3840, 2160), (w, h))
-}
-
-pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -> u32 {
-    let surface_64k = |(width, height): (u32, u32)| -> u64 {
-        u64::from(width.div_ceil(128)) * u64::from(height.div_ceil(128)) * 65_536
-    };
-    let total = surface_64k(legacy) * 2 + surface_64k(output) * 2;
+    let surface_64k = u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 65_536;
+    let total = surface_64k * 4;
     total.next_multiple_of(2 << 20) as u32
 }
 
