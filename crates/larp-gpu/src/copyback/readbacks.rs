@@ -59,6 +59,9 @@ pub(crate) struct Readback {
     /// Its title memory as the layer last left it (a landing) or sent it
     /// up (an upload); `None` before either, or where it was not readable.
     left: Mutex<Option<Vec<u8>>>,
+    /// An upload went up with no settled snapshot: the next close sends
+    /// the object again whatever it finds ([`closing`]).
+    resend: AtomicBool,
 }
 
 impl Readback {
@@ -110,6 +113,51 @@ impl Readback {
         set_left(&mut slot, Some(bytes));
         self.seq.fetch_add(2, Ordering::Release);
     }
+
+    /// One try at an upload's snapshot: with `seq` even, `out` filled from
+    /// title memory (zeros where it is not readable) and published as what
+    /// the layer left there if `seq` has not moved since. False if a landing
+    /// was writing or ran meanwhile.
+    fn try_snapshot(&self, out: &mut Vec<u8>) -> bool {
+        let seq = self.seq.load(Ordering::Acquire);
+        if seq % 2 != 0 {
+            return false;
+        }
+        if !read_object(self, out) {
+            out.fill(0);
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        let mut slot = self.left.lock().unwrap_or_else(|e| e.into_inner());
+        if self.seq.load(Ordering::Acquire) != seq {
+            return false;
+        }
+        set_left(&mut slot, Some(&out[..]));
+        self.seq.fetch_add(2, Ordering::Release);
+        true
+    }
+
+    /// Fills `out` with its title memory and publishes those bytes as one
+    /// snapshot under the `seq` seqlock ([`Self::try_snapshot`]), so a
+    /// landing meanwhile neither has bytes from before it sent up over what
+    /// the card wrote nor leaves them for the next close to take for a CPU
+    /// write. A try that met a landing (a short copy on the completion
+    /// thread) is made again; after [`Self::TRIES`] of them the last read
+    /// goes up as it is and the next close sends the object again.
+    fn snapshot_upload(&self, out: &mut Vec<u8>) {
+        for _ in 0..Self::TRIES {
+            if self.try_snapshot(out) {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        self.resend.store(true, Ordering::Release);
+        if !read_object(self, out) {
+            out.fill(0);
+        }
+        self.finish_upload(out);
+    }
+
+    const TRIES: usize = 8;
 
     /// Reads its title memory under the `seq` seqlock and compares it with
     /// `self.left` only if `seq` remained unchanged and even across both the
@@ -191,6 +239,7 @@ pub(crate) fn created(start: usize, len: usize) {
         buffers: Mutex::default(),
         seq: AtomicU64::new(0),
         left: Mutex::new(None),
+        resend: AtomicBool::new(false),
     });
     // What the layer leaves there to begin with is what the creation left:
     // a lock closed before the card copy is made (the title's forced reads)
@@ -421,10 +470,11 @@ pub(crate) fn land(backs: Vec<Back>) {
     }
 }
 
-/// `bytes`, the object's title memory, went up to its card copy
-/// (`crate::shadow`'s uploads): what the layer left on the card.
-pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
-    rb.finish_upload(bytes);
+/// The object's title memory goes up to its card copy (`crate::shadow`'s
+/// uploads): `out` is given the bytes to send (the object's length of
+/// them), which are what the layer left on the card.
+pub(crate) fn upload_snapshot(rb: &Readback, out: &mut Vec<u8>) {
+    rb.snapshot_upload(out);
 }
 
 // ----- The title's locks -----
@@ -433,14 +483,10 @@ pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
 /// title memory differing from what the layer last left there is a CPU
 /// write, which goes up whole to the card ahead of the next submission.
 pub(crate) fn closing(rb: &Readback) {
-    match rb.compare_seqlocked() {
-        Compared::NotJudged => {
-            return;
-        }
-        Compared::Equal(_) => {
-            return;
-        }
-        Compared::Different { .. } => {}
+    // An upload that went up unsettled: sent again whatever is found.
+    let resend = rb.resend.swap(false, Ordering::AcqRel);
+    if !resend && !matches!(rb.compare_seqlocked(), Compared::Different { .. }) {
+        return;
     }
     crate::shadow::readback_written(rb.start as u64);
 }

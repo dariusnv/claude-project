@@ -3912,11 +3912,8 @@ fn owned_bytes(piece: crate::staging::Piece, shadow: &Arc<Shadow>) -> OwnedSend 
             // card, read beside (the upload memory is write-combined).
             if let Some(rb) = &shadow.readback {
                 let mut beside = Vec::new();
-                if !crate::host::read_title_into(shadow.start as *const u8, &mut beside, len as usize) {
-                    beside.resize(len as usize, 0);
-                }
+                crate::copyback::readbacks::upload_snapshot(rb, &mut beside);
                 into.copy_from_slice(&beside);
-                crate::copyback::readbacks::sent_up(rb, &beside);
             } else if !crate::host::read_title(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);
