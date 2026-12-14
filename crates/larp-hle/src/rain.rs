@@ -143,19 +143,29 @@ pub(crate) unsafe fn tick(w: &Weather, base: usize) {
     if state.refused || table == 0 || count <= FIRST_CYCLE_TYPE || count > MAX_TYPES {
         return;
     }
-    // Spot-check the first patched entry: catches an in-place table rebuild
-    // (e.g. on a save load that reuses the same address) with one 8-byte read
-    // while avoiding a full-table ReadProcessMemory scan + heap alloc every 3 s.
-    if let Some(&(i, _, put)) = state.changed.first() {
-        let intact = i < count
-            && read::<8>(table + i * TYPE_BYTES + TYPE_SETTINGS).map(usize::from_le_bytes) == Some(put);
-        if intact && state.patched_for == Some((table, count)) {
+    // Check every patched entry (a few 8-byte reads) instead of copying the
+    // whole table every 3 s. An entry the title has since rewritten (a table
+    // rebuilt in place, whole or in part, e.g. by a save load at the same
+    // address) leaves the restore list and the table is looked at again; the
+    // entries still ours stay on it, so turning the fix off restores them. An
+    // unreadable entry is looked at again next time.
+    if !state.changed.is_empty() {
+        let mut kept = Vec::with_capacity(state.changed.len());
+        for &(i, own, put) in &state.changed {
+            if i >= count {
+                continue;
+            }
+            match read::<8>(table + i * TYPE_BYTES + TYPE_SETTINGS).map(usize::from_le_bytes) {
+                None => return,
+                Some(now) if now == put => kept.push((i, own, put)),
+                Some(_) => {}
+            }
+        }
+        if kept.len() == state.changed.len() && state.patched_for == Some((table, count)) {
             return;
         }
-        if !intact {
-            state.changed.clear();
-            state.patched_for = None;
-        }
+        state.changed = kept;
+        state.patched_for = None;
     }
     let mut types = vec![0; count * TYPE_BYTES];
     if !copy(table, &mut types) {
