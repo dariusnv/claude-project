@@ -13,6 +13,7 @@
 
 mod host;
 pub mod modules;
+mod rain;
 mod registry;
 pub mod rainrange;
 pub mod runtime;

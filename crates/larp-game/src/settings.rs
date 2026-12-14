@@ -51,6 +51,9 @@ pub enum Target {
     /// The layer's fix of the title's stuck weather and season
     /// (`larp_hle::weather`): 0 off, 1 on.
     WeatherFix,
+    /// The layer's rain for the season cycles' wet weather types
+    /// (`larp_hle::rain`): 0 off, 1 on.
+    RainFix,
     /// The title's intro movie at start (`larp_hle::modules::bink`): 0
     /// played, 1 skipped.
     SkipIntro,
@@ -76,7 +79,7 @@ impl Target {
             Target::Reflex => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::ReactiveMask | Target::Vignette | Target::HeatHaze | Target::AimVignette | Target::WeatherFix
-            | Target::SkipIntro => Some("on"),
+            | Target::RainFix | Target::SkipIntro => Some("on"),
         }
     }
 
@@ -95,6 +98,7 @@ impl Target {
             | Target::HeatHaze
             | Target::AimVignette
             | Target::WeatherFix
+            | Target::RainFix
             | Target::SkipIntro => false,
         }
     }
@@ -185,7 +189,7 @@ impl Setting {
             | "motion_blur_scale" | "gamma" | "sync_interval" | "desired_fps" | "graphics_quality_preset"
             | "async_compute_enabled" | "damage_models_enabled" | "texture_upgrades_a_frame" | "sharpen_intensity"
             | "transfer_queues_enabled" | "texture_level_bias" | "crowd_density" | "traffic_density" | "vignette" | "heat_haze"
-            | "aim_vignette" | "weather_fix" | "skip_intro" => None,
+            | "aim_vignette" | "weather_fix" | "rain_fix" | "skip_intro" => None,
             // Lower is more detail.
             "decoration_texture_shift" | "lens_flares_screen_res_div_exponent" | "small_cull_threshold" | "vrs_enabled" => {
                 Some(-v)
@@ -438,6 +442,15 @@ pub const SETTINGS: &[Setting] = &[
         label: "Weather fix",
         about: "Moves a season stuck in the first chapter's winter on to the story's, lets go of weather a script left forced, and clears expired holds, so showers and storms come back; off leaves the weather to the game (a season already moved stays).",
         target: Target::WeatherFix,
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "rain_fix",
+        page: Page::Picture,
+        label: "Rain fix",
+        about: "Makes the season cycles' rain, drizzle, shower, heavy rain, thunderstorm and tropical storm weather actually rain, with the game's own rain of that kind; off leaves those clouded skies dry, as the game has them.",
+        target: Target::RainFix,
         choices: SWITCH,
         when: When::Now,
     },

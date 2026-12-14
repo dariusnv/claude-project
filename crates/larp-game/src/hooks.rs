@@ -1859,6 +1859,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         flags_capacity: 0x9DF_7A28,
         flags_used: 0x9DF_7A2C,
         flags_entries: 0x9DF_7A30,
+        type_count: 0xAB4_5E80,
+        types: 0xAB4_5EB8,
         uses: &[
             RipUse { rva: 0x237_0F62, len: 7, op: &[0x80, 0x3D], target: 0xAB4_61D0 }, // the update's frozen test
             RipUse { rva: 0x237_0F9B, len: 7, op: &[0x83, 0x3D], target: 0xAB4_61CC }, // the update's forced type test
@@ -1883,6 +1885,15 @@ const HOOKS: &[Hooks] = &[Hooks {
             RipUse { rva: 0x4C3_9B07, len: 5, op: &[0xE8], target: 0x4B40 }, // its lock call
             RipUse { rva: 0x4C3_9B46, len: 5, op: &[0xE8], target: 0x237_0890 }, // its set-cycle-by-hash call
             RipUse { rva: 0x4C3_9B59, len: 5, op: &[0xE9], target: 0x4D9_DAB0 }, // its unlock jump
+            RipUse { rva: 0x236_F4FA, len: 6, op: &[0x8B, 0x1D], target: 0xAB4_5E80 }, // the type loader's count
+            RipUse { rva: 0x236_F500, len: 7, op: &[0x4C, 0x8B, 0x35], target: 0xAB4_5EB8 }, // its table
+            RipUse { rva: 0x237_15AC, len: 7, op: &[0x48, 0x8B, 0x0D], target: 0xAB4_5EB8 }, // the update's blend's table
+        ],
+        // The type loader's `imul r15, rbx, 38h; mov [r14+r15+28h], rax`
+        // (the settings) and `mov [r14+r15+30h], rax` (the kind).
+        type_writes: [
+            (0x236_F50A, &[0x4C, 0x6B, 0xFB, 0x38, 0x4B, 0x89, 0x44, 0x3E, 0x28]),
+            (0x236_F51B, &[0x4B, 0x89, 0x44, 0x3E, 0x30]),
         ],
         // The release's `mov dword [forced], -1` and `mov byte [frozen], 0` immediates.
         release_writes: [(0x237_0E86, &[0xFF; 4]), (0x237_0E95, &[0])],
@@ -1994,11 +2005,20 @@ pub struct Weather {
     pub flags_capacity: usize,
     pub flags_used: usize,
     pub flags_entries: usize,
+    /// The weather types (`larp_hle::rain`): their count (u32) and the
+    /// table (pointer; 0x38 bytes each: the type's settings at +0x28, whose
+    /// f32 at +0x18 is how much it rains, and at +0x30 a pointer to its
+    /// kind's name hash; the 17 base types first, each its own hash first).
+    pub type_count: usize,
+    pub types: usize,
     /// Instructions of the title that use the addresses above, compared
     /// before the hook is placed.
     pub uses: &'static [RipUse],
     /// Bytes of the release that must be what the fix takes it to write.
     pub release_writes: [(usize, &'static [u8]); 2],
+    /// Bytes of the type loader that write a type's settings and kind at
+    /// the offsets the rain fix uses.
+    pub type_writes: [(usize, &'static [u8]); 2],
     /// The season sets' name hashes, in the year's order.
     pub season_hashes: [u32; 4],
     /// The story chapters, latest first: the flag's hash, the season set's

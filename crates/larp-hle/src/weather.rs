@@ -110,9 +110,9 @@ pub(crate) fn saved(container: &str) {
 
 /// Hooks the weather update of the image (BLAKE3 `blake3_hex`, `size` bytes
 /// at `base`) if its build has the table and every checked byte is as
-/// expected; a warning says why not otherwise. The `weather_fix` option
-/// decides at each look whether the hook does anything. Call before the
-/// title runs.
+/// expected; a warning says why not otherwise. The `weather_fix` and
+/// `rain_fix` options decide at each look whether the hook does anything.
+/// Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize, size: usize) {
     let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather.as_ref()) else {
         return;
@@ -128,7 +128,7 @@ pub fn install(blake3_hex: &str, base: usize, size: usize) {
             .map_err(|e| format!("the weather update not hooked: {e}"))
     });
     if let Err(why) = placed {
-        tracing::warn!("weather fix: left out, nothing placed: {why}");
+        tracing::warn!("weather and rain fix: left out, nothing placed: {why}");
     }
 }
 
@@ -160,6 +160,11 @@ unsafe fn checks(w: &Weather, base: usize, size: usize) -> Result<(), String> {
     for (at, want) in w.release_writes {
         if bytes(at, want.len()) != Some(want) {
             return Err("the forced weather's release does not write what is expected".to_owned());
+        }
+    }
+    for (at, want) in w.type_writes {
+        if bytes(at, want.len()) != Some(want) {
+            return Err("the weather types are not laid out as expected".to_owned());
         }
     }
     Ok(())
@@ -199,7 +204,7 @@ fn clock_minutes(c: &Clock) -> i64 {
 
 /// Copies `out.len()` bytes at `addr` of our own process, through the
 /// kernel: false, with no fault, where they are not all readable.
-fn copy(addr: usize, out: &mut [u8]) -> bool {
+pub(crate) fn copy(addr: usize, out: &mut [u8]) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if addr == 0 || out.is_empty() || addr.checked_add(out.len()).is_none() {
@@ -466,16 +471,19 @@ impl State {
 ///
 /// # Safety
 /// `rva` is one of the table's checked globals of the image at `base`.
-unsafe fn at<T: Copy>(base: usize, rva: usize) -> T {
+pub(crate) unsafe fn at<T: Copy>(base: usize, rva: usize) -> T {
     // SAFETY: the caller's promise.
     unsafe { std::ptr::read_volatile((base + rva) as *const T) }
 }
 
 unsafe extern "C" fn on_update(_regs: *mut Regs) {
+    let Some(&(w, base)) = AT.get() else { return };
+    // SAFETY: the hook is placed, on the thread of the title's weather
+    // update.
+    unsafe { crate::rain::tick(w, base) };
     if OFF.load(Relaxed) {
         return;
     }
-    let Some(&(w, base)) = AT.get() else { return };
     // The update's own thread only; a second one would find it taken.
     let Ok(mut state) = STATE.try_lock() else { return };
     let now = Instant::now();

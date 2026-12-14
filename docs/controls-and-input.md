@@ -43,6 +43,7 @@ The menu shows the options of `settings.ini` in two groups. The header shows the
 | Heat haze (`heat_haze`) | off, on; default `on` (the game's shimmer of hot air; off never renders it) | at once |
 | Aim vignette (`aim_vignette`) | off, on; default `on` (the game's dark vignette when aiming or moving fast; off skips it and the exposure shift that comes with it) | at once |
 | Weather fix (`weather_fix`) | off, on; default `on` (the game keeps its season in the first chapter's winter and some weather a script forced; on moves the season on to the story's chapter, only forward, lets go of forced weather left after a save or a whole in-game day, and clears expired holds, so showers and storms come back; a season already moved stays when you turn it off) | at once |
+| Rain fix (`rain_fix`) | off, on; default `on` (the season cycles' rain, drizzle, shower, heavy rain, thunderstorm and tropical storm weather clouds over but does not rain in the game; on gives each the game's own rain of its kind; off leaves them dry) | at once |
 | Skip intro (`skip_intro`) | off, on; default `on` (skips the game's 4K intro movie at start, straight on to the start screen; no other movie is skipped and no file changed) | next start |
 | Gamma (`gamma`) | 0 to 30 (the game's default 15 is gamma 2.4) | at once |
 | Sync interval (`sync_interval`) | 1 to 4 | at once; only matters while the frame-rate cap is 0 |
@@ -66,7 +67,7 @@ upscaler_mode = native
 frame_rate = 60
 ```
 
-`default` (or a missing line) keeps the game's own value, or larp's own default for the upscaler, the DLSS mode, Reflex, the vignette, the aim vignette, the heat haze, the weather fix and the intro skip. The menu changes only the line of the option it sets, and keeps your comments. Unknown keys and values are reported in the log and ignored.
+`default` (or a missing line) keeps the game's own value, or larp's own default for the upscaler, the DLSS mode, Reflex, the vignette, the aim vignette, the heat haze, the weather fix, the rain fix and the intro skip. The menu changes only the line of the option it sets, and keeps your comments. Unknown keys and values are reported in the log and ignored.
 
 ## 3. The performance panel (F9)
 
