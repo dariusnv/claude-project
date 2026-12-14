@@ -239,7 +239,21 @@ fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
 /// UAVs' one-view tables and the runs of title memory's copies
 /// (`crate::memory`). A list holds the slots it took until its submissions
 /// have run, or it is reset or released.
-const SINGLES: u32 = 1 << 17;
+const SINGLES: u32 = larp_shader::emit::SINGLE_SLOTS;
+
+/// The dynamic slots of a view heap that are never handed out: the heap
+/// view's, the constants' windows and the null constant buffer view behind
+/// them (`larp_shader::emit::null_constants_slot`).
+const FIXED: u32 = larp_shader::emit::CONSTANT_WINDOWS + 2;
+
+/// The windows of the heap view's constant buffer views
+/// (`larp_shader::emit::CONSTANT_WINDOW`) that show all their 64 KiB in a
+/// heap view of `len` bytes: window `k` shows bytes `[k, k + 2)` times the
+/// window, and at most `CONSTANT_WINDOWS` have slots.
+fn whole_windows(len: u64) -> u32 {
+    let step = u64::from(larp_shader::emit::CONSTANT_WINDOW);
+    (len / step).saturating_sub(1).min(u64::from(larp_shader::emit::CONSTANT_WINDOWS)) as u32
+}
 
 /// The slots of the view heap made first that hold the staged views
 /// (`super::stage`), past the single slots.
@@ -389,16 +403,18 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
-            // (A view heap's first dynamic slot is the heap view's for good:
+            // (A view heap's first dynamic slots are the heap view's, its
+            // constant windows' and the null constants' for good: [`FIXED`],
             // `HostHeap::heap_view`.)
             next: Mutex::new((0, {
+                // The first FIXED dynamic slots are taken for good.
                 let mut taken = vec![0u64; (dynamic as usize).div_ceil(64)];
-                if let Some(first) = taken.first_mut() {
-                    *first = 1;
+                for at in 0..(FIXED as usize).min(dynamic as usize) {
+                    taken[at / 64] |= 1 << (at % 64);
                 }
                 taken
             })),
-            free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(1)),
+            free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(FIXED)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if strides.is_some() {
                 let len = (count as usize).min(larp_shader::emit::SLOT_STRIDES_COUNT as usize);
@@ -421,6 +437,12 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
         if !sampler {
+            // The constants' windows and the null constants: null constant
+            // buffer views until the heap view makes the windows it has
+            // (`HostHeap::heap_view`), so that whatever a shader reads
+            // through one of these slots is a constant buffer view.
+            let first = larp_shader::emit::constant_window_slot();
+            (first..=larp_shader::emit::null_constants_slot()).for_each(|slot| h.null_constants_at(slot));
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
         }
@@ -579,9 +601,36 @@ impl HostHeap {
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
         self.raw_at(self.dynamic_base, &buffer, 0, len);
+        // The same bytes as constant buffer views, 64 KiB each from every
+        // 32 KiB (`larp_shader::emit::CONSTANT_WINDOW`), before any list
+        // names an offset: the windows that show all their 64 KiB
+        // ([`Self::window_whole`]). The heap view's slot keeps the buffer.
+        let window = larp_shader::emit::CONSTANT_WINDOW;
+        for k in 0..whole_windows(len) {
+            let at = u64::from(k) * u64::from(window);
+            self.constants_at(larp_shader::emit::constant_window_slot() + k, &buffer, at, 2 * window);
+        }
         range[0].store(from, Release);
         range[1].store(from + len, Release);
         within(from, from + len)
+    }
+
+    /// Whether the window of the heap view's constant buffer views that an
+    /// offset of `units` (16 bytes each, as [`Self::heap_view`] gives it)
+    /// lies in shows all its 64 KiB, so that every row a shader reads there
+    /// through it (in the constants' first
+    /// `larp_shader::emit::CONSTANT_WINDOW` bytes) is the raw view's row.
+    /// False before the heap view is made.
+    pub(crate) fn window_whole(&self, units: u32) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        let (range, _) = &self.heap_view;
+        let end = range[1].load(Acquire);
+        let start = range[0].load(Acquire);
+        if end == 0 || start == u64::MAX {
+            return false;
+        }
+        let window = u64::from(units) * 16 / u64::from(larp_shader::emit::CONSTANT_WINDOW);
+        window < u64::from(whole_windows(end - start))
     }
 
     /// The null slot that ends the title's slots in a view heap, what a
@@ -990,6 +1039,30 @@ impl HostHeap {
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
+    }
+
+    /// Makes slot `index` (a dynamic one) a constant buffer view of `len`
+    /// bytes of `buffer` from byte `offset`, on 256 bytes (`len` taken up
+    /// to it, 64 KiB at most: [`constant_bytes`]). Whoever makes it keeps
+    /// the buffer: it is the one the raw view in the slot before shows
+    /// ([`Self::raw_at`]), or the heap view's.
+    pub(crate) fn constants_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u32) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            // SAFETY: a live buffer.
+            BufferLocation: unsafe { buffer.GetGPUVirtualAddress() } + offset,
+            SizeInBytes: constant_bytes(len),
+        };
+        // SAFETY: a slot of our heap; the range lies in the buffer.
+        unsafe { host.device.CreateConstantBufferView(Some(&desc), self.cpu(index)) };
+    }
+
+    /// Makes slot `index` a null constant buffer view (it reads zeros).
+    pub(crate) fn null_constants_at(&self, index: u32) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+        // SAFETY: a slot of our heap; a zero location makes a null view.
+        unsafe { host.device.CreateConstantBufferView(Some(&desc), self.cpu(index)) };
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads

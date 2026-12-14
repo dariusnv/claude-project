@@ -94,9 +94,15 @@ const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+/// The syncs D3D12 allows a constant buffer read with: ALL, DRAW,
+/// VERTEX_SHADING, PIXEL_SHADING, COMPUTE_SHADING, ALL_SHADING,
+/// NON_PIXEL_SHADING (not RAYTRACING: DirectX-Specs
+/// D3D12EnhancedBarriers.md, "Access Bits Barrier Sync Compatibility").
+const SYNC_SHADING: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x80 | 0x1000 | 0x2000;
 const SYNC_CLEAR_UNORDERED_ACCESS_VIEW: u32 = 0x8000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
@@ -633,12 +639,20 @@ impl Read {
     ///   ([`Global::global_takes`]: the title states it of one buffer)
     ///   keeps its syncs, which order, and names any access before and
     ///   after.
+    /// - One whose AccessAfter has SHADER_RESOURCE behind a sync a constant
+    ///   buffer read may have ([`SYNC_SHADING`]) gets CONSTANT_BUFFER too.
     fn keep(&mut self, mut g: Global) {
         if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
             g.sync[1] |= SYNC_COMPUTE_SHADING;
         }
         if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
             g.access[1] |= ACCESS_SHADER_RESOURCE;
+        }
+        // What the title's shaders read as shader resources some read here
+        // as constant buffers (the constants of its tables at fixed
+        // offsets, `larp_shader::emit::CONSTANT_WINDOW`).
+        if g.access[1] & ACCESS_SHADER_RESOURCE != 0 && g.sync[1] & SYNC_SHADING != 0 {
+            g.access[1] |= ACCESS_CONSTANT_BUFFER;
         }
         if !g.global_takes() {
             g.access = [ACCESS_COMMON, ACCESS_COMMON];

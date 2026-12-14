@@ -652,9 +652,9 @@ struct Lower<'a> {
     /// View shifts read from the host's table by heap slot
     /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
     shifts: HashMap<(usize, Site, u8), V>,
-    /// The handle and first byte of a table's constant view
+    /// Where a table's constant view's constants are read
     /// ([`Self::table_constants`]), by block and descriptor load.
-    constants: HashMap<(usize, Site, u8), (V, V)>,
+    constants: HashMap<(usize, Site, u8), TableConstants>,
     /// A view table's list byte in `t<SLOT_TABLES>`, made once in the entry
     /// block, by root parameter ([`Self::list_base`]).
     list_bases: HashMap<usize, V>,
@@ -928,6 +928,28 @@ fn round16(p: &Program) -> Vec<Option<u8>> {
             return entry.into_iter().map(Option::flatten).collect();
         }
     }
+}
+
+/// Where the constants of a table's constant view are read
+/// ([`Lower::table_constants`]).
+#[derive(Debug, Clone, Copy)]
+struct TableConstants {
+    /// The handle of the raw view that holds them.
+    raw: V,
+    /// The byte in it at which they begin (a multiple of 16).
+    at: V,
+    /// The list's word for the view, and what [`Lower::in_heap`] reads of
+    /// it: whether the constants lie in the heap view, and their byte there.
+    word: (V, V, V),
+    /// Whether every lane reads the same entry: only then are rows read
+    /// through a constant buffer view ([`Lower::table_row`]).
+    shared: bool,
+    /// The handle of a constant buffer view that holds them and the byte in
+    /// it at which they begin (a multiple of 16, below
+    /// [`super::shader::CONSTANT_WINDOW`]), once a row was read through it.
+    view: Option<(V, V)>,
+    /// What [`Lower::constants`] keeps it under.
+    key: Option<(usize, Site, u8)>,
 }
 
 /// What a thread knows behind a branch a stripped form left out ([`Lower::gone`]).
@@ -11136,29 +11158,29 @@ impl<'a> Lower<'a> {
         };
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
-        if let Some((h, at)) = self.table_constants(src)? {
+        if let Some(mut t) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
             let Some(base) = constant else {
-                let byte = self.constants_base(at, addr);
-                let xs = self.raw_load_dwords(c, h, byte, 0, None, count);
+                let byte = self.constants_base(t.at, addr);
+                let xs = self.raw_load_dwords(c, t.raw, byte, 0, None, count);
                 for (k, x) in xs.into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
                 return Ok(());
             };
-            let mut rows: HashMap<u32, V> = HashMap::new();
+            let mut rows: HashMap<u32, (V, bool)> = HashMap::new();
             for k in 0..count {
                 let byte = base + 4 * k;
-                let row = match rows.get(&(byte >> 4)) {
+                let (row, int) = match rows.get(&(byte >> 4)) {
                     Some(&r) => r,
                     None => {
-                        let r = self.constants_row(h, at, byte >> 4);
+                        let r = self.table_row(&mut t, byte >> 4);
                         rows.insert(byte >> 4, r);
                         r
                     }
                 };
                 let x = self.s.m.extract(c, row, (byte >> 2) & 3);
-                let x = self.as_int(x);
+                let x = if int { x } else { self.as_int(x) };
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -12082,7 +12104,7 @@ impl<'a> Lower<'a> {
     /// bytes, in the raw view of that memory at view-heap slot
     /// [`super::shader::heap_view_slot`]. Otherwise the dword is the heap
     /// slot of a raw view that begins at the constants.
-    fn table_constants(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
+    fn table_constants(&mut self, src: &Source) -> Result<Option<TableConstants>, Why> {
         if !self.through_tables(src, false) {
             return Ok(None);
         }
@@ -12112,10 +12134,87 @@ impl<'a> Lower<'a> {
         let (in_heap, slot, offset) = self.in_heap(entry);
         let at = self.s.m.select(c, in_heap, offset, zero);
         let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
-        if let Source::Loaded { load, first } = src {
-            self.constants.insert((c, *load, *first), (h, at));
+        let key = match src {
+            Source::Loaded { load, first } => Some((c, *load, *first)),
+            _ => None,
+        };
+        let found = TableConstants { raw: h, at, word: (entry, in_heap, offset), shared: !per_lane, view: None, key };
+        if let Some(key) = key {
+            self.constants.insert(key, found);
         }
-        Ok(Some((h, at)))
+        Ok(Some(found))
+    }
+
+    /// Row `row` of a table's constants, read at an offset fixed in the
+    /// code, and whether the result holds integers (else floats to read as
+    /// integers). For an entry all lanes share and a row in the constants'
+    /// first [`super::shader::CONSTANT_WINDOW`] bytes, through a constant
+    /// buffer view of them (`cbufferLoadLegacy`), made in the current block
+    /// at the first such row:
+    /// - constants in the heap view: the window their offset lies in
+    ///   ([`super::shader::constant_window_slot`]), at the offset's place in
+    ///   it. The host names such an offset only where the window shows all
+    ///   its 64 KiB, so the row lies in the window whole and is the raw
+    ///   view's row there. A window index past the windows (no word the
+    ///   host writes) is the null view behind them.
+    /// - a single slot: the view in the slot behind it, which the host
+    ///   makes of the bytes the raw one shows (or null).
+    /// - any other word (the title's null slot, a staged view's): the null
+    ///   constant buffer view, as what lies behind such a slot is no
+    ///   constant buffer view.
+    ///
+    /// Otherwise the raw row ([`Self::constants_row`]).
+    fn table_row(&mut self, t: &mut TableConstants, row: u32) -> (V, bool) {
+        use super::shader::{
+            CONSTANT_WINDOW, CONSTANT_WINDOWS, SINGLE_SLOTS, constant_window_slot, heap_view_slot, null_constants_slot,
+        };
+        if !t.shared || row << 4 >= CONSTANT_WINDOW {
+            return (self.constants_row(t.raw, t.at, row), false);
+        }
+        let c = self.cur;
+        let (h, at) = match t.view {
+            Some(view) => view,
+            None => {
+                let (entry, in_heap, offset) = t.word;
+                let [log, inside, windows, first, one, singles, count, null, zero] = [
+                    CONSTANT_WINDOW.trailing_zeros(),
+                    CONSTANT_WINDOW - 1,
+                    CONSTANT_WINDOWS,
+                    constant_window_slot(),
+                    1,
+                    heap_view_slot(),
+                    // (The last single slot has none behind it.)
+                    SINGLE_SLOTS - 1,
+                    null_constants_slot(),
+                    0,
+                ]
+                .map(|k| self.s.m.i32(k));
+                let i32t = self.s.t.i32;
+                let window = self.s.m.bin(c, Bin::LShr, offset, log);
+                let window = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[window, windows]);
+                let window = self.s.m.bin(c, Bin::Add, window, first);
+                let behind = self.s.m.bin(c, Bin::Add, entry, one);
+                let place = self.s.m.bin(c, Bin::Sub, entry, singles);
+                let placed = self.s.m.cmp(c, pred::IULT, place, count);
+                let behind = self.s.m.select(c, placed, behind, null);
+                let slot = self.s.m.select(c, in_heap, window, behind);
+                let inside = self.s.m.bin(c, Bin::And, offset, inside);
+                let at = self.s.m.select(c, in_heap, inside, zero);
+                let view = (self.s.heap_handle(c, slot, false, false, (13, 0x1_0000)), at);
+                t.view = Some(view);
+                if let Some(key) = t.key
+                    && key.0 == c
+                {
+                    self.constants.insert(key, *t);
+                }
+                view
+            }
+        };
+        let four = self.s.m.i32(4);
+        let first = self.s.m.bin(c, Bin::LShr, at, four);
+        let row = self.s.m.i32(row);
+        let row = self.s.m.bin(c, Bin::Add, first, row);
+        (self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, row]), true)
     }
 
     /// The 16 bytes of row `row` of the constants at byte `at` of raw
@@ -16217,12 +16316,12 @@ impl<'a> Lower<'a> {
                 self.note_constants(src, None);
             }
             let h = match placed {
-                Some((h, _)) => h,
+                Some(t) => t.raw,
                 None => self.handle(src, false, (13, 0x1_0000))?,
             };
             let xs = match placed {
-                Some((_, at)) => {
-                    let first = self.constants_base(at, byte);
+                Some(t) => {
+                    let first = self.constants_base(t.at, byte);
                     self.raw_load_dwords(self.cur, h, first, 0, None, count)
                 }
                 None => {

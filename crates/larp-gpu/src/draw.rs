@@ -1295,8 +1295,10 @@ impl Bits {
     }
 }
 
-/// Single dynamic slots a list takes at a time (`State::single`).
-const SINGLES_AT_ONCE: u32 = 16;
+/// Single dynamic slots a list takes at a time (`State::single`): whole
+/// pairs, a single and the constant buffer view's slot behind it.
+const SINGLES_AT_ONCE: u32 = 32;
+const _: () = assert!(SINGLES_AT_ONCE.is_multiple_of(2));
 
 /// The most entries a table's list has: a selected entry past it (an index
 /// from a root constant) is not written.
@@ -1381,7 +1383,10 @@ fn table_constants(
         && let Some(shadow) = memo.find(address, u64::from(size))
         && shadow.fed()
     {
-        if let Some(units) = host.heap_view(address, size) {
+        // (Rows at fixed offsets are read through the heap view's constant
+        // buffer views: their window must show all its 64 KiB,
+        // `HostHeap::window_whole`.)
+        if let Some(units) = host.heap_view(address, size).filter(|&units| host.window_whole(units)) {
             shadow.refresh(list, address, u64::from(size));
             return Some(Constants::InHeap(units));
         }
@@ -4620,7 +4625,7 @@ impl State {
                     entry
                 } else {
                     let staged = title(k).and_then(|_| crate::descriptor::staged_record(handle(k)));
-                    let (entry, bytes) = match staged.as_ref().and_then(|r| bytes_word(list, host, r)) {
+                    let (entry, bytes) = match staged.as_ref().and_then(|r| bytes_word(list, host, r, matches!(entry_kind(e), ResourceType::Cbv))) {
                         Some(word) => {
                             built.bytes.push(slot);
                             (Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }, true)
@@ -5198,10 +5203,13 @@ impl State {
         if let Some(&cached) = self.const_at_cache.get(&key) {
             return Some(cached);
         }
-        let index = self.single(heap_key, host)?;
+        let index = self.single_pair(heap_key, host)?;
         // SAFETY: a buffer lent by `Constants::At`, alive for this call.
         let buffer = unsafe { windows::core::InterfaceRef::<ID3D12Resource>::from_raw(buffer) };
         host.raw_at(index, &buffer, offset, aligned_size);
+        // The same bytes as a constant buffer view, in the slot behind: what
+        // rows at fixed offsets are read through.
+        host.constants_at(index + 1, &buffer, offset, size);
         self.const_at_cache.insert(key, index);
         Some(index)
     }
@@ -5214,16 +5222,30 @@ impl State {
         if let Some(&index) = self.list_views.get(&(heap_key, 0)) {
             return Some(index);
         }
-        let index = self.single(heap_key, host)?;
+        let index = self.single_pair(heap_key, host)?;
         host.null_raw_at(index);
+        host.null_constants_at(index + 1);
         self.list_views.insert((heap_key, 0), index);
         Some(index)
     }
 
     /// A single dynamic slot of the view heap `heap_key`
-    /// for this list, taken [`SINGLES_AT_ONCE`] at a time and held with the
-    /// list's other dynamic slots until its submission has run.
+    /// for this list ([`Self::single_pair`]), the slot behind it made a null
+    /// constant buffer view: a shader reads an entry its layout names as
+    /// constants through that slot (`larp_shader::emit::SINGLE_SLOTS`),
+    /// whatever view the entry's record is, and what an earlier list left
+    /// there may be a view of another kind, or of a buffer that is gone.
     fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
+        let index = self.single_pair(heap_key, host)?;
+        host.null_constants_at(index + 1);
+        Some(index)
+    }
+
+    /// A single dynamic slot of the view heap `heap_key` for this list and
+    /// the slot behind it, which the caller makes a constant buffer view:
+    /// taken [`SINGLES_AT_ONCE`] slots at a time and held with the list's
+    /// other dynamic slots until its submission has run.
+    fn single_pair(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
         if self.singles[0].0 != heap_key {
             // This heap's pool first: the other one, or a new one in place
             // of it (whose slots stay unused with the list's dynamic ones).
@@ -5237,10 +5259,10 @@ impl State {
         }
         let (first, n) = match host.dynamic(SINGLES_AT_ONCE) {
             Some(first) => (first, SINGLES_AT_ONCE),
-            None => (host.dynamic(1)?, 1),
+            None => (host.dynamic(2)?, 2),
         };
         self.dynamic.push((heap_key, first, n));
-        self.singles[0].1.extend((first + 1..first + n).rev());
+        self.singles[0].1.extend((first..first + n).step_by(2).skip(1).rev());
         Some(first)
     }
 
@@ -5734,10 +5756,18 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// behind their copies. No view is made and nothing is held; the word
 /// stands while the list does. None for any other record, and for bytes the
 /// heap view does not show on 16 bytes (or with no heap view): that entry
-/// is a view like any other.
-fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, r: &crate::descriptor::Record) -> Option<u32> {
+/// is a view like any other. So is one the layout names as constants
+/// (`constants`) whose window of the heap view's constant buffer views does
+/// not show all its 64 KiB (`HostHeap::window_whole`): its rows at fixed
+/// offsets are read through that window.
+fn bytes_word(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    r: &crate::descriptor::Record,
+    constants: bool,
+) -> Option<u32> {
     let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
-    let units = host.heap_view(at, len)?;
+    let units = host.heap_view(at, len).filter(|&units| !constants || host.window_whole(units))?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len));
     Some(larp_shader::emit::BYTES_IN_HEAP | units)

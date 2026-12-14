@@ -89,6 +89,14 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// heap slot [`heap_view_slot`]; otherwise at byte 0 of the raw view at the
 /// heap slot the dword names.
 ///
+/// The same dword also says where a constant buffer view of them is, which
+/// rows at offsets fixed in the code are read through
+/// ([`CONSTANT_WINDOW`]): with [`CONSTANTS_IN_HEAP`] set, in window `offset
+/// / CONSTANT_WINDOW` ([`constant_window_slot`]), at `offset %
+/// CONSTANT_WINDOW`; a dword that names a single slot ([`SINGLE_SLOTS`]),
+/// at byte 0 of the view in the slot after it; any other dword, the null
+/// view at [`null_constants_slot`] (zeros).
+///
 /// The dword of a buffer view may say the same of the view's bytes
 /// ([`BYTES_IN_HEAP`]), except where the shader takes the dword as a slot
 /// alone ([`super::HostShader::slot_views`]): the host then makes no view
@@ -125,6 +133,45 @@ pub const RAW_MOST: u32 = 0x7fff_ffc0;
 /// there once and never again.
 pub fn heap_view_slot() -> u32 {
     VIEW_TITLE_LIMIT + 1
+}
+
+/// A row of a table's constants read at an offset fixed in the code, in
+/// their first `CONSTANT_WINDOW` bytes, is read with `cbufferLoadLegacy`
+/// through a constant buffer view, not with a raw load: the console reads
+/// such a row once per wave with a scalar load, and a constant buffer has a
+/// cache and a path of its own on the card where a raw load takes the
+/// path of buffers. Reads at offsets the code computes, fixed rows further
+/// on and entries that differ between lanes stay raw.
+///
+/// Over the memory that [`heap_view_slot`] shows raw the views are windows:
+/// view `i`, at heap slot [`constant_window_slot`] + `i`, shows the 64 KiB
+/// (the most a constant buffer view may) from byte `i * CONSTANT_WINDOW`
+/// on. A row at byte `b` < `CONSTANT_WINDOW` of constants that begin in a
+/// window's first `CONSTANT_WINDOW` bytes lies in the window whole; the
+/// host names a place in the heap view for constants only where its window
+/// shows all 64 KiB (larp-gpu `HostHeap::window_whole`), so the row is the
+/// raw view's row there, byte for byte.
+pub const CONSTANT_WINDOW: u32 = 1 << 15;
+/// The windows there is room for (256 MiB of memory).
+pub const CONSTANT_WINDOWS: u32 = 1 << 13;
+
+/// The host's single slots, from [`heap_view_slot`] on (the host makes as
+/// many): those a list names for constants that lie elsewhere than in the
+/// heap view. The host takes them two at a time, and the second of each is
+/// a constant buffer view: of the constants the first shows raw, else null.
+pub const SINGLE_SLOTS: u32 = 1 << 17;
+
+/// The view-heap slot of the first of [`CONSTANT_WINDOWS`], behind the heap
+/// view's.
+pub fn constant_window_slot() -> u32 {
+    heap_view_slot() + 1
+}
+
+/// The view-heap slot of a null constant buffer view, behind the windows:
+/// what the constants of an entry that names no place for them are read
+/// through (zeros), and a window index past the windows.
+pub fn null_constants_slot() -> u32 {
+    constant_window_slot() + CONSTANT_WINDOWS
 }
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
