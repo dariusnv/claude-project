@@ -242,13 +242,14 @@ struct Card {
 /// range holds its piece (before: never).
 ///
 /// The smallest title buffer whose copy goes to the card's memory, in
-/// bytes. From 1 MiB up and 1,024 MB in all ([`CARD_MOST`]): the shader
+/// bytes. From 1 MiB up and 2,048 MiB in all ([`CARD_MOST`]): the shader
 /// writes of the smaller buffers are then found by the card's hashes too,
 /// and with that the first room's walls are drawn.
 const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
-/// counted: a copy shaders write takes its size twice).
-const CARD_MOST: u64 = 1024 << 20;
+/// counted: a copy shaders write takes its size twice), still bounded by
+/// `cardmem::may_place`.
+const CARD_MOST: u64 = 2048 << 20;
 
 /// Bytes alive of copies' card sides.
 static CARD_BYTES: AtomicU64 = AtomicU64::new(0);

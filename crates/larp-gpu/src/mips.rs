@@ -1014,15 +1014,13 @@ fn make_early(hosted: Arc<Hosted>) {
 
 /// Textures that wait to be made early, or made early wait for their
 /// drain, at most ([`made_ahead`]): bounds what making early puts on the
-/// card ahead of the drain. The drive that streamed the city in drained
-/// about 56 a frame.
-const EARLY_MOST: u64 = 256;
+/// card ahead of the drain.
+const EARLY_MOST: u64 = 512;
 
 /// Bytes of textures made early and waiting for their drain, at most
 /// ([`made_ahead`]): what making early may put on the card ahead of the
-/// drain, whatever their sizes (the count above alone would let 256 large
-/// ones through). Under 1% of a card of 8 GB.
-const EARLY_BYTES_MOST: u64 = 64 << 20;
+/// drain, whatever their sizes (still bounded by `cardmem::may_grow`).
+const EARLY_BYTES_MOST: u64 = 256 << 20;
 
 /// What [`Ahead::give`] did with a thing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
