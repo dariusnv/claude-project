@@ -1555,8 +1555,6 @@ impl WatchSlots {
 #[derive(Default)]
 struct Picks {
     passes: u64,
-    /// The newest frame this heap's pass ran in, plus one (0: none yet).
-    frame: u64,
     /// The counts of copy changes (`descriptor::stage::seq`) and of ended
     /// views (`descriptor::ended_count`) the last pass began at.
     seq: u64,
@@ -3849,10 +3847,14 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        // Per heap (its `Picks`, below): a list of an older frame that comes
-        // late does not run the pass again, and a second heap's lists still
-        // get their own pass in the frame.
+        // Per heap (`HostHeap::pass_frame`, checked before the lock the pass
+        // holds, so the frame's other lists never wait on it): a list of an
+        // older frame that comes late does not run the pass again, and a
+        // second heap's lists still get their own pass in the frame.
         let frame = crate::frame::current();
+        if host.pass_frame.fetch_max(frame + 1, Ordering::Relaxed) > frame {
+            return Some(gpu);
+        }
         // Per host heap: what each slot's buffer view reads, kept from pass
         // to pass ([`Picks`]; to look at all 83,000 slots takes 0.1 s at
         // best). A pass looks again at the slots something named since the
@@ -3866,10 +3868,6 @@ impl State {
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
             .or_default();
-        if picks.frame > frame {
-            return Some(gpu);
-        }
-        picks.frame = frame + 1;
         // The counts before anything is resolved: what this pass finds
         // shows every change and release up to them, and a later one names
         // its slots at the next pass.
