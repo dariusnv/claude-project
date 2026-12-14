@@ -27,13 +27,14 @@
 //! without the interface, and the interface, its colours weighted by its
 //! alpha. They are what the feature asks for as `DLSSG.HUDLess` and
 //! `DLSSG.UI`: the picture is drawn at the window's size, the interface
-//! planes are drawn into one texture of that size, and that texture
-//! blended over the picture is the frame the feature generates to, so the
-//! three agree by construction. The feature is made to put the interface
-//! back itself (`DLSSG.UserInterfaceRecompositionEnabled`), and the
-//! generated pictures are shown as it wrote them. With one plane (4K: the
-//! title lays the interface over its picture itself) it is given the
-//! picture alone.
+//! planes are drawn into one texture of that size with eight or more bits
+//! of alpha whatever the window's format ([`interface_format`]), and the
+//! frame the feature generates to is the picture with the planes blended
+//! over it as the plain present blends them. The feature is made to put
+//! the interface back itself (`DLSSG.UserInterfaceRecompositionEnabled`),
+//! and the generated pictures are shown as it wrote them. With one plane
+//! (4K: the title lays the interface over its picture itself) it is made
+//! without that and given the picture alone.
 //!
 //! At a present the frames between the last picture and this one are
 //! generated on a list of ours and the first is shown at once; the others
@@ -47,10 +48,18 @@
 //!
 //! No more frames are generated than the screen can show: with the screen's
 //! refresh rate read when frame generation goes on, the count is the
-//! largest asked for whose shown rate stays at or below it ([`fitting`]). A
-//! frame with no upscaler dispatch (menus, loading), a frame after a long
-//! halt, and frames at a very low rate are presented as they are, and the
-//! next generation starts anew.
+//! largest asked for whose shown rate stays at or below it ([`fitting`]),
+//! by the title's measured frame time: none is generated before that has
+//! been measured. A frame with no upscaler dispatch (menus, loading), a
+//! frame after a long halt, and frames at a very low rate are presented as
+//! they are, behind the last frame's own picture if that still waits, and
+//! the next generation starts anew.
+//!
+//! The copies of depth and motion vectors are one pair, written by each
+//! dispatch's list and read by the evaluation on the graphics queue. A
+//! dispatch whose list runs there is ordered with the evaluations by the
+//! queue; for one on the compute queue the two queues are told to wait for
+//! each other ([`READ_UNTIL`], `crate::host::Host::behind_compute`).
 //!
 //! Our lists go to the graphics queue as submissions like the present's
 //! copy (`crate::host::Host::fly_own`): counted, settled and waited for
@@ -60,7 +69,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{
-    AtomicBool, AtomicU32,
+    AtomicBool, AtomicU32, AtomicU64,
     Ordering::{Relaxed, SeqCst},
 };
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -68,7 +77,9 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE, SetEvent, SetWaitableTimer,
@@ -106,6 +117,11 @@ const HALT: Duration = Duration::from_millis(100);
 /// A longer frame time than this, smoothed, is too low a rate to generate
 /// between (20 frames a second).
 const SLOWEST: Duration = Duration::from_millis(50);
+
+/// How many of the last times between the title's presents the count goes
+/// by, and how many are measured before anything is generated.
+const STEPS: usize = 9;
+const MEASURED: usize = 5;
 
 /// How many frames are generated to each of the title's, as asked for.
 static ASKED: AtomicU32 = AtomicU32::new(0);
@@ -205,6 +221,8 @@ pub(crate) struct Dispatched {
     pub depth_inverted: bool,
     pub vectors_jittered: bool,
     pub vectors_at_output: bool,
+    /// The host queue the dispatch's list runs on (`crate::queues`).
+    pub queue: usize,
 }
 
 /// Our copies of a frame's depth and motion vectors. Whoever names them in
@@ -235,6 +253,8 @@ struct Inputs {
     depth_inverted: bool,
     vectors_jittered: bool,
     camera: Option<Camera>,
+    /// The host queue the list that wrote the copies runs on.
+    queue: usize,
 }
 
 static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
@@ -243,6 +263,12 @@ static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
 /// present takes them. Locked for a store or a take only (the store runs
 /// under the host's submission lock).
 static HANDED: Mutex<Option<Inputs>> = Mutex::new(None);
+
+/// The graphics fence's value behind the last list of ours that reads the
+/// copies (an evaluation). A dispatch whose list runs on the compute queue
+/// writes them behind it ([`dispatched`]); one on the graphics queue is
+/// behind it by the queue's own order.
+static READ_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
     // SAFETY: a live resource.
@@ -358,6 +384,7 @@ pub(crate) fn dispatched(list: &HostList, d: &Dispatched) {
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        queue: d.queue,
     };
     // The title records a frame's dispatch, submits its lists and presents
     // on different threads, and records the next frame while this one is
@@ -365,10 +392,20 @@ pub(crate) fn dispatched(list: &HostList, d: &Dispatched) {
     // is submitted.
     let inputs = Mutex::new(Some(inputs));
     list.defer_host(move || {
-        if let Some(inputs) = held(&inputs).take()
-            && ASKED.load(Relaxed) != 0
+        let Some(mut inputs) = held(&inputs).take() else { return };
+        // On the compute queue the copy is not behind the evaluation that
+        // reads the copies as they were by the queue's own order: the
+        // queue is told to wait for it here, before the list goes to it.
+        if inputs.queue == crate::queues::COMPUTE
+            && let Some(host) = crate::host::host()
         {
-            *held(&HANDED) = Some(inputs);
+            host.order(crate::queues::COMPUTE, READ_UNTIL.load(SeqCst));
+        }
+        if ASKED.load(Relaxed) != 0 {
+            let mut handed = held(&HANDED);
+            // A dispatch no present took: its reset still counts.
+            inputs.reset |= handed.as_ref().is_some_and(|earlier| earlier.reset);
+            *handed = Some(inputs);
         }
     });
 }
@@ -477,10 +514,24 @@ impl View {
     }
 }
 
+/// The format of our texture of the interface for a window of `format`:
+/// one with eight bits of alpha or more, which the window's own may not
+/// have (two, at ten bits a colour), and the interface's edges are alpha.
+/// Eight bits a channel for a window of that; else sixteen, which hold a
+/// ten bit window's colours too.
+fn interface_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+    if matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM) {
+        DXGI_FORMAT_R8G8B8A8_UNORM
+    } else {
+        DXGI_FORMAT_R16G16B16A16_FLOAT
+    }
+}
+
 /// The pictures of ours a frame goes through, each of the window's size
-/// and format: the title's own with its interface, kept until it is shown;
-/// the generated ones; and, where the title presents its interface as
-/// planes of its own, the picture without it and the interface alone.
+/// and, but for the interface ([`interface_format`]), format: the title's
+/// own with its interface, kept until it is shown; the generated ones;
+/// and, where the title presents its interface as planes of its own, the
+/// picture without it and the interface alone.
 struct Pictures {
     kept: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
@@ -500,6 +551,9 @@ struct Made {
     /// The pictures' width, height and format.
     picture: (u32, u32, i32),
     render: [u32; 2],
+    /// Made to put the interface back itself, from the picture without it
+    /// and the interface: only where every evaluation has the two.
+    apart: bool,
 }
 
 /// NGX's feature and the map it is evaluated with.
@@ -664,9 +718,11 @@ struct Presenting {
     /// The title's last present, and the time between its presents, smoothed.
     last: Option<Instant>,
     interval: Duration,
-    /// The same over more frames, which the count is taken from: it does
-    /// not follow one frame's time up and down.
-    steady: Duration,
+    /// The last times between the title's presents, halts left out, and
+    /// how many were measured since frame generation went on
+    /// ([`Presenting::steady`]).
+    steps: [Duration; STEPS],
+    stepped: usize,
     /// How many frames are generated to each now ([`fitting`]).
     each: u32,
     /// The last frame's camera, if the frame before this one was generated to.
@@ -764,8 +820,9 @@ impl Presenting {
             refused: None,
             waiting: VecDeque::new(),
             last: None,
-            interval: Duration::from_micros(16_667),
-            steady: Duration::from_micros(16_667),
+            interval: Duration::ZERO,
+            steps: [Duration::ZERO; STEPS],
+            stepped: 0,
             each: 0,
             earlier: None,
             anew: true,
@@ -774,6 +831,21 @@ impl Presenting {
             pace,
             pacer: Some(pacer),
         })
+    }
+
+    /// The title's frame time, which the count is taken from: the middle
+    /// one of the last times between its presents, so that one long frame
+    /// (a hitch, the frame the feature is made in) does not raise the count
+    /// past what the screen shows. None until [`MEASURED`] were measured:
+    /// nothing is generated by a guess.
+    fn steady(&self) -> Option<Duration> {
+        if self.stepped < MEASURED {
+            return None;
+        }
+        let mut steps = self.steps;
+        let steps = &mut steps[..self.stepped.min(STEPS)];
+        steps.sort_unstable();
+        Some(steps[steps.len() / 2])
     }
 
     /// A list of ours whose last submission has finished, or a new one: its
@@ -852,9 +924,16 @@ impl Presenting {
     }
 
     /// Nothing is generated to this frame, which the caller presents as it
-    /// is: what waits of the last is let go (an older picture is not shown
-    /// with this one), and the next generation starts anew.
-    fn aside(&mut self) -> bool {
+    /// is, behind the last frame's own picture if that still waits (shown
+    /// now, [`Self::catch_up`]); the next generation starts anew. False.
+    fn aside(&mut self, host: &Host) -> bool {
+        self.catch_up(host);
+        self.let_go()
+    }
+
+    /// What waits to be shown is let go, and the next generation starts
+    /// anew. False.
+    fn let_go(&mut self) -> bool {
         self.waiting.clear();
         self.anchor = None;
         self.anew = true;
@@ -872,7 +951,7 @@ impl Presenting {
         {
             return Some(p.clone());
         }
-        let desc = |flags: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC {
+        let of = |format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: u64::from(size[0]),
             Height: size[1],
@@ -883,13 +962,15 @@ impl Presenting {
             Flags: flags,
             ..Default::default()
         };
+        let desc = |flags: D3D12_RESOURCE_FLAGS| of(format, flags);
         let drawn = desc(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
         let written = desc(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let interface = of(interface_format(format), D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
         let made = Arc::new(Pictures {
             kept: texture(&drawn, PICTURE_REST)?,
             generated: (0..count).map(|_| texture(&written, PICTURE_REST)).collect::<Option<Vec<_>>>()?,
             apart: if apart {
-                Some((texture(&desc(D3D12_RESOURCE_FLAG_NONE), INPUT_REST)?, texture(&drawn, INPUT_REST)?))
+                Some((texture(&desc(D3D12_RESOURCE_FLAG_NONE), INPUT_REST)?, texture(&interface, INPUT_REST)?))
             } else {
                 None
             },
@@ -937,7 +1018,7 @@ impl Presenting {
 /// held by a thread that draws nothing else.
 fn let_go_of_target(host: &Host) {
     let nothing = D3D12_RENDER_TARGET_VIEW_DESC {
-        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
         ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
         ..Default::default()
     };
@@ -966,8 +1047,8 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, made: Made) -> Option<NgxFeature> 
     map.set_u32(c"DLSSG.InternalHeight", made.render[1]);
     map.set_u32(c"DLSSG.DynamicResolution", 0);
     // The interface is put back over a generated frame by the feature,
-    // from `DLSSG.HUDLess` and `DLSSG.UI` where an evaluation has them.
-    map.set_u32(c"DLSSG.UserInterfaceRecompositionEnabled", 1);
+    // from `DLSSG.HUDLess` and `DLSSG.UI`, where the evaluations have them.
+    map.set_u32(c"DLSSG.UserInterfaceRecompositionEnabled", u32::from(made.apart));
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open list of ours, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list.as_raw(), NGX_FEATURE_FRAME_GENERATION, params, &mut handle) };
@@ -1164,17 +1245,24 @@ pub(crate) fn present(
     let step = p.last.replace(now).map(|last| now.duration_since(last));
     if let Some(step) = step {
         // Half the last step and half the one before: one long frame does
-        // not double the next frame's steps.
-        p.interval = (p.interval + clamp_step(step)) / 2;
-        p.steady = (p.steady * 7 + clamp_step(step)) / 8;
+        // not double the next frame's steps. (The first one measured is
+        // all there is.)
+        let clamped = clamp_step(step);
+        p.interval = if p.interval.is_zero() { clamped } else { (p.interval + clamped) / 2 };
+        if step <= HALT {
+            p.steps[p.stepped % STEPS] = clamped;
+            p.stepped += 1;
+        }
     }
     let inputs = held(&HANDED).take();
     // No dispatch came with this frame (a menu, a loading screen), or the
-    // frame before it is long ago, or frames come too slowly.
-    let Some(inputs) = inputs else { return p.aside() };
+    // frame before it is long ago, or frames come too slowly, or their time
+    // is not measured yet.
+    let Some(inputs) = inputs else { return p.aside(host) };
     if step.is_none_or(|step| step > HALT) || p.interval > SLOWEST {
-        return p.aside();
+        return p.aside(host);
     }
+    let Some(steady) = p.steady() else { return p.aside(host) };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -1187,10 +1275,10 @@ pub(crate) fn present(
                  are presented as they are (said once)"
             );
         }
-        return p.aside();
+        return p.aside(host);
     };
     let most = asked.min(p.most);
-    let each = fitting(most, p.each, p.refresh, p.steady);
+    let each = fitting(most, p.each, p.refresh, steady);
     if each != p.each {
         // The feature is told the count with each evaluation; with another
         // count its next evaluation starts anew.
@@ -1198,11 +1286,11 @@ pub(crate) fn present(
         p.anew = true;
     }
     if each == 0 {
-        return p.aside();
+        return p.aside(host);
     }
-    let wanted = Made { picture: (window[0], window[1], format.0), render: inputs.render };
+    let wanted = Made { picture: (window[0], window[1], format.0), render: inputs.render, apart: !over.is_empty() };
     if p.refused == Some(wanted) {
-        return p.aside();
+        return p.aside(host);
     }
     // What still waits is shown from the pictures it was made in, before
     // they are written or made again. (The window is the one they were made
@@ -1213,11 +1301,11 @@ pub(crate) fn present(
     // none is made in play when the count follows the frame rate.)
     let Some(pictures) = p.pictures_for(window, format, most as usize, !over.is_empty()) else {
         give_up(format_args!("no textures for the generated frames"));
-        return p.aside();
+        return p.aside(host);
     };
     let Some(i) = p.list(host) else {
         give_up(format_args!("no host list"));
-        return p.aside();
+        return p.aside(host);
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = p.earlier.unwrap_or(view);
@@ -1262,8 +1350,10 @@ pub(crate) fn present(
         }
         if let Some((hudless, interface)) = &pictures.apart {
             // The picture without the interface is that; the interface is
-            // the title's planes over nothing; and the frame the feature
-            // generates to is the second blended over the first.
+            // the title's planes over nothing, in a format of its own; and
+            // the frame the feature generates to, which is also shown, is
+            // the planes blended over the picture as the plain present
+            // blends them, not by way of the interface's texture.
             to(D3D12_RESOURCE_STATE_COPY_SOURCE);
             list.ResourceBarrier(&[
                 transition(hudless, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -1272,15 +1362,16 @@ pub(crate) fn present(
             list.CopyResource(hudless, kept);
             list.ClearRenderTargetView(host.rtv(0, Some(interface), None), &[0.0; 4], None);
             for plane in over {
-                crate::planes::record(host, list, interface, window, format, &plane.0.texture, plane.1, true);
+                crate::planes::record(host, list, interface, window, interface_format(format), &plane.0.texture, plane.1, true);
             }
             list.ResourceBarrier(&[
                 transition(hudless, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-                transition(interface, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                transition(interface, D3D12_RESOURCE_STATE_RENDER_TARGET, INPUT_REST),
             ]);
             to(D3D12_RESOURCE_STATE_RENDER_TARGET);
-            crate::planes::record(host, list, kept, window, format, interface, format, true);
-            list.ResourceBarrier(&[transition(interface, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, INPUT_REST)]);
+            for plane in over {
+                crate::planes::record(host, list, kept, window, format, &plane.0.texture, plane.1, true);
+            }
         }
         crate::barriers::record_textures7(&own.list7, &unread);
         if let Some(feature) = &feature {
@@ -1324,8 +1415,14 @@ pub(crate) fn present(
     host.sweep(true);
     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
         .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize));
-    let (number, _) = host.fly_own(own, textures);
+    // The copies were written on the compute queue: the evaluation waits
+    // for what was sent to it (their list was, before its inputs came here).
+    if inputs.queue == crate::queues::COMPUTE {
+        host.behind_compute();
+    }
+    let (number, read_until) = host.fly_own(own, textures);
     p.lists[i].1 = number;
+    READ_UNTIL.fetch_max(read_until, SeqCst);
     match made {
         Some(Some(new)) => p.feature = Some(new),
         Some(None) => p.refused = Some(wanted),
@@ -1381,7 +1478,7 @@ pub(crate) fn present(
 pub(crate) fn before_resize() {
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
-    p.aside();
+    p.let_go();
     p.swap_chain = None;
 }
 

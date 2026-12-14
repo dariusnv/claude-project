@@ -7025,8 +7025,10 @@ impl Host {
     /// value signalled already): a wait on the queue, unless it was told
     /// to wait for that much before; true if a wait was put on the queue.
     /// Taken under the lock of [`Host::waited`], so that whatever any thread
-    /// sends to the queue after it returns is behind the wait.
-    fn order(&self, queue: usize, value: u64) -> bool {
+    /// sends to the queue after it returns is behind the wait. (Frame
+    /// generation's dispatch, `crate::dlssfg::dispatched`, calls it from a
+    /// list's deferred work, inside the submission that sends the list.)
+    pub(crate) fn order(&self, queue: usize, value: u64) -> bool {
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a plain query.
         if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
@@ -7577,6 +7579,15 @@ impl Host {
     pub(crate) fn graphics_done(&self) -> u64 {
         // SAFETY: a plain query.
         unsafe { self.graphics_fence().GetCompletedValue() }
+    }
+
+    /// For frame generation's evaluation (`crate::dlssfg`) where it reads
+    /// textures a list on the compute queue wrote: the graphics queue runs
+    /// nothing sent to it from here on before the compute queue has run
+    /// all that was sent to it so far. Not from inside a submission.
+    pub(crate) fn behind_compute(&self) {
+        let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE]);
     }
 
     /// Presents `swap_chain` for frame generation (`crate::dlssfg`), whose

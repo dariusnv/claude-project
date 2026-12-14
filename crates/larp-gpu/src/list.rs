@@ -967,6 +967,12 @@ extern "system" fn list_release(this: This) -> u32 {
     object::release_boxed::<List>(this)
 }
 extern "system" fn list_type(this: This) -> u32 {
+    kind(this)
+}
+
+/// The kind of the title list `this` (`D3D12_COMMAND_LIST_TYPE`: 2
+/// compute), which is that of the queue it is submitted to.
+pub(crate) fn kind(this: This) -> u32 {
     // SAFETY: `this` is one of our lists.
     unsafe { (*this.cast::<List>()).kind }
 }
