@@ -15392,8 +15392,11 @@ impl<'a> Lower<'a> {
             // whole 16x16 tiles of lit ground shadowed. So, at a named level, the coordinates
             // move up by half a 1/256 step of a texel of that level (D3D's least sub-texel
             // precision): rounding to that grid, then truncating. Texel centres, and every
-            // coordinate further than that from an edge, read what they read before.
+            // coordinate further than that from an edge, read what they read before. Only
+            // for the programs `by_hash::ROUNDED_POINT_SAMPLES` names: every other program
+            // truncates as the host does.
             if op == 62
+                && super::by_hash::rounded_points()
                 && !*unorm
                 && kind != 5
                 && shs.len() == 1
