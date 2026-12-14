@@ -1852,14 +1852,16 @@ impl Land {
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
 struct Unsent {
-    /// Keeps the memory mapped.
-    _buffer: ID3D12Resource,
+    /// Keeps the memory mapped; a reader copying a level out of it holds a
+    /// reference of its own ([`level_image`]).
+    buffer: ID3D12Resource,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
-// SAFETY: the mapping of a live upload buffer the card only reads; it is
-// read under the handles' lock.
+// SAFETY: the mapping of a live upload buffer the card only reads. Its
+// bytes are written before it is put in a handle's record and never after
+// (a buffer of its own, or a range of an arena that is cut once).
 unsafe impl Send for Unsent {}
 
 thread_local! {
@@ -1971,7 +1973,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
                     && let Some(loading) = record.loaded.as_mut()
                 {
-                    loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+                    loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
                 }
                 if d.upload.is_none()
                     && let Some(loading) = record.loaded.as_mut()
@@ -2301,7 +2303,7 @@ fn detile_failed(handle: u64) {
 /// [`publish_detiled`]).
 fn loaded_ops(handle: u64, upload: Option<Op>, base: *const u8, hosted: &Arc<Hosted>) -> (Vec<Op>, Option<Unsent>) {
     let unsent = match &upload {
-        Some(Op::Upload { buffer, copies, .. }) => Some(Unsent { _buffer: buffer.clone(), base, copies: copies.clone() }),
+        Some(Op::Upload { buffer, copies, .. }) => Some(Unsent { buffer: buffer.clone(), base, copies: copies.clone() }),
         _ => None,
     };
     let mut ops = Vec::with_capacity(2);
@@ -2480,7 +2482,10 @@ static SENT_LATER: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// resource object (its state is the title's lists'), a level not held.
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     enum Got {
-        Image(CpuImage),
+        /// The level in its upload memory: the buffer (this reference keeps
+        /// it mapped), the mapping's start, and the plan with each piece's
+        /// footprint where the detiling put it.
+        Upload(ID3D12Resource, *const u8, Plan),
         Card(Arc<Hosted>, Plan),
     }
     let got = loop {
@@ -2496,7 +2501,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             r.shown.as_ref().map(|(_, shape, hosted)| (shape.clone(), hosted.clone()))
         });
         let (planned_shape, planned_hosted) = shown?;
-        let plan = plan(&planned_shape, &planned_hosted, level)?;
+        let mut plan = plan(&planned_shape, &planned_hosted, level)?;
         let looked = with_mips(|m| -> Result<Option<Got>, Option<Arc<Land>>> {
             mark_sent(m, &mut SENT_LATER.lock().unwrap_or_else(|e| e.into_inner()));
             let Some(r) = record(m, handle) else { return Ok(None) };
@@ -2520,18 +2525,18 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             }
             match &l.unsent {
                 Some(u) => {
-                    // Each piece where the detiling put it.
-                    let mut at = Vec::with_capacity(plan.parts.len());
-                    for &(sub, _) in &plan.parts {
-                        let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
+                    // Each piece where the detiling put it. Its rows are
+                    // copied after the handles' lock is let go (larpcity
+                    // #4448): the copy of a big level takes long, and the
+                    // drain and every other handle's reader wait for this
+                    // lock.
+                    for (sub, f) in &mut plan.parts {
+                        let Some(c) = u.copies.iter().find(|c| c.0 == *sub) else {
                             return Ok(None);
                         };
-                        at.push((sub, f));
+                        *f = c.1;
                     }
-                    // SAFETY: the upload memory's mapping holds each footprint
-                    // (the buffer is kept under the lock held here).
-                    let bytes = unsafe { tight_upload(u.base, &at, plan.rows, plan.row_bytes) };
-                    Ok(Some(Got::Image(plan.image(bytes))))
+                    Ok(Some(Got::Upload(u.buffer.clone(), u.base, plan)))
                 }
                 None if l.sent => Ok(Some(Got::Card(hosted, plan))),
                 None => Ok(None),
@@ -2547,7 +2552,16 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     };
     let Some(got) = got else { return None };
     let (hosted, plan) = match got {
-        Got::Image(image) => return Some(image),
+        Got::Upload(buffer, base, plan) => {
+            // SAFETY: the upload memory's mapping holds each footprint, and
+            // `buffer` keeps it mapped though the handle be marked sent or
+            // released meanwhile. Its bytes were written before the handle's
+            // record showed them (under the handles' lock, taken above) and
+            // are not written again; the card only reads them.
+            let bytes = unsafe { tight_upload(base, &plan.parts, plan.rows, plan.row_bytes) };
+            drop(buffer);
+            return Some(plan.image(bytes));
+        }
         Got::Card(hosted, plan) => (hosted, plan),
     };
     let read = crate::host::host()
@@ -2703,8 +2717,9 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
 /// plainly. Rows narrower than that, or not on 32 bytes: [`tight`].
 ///
 /// # Safety
-/// `base` holds every footprint, and the writes to it came before this call
-/// (the handles' lock).
+/// `base` holds every footprint and stays mapped for the call, and the
+/// writes to it came before this call (the handles' lock, taken by the
+/// writer to show the memory and by the reader to find it) with none after.
 unsafe fn tight_upload(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)], rows: u32, row_bytes: u32) -> Vec<u8> {
     use std::arch::x86_64::{_mm_mfence, _mm256_storeu_si256, _mm256_stream_load_si256};
     const _: () = assert!(cfg!(target_feature = "avx2"));
