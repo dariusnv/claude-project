@@ -246,8 +246,8 @@ struct Card {
 /// writes of the smaller buffers are then found by the card's hashes too,
 /// and with that the first room's walls are drawn.
 const CARD_LEAST: u64 = 1 << 20;
-/// The most bytes of copies in the card's memory (their "before" twins not
-/// counted: a copy shaders write takes its size twice), still bounded by
+/// The most bytes of copies in the card's memory (not counting the hashes
+/// of a copy shaders write, 16 bytes a 64 KiB), still bounded by
 /// `cardmem::may_place`.
 const CARD_MOST: u64 = 2048 << 20;
 

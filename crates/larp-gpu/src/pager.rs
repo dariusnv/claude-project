@@ -67,7 +67,7 @@
 //! range of the arena: they are held under handles (`crate::mips`). A
 //! loaded texture's bytes come with its chunk and go to the card under a
 //! handle at the place; the pages that hold nothing else stay handed out
-//! and committed, their content given up (`crate::streamed::placed`). Where
+//! and committed, their content kept (`crate::streamed::placed`). Where
 //! the title's pager would have unmapped pages of window B, the texture
 //! events hear it (`crate::texevents::unmapped`).
 //!

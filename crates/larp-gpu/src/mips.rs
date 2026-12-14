@@ -1019,7 +1019,9 @@ const EARLY_MOST: u64 = 512;
 
 /// Bytes of textures made early and waiting for their drain, at most
 /// ([`made_ahead`]): what making early may put on the card ahead of the
-/// drain, whatever their sizes (still bounded by `cardmem::may_grow`).
+/// drain, whatever their sizes. The only bound on them: `cardmem::may_grow`
+/// is a hint the texture heaps may pass, and these are textures the drain
+/// would make anyway, only earlier.
 const EARLY_BYTES_MOST: u64 = 256 << 20;
 
 /// What [`Ahead::give`] did with a thing.
@@ -2092,8 +2094,8 @@ fn staged_fits(staged: usize, add: usize, cap: usize) -> bool {
 }
 
 /// A loaded detile for the detile thread: everything [`detile`] needs, the
-/// snapshot instead of the title's bytes (which are given up at the
-/// place's end), and the landing to tell when it is over.
+/// snapshot instead of the title's bytes (which the title may reuse after
+/// the place's end), and the landing to tell when it is over.
 struct Job {
     /// The handle, as [`insert`] made it; the job is made with 0 and the
     /// handle is written after the record is in.
