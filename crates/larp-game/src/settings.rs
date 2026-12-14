@@ -48,6 +48,10 @@ pub enum Target {
     /// The title's dark vignette when aiming or moving fast (`apps/larp`
     /// `hooks.rs` `aim_vignette`): 0 skipped, 1 kept.
     AimVignette,
+    /// The title's film grain and lens flares (`apps/larp` `hooks.rs`
+    /// `screen_fx`): 0 skipped, 1 kept.
+    FilmGrain,
+    LensFlare,
     /// The layer's fix of the title's stuck weather and season
     /// (`larp_hle::weather`): 0 off, 1 on.
     WeatherFix,
@@ -78,8 +82,8 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Reflex => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
-            Target::ReactiveMask | Target::Vignette | Target::HeatHaze | Target::AimVignette | Target::WeatherFix
-            | Target::RainFix | Target::SkipIntro => Some("on"),
+            Target::ReactiveMask | Target::Vignette | Target::HeatHaze | Target::AimVignette | Target::FilmGrain
+            | Target::LensFlare | Target::WeatherFix | Target::RainFix | Target::SkipIntro => Some("on"),
         }
     }
 
@@ -97,6 +101,8 @@ impl Target {
             | Target::Vignette
             | Target::HeatHaze
             | Target::AimVignette
+            | Target::FilmGrain
+            | Target::LensFlare
             | Target::WeatherFix
             | Target::RainFix
             | Target::SkipIntro => false,
@@ -189,7 +195,7 @@ impl Setting {
             | "motion_blur_scale" | "gamma" | "sync_interval" | "desired_fps" | "graphics_quality_preset"
             | "async_compute_enabled" | "damage_models_enabled" | "texture_upgrades_a_frame" | "sharpen_intensity"
             | "transfer_queues_enabled" | "texture_level_bias" | "crowd_density" | "traffic_density" | "vignette" | "heat_haze"
-            | "aim_vignette" | "weather_fix" | "rain_fix" | "skip_intro" => None,
+            | "aim_vignette" | "film_grain" | "lens_flare" | "weather_fix" | "rain_fix" | "skip_intro" => None,
             // Lower is more detail.
             "decoration_texture_shift" | "lens_flares_screen_res_div_exponent" | "small_cull_threshold" | "vrs_enabled" => {
                 Some(-v)
@@ -433,6 +439,24 @@ pub const SETTINGS: &[Setting] = &[
         label: "Aim vignette",
         about: "The title's dark vignette when aiming or moving fast, which also moves the spot the exposure is metered on: off skips both, as when standing still.",
         target: Target::AimVignette,
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "film_grain",
+        page: Page::Picture,
+        label: "Film grain",
+        about: "The title's film grain, the noise its time of day lays over the picture: off sets its strength to 0 for the frame's post-processing settings.",
+        target: Target::FilmGrain,
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "lens_flare",
+        page: Page::Picture,
+        label: "Lens flare",
+        about: "The title's lens flares, the streaks and rings bright lights such as the sun leave on the screen: off sets their intensity to 0 for the frame's post-processing settings.",
+        target: Target::LensFlare,
         choices: SWITCH,
         when: When::Now,
     },

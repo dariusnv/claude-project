@@ -1166,6 +1166,11 @@ pub struct Hooks {
     /// skipped. The layer's `aim_vignette` option writes `new` while it is off and `old` while
     /// it is on (`apps/larp` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<[Load; 2]>,
+    /// The title's once-a-frame build of its post-processing settings from
+    /// the frame's time-of-day values; the layer's `film_grain` and
+    /// `lens_flare` options make their values the ones that do nothing
+    /// while it runs (`apps/larp` `hooks.rs` `screen_fx`).
+    pub screen_fx: Option<ScreenFx>,
     /// The title's weather and season state, which the layer's weather fix
     /// looks at from the entry of the title's weather update
     /// (`larp_hle::weather`).
@@ -1830,6 +1835,19 @@ const HOOKS: &[Hooks] = &[Hooks {
     ]),
     // larpcity/larp crates/larp-hle/src/weather.rs (v1.3.1, e04f8f0a on main), each
     // instruction and entry read again in this image.
+    // From larpcity/larp's screenfx.rs (v1.3.1): the builder, called only from
+    // title+0x162_DDA4 with no argument, and its own reads of the two values.
+    screen_fx: Some(ScreenFx {
+        // push r15, r14, r13, r12, rsi.
+        builder: Function { rva: 0x162_DDB0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56], rip_relative: &[] },
+        values: 0xAB4_8D40,
+        film_grain: 0x28F,
+        lens_flare: 0x33C,
+        reads: [
+            RipUse { rva: 0x162_F11A, len: 8, op: &[0xC5, 0xFB, 0x10, 0x05], target: 0xAB4_977C }, // postfx_noise
+            RipUse { rva: 0x163_03B1, len: 8, op: &[0xC5, 0xFB, 0x10, 0x05], target: 0xAB4_9A30 }, // postfx_lens_flares_intensity
+        ],
+    }),
     weather: Some(Weather {
         // push rsi; sub rsp, 50h.
         update: Function { rva: 0x237_0F50, entry: &[0x56, 0x48, 0x83, 0xEC, 0x50], rip_relative: &[] },
@@ -1954,6 +1972,23 @@ pub struct RipUse {
     pub len: usize,
     pub op: &'static [u8],
     pub target: usize,
+}
+
+/// The title's post-processing settings build (`apps/larp` `hooks.rs`
+/// `screen_fx`). `values` is the frame's time-of-day values, one f32 a
+/// variable by its index in the title's variable table (title+0x65D_9A20,
+/// 24 bytes a variable: index, name hash, default), where `postfx_noise`
+/// (the film grain, default 0) and `postfx_lens_flares_intensity` (default
+/// 1) have the indices below.
+#[derive(Debug, Clone, Copy)]
+pub struct ScreenFx {
+    /// Takes no argument; its return is not used.
+    pub builder: Function,
+    pub values: usize,
+    pub film_grain: usize,
+    pub lens_flare: usize,
+    /// The builder's reads of the two values, compared before it is hooked.
+    pub reads: [RipUse; 2],
 }
 
 /// The title's weather and season state (`larp_hle::weather`). The title

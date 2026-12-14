@@ -122,6 +122,7 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     crate::hooks::hair_box(&hash, image.base());
     crate::hooks::heat_haze(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
+    crate::hooks::screen_fx(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     larp_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;

@@ -185,11 +185,28 @@ fn ours(target: Target, value: Option<f64>) {
                 switch(value != Some(0.0));
             }
         }
+        Target::FilmGrain => FILM_GRAIN_OFF.store(value == Some(0.0), Ordering::Relaxed),
+        Target::LensFlare => LENS_FLARE_OFF.store(value == Some(0.0), Ordering::Relaxed),
         Target::WeatherFix => crate::weather::set(value != Some(0.0)),
         Target::RainFix => crate::rain::set(value != Some(0.0)),
         Target::SkipIntro => SKIP_INTRO_OFF.store(value == Some(0.0), Ordering::Relaxed),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
+}
+
+/// The `film_grain` and `lens_flare` options are off.
+static FILM_GRAIN_OFF: AtomicBool = AtomicBool::new(false);
+static LENS_FLARE_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title's film grain is drawn (the `film_grain` option). For the hook on its
+/// post-processing settings build (`apps/larp` `hooks.rs` `screen_fx`).
+pub fn film_grain() -> bool {
+    !FILM_GRAIN_OFF.load(Ordering::Relaxed)
+}
+
+/// Whether the title's lens flares are drawn (the `lens_flare` option), for the same hook.
+pub fn lens_flare() -> bool {
+    !LENS_FLARE_OFF.load(Ordering::Relaxed)
 }
 
 /// The `heat_haze` option is off.
@@ -454,6 +471,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Vignette
             | Target::HeatHaze
             | Target::AimVignette
+            | Target::FilmGrain
+            | Target::LensFlare
             | Target::WeatherFix
             | Target::RainFix
             | Target::SkipIntro => None,
@@ -493,6 +512,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Vignette
             | Target::HeatHaze
             | Target::AimVignette
+            | Target::FilmGrain
+            | Target::LensFlare
             | Target::WeatherFix
             | Target::RainFix
             | Target::SkipIntro => {}

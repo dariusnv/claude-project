@@ -2058,6 +2058,70 @@ pub fn heat_haze(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The post-processing settings build as it was, and where its values are
+/// (`larp_game::hooks::Hooks::screen_fx`).
+static SCREEN_FX_BUILD: AtomicUsize = AtomicUsize::new(0);
+static SCREEN_FX_AT: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+
+/// In place of the title's once-a-frame post-processing settings build: with
+/// the `film_grain` or `lens_flare` option off, its time-of-day value is 0
+/// (no grain, no flares) while the build runs, and the title's value is put
+/// back after it unless the title wrote a new one meanwhile.
+extern "system" fn screen_fx_build() {
+    // SAFETY: stored before the detour is placed and never changed.
+    let build: extern "system" fn() = unsafe { std::mem::transmute(SCREEN_FX_BUILD.load(Ordering::Acquire)) };
+    let Some(&(grain, flare)) = SCREEN_FX_AT.get() else { return build() };
+    let zeroed = [(grain, !larp_hle::settings::film_grain()), (flare, !larp_hle::settings::lens_flare())]
+        .map(|(at, off)| off.then(|| {
+            // SAFETY: f32s of the title's values array, checked against the builder's reads.
+            unsafe {
+                let was = std::ptr::read_volatile(at as *const f32);
+                std::ptr::write_volatile(at as *mut f32, 0.0);
+                (at, was)
+            }
+        }));
+    build();
+    for (at, was) in zeroed.into_iter().flatten() {
+        // SAFETY: as above.
+        unsafe {
+            if std::ptr::read_volatile(at as *const f32) == 0.0 {
+                std::ptr::write_volatile(at as *mut f32, was);
+            }
+        }
+    }
+}
+
+/// From larpcity/larp's screenfx.rs (v1.3.1): detours the title's
+/// post-processing settings build in the image at `base`, if it is a build we
+/// have it for and the builder still reads the two values where the table
+/// says, so the `film_grain` and `lens_flare` options turn them off and on
+/// while the title runs. Call before the title runs.
+pub fn screen_fx(blake3_hex: &str, base: usize) {
+    let Some(fx) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.screen_fx) else {
+        return;
+    };
+    let slots = [fx.film_grain, fx.lens_flare].map(|i| fx.values + 4 * i);
+    let reads_ok = fx.reads.iter().zip(slots).all(|(u, slot)| {
+        // SAFETY: inside the mapped image, whose code the table names.
+        let b = unsafe { std::slice::from_raw_parts((base + u.rva) as *const u8, u.len) };
+        let d = u.op.len();
+        let disp = i32::from_le_bytes([b[d], b[d + 1], b[d + 2], b[d + 3]]);
+        b.starts_with(u.op) && (u.rva as i64 + u.len as i64 + i64::from(disp)) as usize == slot && u.target == slot
+    });
+    if !reads_ok {
+        tracing::warn!("hook: the post-processing build does not read its values where expected; the film_grain and lens_flare options do nothing");
+        return;
+    }
+    let _ = SCREEN_FX_AT.set((base + slots[0], base + slots[1]));
+    let f = fx.builder;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`; the entry bytes
+    // are whole instructions with no rip-relative operand, compared by the detour; no title
+    // code runs yet.
+    if let Err(e) = unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, screen_fx_build as *const () as usize, &SCREEN_FX_BUILD) } {
+        tracing::warn!("hook: the post-processing build at title+{:#x} not placed: {e}; the film_grain and lens_flare options do nothing", f.rva);
+    }
+}
+
 /// The title's aim vignette blocks (`larp_game::hooks::Hooks::aim_vignette`) and the image's
 /// base, once placed; and whether they are skipped now.
 static AIM_VIGNETTE: std::sync::Mutex<Option<([larp_game::hooks::Load; 2], usize, bool)>> = std::sync::Mutex::new(None);
