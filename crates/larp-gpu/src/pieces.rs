@@ -906,7 +906,13 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    crate::host::read_title(system as *const u8, into);
+    // Memory that could not be read whole (a page let go meanwhile): its
+    // readable pages, zeros for the others, not the upload memory's old
+    // bytes (larpcity@a6e488ff6).
+    if !crate::host::read_title(system as *const u8, into) {
+        into.fill(0);
+        crate::host::copy_mapped(into.as_mut_ptr(), system as *const u8, len, false);
+    }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
