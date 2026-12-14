@@ -220,6 +220,7 @@ pub extern "system" fn OutputDebugStringW(_text: *const u16) {}
 /// the rumble, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
     super::gameinput::shutdown();
+    super::xgamesave::finish_saves(super::lifecycle::SAVE_DEADLINE);
     host::exit(code)
 }
 
@@ -265,10 +266,12 @@ extern "system" fn title_unhandled(info: *const c_void) -> i32 {
     }
 }
 
-/// Stops the rumble when the title ends its own process, as [`exit`] does.
+/// Stops the rumble and finishes queued saves when the title ends its own
+/// process, as [`exit`] does.
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         super::gameinput::shutdown();
+        super::xgamesave::finish_saves(super::lifecycle::SAVE_DEADLINE);
     }
     host::terminate_process(process, code)
 }

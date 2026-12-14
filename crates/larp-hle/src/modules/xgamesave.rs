@@ -26,6 +26,7 @@
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
 
 use super::xasync::{self, AsyncBlock, E_ABORT, E_INVALIDARG};
@@ -93,10 +94,25 @@ fn queued(
         send
     });
     let (done, result) = mpsc::sync_channel(1);
+    QUEUED.fetch_add(1, Ordering::SeqCst);
     let _ = QUEUE.send(Box::new(move || {
         let _ = done.send(work());
+        QUEUED.fetch_sub(1, Ordering::SeqCst);
     }));
     xasync::pending_with(block, identity, move || result.recv().unwrap_or(Err(E_ABORT)))
+}
+
+/// Calls on the save thread not yet finished.
+static QUEUED: AtomicUsize = AtomicUsize::new(0);
+
+/// Waits, at most `limit`, until every call started on the save thread is
+/// done: the process ends right after, and a save still queued would be lost
+/// (the version before it stays whole, see [`commit`]).
+pub(crate) fn finish_saves(limit: std::time::Duration) {
+    let start = std::time::Instant::now();
+    while QUEUED.load(Ordering::SeqCst) != 0 && start.elapsed() < limit {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
 }
 
 /// `hr` as a call's result with no data.

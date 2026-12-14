@@ -362,11 +362,16 @@ pub fn wait_for_previous() {
     }
 }
 
+/// Longest wait at the end for the save thread's queue.
+pub(crate) const SAVE_DEADLINE: Duration = Duration::from_secs(3);
+
 fn end() {
     // Stop pad rumble before terminating.
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    // A save the title submitted while suspending is written first.
+    super::xgamesave::finish_saves(SAVE_DEADLINE);
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
