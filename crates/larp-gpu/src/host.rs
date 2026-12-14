@@ -887,12 +887,7 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
-    available_ram_and_commit().map(|(phys, _)| phys)
-}
-
-/// [`available_physical_ram`] and the commit headroom on the host in
+/// Available physical RAM and commit headroom on the host in
 /// bytes, from one `GlobalMemoryStatusEx`. The headroom is the memory the
 /// system could still hand out before the commit limit — RAM plus the
 /// pagefile — is reached (`ullAvailPageFile`): the other half for a caller

@@ -211,7 +211,7 @@
 //! is the title's lists' to change.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::mpsc;
 
@@ -2060,40 +2060,16 @@ const STAGED_BUDGET_MAX: usize = 256 << 20;
 const STAGED_BUDGET_SHARE: u64 = 8;
 
 /// The staged budget now: an eighth of the lesser of the host's available
-/// physical RAM and its commit headroom (`crate::host::
-/// available_ram_and_commit`, one `GlobalMemoryStatusEx` for both — the
-/// same probe `ram_idle_ms` scales its timeouts by), under the ceiling
-/// [`STAGED_BUDGET_MAX`]. Physical free RAM alone would miss a commit
-/// charge already standing against it, which is what pushes a host into
-/// the pagefile. A probe that failed measures nothing, and nothing is
-/// reserved on a measurement that failed: where neither probe answered,
-/// the budget is zero — the detile stays on the placing thread, as on
-/// `main`.
-///
-/// The probe is a sample, taken at most once every [`STAGED_CAP_MS`] and
-/// kept for every hand-out in between (a failed probe's zero as long as
-/// any), not a system call per texture: a burst hands out hundreds of
-/// textures at once. The reserve stays per texture, on [`STAGED`], so
-/// the textures between two samples cannot together pass the cap.
+/// physical RAM and its commit headroom, read lock-free from `ahead`'s
+/// off-thread sample (`crate::ahead::available_ram_and_commit`, refreshed
+/// on `larp-gpu-ahead` every few seconds so texture-placing threads make
+/// no `GlobalMemoryStatusEx` syscall), under the ceiling
+/// [`STAGED_BUDGET_MAX`]. Where no sample is available yet or the probe
+/// failed, the budget is zero — the detile stays on the placing thread.
 fn staged_cap() -> usize {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    // When the kept sample was taken (ms since START, plus one; 0: none yet).
-    static AT: AtomicU64 = AtomicU64::new(0);
-    static CAP: AtomicUsize = AtomicUsize::new(0);
-    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
-    let at = AT.load(Acquire);
-    if at != 0 && now.saturating_sub(at) < STAGED_CAP_MS {
-        return CAP.load(Relaxed);
-    }
-    let measured = crate::host::available_ram_and_commit();
-    let cap = staged_cap_for(measured.map(|(phys, _)| phys), measured.map(|(_, commit)| commit));
-    CAP.store(cap, Relaxed);
-    AT.store(now, Release);
-    cap
+    let measured = crate::ahead::available_ram_and_commit();
+    staged_cap_for(measured.map(|(phys, _)| phys), measured.map(|(_, commit)| commit))
 }
-
-/// How long [`staged_cap`] keeps its sample: a frame at 60 a second.
-const STAGED_CAP_MS: u64 = 16;
 
 /// [`staged_cap`]'s arithmetic: an
 /// eighth of the least the probes measured, under the ceiling — no

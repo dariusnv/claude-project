@@ -266,6 +266,8 @@ static RAM_OK: AtomicBool = AtomicBool::new(false);
 
 /// Last sampled available physical RAM in bytes (`u64::MAX` = not sampled or unknown).
 static AVAIL_PHYS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Last sampled commit headroom in bytes (`u64::MAX` = not sampled or unknown).
+static AVAIL_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// [`RAM_OK`]: for decisions made under a lock, where the system call is
 /// not made.
@@ -281,11 +283,23 @@ pub(crate) fn available_ram() -> Option<u64> {
     (v != u64::MAX).then_some(v)
 }
 
+/// Last sampled available physical RAM and commit headroom in bytes, read
+/// lock-free from the off-thread sample (`None` before the first sample or
+/// if the OS query failed).
+pub(crate) fn available_ram_and_commit() -> Option<(u64, u64)> {
+    let phys = AVAIL_PHYS.load(Relaxed);
+    let commit = AVAIL_COMMIT.load(Relaxed);
+    (phys != u64::MAX && commit != u64::MAX).then_some((phys, commit))
+}
+
 /// Samples the RAM state; returns whether it went from not ok to ok.
 fn sample_ram() -> bool {
-    let avail = crate::host::available_physical_ram();
-    AVAIL_PHYS.store(avail.unwrap_or(u64::MAX), Relaxed);
-    let ok = crate::host::host_ram_ok_for(avail);
+    let measured = crate::host::available_ram_and_commit();
+    let phys = measured.map(|(p, _)| p);
+    let commit = measured.map(|(_, c)| c);
+    AVAIL_PHYS.store(phys.unwrap_or(u64::MAX), Relaxed);
+    AVAIL_COMMIT.store(commit.unwrap_or(u64::MAX), Relaxed);
+    let ok = crate::host::host_ram_ok_for(phys);
     !RAM_OK.swap(ok, Relaxed) && ok
 }
 
