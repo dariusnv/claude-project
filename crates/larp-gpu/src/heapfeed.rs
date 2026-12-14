@@ -790,26 +790,31 @@ pub fn written(address: usize, len: usize) {
         return;
     }
     let end = address.saturating_add(len);
-    // Outside the heap, once its range is known: no lock.
-    let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
-    if stop != 0 && (address >= stop || end <= start) {
-        return;
-    }
-    // In card memory the CPU maps: the bytes go there now, from this thread,
-    // with no lock (the heap's range and the card's own ranges are read as
-    // they stand; an announcement at the moment of a flip is as one just
-    // before it: the card writes a range it was given only in lists
-    // recorded after the flip).
-    let mapped = MAPPED.load(Ordering::Acquire);
-    if mapped != 0 && stop != 0 {
-        let (from, to) = (address.max(start), end.min(stop));
-        let mut own = [(0, 0); OWN_MOST];
-        let pieces = match own_now(&mut own) {
-            Some(n) => outside(from, to, &own[..n]),
-            None => outside(from, to, &feed().cards_own),
-        };
-        write_through(mapped, start, pieces);
-        return;
+    // Outside the heap, once its range is known: no lock. Load `RANGE[1]`
+    // first (Acquire) so seeing `stop != 0` synchronizes with `fill`'s
+    // Release stores of `MAPPED`, `RANGE[0]`, and `RANGE[1]` in that order.
+    let stop = RANGE[1].load(Ordering::Acquire) as usize;
+    if stop != 0 {
+        let start = RANGE[0].load(Ordering::Acquire) as usize;
+        if address >= stop || end <= start {
+            return;
+        }
+        // In card memory the CPU maps: the bytes go there now, from this thread,
+        // with no lock (the heap's range and the card's own ranges are read as
+        // they stand; an announcement at the moment of a flip is as one just
+        // before it: the card writes a range it was given only in lists
+        // recorded after the flip).
+        let mapped = MAPPED.load(Ordering::Acquire);
+        if mapped != 0 {
+            let (from, to) = (address.max(start), end.min(stop));
+            let mut own = [(0, 0); OWN_MOST];
+            let pieces = match own_now(&mut own) {
+                Some(n) => outside(from, to, &own[..n]),
+                None => outside(from, to, &feed().cards_own),
+            };
+            write_through(mapped, start, pieces);
+            return;
+        }
     }
     // Fast deferred path: record non-`cards_own` dirty ranges under `FEED`
     // without allocating staging or copying per announcement. Ranges are
@@ -852,9 +857,12 @@ pub fn written(address: usize, len: usize) {
 /// card buffer as an announcement does, since title memory is the truth of
 /// every byte the CPU writes there.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
-    let (start, end) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
-    if end != 0 && at < end && at.saturating_add(len) > start {
-        written(at, len);
+    let end = RANGE[1].load(Ordering::Acquire) as usize;
+    if end != 0 {
+        let start = RANGE[0].load(Ordering::Acquire) as usize;
+        if at < end && at.saturating_add(len) > start {
+            written(at, len);
+        }
     }
 }
 
