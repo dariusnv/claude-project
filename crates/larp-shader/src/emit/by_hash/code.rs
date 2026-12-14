@@ -1542,5 +1542,30 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x9304_0D0C, // 798 s_mul_i32 s4, s12, s13 (the list stride)
         ],
     },
+    // 2f03a2df10503cef packs two fields of flags for each 16 x 16-pixel tile of the sun's
+    // shadows into one byte of an R8_UINT image: `s8 | s20 << 4` (0x1330 `s_lshl_b32 s9, s20,
+    // 4`, 0x1354 `s_or_b32 s46, s8, s9`, stored at 0x13e4). The low field is the first lane's
+    // `s21 & 15` or 2 (0x1318-0x1348). The high field is the tile's lane 0 of an OR over its
+    // lanes (0xbe8) and may hold bits above the fourth (bit 5 is tested at 0xc5c), which the
+    // console's store drops with everything above the byte. This card's store gives 255 for a
+    // value above 255 instead: every flag of the tile set, bit 1 among them ("no shadow
+    // classification here"), which stands as flickering black squares on sunlit railings,
+    // docks and foliage. The high field is cut to its four bits before the shift, and the two
+    // are added (they share no bit): the byte the console stores. Neither instruction's SCC
+    // is read (the next reader is behind `s_lshl_b32` at 0x1390).
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1330,
+        to: 0x1334,
+        words: &[0x8709_8F14], // s_and_b32 s9, s20, 15
+    },
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1354,
+        to: 0x1358,
+        words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
+    },
 ]
 }
