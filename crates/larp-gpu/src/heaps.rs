@@ -45,6 +45,14 @@
 //! uploads that comes again (streaming after a turn of the camera or a zoom)
 //! finds the heaps of the last one. The host's RAM floor still takes them
 //! ([`trim_one`]).
+//!
+//! **Heaps made ahead.** Where no heap of upload memory, or of the card's
+//! memory, has a free piece of [`MOST`] bytes left, the next one is made by
+//! `crate::ahead`'s thread ([`reserve_ahead`]) and installed empty: it is
+//! the kind's spare, cut from only when no other heap has the piece, so the
+//! thread that needs it (a recording thread, for the card's) does not make
+//! it. One of the card's memory is made only while the card's use with it
+//! stays within the layer's target (`crate::cardmem`).
 //! A heap's number stays its own while it lives (pieces name it); a released
 //! one's number is taken by the next heap made. Releasing is safe once every
 //! piece is free: a buffer's piece is given back when the host destroys the
@@ -350,7 +358,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64, may_make: bool) -> Option<(
 }
 
 /// After a piece was cut from a heap of `pool`: upload memory notes how many of its heaps hold
-/// a piece now ([`Most`]) and asks for room ahead ([`reserve_ahead`]).
+/// a piece now ([`Most`]); it and the card's memory ask for room ahead ([`reserve_ahead`]).
 fn took(kind: Kind, pool: &mut Pool) {
     if kind == Kind::Upload {
         let busy = pool.busy();
@@ -359,7 +367,7 @@ fn took(kind: Kind, pool: &mut Pool) {
     reserve_ahead(kind, pool);
 }
 
-/// Puts a made, empty heap of upload memory in the pool, in the first free number.
+/// Puts a made, empty heap in the pool, in the first free number.
 fn put_in(pool: &mut Pool, made: Heap) {
     match pool.heaps.iter().position(Option::is_none) {
         Some(i) => pool.heaps[i] = Some(made),
@@ -377,15 +385,52 @@ fn has_room(pool: &Pool) -> bool {
 
 /// Where no heap of upload memory has a piece of `MOST` bytes free, the
 /// thread of memory made ahead is asked for one ([`make_upload_ahead`]), so that the next buffer
-/// finds it (`take` would make it, 16 to 74 ms, in the title's or a storage thread). The caller
+/// finds it (`take` would make it, 16 to 74 ms, in the title's or a storage thread). The same
+/// for the card's memory ([`make_card_ahead`]), whose heaps a recording thread made. The caller
 /// holds `POOLS`; asking takes no lock.
 fn reserve_ahead(kind: Kind, pool: &Pool) {
-    if kind != Kind::Upload || pool.refused() || has_room(pool) {
+    let job = match kind {
+        Kind::Upload if pool.heaps.iter().flatten().count() < AHEAD_MOST => crate::ahead::Job::UploadHeap,
+        Kind::Card => crate::ahead::Job::CardHeap,
+        _ => return,
+    };
+    if pool.refused() || has_room(pool) {
         return;
     }
-    if pool.heaps.iter().flatten().count() < AHEAD_MOST {
-        crate::ahead::want(crate::ahead::Job::UploadHeap);
+    crate::ahead::want(job);
+}
+
+/// `crate::ahead`'s job: a heap of the card's memory made ahead and installed empty, if still
+/// needed: none while a heap has a piece of `MOST` bytes free (one was given back meanwhile) or
+/// the kind is refused. While the card's use with one more heap would pass the layer's target
+/// it waits (the buffer that finds no room makes the heap itself, as before). A failed make
+/// backs off, with no latch on the kind. So at most one heap is made that no buffer has asked
+/// for yet: 128 MiB of the card's memory, the kind's empty spare (module comment).
+pub(crate) fn make_card_ahead() -> crate::ahead::Step {
+    use crate::ahead::Step;
+    let needed = |pool: &Pool| !pool.refused() && !has_room(pool);
+    if !needed(&pool(Kind::Card as usize)) {
+        return Step::Done;
     }
+    // (Asked with no pool's lock held.)
+    if crate::cardmem::figures().is_some_and(|f| f.used.saturating_add(HEAP) > f.target()) {
+        return Step::Later;
+    }
+    let made = crate::host::host().and_then(|host| create(&host.device, Kind::Card, false));
+    let Some(heap) = made else { return Step::Failed };
+    let surplus = {
+        let mut pool = pool(Kind::Card as usize);
+        if needed(&pool) {
+            let since = Some(std::time::Instant::now());
+            put_in(&mut pool, Heap { heap, free: BTreeMap::from([(0, HEAP)]), free_bytes: HEAP, big: 1, empty_since: since });
+            None
+        } else {
+            Some(heap)
+        }
+    };
+    // After the lock.
+    drop(surplus);
+    Step::Done
 }
 
 /// The upload heap job ([`reserve_ahead`]): what it finds, under the lock.

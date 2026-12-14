@@ -32,10 +32,12 @@ pub(crate) enum Job {
     Arena = 3,
     /// A heap of upload memory of `crate::heaps`, made ahead.
     UploadHeap = 4,
+    /// A heap of the card's memory of `crate::heaps`, made ahead: recording threads wait for it.
+    CardHeap = 5,
     /// An emptied upload heap released (`crate::heaps`), one a pass.
-    Release = 5,
+    Release = 6,
     /// Sample the host's RAM state (and trim kept upload heaps below its floor).
-    Stats = 6,
+    Stats = 7,
 }
 
 /// What a job did.
@@ -61,14 +63,15 @@ const BACK_OFF: Duration = Duration::from_secs(1);
 const OVERDUE_MS: u64 = 250;
 
 /// The jobs and what runs them, in priority order: copies first (title
-/// threads wait for them), then the storage workers' upload memory, then
-/// releases and figures.
-const JOBS: [(Job, fn() -> Step); 7] = [
+/// threads wait for them), then the storage workers' upload memory, the
+/// recording threads' heap in the card's memory, then releases and figures.
+const JOBS: [(Job, fn() -> Step); 8] = [
     (Job::CopiesHeap, crate::ownedslab::make_ahead),
     (Job::LargeCopiesHeap, crate::ownedslab::make_large_ahead),
     (Job::SharedCopiesHeap, crate::ownedslab::make_shared_ahead),
     (Job::Arena, crate::texevents::make_ahead),
     (Job::UploadHeap, crate::heaps::make_upload_ahead),
+    (Job::CardHeap, crate::heaps::make_card_ahead),
     (Job::Release, crate::heaps::release_one),
     (Job::Stats, sample),
 ];
