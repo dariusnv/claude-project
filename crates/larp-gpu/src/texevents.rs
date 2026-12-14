@@ -1198,6 +1198,9 @@ unsafe impl Send for Arena {}
 #[derive(Default)]
 struct Queue {
     uploads: Vec<Pending>,
+    /// Append-only address index into `uploads`, cleared on drain, so release
+    /// cancellation visits only `(start..end)` in O(log N + K).
+    by_upload: std::collections::BTreeSet<(u64, usize)>,
     /// Title slots the events wrote, to make at the drain.
     mirrors: Vec<u64>,
     /// Title slots to make null at the drain if their host slot still shows
@@ -1209,6 +1212,13 @@ struct Queue {
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
+}
+
+impl Queue {
+    fn enqueue(&mut self, upload: Pending) {
+        self.by_upload.insert((upload.address, self.uploads.len()));
+        self.uploads.push(upload);
+    }
 }
 // SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
 // only by the thread that cut the piece.
@@ -1590,7 +1600,7 @@ pub(crate) fn placed(view: &View) {
         }
         // Under the registry's lock: the queue's order is the registry's.
         late.hosted.queued.fetch_add(1, Relaxed);
-        with_queue(|q| q.uploads.push(Pending { late: late.clone(), address }));
+        with_queue(|q| q.enqueue(Pending { late: late.clone(), address }));
         send_late(&late);
         replaced
     });
@@ -2548,7 +2558,8 @@ fn release(start: u64, len: u64) -> u64 {
             // Before the memory goes: a read of it that has not ended is
             // thrown away (`read_late`), and none starts.
             let mut freed = 0;
-            for p in q.uploads.iter().filter(|p| (start..end).contains(&p.address)) {
+            for &(_, idx) in q.by_upload.range((start, 0)..(end, 0)) {
+                let p = &q.uploads[idx];
                 let Some(bytes) = drop_for_release(&p.late.state, &p.late.settled) else { continue };
                 freed += bytes;
             }
@@ -2578,7 +2589,7 @@ pub(crate) fn ours(at: usize, len: usize) {
                     let Some(e) = r.entries.get(&a) else { continue };
                     e.hosted.queued.fetch_add(1, Relaxed);
                     // (Read at the drain, after the write.)
-                    q.uploads.push(Pending {
+                    q.enqueue(Pending {
                         late: Late::new(e.hosted.clone(), e.shape.clone(), a),
                         address: a,
                     });
@@ -3052,7 +3063,28 @@ pub(crate) fn take_objects() -> Vec<ObjectUpload> {
     if !OBJECTS_HAS_WORK.load(Acquire) {
         return Vec::new();
     }
-    with_queue(|q| std::mem::take(&mut q.objects))
+    let mut uploads = with_queue(|q| std::mem::take(&mut q.objects));
+    if uploads.len() > 1 {
+        // Adjacent full-subresource copies to the same host texture have no
+        // intervening GPU consumer; keep only the latest copy per subresource.
+        for run in uploads.chunk_by_mut(|a, b| Arc::ptr_eq(&a.host, &b.host)) {
+            if run.len() <= 1 {
+                continue;
+            }
+            let mut seen = crate::host::FastSet::default();
+            for upload in run.iter_mut().rev() {
+                let mut i = upload.copies.len();
+                while i > 0 {
+                    i -= 1;
+                    if !seen.insert(upload.copies[i].0) {
+                        upload.copies.remove(i);
+                    }
+                }
+            }
+        }
+        uploads.retain(|upload| !upload.copies.is_empty());
+    }
+    uploads
 }
 
 /// An upload a drain records.
@@ -3153,6 +3185,7 @@ pub(crate) fn take() -> Option<Drained> {
                 return Some(None);
             }
             q.bytes = 0;
+            q.by_upload.clear();
             Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
         });
         match taken {
