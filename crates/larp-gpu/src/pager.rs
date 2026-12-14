@@ -86,8 +86,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
-use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -695,27 +694,16 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 }
 
 /// Monotonic generation bumped by [`free_map`] after releasing the title's
-/// pager lock, waking any thread parked in [`backoff_refusal`].
+/// pager lock: a refusal after it begins a new burst ([`backoff_refusal`]).
 static FREE_GEN: AtomicU64 = AtomicU64::new(0);
-/// Count of threads currently parked inside [`backoff_refusal`], so
-/// [`notify_freed`] avoids taking [`FREE_WAIT`]'s mutex in the common case.
-static FREE_WAITERS: AtomicUsize = AtomicUsize::new(0);
-static FREE_WAIT: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 
 /// Consecutive refusals on one thread without an intervening [`free_map`]
-/// before parking; short bursts (e.g. probing candidate LOD/mip sizes) return
-/// immediately with zero wait.
+/// before the thread gives its core away; short bursts (e.g. probing
+/// candidate LOD/mip sizes) return immediately.
 const REFUSAL_SPIN_THRESHOLD: u32 = 16;
-/// Upper bound on a single refusal park if no [`free_map`] arrives sooner.
-const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
 
 fn notify_freed() {
-    let next = FREE_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-    if FREE_WAITERS.load(Ordering::SeqCst) != 0 {
-        let mut guard = FREE_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = next;
-        FREE_WAIT.1.notify_all();
-    }
+    FREE_GEN.fetch_add(1, Ordering::Release);
 }
 
 #[derive(Clone, Copy, Default)]
@@ -735,29 +723,19 @@ fn reset_refusal_spin() {
     REFUSAL_SPIN.set(RefusalSpin { epoch, streak: 0 });
 }
 
-struct WaiterGuard;
-
-impl WaiterGuard {
-    fn enter() -> Self {
-        FREE_WAITERS.fetch_add(1, Ordering::SeqCst);
-        Self
-    }
-}
-
-impl Drop for WaiterGuard {
-    fn drop(&mut self) {
-        FREE_WAITERS.fetch_sub(1, Ordering::Release);
-    }
-}
-
-/// Throttles tight title streaming spin-loops that hammer [`alloc_map`] after
-/// the pool budget is full (`g_xmem_pager_lock` contention + core burn). Must
-/// be called AFTER dropping [`Locked`] and [`state()`]. Wakes immediately if
-/// [`free_map`] releases any memory.
-fn backoff_refusal_with(backoff: Duration) {
-    if backoff.is_zero() {
-        return;
-    }
+/// Eases tight title streaming loops that hammer [`alloc_map`] after the
+/// pool budget is full (`g_xmem_pager_lock` contention + core burn). Must
+/// be called AFTER dropping [`Locked`] and [`state()`].
+///
+/// Past the burst the thread gives its core away and asks again; it does
+/// not park (larpcity #6659). The thread that asks may be the title's frame
+/// thread waiting on a texture, and a timed park lasts at least a timer
+/// tick (1 ms here, `larp_hle::runtime::use_console_timers`; 15.6 ms where
+/// upstream measured freezes of 0.5-4 s from a few hundred refusals in a
+/// row), each one out of the frame. A yield returns at once when nothing
+/// else is ready to run, and hands the core to the threads that free
+/// memory when something is.
+fn backoff_refusal() {
     let epoch = FREE_GEN.load(Ordering::Acquire);
     let mut spin = REFUSAL_SPIN.take();
     if spin.epoch != epoch {
@@ -768,21 +746,9 @@ fn backoff_refusal_with(backoff: Duration) {
     }
     spin.streak = spin.streak.saturating_add(1);
     REFUSAL_SPIN.set(spin);
-    if spin.streak <= REFUSAL_SPIN_THRESHOLD {
-        return;
+    if spin.streak > REFUSAL_SPIN_THRESHOLD {
+        std::thread::yield_now();
     }
-    let _waiter = WaiterGuard::enter();
-    let guard = FREE_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
-    if FREE_GEN.load(Ordering::SeqCst) == epoch {
-        let _ = FREE_WAIT
-            .1
-            .wait_timeout_while(guard, backoff, |_| FREE_GEN.load(Ordering::Acquire) == epoch)
-            .unwrap_or_else(|e| e.into_inner());
-    }
-}
-
-fn backoff_refusal() {
-    backoff_refusal_with(REFUSAL_BACKOFF);
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
