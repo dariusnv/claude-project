@@ -94,6 +94,8 @@ pub(super) fn bind(p: &Arc<HostPipeline>) -> Option<Bound> {
         // SAFETY: this thread's open list and a live pipeline, which
         // `Bound` holds until the list is reset.
         unsafe { s.list.SetPipelineState(&p.pso) };
+        // (Later binds need not take a lock: `HostPipeline::first_bind`.)
+        p.first_bind.store(true, std::sync::atomic::Ordering::Release);
         Some(Bound { _pipeline: p.clone(), _here: PhantomData })
     })
 }

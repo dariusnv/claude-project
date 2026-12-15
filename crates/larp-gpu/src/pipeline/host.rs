@@ -7,7 +7,8 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -579,7 +580,12 @@ pub(crate) struct HostPipeline {
     /// The wait recorded after each dispatch of a compute pipeline, if its
     /// program has one (`crate::barriers::Wait::after_compute`).
     pub(crate) wait_after: Option<crate::barriers::Wait>,
+    /// A first `SetPipelineState` of it has returned ([`HostPipeline::first_bind`]).
+    pub(crate) first_bind: AtomicBool,
 }
+
+/// Locks for [`HostPipeline::first_bind`], by the pipeline's address.
+static FIRST_BIND_LOCKS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
 
 /// How [`with_rect_fallback`] ended.
 enum Fallback<T> {
@@ -628,6 +634,30 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    /// Runs `bind` (a `SetPipelineState` of this pipeline): until a first
+    /// one has returned, one thread at a time per lock. Two recording
+    /// threads making the first bind of one pipeline at once have faulted
+    /// in NVIDIA's driver (`nvwgf2umx`, 621.24 and 621.47). Graphics
+    /// pipelines a worker makes are bound first there (`super::firstbind`);
+    /// compute pipelines and those made on a title thread are not.
+    pub(crate) fn first_bind<R>(&self, bind: impl FnOnce() -> R) -> R {
+        if self.first_bind.load(Ordering::Acquire) {
+            return bind();
+        }
+        self.first_bind_locked(bind)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn first_bind_locked<R>(&self, bind: impl FnOnce() -> R) -> R {
+        // (The low bits of an address are its alignment: mixed first.)
+        let key = (std::ptr::from_ref(self) as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let _held = FIRST_BIND_LOCKS[(key >> 58) as usize].lock().unwrap_or_else(|e| e.into_inner());
+        let bound = bind();
+        self.first_bind.store(true, Ordering::Release);
+        bound
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
@@ -893,6 +923,7 @@ impl HostPipeline {
 
                 group,
                 wait_after,
+                first_bind: AtomicBool::new(false),
             });
         }
         let Some(g) = g else {
@@ -933,6 +964,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 group: None,
                 wait_after: None,
+                first_bind: AtomicBool::new(false),
             });
         }
 
@@ -1057,6 +1089,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             group: None,
             wait_after: None,
+            first_bind: AtomicBool::new(false),
         })
     }
 }
