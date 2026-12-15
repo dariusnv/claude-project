@@ -4832,7 +4832,7 @@ fn late_helper() {
             }
             line.poke = false;
         }
-        crate::queue::release_held(false, crate::queue::Releaser::Helper);
+        crate::queue::release_held(crate::queue::Releaser::Helper);
     }
 }
 

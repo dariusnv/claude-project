@@ -82,7 +82,7 @@ fn waiting_queues() -> &'static std::sync::Mutex<std::sync::Arc<Vec<usize>>> {
 /// being freed while a pass reads it from its copy of [`WAITING`]
 /// ([`release`]).
 static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-/// Set when a speculative `release_held(false, _)` sees `RELEASING` busy and
+/// Set when a speculative `release_held` sees `RELEASING` busy and
 /// returns without blocking; the current holder re-checks after its pass.
 static RECHECK: AtomicBool = AtomicBool::new(false);
 
@@ -154,7 +154,7 @@ fn watch_values() {
             })
         });
         if met {
-            release_held(false, Releaser::Watcher);
+            release_held(Releaser::Watcher);
         }
     }
 }
@@ -201,7 +201,8 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 // dispatches, wait, draws"), so two lists each waited for a write behind
 // the other's wait and only the present moved them, in the wrong order.
 //
-// A present runs what queues still hold: a wait is not kept across frames.
+// A present runs what its own queue still holds, a wait passed unmet; the
+// other queues keep their waits.
 
 /// A submission to a queue whose lists are cut at their waits.
 /// The lists before the first one that waits run at once if the queue
@@ -245,7 +246,7 @@ fn submit_cut(this: This, lists: &[This]) {
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
-    release_held(false, Releaser::Queue);
+    release_held(Releaser::Queue);
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
@@ -262,7 +263,10 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
-fn drain_held(all: bool) {
+/// One look at the waiting queues: each runs what it holds as far as its
+/// waits are met. `presenting` (a queue's address, at its present) runs all
+/// it holds, its waits passed unmet.
+fn drain_held(presenting: Option<usize>) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -271,6 +275,7 @@ fn drain_held(all: bool) {
         let queues = std::sync::Arc::clone(&*lock(waiting_queues()));
         let mut moved = false;
         for q in queues.iter().copied() {
+            let force = presenting == Some(q);
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
@@ -280,12 +285,12 @@ fn drain_held(all: bool) {
                 let met = match held.front() {
                     None => break,
                     Some(Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence.as_this()) < *value =>
+                        if !force && crate::fence::value(fence.as_this()) < *value =>
                     {
                         break;
                     }
                     Some(Held::Value(wait)) => match value_met(wait) {
-                        None if !all => {
+                        None if !force => {
                             at_value = true;
                             break;
                         }
@@ -324,7 +329,7 @@ fn drain_held(all: bool) {
                                 let can_merge = loop {
                                     match held.get(peek) {
                                         Some(Held::Wait(fence, value)) => {
-                                            if !all && crate::fence::value(fence.as_this()) < *value {
+                                            if !force && crate::fence::value(fence.as_this()) < *value {
                                                 break false;
                                             }
                                             peek += 1;
@@ -335,7 +340,7 @@ fn drain_held(all: bool) {
                                                 gate_after[1] = gate_after[1].max(a[1]);
                                                 peek += 1;
                                             }
-                                            None if all => {
+                                            None if force => {
                                                 peek += 1;
                                             }
                                             None => break false,
@@ -411,20 +416,20 @@ fn drain_held(all: bool) {
     stands_at_value(at_value);
 }
 
-/// Runs what waiting queues hold as far as their fences have been reached
-/// (`all`: all of it), each queue's in the order it was given. Called
+/// Runs what waiting queues hold as far as their waits are met, each
+/// queue's in the order it was given. Called
 /// where a fence may have moved: after a signal and after a submission (a
 /// list's bottom-of-pipe write may be into a fence), never from inside
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
-pub(crate) fn release_held(all: bool, by: Releaser) {
+pub(crate) fn release_held(by: Releaser) {
     if lock(waiting_queues()).is_empty() {
         return;
     }
     // Only speculative queue/helper/watcher passes may return on contention;
     // fence signals stay synchronous so a rapid fence rewind cannot hide an
     // intermediate signal value, and present drains synchronously.
-    let mut guard = if !all && !matches!(by, Releaser::Fence | Releaser::Present) {
+    let mut guard = if !matches!(by, Releaser::Fence | Releaser::Present) {
         RECHECK.store(true, Ordering::SeqCst);
         match RELEASING.try_lock() {
             Ok(g) => g,
@@ -436,7 +441,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     };
     loop {
         RECHECK.store(false, Ordering::SeqCst);
-        drain_held(all);
+        drain_held(None);
         drop(guard);
         if !RECHECK.load(Ordering::SeqCst) {
             break;
@@ -449,22 +454,25 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     }
 }
 
-/// At a present: runs the normal pass (when `late`) and then the forced pass
-/// under a single `RELEASING` guard so a ready producer is always submitted
-/// before any consumer is forced past an unmet wait.
-fn release_held_at_present(late: bool) {
+/// At a present on the queue `presenting`: the normal pass, then one in
+/// which that queue alone passes its unmet waits, both under a single
+/// `RELEASING` guard so a ready producer is always submitted before the
+/// presenting queue is forced past a wait for it. The other queues keep
+/// their waits: forced past one, a queue would run and signal ahead of the
+/// write it waits for, and what met a wait before the present still meets
+/// it after (a signal, a landing, the watcher of memory values look at the
+/// queues).
+fn release_held_at_present(presenting: This) {
     if lock(waiting_queues()).is_empty() {
         return;
     }
     let guard = releasing();
     RECHECK.store(false, Ordering::SeqCst);
-    if late {
-        drain_held(false);
-    }
-    drain_held(true);
+    drain_held(None);
+    drain_held(Some(presenting as usize));
     drop(guard);
     if RECHECK.load(Ordering::SeqCst) {
-        release_held(false, Releaser::Present);
+        release_held(Releaser::Present);
     }
 }
 
@@ -562,7 +570,7 @@ extern "system" fn release(this: This) -> u32 {
     // Hand off any speculative rescan that saw `RELEASING` busy while this
     // queue was being destroyed.
     if held_releasing && RECHECK.load(Ordering::SeqCst) {
-        release_held(false, Releaser::Queue);
+        release_held(Releaser::Queue);
     }
     count
 }
@@ -686,7 +694,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
                 }
             }
             // The fence may have got there meanwhile.
-            release_held(false, Releaser::Queue);
+            release_held(Releaser::Queue);
         }
     }
     S_OK
@@ -796,7 +804,7 @@ pub(crate) fn presented() -> u64 {
 /// placement its parameters give; the sources expected in the common
 /// state.
 extern "system" fn present(
-    _: This,
+    this: This,
     planes: u32,
     plane_parameters: *const Plane,
     _parameters: *const u8,
@@ -807,8 +815,9 @@ extern "system" fn present(
     // queue holds runs in its own order before anything is forced. Both the
     // normal pass and the forced pass execute under one `RELEASING` guard.
     //
-    // shortcut: what a queue still holds at a present runs now, whatever
-    // its fence or memory value: a wait is not kept across frames.
+    // shortcut: what the presenting queue still holds at a present runs
+    // now, whatever its fence or memory value. The other queues keep their
+    // waits.
     //
     // On the console the queue that stands at a wait stays there, and the
     // present, posted behind it on the same queue, waits with it. The one
@@ -821,8 +830,9 @@ extern "system" fn present(
     // runs once the queue has passed the gate. Serving that faithfully
     // means a present held in the queue behind the wait and made by another
     // thread once the queue reaches it. The layer instead runs, at the
-    // present, everything a queue still holds, the wait passed unmet.
-    release_held_at_present(true);
+    // present, everything the presenting queue still holds, the wait passed
+    // unmet.
+    release_held_at_present(this);
     FRAMES.fetch_add(1, Ordering::Relaxed);
     let all: &[Plane] = if planes > 0 && !plane_parameters.is_null() {
         // SAFETY: the title passes `planes` plane descriptions.
