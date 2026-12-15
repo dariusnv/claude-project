@@ -202,7 +202,9 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 // the other's wait and only the present moved them, in the wrong order.
 //
 // A present runs what its own queue still holds, a wait passed unmet; the
-// other queues keep their waits.
+// other queues keep their waits. In bench mode (`crate::gates`) a present
+// waits for its queue's waits to be met instead, and no queue is taken past
+// one ([`release_held_at_present`]).
 
 /// A submission to a queue whose lists are cut at their waits.
 /// The lists before the first one that waits run at once if the queue
@@ -462,15 +464,72 @@ pub(crate) fn release_held(by: Releaser) {
 /// write it waits for, and what met a wait before the present still meets
 /// it after (a signal, a landing, the watcher of memory values look at the
 /// queues).
+///
+/// In bench mode nothing is forced: [`wait_held_at_present`].
 fn release_held_at_present(presenting: This) {
     if lock(waiting_queues()).is_empty() {
         return;
+    }
+    if crate::gates::on() {
+        return wait_held_at_present(presenting);
     }
     let guard = releasing();
     RECHECK.store(false, Ordering::SeqCst);
     drain_held(None);
     drain_held(Some(presenting as usize));
     drop(guard);
+    if RECHECK.load(Ordering::SeqCst) {
+        release_held(Releaser::Present);
+    }
+}
+
+/// How long a present waits for what its queue holds in bench mode
+/// ([`wait_held_at_present`]).
+const PRESENT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How often a waiting present looks at the queues again.
+const PRESENT_LOOK: std::time::Duration = std::time::Duration::from_micros(200);
+
+/// Bench mode's [`release_held_at_present`]: the present waits until the
+/// queue `presenting` has run all it holds, every wait before it met.
+/// Nothing is taken past a wait: the normal pass is made, and again every
+/// [`PRESENT_LOOK`] while the queue still holds something (what meets a
+/// wait looks at the queues itself: a signal, a landing, the watcher of
+/// memory values; the looks here are for the present to see that it did).
+/// The title's frame stalls for as long; a present that had to wait is
+/// counted (`crate::gates`, presents waited). The title's CPU gate, the one
+/// wait it leaves to time (`present`), is met meanwhile by the job that
+/// stores the gate word.
+///
+/// The wait has an end, [`PRESENT_WAIT`]: the title's thread stands here,
+/// not on the card as the console's present does, and a wait that only
+/// something behind this present could meet would never be met. A present
+/// that reaches it goes on with the queue's work still held behind its
+/// waits (held, not run: it runs when they are met, after this frame was
+/// shown without it), and the waits it went on without are counted
+/// (unmet waits).
+fn wait_held_at_present(presenting: This) {
+    let started = std::time::Instant::now();
+    let mut waited = false;
+    loop {
+        let guard = releasing();
+        RECHECK.store(false, Ordering::SeqCst);
+        drain_held(None);
+        drop(guard);
+        if lock(&queue(presenting).held).is_empty() {
+            break;
+        }
+        if !waited {
+            waited = true;
+            crate::gates::count(&crate::gates::G3_PRESENTS_WAITED);
+        }
+        if started.elapsed() >= PRESENT_WAIT {
+            let held = lock(&queue(presenting).held);
+            let unmet = held.iter().filter(|h| matches!(h, Held::Wait(..) | Held::Value(_))).count();
+            crate::gates::add(&crate::gates::G3_UNMET_WAITS, unmet as u64);
+            break;
+        }
+        std::thread::sleep(PRESENT_LOOK);
+    }
     if RECHECK.load(Ordering::SeqCst) {
         release_held(Releaser::Present);
     }
@@ -831,7 +890,8 @@ extern "system" fn present(
     // means a present held in the queue behind the wait and made by another
     // thread once the queue reaches it. The layer instead runs, at the
     // present, everything the presenting queue still holds, the wait passed
-    // unmet.
+    // unmet. (Bench mode, `crate::gates`: the present waits here until the
+    // queue has passed its waits, and forces nothing.)
     release_held_at_present(this);
     FRAMES.fetch_add(1, Ordering::Relaxed);
     let all: &[Plane] = if planes > 0 && !plane_parameters.is_null() {

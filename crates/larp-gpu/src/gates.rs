@@ -79,6 +79,16 @@ pub(crate) static G2_INSTANCE_MISSES: AtomicU64 = AtomicU64::new(0);
 /// (`crate::rt::refusal`).
 pub(crate) static G2_REFUSED_BUILDS: AtomicU64 = AtomicU64::new(0);
 
+/// Gate 3, "bypass GPU waits at present": waits for a fence or a memory
+/// value that the presenting queue still stood behind, unmet, when a
+/// present stopped waiting for them and went on (`crate::queue`
+/// `wait_held_at_present`; the work behind them stays held, it is not run
+/// past them).
+pub(crate) static G3_UNMET_WAITS: AtomicU64 = AtomicU64::new(0);
+/// Gate 3: presents that found their queue still holding work behind a wait
+/// and waited for it.
+pub(crate) static G3_PRESENTS_WAITED: AtomicU64 = AtomicU64::new(0);
+
 /// How often the lines are written, in milliseconds.
 const EVERY_MS: u64 = 10_000;
 
@@ -130,5 +140,10 @@ fn log() {
         dropped,
         walks,
         n(&G2_EMPTY_TLAS_BINDS)
+    );
+    tracing::info!(
+        "gates: G3 unmet_waits={} presents_waited={}",
+        n(&G3_UNMET_WAITS),
+        n(&G3_PRESENTS_WAITED)
     );
 }
