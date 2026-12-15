@@ -9,7 +9,7 @@ This is a cut-down fork of larp, a translation layer that runs the Xbox Series X
 - **Windows 11** (x64) with an **NVIDIA RTX** graphics card.
 - **The game's Xbox Series executable.** At start larp prints `build Xbox Series master (<hash>)`. Any other executable prints `build unknown` and is not supported.
 - **Series X profile.** The game sees an Xbox Series X unless told otherwise; `--console series-x` says the same. The **Series S profile** (`--console series-s`, `6-Bench-SeriesS-Gamepad-Xbox.bat`) is back for one use, an outside benchmark's "fair test": see [the Series S profile](environment-variables.md#the-series-s-profile).
-- **An Xbox controller over XInput**, with rumble. There are no keyboard or mouse controls for the game. The keyboard is only for the F10 settings menu, the F9 performance panel and the mod menu key (F4 in Kerosene).
+- **An Xbox controller over XInput**, with rumble. There are no keyboard or mouse controls for the game. The keyboard is only for the F10 settings menu, the F9 performance panel, the F1-F5 keys and the mod menu key (F4 in Kerosene).
 - **DLSS** in place of the game's own upscaler. The settings menu offers its modes, and `native` is DLAA. The menu also has NVIDIA Reflex, DLSS frame generation (2x to 4x, off unless asked for), a frame-rate cap (30, 40, 60 or 90) and the output resolution.
 - **A borderless window** that covers the monitor it opens on.
 - **Mods** from `mods\`, such as Kerosene.
@@ -87,6 +87,8 @@ Press **F10**, or **View + Menu** together on the controller, to open the menu o
 The menu lists the options of `settings.ini`. First come those whose effect is known: resolution, frame-rate cap, upscaler, DLSS mode, NVIDIA Reflex, DLSS frame generation, the game's render scale, anti-aliasing, motion blur, the vignette, the depth of field, the aim vignette, the heat haze, the film grain, the lens flare, the weather fix, the rain fix, the intro skip, gamma, sync interval, and crowd and traffic density. After them come about 80 of the game's own graphics settings, marked *untested* because their effect on a PC is not known. `default` keeps the game's own value, or larp's own default for the upscaler (DLSS), DLSS mode (performance), Reflex (off), frame generation (off), the vignette (on), the depth of field (on), the aim vignette (on), the heat haze (on), the film grain (on), the lens flare (on), the weather fix (on), the rain fix (on) and the intro skip (on). The menu says whether each change applied at once or waits for the next start. See [the settings menu](controls-and-input.md#2-the-settings-menu-f10) for the full list.
 
 Press **F9** for the performance panel: frame rate and lows, CPU and GPU time per frame and which one limits the frame rate, render and output size with the DLSS mode, the card's memory, and a graph of the last 120 frames. It takes no input and can be shown with the menu. See [the performance panel](controls-and-input.md#3-the-performance-panel-f9).
+
+F1 to F5 do what a mod menu would, with no mod: F1 god mode (on/off), F2 ignored by everyone and the police with no wanted level (on/off), F3 repairs your vehicle, F4 clears the wanted level, F5 teleports you (and your vehicle) to the map's waypoint. Kerosene uses F4, F3 and F1 too; see [F1-F5](controls-and-input.md#4-f1-f5-god-mode-ignored-repair-wanted-level-teleport).
 
 ## Mods
 

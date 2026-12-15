@@ -1213,6 +1213,36 @@ pub struct Hooks {
     /// The title's population density getters, which the crowd and traffic
     /// density options scale (`apps/larp` `hooks.rs` `population`).
     pub population: Option<Population>,
+    /// Where the F1-F5 keys run script natives on a script thread
+    /// (`larp_hle::cheats`).
+    pub cheats: Option<Cheats>,
+}
+
+/// The F1-F5 keys' way into the title's scripts (`larp_hle::cheats`).
+///
+/// `PLAYER_PED_ID`'s native handler (title+0x450_4480, ViceHook's tick
+/// site) ends in `jmp` to the release of a lock it took
+/// (title+0x4D9_DAB0): scripts call it on nearly every frame, on their
+/// script threads. While a key's work waits, that jump is aimed at the
+/// layer's hook, which releases the lock and runs the work; when it is
+/// done the jump is aimed back. Only the jump's displacement changes, in
+/// one aligned 8-byte write, and the handler's first bytes (where
+/// ViceHook's own hook and native scan look) are left alone.
+#[derive(Debug, Clone, Copy)]
+pub struct Cheats {
+    /// The aligned 8 bytes that hold the `jmp rel32` (at +2), as the
+    /// image has them.
+    pub tail: usize,
+    pub tail_bytes: [u8; 8],
+    /// The lock's release, where the jump goes.
+    pub unlock: usize,
+    /// Native handlers: the native's id, the handler's offset, and the
+    /// offset from it of its cold block, which loads the id (`48 B8+r
+    /// imm64` at +3), checked before anything is placed. Found by
+    /// ViceHook's scan (0x000NULL/vicehook@baeb45c `src/core.cpp`
+    /// `scanNatives`, MIT); the ids are its SDK's
+    /// (`template/SDK/inc/natives.h`).
+    pub natives: &'static [(u64, usize, usize)],
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -1974,6 +2004,46 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
             rip_relative: &[4],
         },
+    }),
+    // Our own reading of this image (`pop rdi; pop rsi; jmp 4D9DAB0h`,
+    // then the cold block's first byte); the handlers from ViceHook's scan.
+    cheats: Some(Cheats {
+        tail: 0x450_44C0,
+        tail_bytes: [0x5F, 0x5E, 0xE9, 0xE9, 0x95, 0x89, 0x00, 0x48],
+        unlock: 0x4D9_DAB0,
+        natives: &[
+            (0x26A8_372B_B81C_7A4F, 0x450_1320, 0x37), // GET_PLAYER_INDEX
+            (0x2DFE_46C8_D8A0_DAA1, 0x450_13E0, 0x4C), // GET_PLAYER_PED
+            (0x9410_969F_AAAD_A3CB, 0x446_8FF0, 0x3A), // GET_ID_OF_THIS_THREAD
+            (0x030E_FF3E_8820_56A7, 0x3E8_5700, 0x22), // GET_FRAME_COUNT
+            (0x3BD9_0347_5A3C_78C9, 0x3C1_4370, 0x48), // SET_ENTITY_INVINCIBLE
+            (0x46F1_79E0_F2F9_2ADD, 0x3C1_3310, 0x48), // SET_ENTITY_CAN_BE_DAMAGED
+            (0x76DA_47AD_CB9C_F589, 0x3E9_0490, 0x62), // SET_EVERYONE_IGNORE_PLAYER
+            (0x3CDC_5451_252F_7504, 0x3E9_0FF0, 0x62), // SET_POLICE_IGNORE_PLAYER
+            (0x11DC_91E6_D75B_42D3, 0x3E9_0B70, 0x36), // SET_MAX_WANTED_LEVEL
+            (0x1D48_67B5_2FB3_052E, 0x3E8_6760, 0x3A), // GET_MAX_WANTED_LEVEL
+            (0x6D73_8559_B1B4_6693, 0x3E8_3400, 0x5A), // CLEAR_PLAYER_WANTED_LEVEL
+            (0xC6E0_04E4_798B_2EC7, 0x3E9_1860, 0x62), // _SET_DISABLE_PLAYER_WANTED_LEVEL
+            (0xE5D1_5782_9F6B_52FE, 0x4BF_5050, 0x79), // GET_VEHICLE_PED_IS_USING
+            (0x562E_51A9_867E_ED7D, 0x4A9_3300, 0x41), // SET_VEHICLE_FIXED
+            (0x74B9_AB10_7423_A466, 0x4A9_3100, 0x46), // SET_VEHICLE_ENGINE_HEALTH
+            (0x0D73_985F_AA33_551B, 0x4A9_1FD0, 0x46), // SET_VEHICLE_BODY_HEALTH
+            (0x1C41_36B3_954D_6E71, 0x4A9_4170, 0x46), // SET_VEHICLE_PETROL_TANK_HEALTH
+            (0xE96D_F8FD_94B9_3678, 0x4A9_4CE0, 0x44), // SET_VEHICLE_TYRE_FIXED
+            (0x116E_A2F5_8A73_CB9F, 0x4A9_2AA0, 0x46), // SET_VEHICLE_DIRT_LEVEL
+            (0x3954_A11B_DFD4_E440, 0x44C_0DE0, 0x3B), // IS_WAYPOINT_ACTIVE
+            (0x3C08_78C4_D64C_F2F8, 0x44B_E440, 0x47), // _GET_WAYPOINT_COORDS
+            (0x9CE6_1954_D5D6_3565, 0x3E8_5910, 0x3B), // GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD
+            (0x9D5F_CC36_F5C8_DF0E, 0x446_9E80, 0x41), // REQUEST_COLLISION_AT_COORD
+            (0xF9F5_FD94_F97B_C258, 0x3C1_3760, 0x82), // SET_ENTITY_COORDS
+            (0x6C66_0BB2_5792_A0F9, 0x3C0_9D00, 0x5F), // GET_ENTITY_COORDS
+            (0x294E_68AB_8261_0485, 0x3C0_8A00, 0x48), // FREEZE_ENTITY_POSITION
+            (0xAD46_30A3_414E_9FF6, 0x3C0_CE60, 0x4B), // HAS_COLLISION_LOADED_AROUND_ENTITY
+            (0x9169_2E90_E366_4484, 0x3C1_4F10, 0x4F), // SET_ENTITY_VELOCITY
+            (0x5D9D_3FC0_230C_96F5, 0x4A8_7930, 0x4F), // GET_WATER_HEIGHT_NO_WAVES
+            (0xD1F0_E988_2BD4_2914, 0x3C0_7510, 0x4B), // DOES_ENTITY_EXIST
+            (0x18AF_B445_82A4_E077, 0x3C0_DDB0, 0x4B), // IS_ENTITY_DEAD
+        ],
     }),
 }];
 

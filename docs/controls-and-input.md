@@ -6,7 +6,7 @@
 - **Rumble** works on XInput pads. larp stops the motors when the game exits, and when you press Ctrl+C in or close the console window.
 - **While no pad is connected**, the game is shown a pad at rest.
 - **At the first start**, the game gets no input until pipeline compilation is done (the count across the top of the picture).
-- **There are no keyboard or mouse controls for the game.** larp maps no keys or mouse buttons to the pad. The keyboard is for the settings menu (below), the performance panel (F9) and a mod's own menu key, such as Kerosene's F4. larp reads keys only while its window is in the foreground.
+- **There are no keyboard or mouse controls for the game.** larp maps no keys or mouse buttons to the pad. The keyboard is for the settings menu (below), the performance panel (F9), the F1-F5 keys (god mode, ignored, repair, wanted level, teleport) and a mod's own menu key, such as Kerosene's F4. larp reads keys only while its window is in the foreground.
 
 ## 2. The settings menu (F10)
 
@@ -89,7 +89,25 @@ F9 shows and hides a small panel of numbers over the game, to see what a setting
 
 Hidden, the panel costs one flag read per frame and per list larp opens. Shown, the card's timestamps add three commands to each list larp sends.
 
-## 4. Mods
+## 4. F1-F5: god mode, ignored, repair, wanted level, teleport
+
+These keys do what a mod menu's options of the same name do, without a menu and without ViceHook or any other mod. Each press shows a short note at the top of the picture for a moment, the toggles with `on` or `off`.
+
+| Key | What it does |
+|---|---|
+| F1 | God mode, on and off: the player can't be hurt. |
+| F2 | Ignored by everyone and the police, on and off. While it is on, the wanted level stays at none: no stars come, and any you had are cleared. Off gives back the game's own limit. |
+| F3 | Repairs the vehicle you are in once: body, engine, fuel tank, tyres and windows, and washes it. |
+| F4 | Clears the wanted level once. |
+| F5 | Takes you, with the vehicle you are in, to the waypoint set on the map, and puts you on the ground there. Where the area hasn't loaded yet, it waits for the ground for up to 10 seconds; on water it puts you on the surface; if no ground comes, or the ground gives way within a few seconds, it takes you back to where you were. |
+
+God mode and the ignore toggle are applied again twice a second while they are on, because the game's own scripts set those states back; they are not saved, and are off at the next start. While neither is on and no key was pressed, nothing of this runs but the read of the five keys. The keys work only for the game build larp knows; for another build a press shows `F1-F5: not available for this build of the game`.
+
+F4 and F2 clear the wanted level, but not the game's search of an area that can follow it (red stars, and on the map "The cops are actively looking for you in this area"); larp leaves that to the game.
+
+**With Kerosene.** Both read the same keys: Kerosene's menu opens with F4, and its own keys under larp include F4 (to the waypoint), F3 (undo the teleport) and F1 (auto drive). A press of one of those does larp's action and Kerosene's. To keep them apart, set `menu_key`, `waypoint_key`, `undo_teleport_key` and `auto_drive_key` to other keys in `mods\Kerosene\settings.ini`, or leave Kerosene out.
+
+## 5. Mods
 
 larp loads every `.dll` in `mods\` in the larp folder (beside `bin\`; the launcher makes it) before the game starts, in name order. A mod that fails to load is reported as `Mod <name> did not load (Windows error <code>): running without it.`, and the game starts anyway.
 

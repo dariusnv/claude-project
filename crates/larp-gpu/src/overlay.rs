@@ -1,7 +1,8 @@
 //! Panels of text the layer draws over the frame it presents: the settings
 //! menu (`larp_hle::settings`) in the top left corner and the pipelines'
-//! progress (`crate::pipeline`) in the middle of the top, each shown and
-//! hidden on its own.
+//! progress (`crate::pipeline`) in the middle of the top, and a short note
+//! (`note`, the F1-F5 keys' `larp_hle::cheats`) lower in the middle for a
+//! moment, each shown and hidden on its own.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
@@ -80,17 +81,19 @@ pub struct Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the top left
 /// corner of the output (the menu's, [`show`]), the middle of its top
-/// ([`show_at_top`]), and the performance panel's ([`show_hud`]).
+/// ([`show_at_top`]), the performance panel's ([`show_hud`]), and a key's
+/// note under the middle of the top ([`note`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Corner = 0,
     Top = 1,
     Hud = 2,
+    Note = 3,
 }
 
 /// The places of the opaque panels, which [`SHOWN`] is about; the
 /// performance panel's is drawn apart from them (`crate::hud::shown`).
-const PLACES: [Place; 2] = [Place::Corner, Place::Top];
+const PLACES: [Place; 3] = [Place::Corner, Place::Top, Place::Note];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -99,7 +102,7 @@ struct Slot {
     panel: Mutex<Option<(u64, Panel)>>,
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -107,7 +110,7 @@ static SHOWN: AtomicBool = AtomicBool::new(false);
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
-fn put(place: Place, panel: Panel) {
+fn put(place: Place, panel: Panel) -> u64 {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
@@ -116,6 +119,7 @@ fn put(place: Place, panel: Panel) {
     if place != Place::Hud {
         SHOWN.store(true, Ordering::Release);
     }
+    number
 }
 
 fn take_away(place: Place) {
@@ -128,6 +132,25 @@ fn take_away(place: Place) {
 /// of the one shown there.
 pub fn show(panel: Panel) {
     put(Place::Corner, panel);
+}
+
+/// How long a key's note shows.
+const NOTE_FOR: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// Shows `text` on a line of its own under the middle of the top from the
+/// next present on, in place of the note shown there, for [`NOTE_FOR`]: what
+/// a key did (`larp_hle::cheats`). A thread of its own takes it away.
+pub fn note(text: String) {
+    let columns = text.chars().count() as u16;
+    let row = Row { band: Band::Plain, spans: vec![Span { column: 0, text, tone: Tone::Heading }] };
+    let number = put(Place::Note, Panel { columns, rows: vec![row] });
+    std::thread::spawn(move || {
+        std::thread::sleep(NOTE_FOR);
+        let current = SLOTS[Place::Note as usize].panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(n, _)| *n);
+        if current == Some(number) {
+            take_away(Place::Note);
+        }
+    });
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -453,7 +476,7 @@ mod copy {
         inset: u32,
     }
 
-    static READY: [Mutex<Option<Ready>>; 3] = [const { Mutex::new(None) }; 3];
+    static READY: [Mutex<Option<Ready>>; 4] = [const { Mutex::new(None) }; 4];
 
     /// Draws `job`'s panel into a new upload buffer.
     fn draw(host: &crate::host::Host, job: Job) -> Ready {
@@ -523,7 +546,7 @@ mod copy {
         ((dpi as f32 / 96.0 * at_96_dpi * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -577,6 +600,9 @@ mod copy {
         let (x, y) = match place {
             Place::Corner | Place::Hud => (inset, inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            // Under the middle of the top: clear of the pipelines' progress
+            // and of the title's own help text in the top left corner.
+            Place::Note => ((width - f.Width) / 2, height / 8),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.

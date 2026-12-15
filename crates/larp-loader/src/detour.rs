@@ -212,6 +212,14 @@ fn reach(target: usize, hook: usize) -> Result<i32, DetourError> {
     Ok(jump)
 }
 
+/// The 32-bit displacement that takes a five-byte jump or call at `target`
+/// to `hook` ([`reach`]), for a caller that writes the jump itself, later
+/// and more than once (`larp_hle::cheats` aims a jump of the title's at
+/// its hook and back while the title runs).
+pub fn jump_to(target: usize, hook: usize) -> Result<i32, DetourError> {
+    reach(target, hook)
+}
+
 /// Puts `hook` in place of the function at `target` for good: the
 /// function's entry jumps to the hook (directly, or through a relay in a
 /// page of ours when the hook is out of a 32-bit jump's reach) and nothing

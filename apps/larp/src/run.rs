@@ -129,6 +129,7 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::tex_job_limits(&hash, image.base());
     crate::hooks::population(&hash, image.base());
+    larp_hle::cheats::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::hair_box(&hash, image.base());
     crate::hooks::heat_haze(&hash, image.base());

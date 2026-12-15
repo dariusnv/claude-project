@@ -440,7 +440,8 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         let pads: [_; PADS] = std::array::from_fn(host::pad);
-        let (f9, key_held) = host::menu_keys(crate::settings::is_open());
+        let (f9, key_held, cheat_keys) = host::menu_keys(crate::settings::is_open());
+        crate::cheats::keys(cheat_keys);
         // The title gets pads at rest and no keys while the settings menu
         // or the pipeline progress screen has the input.
         let blocked = menu_input(&pads, f9, key_held) || larp_gpu::pipeline::holding_input();
@@ -1211,10 +1212,11 @@ mod host {
     }
 
     /// Menu and HUD keys held while our process has focus: F9 and F10 always,
-    /// plus arrows, Enter and Escape only while the F10 settings menu is open.
-    pub(super) fn menu_keys(menu_open: bool) -> (bool, u32) {
+    /// plus arrows, Enter and Escape only while the F10 settings menu is open;
+    /// and F1-F5 (`crate::cheats`), a bit each from F1's up.
+    pub(super) fn menu_keys(menu_open: bool) -> (bool, u32, u8) {
         if !focused() {
-            return (false, 0);
+            return (false, 0, 0);
         }
         // SAFETY: plain queries.
         let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
@@ -1235,7 +1237,8 @@ mod host {
                 }
             }
         }
-        (f9, held)
+        let cheats = (0..5).filter(|&i| down(0x70 + i)).fold(0, |all, i| all | 1 << i);
+        (f9, held, cheats)
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
