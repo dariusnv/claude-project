@@ -300,12 +300,20 @@ impl Pack {
         let idx = index_path(&self.dir);
         let tmp = idx.with_extension(format!("{}.tmp", std::process::id()));
         if std::fs::write(&tmp, &out).is_ok() {
-            if std::fs::rename(&tmp, &idx).is_err() {
-                let _ = std::fs::remove_file(&idx);
-                if std::fs::rename(&tmp, &idx).is_err() {
-                    // Not written: the next flush tries again.
-                    self.dirty.store(true, Ordering::SeqCst);
+            // A rename another program refuses for a moment (a scanner or
+            // the indexer holding the index) is tried again; the index is
+            // never deleted for it: the old one names only entries written
+            // whole, and with none every pipeline would be made again.
+            let placed = (0..4).any(|i| {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_millis(25 << i));
                 }
+                std::fs::rename(&tmp, &idx).is_ok()
+            });
+            if !placed {
+                // Not written: the old index stays, the next flush tries again.
+                let _ = std::fs::remove_file(&tmp);
+                self.dirty.store(true, Ordering::SeqCst);
             }
         } else {
             let _ = std::fs::remove_file(&tmp);
