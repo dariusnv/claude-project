@@ -9569,6 +9569,9 @@ impl HostList {
 /// journal and the guards are behind their own locks, as they are for the
 /// title's threads.
 const WIDE_FROM: usize = 4;
+/// Jobs a batch's refreshes are shared among ([`Batch::flush`]): the kept
+/// threads of `crate::shadow::wide_run` (at most six) and the caller.
+const WIDE_JOBS: usize = 7;
 
 /// A submission's refreshes not done yet, merged per buffer copy into the
 /// range that covers them: done before a step that writes title memory or
@@ -9686,10 +9689,24 @@ impl Batch {
         if self.refreshes.len() >= WIDE_FROM {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
-            let jobs: Vec<Box<dyn FnOnce() + Send>> = self
-                .refreshes
-                .drain(..)
-                .map(|gathered| Box::new(move || Self::update(gathered)) as Box<dyn FnOnce() + Send>)
+            // A few jobs take the next copy from one count until none is
+            // left, not a job (two boxes and two locks) per copy: most
+            // refreshes find nothing to do and cost less than their job did.
+            let refreshes: std::sync::Arc<[Mutex<Option<Gathered>>]> =
+                self.refreshes.drain(..).map(|gathered| Mutex::new(Some(gathered))).collect();
+            let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let jobs: Vec<Box<dyn FnOnce() + Send>> = (0..WIDE_JOBS.min(refreshes.len()))
+                .map(|_| {
+                    let (refreshes, next) = (refreshes.clone(), next.clone());
+                    Box::new(move || {
+                        while let Some(slot) = refreshes.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            // (Each index is taken once: the lock is never waited on.)
+                            if let Some(gathered) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                                Self::update(gathered);
+                            }
+                        }
+                    }) as Box<dyn FnOnce() + Send>
+                })
                 .collect();
             crate::shadow::wide_run(jobs);
         } else {
