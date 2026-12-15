@@ -2556,7 +2556,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     // buffer only the list holds. In each, one decode for each distinct input
     // ([`decode_plan`]); in the call's, indices first.
     let index_key = |&(_, source, n, swap): &(usize, (u64, u64), u32, bool)| DecodeKey::Indices(source, n, swap);
-    let (keeping, _) = decode_plan(jobs.iter().filter(|j| keeps(j)).flat_map(|j| j.decodes.iter().map(index_key)));
+    let (keeping, mut own_plan) = decode_plan(jobs.iter().filter(|j| keeps(j)).flat_map(|j| j.decodes.iter().map(index_key)));
     let own = (keeping > 0).then(|| buffer(keeping, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)).flatten();
     // (without that buffer nothing is kept: the call's buffer has those indices too)
     let in_call = |j: &Job| j.kept.is_none() && !(own.is_some() && keeps(j));
@@ -2575,8 +2575,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             drop(old);
             false
         });
+        // (the kept buffer's plan counted the jobs taken out: made again for those left)
+        own_plan = decode_plan(jobs.iter().filter(|j| keeps(j)).flat_map(|j| j.decodes.iter().map(index_key))).1;
     }
     let mut offsets = plan.into_iter();
+    // The kept buffer's offsets: one per decode of the jobs that keep, in their order.
+    let mut own_offsets = own_plan.into_iter();
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
     // SAFETY: live buffers.
@@ -2593,9 +2597,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
         after_title_writes(l, &mut waited);
         passes = true;
     }
-    // The kept buffer's decodes so far (key, offset) and its next byte.
-    let mut own_made: crate::host::FastMap<DecodeKey, u64> = crate::host::FastMap::default();
-    let mut own_next = 0u64;
     for job in &mut jobs {
         if job.kept.is_some() || job.decodes.is_empty() {
             continue;
@@ -2605,13 +2606,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
         for &(g, (source, bias), triangles, swap) in &job.decodes {
             let (to, first) = match keep {
                 Some(base) => {
-                    let mut first = false;
-                    let at = *own_made.entry(DecodeKey::Indices((source, bias), triangles, swap)).or_insert_with(|| {
-                        first = true;
-                        let at = own_next;
-                        own_next += decoded_indices(triangles);
-                        at
-                    });
+                    let (at, first) = own_offsets.next().expect("one offset per kept decode");
                     kept_at.push((g, base + at, triangles, swap));
                     (base + at, first)
                 }
@@ -2675,6 +2670,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     let mut shared: Option<(Arc<Live>, u64, u64)> = None;
     // The instance arrays the dispatches below write.
     let mut arrays_written: Vec<Arc<Range>> = Vec::new();
+    // The instances pass is bound at the first top level that runs it: nothing between its
+    // dispatches sets another root signature or pipeline.
+    let mut instances_bound = false;
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -2707,7 +2705,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
         let Some((live, table_gpu, offsets_gpu)) = &shared else { continue };
         let (table, holds, ranges) = (&live.table, live.holds.clone(), live.ranges.clone());
         let (table_gpu, offsets_gpu) = (*table_gpu, *offsets_gpu);
-        ready.copies.instances.bind(l);
+        if !instances_bound {
+            ready.copies.instances.bind(l);
+            instances_bound = true;
+        }
         l.hold(Box::new(array.clone()));
         let array_gpu = ready.copies.gpu + array.at;
         // The array may be written again in place: after any dispatch on this list that read
