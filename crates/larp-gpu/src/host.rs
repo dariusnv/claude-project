@@ -10483,7 +10483,6 @@ impl Host {
             );
             let copy = self.new_list()?;
             copy.close();
-            crate::drivercache::start();
             Ok(Presenter {
                 swap_chain,
                 width,
