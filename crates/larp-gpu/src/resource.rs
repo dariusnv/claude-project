@@ -1154,8 +1154,6 @@ pub(crate) struct HostTexture {
     layouts: std::sync::Mutex<Layouts>,
     /// Its mips, array slices (one for a volume) and planes.
     shape: [u32; 3],
-    /// The bytes the host gives it.
-    bytes: u64,
     /// The host texture's resource flags, as made (a description never
     /// changes): what the list's moves and [`HostTexture::title_written`]
     /// read in place of asking the texture (`GetDesc`) at every use.
@@ -1163,9 +1161,6 @@ pub(crate) struct HostTexture {
     /// The host texture's format (a `DXGI_FORMAT`), as made: what
     /// [`view_format`] reads in place of asking the texture.
     format: u32,
-    /// Whether its contents come from title memory ([`fills`]), for the
-    /// memory line ([`census`]).
-    filled: bool,
     /// The formats outside its family it was made castable to
     /// (`crate::formatviews`): views in them are made of it
     /// (`crate::descriptor::host` `fits`). Empty for most.
@@ -1602,7 +1597,6 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         };
         let twin = twin_texture(&r.desc, &texture);
         let mut host = HostTexture::new(texture, layout);
-        host.filled = fills(&r.desc);
         if !casts.is_empty() {
             host.casts = casts;
         }
@@ -1649,31 +1643,17 @@ pub(crate) fn host_copy_stated(resource: This) -> bool {
         && hosted(resource, true).is_some()
 }
 
-/// The bytes the host allocates for a texture described by `desc`: the
-/// device's answer, asked once per description for the run
-/// (`crate::texheap::allocation_size`), not at every host texture.
-fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u64 {
-    let Some(host) = crate::host::host() else {
-        return 0;
-    };
-    // (A description the device would not size counted as `u64::MAX` before too.)
-    crate::texheap::allocation_size(host, &desc).unwrap_or(u64::MAX)
-}
-
 impl HostTexture {
     /// The host copy of a title texture, made in host layout `layout`.
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let bytes = host_bytes(desc);
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts::new(layout)),
             shape: shape_of(&texture, &desc),
             texture,
-            bytes,
             flags: desc.Flags.0 as u32,
             format: desc.Format.0 as u32,
-            filled: false,
             casts: Box::default(),
             rest: None,
             through: std::sync::OnceLock::new(),
@@ -1690,12 +1670,9 @@ impl HostTexture {
 
     /// The host copy of a resource object at a loaded handle
     /// (`crate::mips`): the handle's own texture, which rests in `rest`
-    /// ([`HostTexture::rest`]). Its bytes on the card are counted with the
-    /// handle's texture (`crate::texevents`), not here.
+    /// ([`HostTexture::rest`]).
     fn at_handle(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
-        let mut own = HostTexture::own(texture, rest);
-        own.bytes = 0;
-        own
+        HostTexture::own(texture, rest)
     }
 
     /// The state it rests in, if it is a texture of the layer's own
