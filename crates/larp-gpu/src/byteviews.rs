@@ -87,18 +87,19 @@ fn by_offset(device: &ID3D12Device) -> &'static ByOffset {
 /// by byte offset, or by element if `element` is 0. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
 /// structured one, the format's size of a typed one). A view the runtime
-/// refuses by byte offset leaves the slot as it was, said once.
+/// refuses by byte offset makes the slot a null view (said once) and is
+/// false: what the slot held before may be a buffer on its way out.
 pub(crate) fn srv(
     device: &ID3D12Device,
     buffer: &ID3D12Resource,
     desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
     element: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) {
+) -> bool {
     if element == 0 {
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
-        return;
+        return true;
     }
     let by_offset = by_offset(device);
     // SAFETY: the caller's view is a buffer's.
@@ -124,8 +125,11 @@ pub(crate) fn srv(
                 size = format_args!("{:#x}", by_bytes.size),
                 stride = by_bytes.stride,
                 flags = by_bytes.flags.0,
-                "buffer view by byte offset: refused, its slot is left as it was"
+                "buffer view by byte offset: refused, made null"
             );
         });
+        crate::descriptor::host::null_buffer_view(at);
+        return false;
     }
+    true
 }

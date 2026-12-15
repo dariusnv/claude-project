@@ -5301,7 +5301,10 @@ impl State {
                 let view = self.single(heap_key, host)?;
                 // SAFETY: a live buffer.
                 let width = unsafe { buffer.GetDesc() }.Width;
-                host.raw_at(view, &buffer, 0, width);
+                if host.raw_at(view, &buffer, 0, width).is_none() {
+                    self.singles[0].1.push(view);
+                    return None;
+                }
                 self.list_views.insert((heap_key, chunk), view);
                 view
             }
@@ -5583,7 +5586,11 @@ impl State {
         let index = self.single_pair(heap_key, host)?;
         // SAFETY: a buffer lent by `Constants::At`, alive for this call.
         let buffer = unsafe { windows::core::InterfaceRef::<ID3D12Resource>::from_raw(buffer) };
-        host.raw_at(index, &buffer, offset, aligned_size);
+        if host.raw_at(index, &buffer, offset, aligned_size).is_none() {
+            // (The pair is free again; the entry reads zeros.)
+            self.singles[0].1.push(index);
+            return self.null_constants(heap_key, host);
+        }
         // The same bytes as a constant buffer view, in the slot behind: what
         // rows at fixed offsets are read through.
         host.constants_at(index + 1, &buffer, offset, size);
