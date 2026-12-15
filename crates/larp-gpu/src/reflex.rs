@@ -135,7 +135,7 @@ pub fn set(mode: Mode) {
 
 /// The mode asked for, by name (for the performance panel, `crate::hud`).
 pub(crate) fn asked_name() -> &'static str {
-    match WANTED.load(Relaxed) {
+    match wanted_now() {
         1 => "on",
         2 => "boost",
         _ => "off",
@@ -144,9 +144,12 @@ pub(crate) fn asked_name() -> &'static str {
 
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
-/// The mode asked for.
+/// The mode asked for; at least on while frame generation is (each
+/// generated frame adds a frame of latency, which Reflex's shorter queue
+/// takes back, as NVIDIA requires of frame generation).
 fn wanted_now() -> u8 {
-    WANTED.load(Relaxed)
+    let wanted = WANTED.load(Relaxed);
+    if wanted == Mode::Off as u8 && crate::dlssfg::asked() { Mode::On as u8 } else { wanted }
 }
 
 fn api() -> Option<&'static Api> {

@@ -130,6 +130,11 @@ static ASKED: AtomicU32 = AtomicU32::new(0);
 /// taken.
 static GAVE_UP: AtomicBool = AtomicBool::new(false);
 
+/// Frame generation is asked for and not given up for the run.
+pub(crate) fn asked() -> bool {
+    ASKED.load(Relaxed) != 0 && !GAVE_UP.load(Relaxed)
+}
+
 /// Asks for `count` generated frames to each of the title's (0: off; at
 /// most three), from the layer's settings. Taken up at the title's next
 /// present.
