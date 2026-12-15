@@ -40,6 +40,24 @@
     (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
     (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
     (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
+    // The last six tiled shadow programs: five of the sun's cascades and the see-through
+    // local-light one (128 or 256 threads: two or four console waves to a group, no LDS).
+    // Their wave-wide values steer the filtering of the whole 16 x 16 tile ("every lane's three
+    // weights are 1.0", "every lane holds the first lane's value", "some lane's sample is below
+    // 0", and in the four checkerboarded ones the wave's least and greatest depth ratio, a
+    // `WaveActiveMin` / `Max` the pairing joins from its two halves). Without a rule no exact
+    // form takes them and each 32-lane half decided for its own lanes: a tile filtered in two
+    // ways, which shows as grain in the sun's shadows. Upstream took them off lane pairs for
+    // dark tile-sized blocks on foliage, fences and clothes (larpcity PR #432); the causes found
+    // since are not in this tree (ballot dwords inside per-lane regions and lane reads of 32-63,
+    // `pairs.rs`, larpcity #5604; the tile flag byte of 2f03a2df10503cef, `code.rs`), and
+    // vodka #1197 / #1208 / #1554 run them paired on RTX cards with no blocks.
+    (0xce79e9eba7ae0348, Rule::LanePairs), // CS_ShadowRenderTiledCascadesPPPC
+    (0xfa0bd10a35bfef3c, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlphaPPPC
+    (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
+    (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
+    (0xf133e35efed2a48a, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCBPPPC
+    (0x20b78ee12ecdb57d, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCBPPPC
 
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
