@@ -545,6 +545,9 @@ pub(crate) struct Read {
     /// The title textures an entry of the call discards into UNORDERED_ACCESS and the layer
     /// then zeroes ([`zeroed_on_discard`]), each once.
     zero: Vec<usize>,
+    /// The places in `textures`, rising, of the entries that change no layout and only order
+    /// ([`Read::texture`]): what [`Read::drop_ordered`] looks at.
+    same: Vec<usize>,
 }
 
 /// A texture barrier's flag for a discard (`D3D12_TEXTURE_BARRIER_FLAG_DISCARD`).
@@ -587,6 +590,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     read.zero.clear();
+    read.same.clear();
     read.last = None;
     if groups.is_null() || count > MOST_GROUPS {
         read.keep(FULL);
@@ -699,6 +703,19 @@ impl Read {
         };
         let before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
         let after = after_side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
+        // An entry that leaves the texture in the host layout it has and discards nothing
+        // changes no layout: its sync and access are all it states. Not one of a depth
+        // texture the title writes as unordered access (the copies to and from its twin
+        // stand at its entries), and not one with a side the title names no access or no
+        // stage for, which says more than an order.
+        let same = r.flags & FLAG_DISCARD == 0
+            && before.0 == after.0
+            && !depth_unordered
+            && twin.is_none()
+            && before.1 != ACCESS_NO_ACCESS
+            && after.1 != ACCESS_NO_ACCESS
+            && before.2 != SYNC_NONE
+            && after.2 != SYNC_NONE;
         if let Some(twin) = twin {
             let [from, to] = r.layout;
             // The twin is only read/written in UNORDERED_ACCESS (and its
@@ -728,6 +745,9 @@ impl Read {
         } else if !self.zero.contains(&r.resource) {
             self.zero.push(r.resource);
         }
+        if same {
+            self.same.push(self.textures.len());
+        }
         self.textures.push(Texture {
             sync: [before.2, sync_after],
             access: [before.1, after.1],
@@ -737,6 +757,28 @@ impl Read {
             flags: r.flags,
         });
         self.says.push((at, written_layout(r.layout[1])));
+    }
+
+    /// Takes out of `textures` the entries that change no layout ([`Read::texture`]) and
+    /// whose sync and access a global barrier kept from the same call orders all of
+    /// ([`Global::covers`]): all barriers of one `Barrier` call execute together, and a
+    /// global barrier orders its accesses of every resource, this texture among them, so
+    /// such an entry is a texture barrier that does nothing. (After the list was told what
+    /// the entries state: the places in `textures` no longer match `says`.)
+    /// After MrEikka/jaxe@c3a9cd2d, crates/jaxe-gpu/src/barriers.rs (`noop_tex_drop`).
+    fn drop_ordered(&mut self) {
+        if self.kept.is_empty() {
+            self.same.clear();
+            return;
+        }
+        // (from the last: an entry moved into a place taken out was looked at already)
+        while let Some(at) = self.same.pop() {
+            let t = &self.textures[at];
+            let g = Global { sync: t.sync, access: t.access };
+            if self.kept.iter().any(|k| k.covers(&g)) {
+                self.textures.swap_remove(at);
+            }
+        }
     }
 
     /// One entry of a group: kept, dropped (SyncBefore or SyncAfter NONE),
@@ -914,7 +956,8 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 /// [`Read::keep`]) and its texture entries as texture barriers (nothing
 /// when no entry is left), with the copies of depth textures' twins ahead
 /// of and behind it ([`Read::twins`]). The list is told what the entries
-/// say of each texture (`HostList::stated_all`). Gives the title textures the caller zeroes
+/// say of each texture (`HostList::stated_all`), those not recorded too
+/// ([`Read::drop_ordered`]). Gives the title textures the caller zeroes
 /// behind the call ([`zeroed_on_discard`]; none allocates nothing).
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> Vec<usize> {
     thread_local! {
@@ -928,6 +971,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> Ve
                 read.textures.iter().zip(&read.says).map(|(texture, &(at, says))| (&copies[at], texture.sub, texture.layout[1], says)),
             );
         }
+        read.drop_ordered();
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
