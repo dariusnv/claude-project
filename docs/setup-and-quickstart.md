@@ -17,6 +17,7 @@ Larp\
 ├── 2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat
 ├── 2b-Optional-Defender-Exclusion-RunAsAdmin.bat
 ├── 4-Play-SeriesX-Gamepad-Xbox.bat
+├── 5-Bench-SeriesX-Gamepad-Xbox.bat   optional: bench mode (see launchers\README.md)
 ├── mods\                      optional (see controls-and-input.md)
 └── bin\
     ├── larp.exe               target\release\larp.exe from the build

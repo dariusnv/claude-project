@@ -62,6 +62,13 @@ enum Command {
         /// whether named or not.
         #[arg(long, value_enum)]
         console: Option<Console>,
+        /// Bench mode: run without the shortcuts the "4-Gate Benchmark
+        /// Integrity" check names (draws skipped while pipelines compile,
+        /// ray-tracing dispatches dropped, waits passed at a present, loops
+        /// and mesh dispatches cut short) and log each gate's counters.
+        /// Slower, and it may stutter; for benchmark runs, not for play.
+        #[arg(long)]
+        bench: bool,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -95,8 +102,11 @@ fn main() -> Result<()> {
             exe,
             execute,
             console: _,
+            bench,
             title_args,
         } => {
+            // Before anything is translated, recorded or made.
+            larp_hle::modules::d3d12x::set_bench(bench);
             if execute {
                 mods::load_mods();
             }
