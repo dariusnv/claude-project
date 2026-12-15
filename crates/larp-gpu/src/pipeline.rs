@@ -71,6 +71,10 @@ pub(crate) struct Shader {
     builder: OnceLock<bool>,
     /// Whether its code can store anything ([`Shader::stores_anything`]).
     stores_any: OnceLock<bool>,
+    /// Whether it draws the title's shadows, by its program's name
+    /// ([`program_name`]): its pipelines are waited for, never skipped
+    /// while they are made (`make::Pending::lasting`).
+    pub(crate) shadow: bool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -104,9 +108,22 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 rules: OnceLock::new(),
                 builder: OnceLock::new(),
                 stores_any: OnceLock::new(),
+                shadow: program_name(bytes).is_some_and(|n| n.contains("Shadow")),
             })
         })
         .clone()
+}
+
+/// The program name a shader container carries (`group:Name_hash`, ending
+/// in `_Wrapped` in the container).
+fn program_name(container: &[u8]) -> Option<&str> {
+    const END: &[u8] = b"_Wrapped";
+    let at = container.windows(END.len()).position(|w| w == END)?;
+    let start = container[..at]
+        .iter()
+        .rposition(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b':'))
+        .map_or(0, |i| i + 1);
+    (at - start >= 4).then(|| std::str::from_utf8(&container[start..at]).ok()).flatten()
 }
 
 /// A translated shader and the console resources its code reads.
@@ -267,6 +284,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         rules: OnceLock::new(),
         builder: OnceLock::new(),
         stores_any: OnceLock::new(),
+        shadow: first.shadow,
     }))
 }
 

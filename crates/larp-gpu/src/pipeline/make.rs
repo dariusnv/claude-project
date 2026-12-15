@@ -220,7 +220,10 @@ impl Pending {
         let key = key_of_described(shaders.iter().map(|s| (s.stage, s.hash.as_str())), described);
         let computes = matches!(shaders.as_slice(), [only] if only.stage == "compute");
         let lasting = computes
-            || shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()));
+            || shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+            // The title's shadows: a far cascade is drawn once and kept, so a
+            // caster skipped there stays missing (vodka #2061).
+            || shaders.iter().any(|s| s.shadow);
         Pending {
             shaders,
             computes,
@@ -415,8 +418,9 @@ impl Pending {
 
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped: a dispatch's
-    /// results are read by later passes and frames, and the title's
-    /// decoration bake draws its characters' skin once, while it loads.
+    /// results are read by later passes and frames, the title's
+    /// decoration bake draws its characters' skin once, while it loads, and
+    /// its far shadow cascades are drawn once and kept ([`Shader::shadow`]).
     fn lasting(&self) -> bool {
         self.lasting
     }
