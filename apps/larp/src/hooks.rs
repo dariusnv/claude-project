@@ -60,13 +60,19 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Computes the 2 MiB-aligned UI memory pool size for two `w x h` interface
-/// plane surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`,
-/// 128x128 px/tile) UI targets. The title asserts at `+0x247AF2D` that at most
-/// `0x1FFFFF` bytes remain unused in this pool (Issues #7 & #14).
+/// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
+/// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
+/// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
+/// remain unused in this pool (Issues #7 & #14).
 pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
-    let surface_64k = u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 65_536;
-    let total = surface_64k * 4;
+    ui_pool_bytes_for_layout((3840, 2160), (w, h))
+}
+
+pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -> u32 {
+    let surface_64k = |(width, height): (u32, u32)| -> u64 {
+        u64::from(width.div_ceil(128)) * u64::from(height.div_ceil(128)) * 65_536
+    };
+    let total = surface_64k(legacy) * 2 + surface_64k(output) * 2;
     total.next_multiple_of(2 << 20) as u32
 }
 
@@ -78,8 +84,8 @@ const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f
 /// custom output resolution is requested, preventing the `+0x247AF2D`
 /// (`exit -2147483645`) assert at `System Init`. The Series S's own pool is
 /// for its 1920x1080 output under a 3840x2160 interface plane; a requested
-/// size puts the plane at that size (`larp_hle::settings`), 3840x2160
-/// leaves it as it is, and [`ui_pool_bytes_for`] is the pool of both.
+/// size keeps the plane at 3840x2160 (`larp_hle::settings`), and
+/// [`ui_pool_bytes_for`] is the pool of that plane and the requested output.
 pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
     const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
     const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)

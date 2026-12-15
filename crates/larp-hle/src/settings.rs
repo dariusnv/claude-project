@@ -498,15 +498,13 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 let (w, h) = size_of(v);
                 write(block, width_at, Kind::U32, f64::from(w));
                 write(block, height_at, Kind::U32, f64::from(h));
-                // Below 4K (e.g. 2560x1440 or 1920x1080 on Series X), turn on the title's
-                // separate interface plane (+0x638) at the output size (+0x63C/+0x640), so
-                // HUD/menus scale properly and match the patched UI memory pool (Issues #7,
-                // #14). At the output size rather than 4K, the interface is drawn at the
-                // pixels shown instead of at 4K and scaled down at every present.
+                // When rendering below 4K (e.g. 2560x1440 or 1920x1080 on Series X), enable
+                // the title's legacy 4K UI layout flag (+0x638) and size (+0x63C/+0x640) so
+                // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
                 if (w, h) != (3840, 2160) {
                     write(block, 0x638, Kind::Bool, 1.0);
-                    write(block, 0x63C, Kind::U32, f64::from(w));
-                    write(block, 0x640, Kind::U32, f64::from(h));
+                    write(block, 0x63C, Kind::U32, 3840.0);
+                    write(block, 0x640, Kind::U32, 2160.0);
                 }
             }
             Target::UpscalerScale
