@@ -42,8 +42,9 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
 /// One thing a waiting queue holds back.
 enum Held {
-    /// The queue waits for the fence to reach the value.
-    Wait(crate::fence::FenceRef, u64),
+    /// The queue waits for the fence to reach a value (or to have reached
+    /// it since the wait was made: a later signal may rewind it).
+    Wait(crate::fence::FenceWait),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -286,9 +287,7 @@ fn drain_held(presenting: Option<usize>) {
             loop {
                 let met = match held.front() {
                     None => break,
-                    Some(Held::Wait(fence, value))
-                        if !force && crate::fence::value(fence.as_this()) < *value =>
-                    {
+                    Some(Held::Wait(wait)) if !force && !wait.met() => {
                         break;
                     }
                     Some(Held::Value(wait)) => match value_met(wait) {
@@ -330,8 +329,8 @@ fn drain_held(presenting: Option<usize>) {
                                 let mut gate_after = [0u64; 2];
                                 let can_merge = loop {
                                     match held.get(peek) {
-                                        Some(Held::Wait(fence, value)) => {
-                                            if !force && crate::fence::value(fence.as_this()) < *value {
+                                        Some(Held::Wait(wait)) => {
+                                            if !force && !wait.met() {
                                                 break false;
                                             }
                                             peek += 1;
@@ -736,14 +735,18 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     if !this.is_null() {
-        let now = crate::fence::value(fence);
         let behind = {
             let mut held = lock(&queue(this).held);
-            let behind = !held.is_empty() || now < value;
-            if behind {
-                held.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), value));
+            // (Read with `held` taken: a drain between the read and the
+            // lock could have emptied it.)
+            let now = crate::fence::value(fence);
+            let behind = !held.is_empty();
+            if (behind || now < value)
+                && let Some(wait) = crate::fence::FenceWait::register(fence, value, behind)
+            {
+                held.push_back(Held::Wait(wait));
             }
-            behind
+            !held.is_empty()
         };
         if behind {
             {
