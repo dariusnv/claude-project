@@ -1174,6 +1174,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
                 while let Ok((bytes, batch)) = rx.recv() {
+                    let _span = crate::prof::span(crate::prof::Site::Reaper);
                     drop(batch);
                     if bytes != 0 {
                         REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
@@ -4826,6 +4827,7 @@ fn lander() {
             }
             std::mem::take(&mut line.landed)
         };
+        let _span = crate::prof::span(crate::prof::Site::Land);
         for (lists, order) in landed {
             crate::list::recycle(lists, &order);
         }
@@ -4845,6 +4847,7 @@ fn late_helper() {
             }
             line.poke = false;
         }
+        let _span = crate::prof::span(crate::prof::Site::LateWait);
         crate::queue::release_held(crate::queue::Releaser::Helper);
     }
 }
@@ -4924,7 +4927,10 @@ fn relay_worker() {
             line.take_ready(completed, &mut items)
         };
         match next {
-            Ok(()) => host.relay_land(&mut items, &mut fetch),
+            Ok(()) => {
+                let _span = crate::prof::span(crate::prof::Site::Relay);
+                host.relay_land(&mut items, &mut fetch);
+            }
             Err((queue, target)) => {
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {

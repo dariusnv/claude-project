@@ -1054,6 +1054,7 @@ impl<T: Send + 'static> Ahead<T> {
         let run = move || {
             let mut said = false;
             while let Ok(thing) = from.recv() {
+                let _span = crate::prof::span(crate::prof::Site::Ahead);
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err()
                     && !std::mem::replace(&mut said, true)
                 {
@@ -2073,8 +2074,10 @@ fn send_detile(job: Job) -> Result<(), Job> {
                 // — its record stops sending readers to wait
                 // ([`detile_failed`]), its bytes are back, and its
                 // landing is told.
+                let span = crate::prof::span(crate::prof::Site::Detile);
                 let landed =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_detile(&job))).is_ok();
+                drop(span);
                 if !landed {
                     detile_failed(job.handle);
                 }

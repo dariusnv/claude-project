@@ -34,6 +34,8 @@ $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 Copy-Item -Recurse (Join-Path $larp 'save') (Join-Path $larp "backups\$stamp-pre-experiment-$($commit.Split(' ')[0])\save")
 
 Copy-Item (Join-Path $target 'release\larp.exe') $bin -Force
+# The spike profiler (crates\larp-gpu\src\prof.rs) names the stacks it writes from it.
+Copy-Item (Join-Path $target 'release\larp.pdb') $bin -Force
 $shaders = Join-Path $bin 'shader-replace'
 if (Test-Path $shaders) { Remove-Item -Recurse -Force $shaders }
 Copy-Item -Recurse (Join-Path $repo 'target\shader-replace') $shaders

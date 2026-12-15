@@ -283,6 +283,7 @@ fn returner() -> Option<&'static std::sync::mpsc::Sender<(usize, Vec<u64>)>> {
             .name("larp-slot-return".into())
             .spawn(move || {
                 while let Ok((push, ready)) = rx.recv() {
+                    let _span = crate::prof::span(crate::prof::Site::SlotReturn);
                     finish_send(push, ready);
                 }
             })

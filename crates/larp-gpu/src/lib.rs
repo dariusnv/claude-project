@@ -56,6 +56,7 @@ pub mod list;
 pub mod object;
 pub mod overlay;
 pub mod perf;
+mod prof;
 mod output_mode;
 pub mod pipeline;
 mod primitive;

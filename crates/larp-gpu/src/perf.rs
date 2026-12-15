@@ -54,7 +54,7 @@ pub(crate) enum Work {
     /// The title sleeping on its frame clock: not the layer's work.
     Pace,
 }
-const WORKS: usize = 10;
+pub(crate) const WORKS: usize = 10;
 /// The layer's kinds of work in the order of the file's columns.
 const LAYER: [(Work, &str); 9] = [
     (Work::Draw, "draw"),
@@ -123,11 +123,13 @@ pub(crate) struct Timer {
 
 pub(crate) fn time(work: Work) -> Timer {
     let outer = LOCAL.with(|l| l.nested.replace(0));
-    Timer { work, start: ticks(), outer }
+    let start = ticks();
+    crate::prof::open(work as usize, start);
+    Timer { work, start, outer }
 }
 
 /// The time-stamp counter.
-fn ticks() -> u64 {
+pub(crate) fn ticks() -> u64 {
     // SAFETY: reads the time-stamp counter, which every x86-64 has.
     unsafe { std::arch::x86_64::_rdtsc() }
 }
@@ -138,13 +140,16 @@ pub(crate) fn timed(work: Work, what: Count) -> Timer {
         add(&l.counts[what as usize], 1);
         l.nested.replace(0)
     });
-    Timer { work, start: ticks(), outer }
+    let start = ticks();
+    crate::prof::open(work as usize, start);
+    Timer { work, start, outer }
 }
 
 impl Drop for Timer {
     fn drop(&mut self) {
         let now = ticks();
         let spent = now.saturating_sub(self.start);
+        crate::prof::close(self.work as usize, self.start, now);
         LOCAL.with(|l| {
             add(&l.ticks[self.work as usize], spent.saturating_sub(l.nested.get()));
             l.nested.set(self.outer + spent);
@@ -170,6 +175,10 @@ fn flush(l: &Local, now: u64) {
 }
 
 struct Row {
+    /// The frame's number and the time-stamp counter at its end, for the
+    /// spike profiler (`crate::prof`).
+    index: u64,
+    end_tsc: u64,
     end: Instant,
     frame: Duration,
     /// The process's cycles and the time-stamp counter's ticks over the
@@ -192,6 +201,7 @@ pub fn start(dir: &Path) {
     match std::thread::Builder::new().name("larp-perf".into()).spawn(move || write(&path, rows)) {
         Ok(_) => {
             let _ = LOG.set(send);
+            crate::prof::start();
         }
         Err(e) => tracing::warn!(error = %e, "frame log: no thread to write it"),
     }
@@ -201,6 +211,7 @@ pub fn start(dir: &Path) {
 pub(crate) fn frame() {
     let (now, tsc) = (Instant::now(), ticks());
     LOCAL.with(|l| flush(l, tsc));
+    let index = crate::prof::frame_end();
     let hud = crate::hud::shown();
     let log = LOG.get();
     if log.is_none() && !hud {
@@ -212,7 +223,7 @@ pub(crate) fn frame() {
     let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((now, cycles, tsc));
     if let Some((then, cycles_then, tsc_then)) = last {
         let (cycles, tsc) = (cycles - cycles_then, tsc - tsc_then);
-        let row = Row { end: now, frame: now - then, cycles, tsc, ticks: spent, counts };
+        let row = Row { index, end_tsc: tsc, end: now, frame: now - then, cycles, tsc, ticks: spent, counts };
         if hud {
             crate::hud::frame(now, sample(&row));
         }
@@ -283,6 +294,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
         }
     };
     println!("perf           frame log: {}", path.display());
+    let mut spikes = crate::prof::Spikes::new(path.with_extension("spikes.txt"));
     let mut out = std::io::BufWriter::new(file);
     let layer: Vec<String> = LAYER.iter().map(|(_, name)| format!("{name}_ms")).collect();
     let _ = writeln!(out, "frame,t_s,frame_ms,pace_ms,busy_ms,cpu_ms,{},{}", layer.join(","), COUNTED_NAMES.join(","));
@@ -307,6 +319,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
         let busy = (frame - work[Work::Pace as usize]).max(0.0);
         let cpu = row.cycles as f64 / per_ms;
         let at = row.end - began;
+        spikes.row(row.index, row.end_tsc, frame, busy, at.as_secs_f64(), per_ms);
         let _ = write!(out, "{},{:.3},{frame:.3},{:.3},{busy:.3},{cpu:.3}", session.len() + 1, at.as_secs_f64(), work[Work::Pace as usize]);
         for (w, _) in LAYER {
             let _ = write!(out, ",{:.3}", work[w as usize]);

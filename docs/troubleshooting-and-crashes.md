@@ -11,6 +11,8 @@ When the game ends with an error, the launcher window stays open (`Press any key
 
 Every start writes one row per frame to `Larp\logs\perf-<date>-<time>.csv` (the log's `perf           frame log:` line names the file). Every 10 seconds the log gets a `perf           10 s:` line for that stretch, and every minute a `perf           session` line for the whole session: frame rate, 1% low and 0.1% low (the rate of the 99th and 99.9th percentile frame time), frame and busy time percentiles, and how many frames took longer than 33.3 ms. To compare two builds, play the same stretch of the game with each and compare the session lines and the CSVs.
 
+Beside it, `perf-<date>-<time>.spikes.txt` holds a block for each late frame (longer than 1.4 times the median of the 30 before it, and by more than 4 ms): for each of the layer's threads, its time by kind of work in that frame against the 8 frames before, how many and the longest; its pieces of work of 0.1 ms or more; and the call stacks sampled in the frame (one thread inside the layer's work every 2 ms), named from `larp.pdb` beside `larp.exe`. Every minute a summary follows: where the samples of the late frames were, against all samples. The file appears at the first late frame.
+
 | Column | Meaning |
 |---|---|
 | `frame`, `t_s` | Frame number and seconds since the first frame. |

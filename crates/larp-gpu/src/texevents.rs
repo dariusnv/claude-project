@@ -1191,6 +1191,7 @@ fn send_late(late: &Arc<Late>) {
                         q.pop_front()
                     };
                     if let Some(late) = next {
+                        let _span = crate::prof::span(crate::prof::Site::Textures);
                         read_late(&late, false);
                     }
                 }
