@@ -5269,7 +5269,7 @@ impl Host {
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that. Those are given back, for
     /// the caller to send once the submission's texture uploads are on the
-    /// graphics queue ([`Host::readback_send`]).
+    /// graphics queue ([`Host::readback_list`]).
     ///
     /// Drains disjoint `pieces_send` and `small_send` (non-readback)
     /// copies into a single `copy_send_refs` submission with zero
@@ -5350,12 +5350,13 @@ impl Host {
     }
 
     /// The readback objects' bytes [`Host::small_and_heap_send`] gave back
-    /// for submission `number`, in the order they were taken: on the
-    /// graphics queue, behind the submission's texture uploads as they
-    /// always were.
-    fn readback_send(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>) {
+    /// for submission `number`, in the order they were taken, as a closed
+    /// list for the graphics queue: [`Host::texture_send`] sends it behind
+    /// the submission's texture uploads, as they always went, in the same
+    /// call. `None` for none.
+    fn readback_list(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>) -> Option<ID3D12CommandList> {
         if owned.is_empty() {
-            return;
+            return None;
         }
         self.graphics_send();
         let Some((lease, list)) = self.small_list() else {
@@ -5363,25 +5364,22 @@ impl Host {
         };
         // SAFETY: the list's last submission finished; live buffers (held
         // with the list until this one has).
-        let sent = unsafe {
-            (|| -> windows::core::Result<()> {
+        let closed = unsafe {
+            (|| -> windows::core::Result<ID3D12CommandList> {
                 scoped_uav_barriers(&list, owned.iter().map(|send| &send.copy.buffer));
                 for send in &owned {
                     for (at, offset, len) in send.copies() {
                         list.CopyBufferRegion(&send.copy.buffer, at, &*send.upload, offset, len);
                     }
                 }
-                (|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })()?;
-                Ok(())
+                list.Close()?;
+                list.cast()
             })()
         };
-        if let Err(e) = sent {
-            fail(format_args!("readback objects' bytes could not be sent up ({e})"));
-        }
+        let closed = match closed {
+            Ok(closed) => closed,
+            Err(e) => fail(format_args!("readback objects' bytes could not be sent up ({e})")),
+        };
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
         let mut retired_bytes: usize = 0;
@@ -5396,6 +5394,7 @@ impl Host {
             retire_release(retired_bytes, retired_up);
         }
         keep_small(number, (lease, list), held);
+        Some(closed)
     }
 
     /// A list of the copy queue's for [`Host::copy_send`], open on one of
@@ -5567,25 +5566,29 @@ impl Host {
     /// events wrote are made, but those held on what they showed
     /// (`crate::texevents::hold`); then the held slots whose texture's
     /// copy now runs before every list that may read them, or whose texture
-    /// left the registry.
-    fn texture_send(&self, number: u64) {
+    /// left the registry. Behind the textures' lists, in the same call: the
+    /// readback objects' bytes `readbacks` ([`Host::readback_list`]).
+    fn texture_send(&self, number: u64, readbacks: Vec<crate::shadow::OwnedSend>) {
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         let (first, handles) = self.mips_send(number);
         let second = crate::texevents::take().and_then(|drained| self.texture_drain(number, drained));
-        // The two lists go to the queue in one call, in their order: nothing
+        // The readback objects' bytes go behind the texture uploads, as
+        // they always went (MrEikka/jaxe@c3a9cd2d, crates/jaxe-gpu/src/host.rs:
+        // the readback list through `layer_execute`).
+        let third = self.readback_list(number, readbacks);
+        // The lists go to the queue in one call, in their order: nothing
         // is sent between them, and each call into the queue is a round
         // through the driver whatever the number of its lists.
-        let lists = [first, second];
-        let both = match (&lists[0], &lists[1]) {
-            (None, None) => &lists[..0],
-            (Some(_), None) => &lists[..1],
-            (None, Some(_)) => &lists[1..],
-            (Some(_), Some(_)) => &lists[..],
-        };
-        if !both.is_empty() {
+        let mut lists = [const { None }; 3];
+        let mut count = 0;
+        for list in [first, second, third].into_iter().flatten() {
+            lists[count] = Some(list);
+            count += 1;
+        }
+        if count != 0 {
             // SAFETY: closed lists and our queue.
-            unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(both) };
+            unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&lists[..count]) };
         }
         // A loaded handle's upload is on the queue ahead of anything sent
         // from here on (`crate::mips::level_image`, which reads the card's
@@ -7958,8 +7961,7 @@ impl Host {
         // submission are sent so the copy queue completes and signals
         // concurrently with texture/sparse/card_before/Touch::of prep work.
         self.signal_copies();
-        self.texture_send(this_submission);
-        self.readback_send(this_submission, readbacks);
+        self.texture_send(this_submission, readbacks);
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
