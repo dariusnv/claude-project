@@ -222,8 +222,9 @@ pub(crate) fn frame() {
     let cycles = process_cycles();
     let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((now, cycles, tsc));
     if let Some((then, cycles_then, tsc_then)) = last {
+        let end_tsc = tsc;
         let (cycles, tsc) = (cycles - cycles_then, tsc - tsc_then);
-        let row = Row { index, end_tsc: tsc, end: now, frame: now - then, cycles, tsc, ticks: spent, counts };
+        let row = Row { index, end_tsc, end: now, frame: now - then, cycles, tsc, ticks: spent, counts };
         if hud {
             crate::hud::frame(now, sample(&row));
         }
@@ -286,6 +287,14 @@ struct Sums {
 }
 
 fn write(path: &Path, rows: mpsc::Receiver<Row>) {
+    // Keep log formatting and symbol lookup below all title and layer threads.
+    // SAFETY: pseudo-handle of the current thread.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    }
     let file = match std::fs::File::create(path) {
         Ok(file) => file,
         Err(e) => {
@@ -308,6 +317,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
             Ok(row) => row,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let _ = out.flush();
+                spikes.flush();
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -349,6 +359,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
         }
         if flushed.elapsed() >= Duration::from_secs(1) {
             let _ = out.flush();
+            spikes.flush();
             flushed = Instant::now();
         }
     }

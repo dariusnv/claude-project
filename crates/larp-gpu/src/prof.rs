@@ -141,6 +141,7 @@ struct Log {
 }
 
 /// A thread's work in one frame.
+#[derive(Clone, Copy)]
 struct Sums {
     frame: u64,
     /// The thread's processor time since its sums before, in ticks.
@@ -623,14 +624,19 @@ struct Late {
 }
 
 /// Where samples were: all of them, and those of late frames ([`place`]).
-type Places = HashMap<Vec<u64>, u32>;
+type Places = HashMap<[u64; 5], u32>;
 
 /// Where a sample was: its innermost frame and the four innermost in
-/// larp.exe itself (`exe`), where the layer's code is.
-fn place(s: &Sample, exe: &std::ops::Range<u64>) -> Vec<u64> {
+/// larp.exe itself (`exe`), where the layer's code is (zero-padded).
+fn place(s: &Sample, exe: &std::ops::Range<u64>) -> [u64; 5] {
     let frames = &s.frames[..s.len];
-    let mut place = vec![frames[0]];
-    place.extend(frames[1..].iter().filter(|a| exe.contains(a)).take(4));
+    let mut place = [0u64; 5];
+    if let Some(&first) = frames.first() {
+        place[0] = first;
+    }
+    for (slot, &a) in place[1..].iter_mut().zip(frames[1..].iter().filter(|a| exe.contains(a))) {
+        *slot = a;
+    }
     place
 }
 
@@ -660,6 +666,7 @@ pub(crate) struct Spikes {
     times: VecDeque<f64>,
     late: VecDeque<Late>,
     names: Names,
+    thread_names: HashMap<u32, String>,
     exe: std::ops::Range<u64>,
     all: Places,
     in_late: Places,
@@ -676,6 +683,7 @@ impl Spikes {
             times: VecDeque::new(),
             late: VecDeque::new(),
             names: Names { ready: false, known: HashMap::new() },
+            thread_names: HashMap::new(),
             exe: exe_range(),
             all: HashMap::new(),
             in_late: HashMap::new(),
@@ -733,6 +741,12 @@ impl Spikes {
         self.out.as_mut()
     }
 
+    pub(crate) fn flush(&mut self) {
+        if let Some(out) = self.out.as_mut() {
+            let _ = out.flush();
+        }
+    }
+
     fn write_late(&mut self, late: &Late) {
         let end = |i: u64| self.ends.iter().find(|e| e.0 == i).map(|e| e.1);
         let (Some(from), Some(to)) = (end(late.index.wrapping_sub(1)), end(late.index)) else { return };
@@ -745,15 +759,32 @@ impl Spikes {
         let known = threads().clone();
         let mut events = Vec::new();
         for thread in &known {
-            let log = thread.log();
-            for e in log.events.iter().filter(|e| e.start < to && e.start + e.ticks > from) {
-                events.push((thread.id, *e));
-            }
-            let Some(now) = log.frames.iter().find(|s| s.frame == late.index) else { continue };
-            let before: Vec<&Sums> =
-                log.frames.iter().filter(|s| s.frame < late.index && s.frame + 8 >= late.index).collect();
+            // Copy this thread's matching events and frame sums and drop its lock
+            // immediately before formatting or querying thread descriptions.
+            let (now, before) = {
+                let log = thread.log();
+                for e in log.events.iter().filter(|e| e.start < to && e.start + e.ticks > from) {
+                    events.push((thread.id, *e));
+                }
+                let Some(now) = log.frames.iter().find(|s| s.frame == late.index).copied() else { continue };
+                let mut before = [None::<Sums>; 8];
+                let mut n_before = 0usize;
+                for s in log.frames.iter().filter(|s| s.frame < late.index && s.frame + 8 >= late.index) {
+                    if n_before < before.len() {
+                        before[n_before] = Some(*s);
+                        n_before += 1;
+                    }
+                }
+                (now, (before, n_before))
+            };
+            let (before, n_before) = before;
+            let before = &before[..n_before];
             let mean = |f: &dyn Fn(&Sums) -> f64| {
-                if before.is_empty() { 0.0 } else { before.iter().map(|s| f(s)).sum::<f64>() / before.len() as f64 }
+                if before.is_empty() {
+                    0.0
+                } else {
+                    before.iter().flatten().map(f).sum::<f64>() / before.len() as f64
+                }
             };
             let mut rows: Vec<(f64, String)> = (0..SITES)
                 .filter_map(|i| {
@@ -776,9 +807,9 @@ impl Spikes {
                 continue;
             }
             rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let name = self.thread_names.entry(thread.id).or_insert_with(|| thread_name(thread));
             text += &format!(
-                "  {}: processor {:.2} ms (before {:.2})\n",
-                thread_name(thread),
+                "  {name}: processor {:.2} ms (before {:.2})\n",
                 ms(now.cycles),
                 mean(&|s| ms(s.cycles))
             );
@@ -801,32 +832,34 @@ impl Spikes {
                 );
             }
         }
-        let mut stacks: HashMap<(u32, Vec<u64>), u32> = HashMap::new();
-        for s in taken().iter().filter(|s| s.tsc > from && s.tsc <= to) {
-            *stacks.entry((s.thread, s.frames[..s.len].to_vec())).or_default() += 1;
-            *self.in_late.entry(place(s, &self.exe)).or_default() += 1;
+        let mut stacks: HashMap<(u32, [u64; DEPTH], usize), u32> = HashMap::new();
+        {
+            let taken = taken();
+            for s in taken.iter().filter(|s| s.tsc > from && s.tsc <= to) {
+                *stacks.entry((s.thread, s.frames, s.len)).or_default() += 1;
+                *self.in_late.entry(place(s, &self.exe)).or_default() += 1;
+            }
         }
         if !stacks.is_empty() {
             let mut stacks: Vec<_> = stacks.into_iter().collect();
             stacks.sort_by(|a, b| b.1.cmp(&a.1));
             text += "  stacks sampled (innermost first):\n";
-            for ((id, frames), n) in stacks {
-                text += &format!("    x{n} thread {id}: {}\n", self.names.stack(&frames));
+            for ((id, frames, len), n) in stacks {
+                text += &format!("    x{n} thread {id}: {}\n", self.names.stack(&frames[..len]));
             }
         }
         if let Some(out) = self.file() {
             let _ = out.write_all(text.as_bytes());
-            let _ = out.flush();
         }
     }
 
     fn write_summary(&mut self, at: f64) {
         let total = |p: &Places| p.values().map(|&n| u64::from(n)).sum::<u64>().max(1) as f64;
         let (all, late) = (total(&self.all), total(&self.in_late));
-        let mut places: Vec<(&Vec<u64>, u32)> = self.in_late.iter().map(|(k, &n)| (k, n)).collect();
+        let mut places: Vec<(&[u64; 5], u32)> = self.in_late.iter().map(|(k, &n)| (k, n)).collect();
         places.sort_by(|a, b| b.1.cmp(&a.1));
-        let places: Vec<(Vec<u64>, u32, u32)> =
-            places.into_iter().take(15).map(|(k, n)| (k.clone(), n, self.all.get(k).copied().unwrap_or(0))).collect();
+        let places: Vec<([u64; 5], u32, u32)> =
+            places.into_iter().take(15).map(|(k, n)| (*k, n, self.all.get(k).copied().unwrap_or(0))).collect();
         let mut text = format!(
             "\n## {:.1} min, {} late frames: where the samples in them were ({} samples; the innermost frame, then the innermost four of larp.exe), against all samples ({})\n",
             at / 60.0,
@@ -835,11 +868,12 @@ impl Spikes {
             all
         );
         for (k, n, a) in places {
+            let len = k.iter().position(|&addr| addr == 0).unwrap_or(k.len());
             text += &format!(
                 "  {:5.1}% late, {:5.1}% all: {}\n",
                 f64::from(n) * 100.0 / late,
                 f64::from(a) * 100.0 / all,
-                self.names.stack(&k)
+                self.names.stack(&k[..len])
             );
         }
         if let Some(out) = self.file() {
