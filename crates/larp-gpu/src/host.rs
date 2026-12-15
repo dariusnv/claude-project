@@ -3695,30 +3695,30 @@ impl Touch {
 /// what both do there is the title's commands, ordered by its fences as on
 /// the console.
 fn meet(a: &Touch, b: &Touch) -> bool {
-    let mut order = false;
+    // The first reason found answers: the cheapest asked first.
+    if !a.card.is_empty() && !b.card.is_empty() {
+        return true;
+    }
     for (k, u) in &a.textures {
         let Some(v) = b.textures.get(k) else { continue };
         if u.write || v.write || u.bracket || v.bracket {
-            order = true;
+            return true;
         }
     }
     for (x, y) in [(a, b), (b, a)] {
         for (k, w) in &x.writes {
             if y.reads.get(k).is_some_and(|r| ranges_meet(r, w)) || y.writes.get(k).is_some_and(|r| ranges_meet(r, w)) {
-                order = true;
+                return true;
             }
             if y.steps.get(k).is_some_and(|r| ranges_meet(r, w)) || y.card.contains(k) || y.fills.contains(k) {
-                order = true;
+                return true;
             }
         }
         if x.fills.iter().any(|k| y.card.contains(k)) {
-            order = true;
+            return true;
         }
     }
-    if !a.card.is_empty() && !b.card.is_empty() {
-        order = true;
-    }
-    order
+    false
 }
 
 /// The textures of submission `t` that the layer takes to a copy layout
