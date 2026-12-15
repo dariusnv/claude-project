@@ -148,9 +148,6 @@ pub(crate) struct Shape {
     /// detiling is handed (the whole layout where the levels are one run
     /// per slice).
     size: usize,
-    /// The pieces of those bytes read from title memory, (offset, length):
-    /// one run from 0. The rest of the `size` bytes is not read.
-    runs: Vec<(u64, u64)>,
     /// The bytes of the levels shown: the entry's range.
     len: u64,
     /// The host texture's description (the title's from `base` on).
@@ -186,21 +183,13 @@ impl Shape {
 
     /// Whether the levels it shows, at `start`, meet `[from, to)`.
     fn meets(&self, start: u64, from: u64, to: u64) -> bool {
-        if self.runs.len() > 1 {
-            self.runs.iter().any(|&(at, len)| start + at < to && start + at + len > from)
-        } else {
-            start < to && start + self.len.max(1) > from
-        }
+        start < to && start + self.len.max(1) > from
     }
 
     /// How far past its start the levels it shows reach: no range from
     /// there on meets them ([`Shape::meets`]).
     fn span(&self) -> u64 {
-        if self.runs.len() > 1 {
-            self.runs.iter().map(|&(at, len)| at + len).max().unwrap_or(0)
-        } else {
-            self.len.max(1)
-        }
+        self.len.max(1)
     }
 }
 
@@ -337,14 +326,13 @@ fn make_shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Shape> {
     let held = if shown && (layout.bytes_from(first) < layout.size || handle) { first } else { 0 };
     let base = held;
     let size = layout.bytes_from(held);
-    let (size, runs) = (size as usize, vec![(0, size)]);
+    let size = size as usize;
     let len = crate::resource::placed_bytes_from(key, first).unwrap_or(size as u64);
     Some(Shape {
         base,
         held,
         levels: mips - base,
         size,
-        runs,
         len,
         desc: crate::resource::placed_desc_from(key, base, mips),
         footprints: OnceLock::new(),
@@ -382,8 +370,6 @@ pub(crate) struct Hosted {
     /// not drained yet): a list of a submission before it may run before
     /// the copy ([`hold`]).
     sent: AtomicU64,
-    /// Copies into it queued and not drained yet.
-    queued: std::sync::atomic::AtomicU32,
     /// Its entry left the registry (released, or replaced by a later event
     /// at its address): a slot held for it is decided again ([`due`]). A
     /// mip handle's texture may be the entry of several handles at once, and
@@ -657,7 +643,6 @@ impl Hosted {
             make_lock: Mutex::new(()),
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
-            queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
             early: Early::new(),
@@ -1162,7 +1147,7 @@ fn read_late(late: &Late, by_drain: bool) {
         settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
         return;
     };
-    let detiled = with_runs(late.address, late.shape.size, &late.shape.runs, |tiled| {
+    let detiled = with_runs(late.address, late.shape.size, &[(0, late.shape.size as u64)], |tiled| {
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
     let counted = if by_drain { 0 } else { f.total };
@@ -1372,11 +1357,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     let mut want = want;
     let mut create = None;
     if matches!(want, Want::Arena) {
-        let guard = match CREATE.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => CREATE.lock().unwrap_or_else(|e| e.into_inner()),
-        };
+        let guard = CREATE.lock().unwrap_or_else(|e| e.into_inner());
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
@@ -1639,7 +1620,6 @@ pub(crate) fn placed(view: &View) {
             told(address);
         }
         // Under the registry's lock: the queue's order is the registry's.
-        late.hosted.queued.fetch_add(1, Relaxed);
         with_queue(|q| q.enqueue(Pending { late: late.clone(), address }));
         send_late(&late);
         replaced
@@ -2332,7 +2312,7 @@ pub(crate) fn slot_freed(handle: u64) {
         if !freed.contains_key(&handle)
             && let Some(hosted) = showed
         {
-            freed.insert(handle, Freed { showed: hosted });
+            freed.insert(handle, hosted);
             FREED_COUNT.fetch_add(1, Relaxed);
         }
     });
@@ -2362,20 +2342,16 @@ pub(crate) fn slot_returning(handle: u64) {
 /// A title slot the title freed ([`slot_freed`]) while it showed a texture
 /// of the registry or a released one: its host slot keeps showing that
 /// texture ([`freed_held`]) until `crate::slotfree` gives the slot back to
-/// the title's pool ([`slot_returning`]).
-struct Freed {
-    /// The texture the slot shows, kept alive while it does.
-    #[allow(dead_code)]
-    showed: Arc<Hosted>,
-}
+/// the title's pool ([`slot_returning`]). The map's value keeps the
+/// texture the slot shows alive while it does.
 
 /// By title slot. Lock order: the registry's lock, and [`HELD`]'s and
 /// [`LINGER`]'s, before this one; none of the layer's is taken under it.
-static FREED: Mutex<BTreeMap<u64, Freed>> = Mutex::new(BTreeMap::new());
+static FREED: Mutex<BTreeMap<u64, Arc<Hosted>>> = Mutex::new(BTreeMap::new());
 /// How many [`FREED`] has: with none, a making does not take its lock.
 static FREED_COUNT: AtomicU64 = AtomicU64::new(0);
 
-fn freed() -> std::sync::MutexGuard<'static, BTreeMap<u64, Freed>> {
+fn freed() -> std::sync::MutexGuard<'static, BTreeMap<u64, Arc<Hosted>>> {
     FREED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -2627,7 +2603,6 @@ pub(crate) fn ours(at: usize, len: usize) {
             with_queue(|q| {
                 for a in hit {
                     let Some(e) = r.entries.get(&a) else { continue };
-                    e.hosted.queued.fetch_add(1, Relaxed);
                     // (Read at the drain, after the write.)
                     q.enqueue(Pending {
                         late: Late::new(e.hosted.clone(), e.shape.clone(), a),
@@ -3236,7 +3211,6 @@ pub(crate) fn take() -> Option<Drained> {
     let mut uploads = Vec::with_capacity(pending.len());
     for p in pending {
         let late = p.late;
-        late.hosted.queued.fetch_sub(1, Relaxed);
         let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
             Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
             _ => None,
