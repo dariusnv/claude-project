@@ -79,6 +79,11 @@ pub(crate) struct Shadow {
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Pending>,
+    /// How many ranges `pending` holds: stored under its lock wherever a
+    /// range is added to it or taken from it. Where it is 0 nothing is
+    /// declared, and whoever asks only for the ranges declared takes
+    /// neither the lock nor a list (most copies, at most refreshes).
+    pending_count: AtomicUsize,
     /// How many submissions not yet copied back declared each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
     flights: Mutex<Flights>,
@@ -1710,6 +1715,7 @@ impl Shadow {
             verified: Mutex::new(vec![0; ((start + len).div_ceil(PAGE as u64) as usize).div_ceil(CHUNK) - start as usize / PAGE / CHUNK]),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
+            pending_count: AtomicUsize::new(0),
             flights: Mutex::default(),
             before: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
@@ -2031,6 +2037,7 @@ impl Shadow {
         }
         pending.push(range);
         pending.closed.insert(range);
+        self.pending_count.store(pending.len(), Ordering::Release);
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -2067,6 +2074,7 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
+            self.pending_count.store(pending.len(), Ordering::Release);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -2098,6 +2106,7 @@ impl Shadow {
             std::mem::swap(&mut parts, &mut rest);
         }
         pending.push(range);
+        self.pending_count.store(pending.len(), Ordering::Release);
         let total = self.len as usize;
         let mut before = locked(&self.before);
         let snapshot = before.get_or_insert_with(|| {
@@ -2243,6 +2252,7 @@ impl Shadow {
                 let free: crate::host::FastSet<(usize, usize)> = free.into_iter().collect();
                 pending.retain(|r| !free.contains(r));
             }
+            self.pending_count.store(pending.len(), Ordering::Release);
         }
         if !pending.is_empty() || self.card.is_some() {
             return;
@@ -2269,7 +2279,7 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
-        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.pending_count.load(Ordering::Acquire) != 0 && !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -2287,7 +2297,7 @@ impl Shadow {
     pub(crate) fn stale_why(&self, address: usize, len: usize) -> Option<usize> {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
-        if from >= to {
+        if from >= to || self.pending_count.load(Ordering::Acquire) == 0 {
             return None;
         }
         let busy: Vec<(usize, usize)> = self
@@ -2463,14 +2473,18 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
+        // (Nothing declared: no lock, no list.)
+        let mut busy: Vec<(usize, usize)> = if self.pending_count.load(Ordering::Acquire) == 0 {
+            Vec::new()
+        } else {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .filter(|&(a, e)| a < to && e > from)
+                .collect()
+        };
         // Around ranges shaders are writing: the gaps between them, found
         // once, in the list's place.
         let writes = !busy.is_empty();
@@ -2766,6 +2780,9 @@ impl Shadow {
     /// writing, cut to title memory `[from, to)`: what a refresh leaves
     /// alone, as [`Shadow::update`] does.
     fn busy(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        if self.pending_count.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
