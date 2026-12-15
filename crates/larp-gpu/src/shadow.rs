@@ -203,8 +203,9 @@ struct Card {
     /// The card side's bytes as they were when the submission's shaders
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
-    /// the card, after each submission that declares some.
-    before: Mutex<Option<ID3D12Resource>>,
+    /// the card, after each submission that declares some. With its GPU
+    /// address, asked of the host once.
+    before: Mutex<Option<(ID3D12Resource, u64)>>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
@@ -2810,11 +2811,12 @@ impl Shadow {
         }
     }
 
-    /// Of a copy in the card's memory: the CPU's side (PC memory), the
-    /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
+    /// Of a copy in the card's memory: the CPU's side (PC memory), the GPU
+    /// address of the card side's bytes from before if made yet, and their
+    /// size.
+    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<u64>, u64)> {
         let card = self.card.as_ref()?;
-        let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|b| b.1);
         Some((&card.staging, before, card.size))
     }
 
@@ -2831,7 +2833,11 @@ impl Shadow {
         if before.is_some() {
             return false;
         }
-        *before = make(card.size);
+        *before = make(card.size).map(|made| {
+            // SAFETY: a live buffer.
+            let gpu = unsafe { made.GetGPUVirtualAddress() };
+            (made, gpu)
+        });
         before.is_some()
     }
 

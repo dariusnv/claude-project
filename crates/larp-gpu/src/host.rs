@@ -2433,6 +2433,8 @@ struct CardWork {
     /// One dword per piece compared, set where the piece differs: PC
     /// memory, mapped (buffer, mapping, bytes).
     differs: (ID3D12Resource, usize, u64),
+    /// `differs`' GPU address, asked of the host once.
+    differs_gpu: u64,
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
     /// The dwords of `differs` taken by plans whose results were not read
@@ -2456,6 +2458,10 @@ struct CardInflight {
     /// PC memory, mapped (buffer, mapping, slots of [`INFLIGHT_SLOT`]
     /// bytes): where the pieces come down.
     fetched: (ID3D12Resource, usize, u32),
+    /// The GPU addresses of `table` and of `fetched`, asked of the host
+    /// once.
+    table_gpu: u64,
+    fetched_gpu: u64,
     /// Every ticket below it belongs to a landed flight: its slot may be
     /// written over. Raised by the thread that lands flights; read when a
     /// compare's list is recorded (an older value only gives fewer slots).
@@ -5987,6 +5993,8 @@ impl Host {
         let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
         let root = card_compare_root_signature(&self.device)?;
         let pso = compute_pipeline(&self.device, CARD_COMPARE_WIDE, &root)?;
+        // SAFETY: a live buffer.
+        let differs_gpu = unsafe { differs.GetGPUVirtualAddress() };
         Ok(CardWork {
             sync: vec![list()?],
             check: vec![list()?],
@@ -5994,6 +6002,7 @@ impl Host {
             root,
             pso,
             differs: (differs, data as usize, RESULTS),
+            differs_gpu,
             fetched: None,
             results: Results::new((RESULTS / 4) as u32),
             out: 0,
@@ -6016,11 +6025,15 @@ impl Host {
             unsafe { table_data.cast::<u32>().write_volatile(0) };
             let root = card_fetch_root_signature(&self.device)?;
             let pso = compute_pipeline(&self.device, CARD_FETCH, &root)?;
+            // SAFETY: live buffers.
+            let (table_gpu, fetched_gpu) = unsafe { (table.GetGPUVirtualAddress(), fetched.GetGPUVirtualAddress()) };
             Ok(CardInflight {
                 root,
                 pso,
                 table: (table, table_data as usize, 4 + results),
                 fetched: (fetched, fetched_data as usize, slots),
+                table_gpu,
+                fetched_gpu,
                 landed: 0,
                 brought: Vec::new(),
             })
@@ -6135,6 +6148,12 @@ impl Host {
                     if !barriers.is_empty() {
                         list.ResourceBarrier(&barriers);
                     }
+                    // The pass's root signature, its pipeline and the
+                    // results' buffer are set at the first copy hashed and
+                    // stay set for the others: between their dispatches
+                    // only a copy's own two buffers and the constants are
+                    // set.
+                    let mut bound = false;
                     for (shadow, ranges) in &dirty {
                         let Some((_, before, size)) = shadow.card_sides() else {
                             continue;
@@ -6148,20 +6167,27 @@ impl Host {
                         // hashed again, all of them the first time; the
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
-                        list.SetComputeRootSignature(&work.root);
-                        list.SetPipelineState(&work.pso);
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            vec![shadow.card_run(0, usize::MAX)]
-                        } else {
-                            ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
-                        };
-                        for run in runs {
+                        if !bound {
+                            list.SetComputeRootSignature(&work.root);
+                            list.SetPipelineState(&work.pso);
+                        }
+                        list.SetComputeRootShaderResourceView(1, shadow.gpu(shadow.span().0));
+                        list.SetComputeRootUnorderedAccessView(2, before);
+                        if !bound {
+                            list.SetComputeRootUnorderedAccessView(3, work.differs_gpu);
+                            bound = true;
+                        }
+                        let hash = |run: crate::shadow::CardSpan| {
                             let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
                             list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                             list.Dispatch(run.pieces, 1, 1);
+                        };
+                        if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                            hash(shadow.card_run(0, usize::MAX));
+                        } else {
+                            for &(a, b) in ranges {
+                                hash(shadow.card_run(a, b));
+                            }
                         }
                     }
                     (|| -> windows::core::Result<()> {
@@ -6280,7 +6306,7 @@ impl Host {
                     );
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(3, work.differs_gpu);
                     for run in &compares {
                         let r = &plan.ranges[run.owner];
                         let Some((_, Some(before), size)) = r.shadow.card_sides() else {
@@ -6289,8 +6315,8 @@ impl Host {
                         let store = flown;
                         let constants = [run.first, run.skew, size as u32, run.pieces, run.at * 4, if store { 2 } else { 1 }];
                         list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        list.SetComputeRootShaderResourceView(1, r.shadow.gpu(r.shadow.span().0));
+                        list.SetComputeRootUnorderedAccessView(2, before);
                         list.Dispatch(run.pieces, 1, 1);
                     }
                     // The fetch inside the flight (`inflight_fetch`): behind
@@ -6300,9 +6326,9 @@ impl Host {
                         scoped_uav_barriers(list, [&work.differs.0]);
                         list.SetComputeRootSignature(&inflight.root);
                         list.SetPipelineState(&inflight.pso);
-                        list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(2, work.differs_gpu);
+                        list.SetComputeRootUnorderedAccessView(3, inflight.table_gpu);
+                        list.SetComputeRootUnorderedAccessView(4, inflight.fetched_gpu);
                         let mut every = true;
                         for run in &compares {
                             let r = &plan.ranges[run.owner];
@@ -6314,7 +6340,7 @@ impl Host {
                             let constants =
                                 [run.first, run.skew, size as u32, run.pieces, run.at * 4, inflight.landed, inflight.fetched.2, groups];
                             list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
-                            list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootShaderResourceView(1, r.shadow.gpu(r.shadow.span().0));
                             list.Dispatch(groups, 1, 1);
                         }
                         plan.inflight = every;
