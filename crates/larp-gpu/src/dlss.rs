@@ -789,8 +789,10 @@ pub extern "system" fn query(_context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            // As FSR: 8 times the ratio of pixel areas, rounded (DLSS
+            // Quality's 2560/1707 gave 17.99, truncated to 17, under the
+            // 18 NVIDIA asks for at that ratio).
+            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)).round() as i32;
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
