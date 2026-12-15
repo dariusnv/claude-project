@@ -141,6 +141,14 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
+/// How far the card's own use is past the layer's target (0 at or under
+/// it): what copies of title memory are let go by
+/// (`crate::shadow::let_go_pressed`). Refusing new copies ([`may_place`])
+/// bounds what is added, never what a run took on earlier.
+pub(crate) fn over_target() -> u64 {
+    figures().map_or(0, |f| f.used.saturating_sub(f.target()))
+}
+
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.

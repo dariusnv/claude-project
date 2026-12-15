@@ -1593,6 +1593,73 @@ pub(crate) fn let_go_idle() {
     });
 }
 
+/// Lets go of copies in the card's memory, the least recently asked for
+/// first, until `bytes` of them are gone: title buffers' copies (the entry
+/// stays, and its copy is made again at the next ask), then windows
+/// outside buffers. Only a copy nothing holds and nothing asked for in
+/// the last 2 seconds and 4 frames, of title memory (not the GPU's, the
+/// fed heap's, the pieces' or a buffer object's), as [`let_go_idle`] takes
+/// one.
+pub(crate) fn let_go_pressed(bytes: u64) {
+    let may_go = |s: &Arc<Shadow>| {
+        !s.owned
+            && (s.card.is_some() || s.mapped)
+            && !s.fed
+            && !s.pieces
+            && Arc::strong_count(s) == 1
+            && crate::host::long_ago(s.used.load(Ordering::Relaxed), 2_000, 4)
+            && crate::host::references(&s.buffer) == 1
+    };
+    let mut freed = 0u64;
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut map = buffers_mut();
+        let mut picks: Vec<(u64, (u64, usize))> = map
+            .map
+            .iter()
+            .filter(|(_, e)| !e.taken && e.object.is_none())
+            .filter_map(|(key, e)| e.shadow.as_ref().filter(|s| may_go(s)).map(|s| (s.used.load(Ordering::Relaxed), *key)))
+            .collect();
+        picks.sort_unstable();
+        for (_, key) in picks {
+            if freed >= bytes {
+                break;
+            }
+            if let Some(entry) = map.map.get_mut(&key)
+                && let Some(copy) = entry.shadow.take()
+            {
+                // Views staged of the copy are made again (as for a stale one).
+                crate::descriptor::stage::changed(key.0, entry.end);
+                freed += copy.len;
+                gone.push(copy);
+            }
+        }
+    }
+    if freed < bytes && LOOSE_LEN.load(Ordering::Acquire) != 0 {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut picks: Vec<(u64, (u64, u64))> =
+            map.iter().filter(|(_, s)| may_go(s)).map(|(key, s)| (s.used.load(Ordering::Relaxed), *key)).collect();
+        picks.sort_unstable();
+        for (_, key) in picks {
+            if freed >= bytes {
+                break;
+            }
+            if let Some(copy) = map.remove(&key) {
+                freed += copy.len;
+                gone.push(copy);
+            }
+        }
+        LOOSE_LEN.store(map.len(), Ordering::Release);
+    }
+    if gone.is_empty() {
+        return;
+    }
+    // As `let_go_idle` hands them off.
+    batch_shadow_chunks(gone, |s| s.len, |batch_bytes, batch| {
+        crate::host::retire_release(batch_bytes, batch);
+    });
+}
+
 // SAFETY: D3D12 resources are free-threaded; `data` is a persistent mapping
 // written only on the submitting thread.
 unsafe impl Send for Shadow {}

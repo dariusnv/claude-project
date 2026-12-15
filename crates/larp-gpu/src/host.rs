@@ -980,6 +980,14 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
+    // The card's use past the target: copies of title memory in it are let
+    // go by that much (256 MiB a second at most), the least recently asked
+    // for first; one asked for again is made again, in the PC's memory
+    // while the card is still past it.
+    let over = crate::cardmem::over_target();
+    if over > 0 {
+        crate::shadow::let_go_pressed(over.min(256 << 20));
+    }
     let finished = finished();
     let_go_finished_small(finished);
     crate::shadow::trim_uploads(finished, now);
