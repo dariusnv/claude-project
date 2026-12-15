@@ -376,8 +376,12 @@ impl Module {
                     WAVE_BALLOT => {
                         ballots.insert(i);
                     }
-                    // (of the reductions, the sums of whole numbers are paired)
+                    // (of the reductions, paired are the sums of whole numbers and what does not
+                    // depend on the order of the lanes: the least and the greatest of whole
+                    // numbers and floats, and the AND, OR and XOR of the lanes' bits)
                     WAVE_ACTIVE_OP | WAVE_PREFIX_OP if self.sums(i) => {}
+                    WAVE_ACTIVE_OP if self.least_or_greatest(i) => {}
+                    WAVE_ACTIVE_BIT if self.bits_joined(i).is_some() => {}
                     WAVE_ACTIVE_OP | WAVE_PREFIX_OP | WAVE_ACTIVE_BIT => return Err(REDUCTION),
                     _ => {}
                 }
@@ -500,6 +504,27 @@ impl Module {
         let inst = &self.insts[i as usize];
         let Op::Call(_, args) = &inst.op else { return false };
         matches!(self.types[inst.ty.0 as usize], TypeDef::Int(32)) && args.get(2).and_then(|&k| self.int_value(k)) == Some(0)
+    }
+
+    /// Whether wave reduction `i` is the least or the greatest of the lanes' whole numbers or
+    /// floats.
+    fn least_or_greatest(&self, i: u32) -> bool {
+        let inst = &self.insts[i as usize];
+        let Op::Call(_, args) = &inst.op else { return false };
+        matches!(self.types[inst.ty.0 as usize], TypeDef::Int(32) | TypeDef::Float)
+            && matches!(args.get(2).and_then(|&k| self.int_value(k)), Some(2 | 3))
+    }
+
+    /// How the two halves' results of bit reduction `i` join: the AND, OR or XOR of the lanes'
+    /// bits.
+    fn bits_joined(&self, i: u32) -> Option<Bin> {
+        let Op::Call(_, args) = &self.insts[i as usize].op else { return None };
+        match args.get(2).and_then(|&k| self.int_value(k)) {
+            Some(0) => Some(Bin::And),
+            Some(1) => Some(Bin::Or),
+            Some(2) => Some(Bin::Xor),
+            _ => None,
+        }
     }
 
     /// The address space of pointer `ptr`.
@@ -815,7 +840,9 @@ impl Pairing<'_> {
     /// - "some lane" / "every lane": of the thread's two lanes joined;
     /// - the first lane's value: host lane 0's first lane's;
     /// - the value at a lane: read in the half that holds the lane;
-    /// - a sum of whole numbers: the first lanes' and the second lanes' added (no other
+    /// - a sum of whole numbers: the first lanes' and the second lanes' added;
+    /// - the least or the greatest of the lanes' values, and the AND, OR or XOR of their bits:
+    ///   the first lanes' and the second lanes' joined by the same operation (no other
     ///   reduction is paired);
     /// - a prefix sum of them: the first lanes' prefix; for a second lane, all the first
     ///   lanes' total and the second lanes' prefix.
@@ -873,13 +900,34 @@ impl Pairing<'_> {
                 let b = if la == lb { a } else { read(self, lb) };
                 self.map.insert(i, [a, b]);
             }
-            WAVE_ACTIVE_OP => {
-                // (a sum, `Module::sums`)
+            WAVE_ACTIVE_OP | WAVE_ACTIVE_BIT => {
+                // (a sum, `Module::sums`, the least or the greatest, or the lanes' bits joined:
+                // the first lanes' and the second lanes' results, joined the same way)
+                let least_or_greatest = code == WAVE_ACTIVE_OP && self.m.least_or_greatest(i);
+                let join = if code == WAVE_ACTIVE_BIT { self.m.bits_joined(i).ok_or(REDUCTION)? } else { Bin::Add };
                 self.m.insts[i as usize].op = with(xa);
-                let mut all = V::Inst(i);
+                let first = V::Inst(i);
                 out.push(i);
-                let second = if xa == xb { all } else { self.m.make(out, ty, with(xb)) };
-                all = self.m.make(out, ty, Op::Bin(Bin::Add, all, second));
+                let second = if xa == xb { first } else { self.m.make(out, ty, with(xb)) };
+                let all = if least_or_greatest {
+                    let float = self.m.types[ty.0 as usize] == TypeDef::Float;
+                    let unsigned = args.get(3).and_then(|&k| self.m.int_value(k)) == Some(1);
+                    let greatest = args.get(2).and_then(|&k| self.m.int_value(k)) == Some(3);
+                    // the `dx.op` binary codes: FMax 35, FMin 36, IMax 37, IMin 38, UMax 39, UMin 40
+                    let binary = match (float, unsigned, greatest) {
+                        (true, _, true) => 35,
+                        (true, _, false) => 36,
+                        (false, false, true) => 37,
+                        (false, false, false) => 38,
+                        (false, true, true) => 39,
+                        (false, true, false) => 40,
+                    };
+                    let g = self.m.dx_func(if float { "binary.f32" } else { "binary.i32" }, Attr::ReadNone, ty, &[ty, ty]);
+                    let k = self.m.i32(binary);
+                    self.m.make(out, ty, Op::Call(g, vec![k, first, second]))
+                } else {
+                    self.m.make(out, ty, Op::Bin(join, first, second))
+                };
                 self.map.insert(i, [all, all]);
             }
             WAVE_PREFIX_OP => {
