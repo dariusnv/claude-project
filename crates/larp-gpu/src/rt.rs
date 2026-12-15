@@ -594,7 +594,6 @@ static BOTTOMS: AtomicU64 = AtomicU64::new(1);
 /// level built over it holds of its memory); `None` for a top level.
 #[allow(clippy::type_complexity)]
 fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)> {
-    use windows::core::Interface;
     (!s.top).then(|| {
         (
             s.gpu,
@@ -771,16 +770,11 @@ unsafe impl Send for Holds {}
 // SAFETY: as above.
 unsafe impl Sync for Holds {}
 
-/// What a top level holds, held by a list as one thing.
-struct Held(#[allow(dead_code)] Arc<Holds>);
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Held {}
-
 /// `list` keeps what a top level holds until it is reset: the set once, whatever its
 /// length.
 fn keep_holds(list: &HostList, holds: &Arc<Holds>) {
     if list.first(Arc::as_ptr(holds) as usize) {
-        list.hold(Box::new(Held(holds.clone())));
+        list.hold(Box::new(holds.clone()));
     }
 }
 
