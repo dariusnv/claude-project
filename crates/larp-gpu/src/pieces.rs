@@ -51,9 +51,10 @@
 //!   to the copy queue ahead of the next host submission, which runs behind
 //!   them (`Host::pieces_send`, [`take`]). Upload bytes waiting are bounded
 //!   ([`MOST`]): a making past the bound waits for a submission to take
-//!   them, at most a second. The table's lock protects the table: upload
-//!   memory is made with no lock held and installed under the lock
-//!   afterwards ([`upload`]), as a new large buffer is ([`large_buffer`]).
+//!   them or for an upload to be given up, at most a second. The table's
+//!   lock protects the table: upload memory is made with no lock held and
+//!   installed under the lock afterwards ([`upload`]), as a new large
+//!   buffer is ([`large_buffer`]).
 //! - **A piece lives as long as its buffer object.** It is made where the
 //!   title makes the object's resource (`gbuf_create_resource`) and
 //!   released where the title ends it: `gbuf_release`, which every buffer
@@ -242,8 +243,10 @@ struct State {
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
+    /// Copies waiting for the next submission.
     copies: Vec<crate::host::CopyUp>,
+    /// Their bytes, and those of uploads still being prepared with the
+    /// lock let go ([`wait_for_room`]).
     bytes: u64,
     upload: Option<Upload>,
     next_id: u64,
@@ -257,7 +260,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// `State::resting` submission number so [`take`] skips `STATE` when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
-/// Signalled when a submission took what waited.
+/// Signalled when a submission took what waited, or an upload was given up.
 static DRAINED: Condvar = Condvar::new();
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -903,7 +906,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once)");
-        release_room(len as u64);
+        release_room(state(), len as u64);
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -919,7 +922,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        release_room(g, len as u64);
         return;
     };
     let (to, offset_in) = to;
@@ -934,7 +937,10 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
-/// took them (at most a second); then counts `len` with them.
+/// took them or an upload was given up (at most a second); then counts
+/// `len` with them, from here through the upload's preparation and its
+/// wait in the queue, until its copy is taken ([`take`]) or it is given up
+/// ([`release_room`]).
 fn wait_for_room(len: u64) {
     let mut g = state();
     let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
@@ -951,10 +957,16 @@ fn wait_for_room(len: u64) {
     g.get_or_insert_with(State::default).bytes += len;
 }
 
-fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
+/// An upload counted by [`wait_for_room`] is given up: its `len` bytes are
+/// counted no more, under the table's lock `g`, and who waits for room is
+/// woken with the lock let go (larpcity@45fb5606e: unwoken, it slept out
+/// its second or until the next submission).
+fn release_room(mut g: std::sync::MutexGuard<'_, Option<State>>, len: u64) {
+    if let Some(s) = g.as_mut() {
         s.bytes = s.bytes.saturating_sub(len);
     }
+    drop(g);
+    DRAINED.notify_all();
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
@@ -970,13 +982,16 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     let settled_drop = s.settle();
     let copies = std::mem::take(&mut s.copies);
     HAS_COPIES.store(false, Ordering::Release);
-    let had = s.bytes;
-    s.bytes = 0;
+    // Only the copies taken: the bytes of uploads still being prepared
+    // (counted, not queued yet) stay counted until their copies are taken
+    // in turn (larpcity@45fb5606e).
+    let taken: u64 = copies.iter().map(|c| c.len).sum();
+    s.bytes = s.bytes.saturating_sub(taken);
     drop(g);
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
     }
-    if had != 0 {
+    if taken != 0 {
         DRAINED.notify_all();
     }
     copies
