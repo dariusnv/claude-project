@@ -9454,14 +9454,17 @@ impl HostList {
         if !had_deferred {
             return false;
         }
+        // Nothing planned for the card (the common submission): no step
+        // looks itself up in the plan.
+        let any_planned = PLANNED.with(|p| !p.borrow().is_empty());
         for step in &self.deferred().copies {
             match step {
                 &Step::Copy(dst, src, len) => {
                     // On the card, behind the flights ([`copy_late`]).
-                    if let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                    if let Some((source, dest, extra)) = any_planned.then(|| PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
                         Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
                         _ => None,
-                    }) {
+                    })).flatten() {
                         self.copy_on_card(&source, &dest, dst, src, len, batch);
                         // Other copies over the destination's bytes that the
                         // submission refreshes after the copy: the same.
@@ -9477,10 +9480,10 @@ impl HostList {
                 }
                 &Step::Fill(dst, src, len) => {
                     // On the card, in the list's prelude ([`fill_late`]).
-                    if let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                    if let Some((shadow, chunk, at, from)) = any_planned.then(|| PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
                         Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
                         _ => None,
-                    }) {
+                    })).flatten() {
                         // The title's bytes there first (the refresh leaves
                         // what the shaders are writing alone); they go up
                         // ahead of the lists.
@@ -9499,6 +9502,9 @@ impl HostList {
                     // refresh leaves them as they are), until this flight
                     // lands.
                     PLANNED.with(|p| {
+                        if !any_planned {
+                            return;
+                        }
                         if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
                             for (source, a, b) in pieces {
                                 if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
