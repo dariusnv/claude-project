@@ -1989,6 +1989,24 @@ impl Picks {
         }
         self.slots.insert(slot, picked);
     }
+
+    /// What a pass found at `slot` (`now`) takes the place of what was kept
+    /// for it, unless it is the same. What was kept goes to `gone`, for the
+    /// pass to let go of once it has looked at its last slot: it may hold
+    /// the last name of a host copy, whose buffer goes with it.
+    fn settle(&mut self, slot: u32, now: Option<Picked>, gone: &mut Vec<Picked>) {
+        let unchanged = match (self.slots.get(&slot), &now) {
+            (Some(before), Some(now)) => before.same(now),
+            (None, None) => true,
+            _ => false,
+        };
+        if !unchanged {
+            gone.extend(self.take(slot));
+            if let Some(now) = now {
+                self.put(slot, now);
+            }
+        }
+    }
 }
 
 /// `ranges` in order, those that meet joined.
@@ -4121,7 +4139,10 @@ impl State {
         // pass, a log overrun): a pass in play looks at a thousand or two,
         // a tenth of a millisecond here, and handing them out had this
         // thread wait for the last job's thread to be given a processor.
-        let looked: Vec<Option<Picked>> = if slots.len() >= 4096 {
+        // On this thread each slot is looked at and settled in turn, with no
+        // list of what was found.
+        let mut gone: Vec<Picked> = Vec::new();
+        if slots.len() >= 4096 {
             const CHUNK: usize = 256;
             let parts = slots.len().div_ceil(CHUNK);
             #[allow(clippy::type_complexity)]
@@ -4174,27 +4195,16 @@ impl State {
             for cell in results.iter() {
                 merged.append(&mut *cell.lock().unwrap_or_else(|e| e.into_inner()));
             }
-            merged
+            for (&index, now) in slots.iter().zip(merged) {
+                picks.settle(index, now, &mut gone);
+            }
         } else {
-            slots
-                .iter()
-                .map(|&index| {
-                    look_one(heap, host, index, stale_taken.contains(&index))
-                })
-                .collect()
-        };
-        for (&index, now) in slots.iter().zip(looked) {
-            let unchanged = matches!(
-                (picks.slots.get(&index), &now),
-                (Some(before), Some(now_ref)) if before.same(now_ref)
-            ) || (picks.slots.get(&index).is_none() && now.is_none());
-            if !unchanged {
-                let _before = picks.take(index);
-                if let Some(now) = now {
-                    picks.put(index, now);
-                }
+            for &index in &slots {
+                let now = look_one(heap, host, index, stale_taken.contains(&index));
+                picks.settle(index, now, &mut gone);
             }
         }
+        drop(gone);
         // Per host copy, the span its picked views cover ([`Picks`]' own),
         // as the last pass gave them unless one moved since.
         if picks.spans_moved {
