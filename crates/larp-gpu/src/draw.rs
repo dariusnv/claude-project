@@ -4331,8 +4331,9 @@ impl State {
     }
 
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
-    /// programs are one-dimensional).
-    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+    /// programs are one-dimensional); in bench mode (`crate::gates`), of the
+    /// title's `x`, `y` and `z` groups as they are.
+    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         let Some(p) = self.pipeline_taken() else {
             crate::gates::count(&crate::gates::G1_DROPPED);
             self.queried(list, false);
@@ -4343,15 +4344,24 @@ impl State {
             return;
         }
         // More than 65,535 groups in a dimension is undefined on the host
-        // (D3D12's limit); cut to that.
-        let x = x.min(65_535);
+        // (D3D12's limit); cut to that. Bench mode cuts nothing and passes
+        // the three counts whole; a dispatch past the host's limits (that,
+        // and 2^22 groups in all) is counted.
+        let [x, y, z] = if crate::gates::on() {
+            if x.max(y).max(z) > 65_535 || u64::from(x) * u64::from(y) * u64::from(z) > 1 << 22 {
+                crate::gates::count(&crate::gates::G4_MESH_OVER_HOST_LIMIT);
+            }
+            [x, y, z]
+        } else {
+            [x.min(65_535), 1, 1]
+        };
         let ready = self.prepare(list, &p, false, true);
         self.pipeline_back(p);
         if ready {
             // (The list's `list7`, cast once when it was made: a cast here
             // asked the list for its interface at every mesh dispatch.)
             // SAFETY: an open list with everything set.
-            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            unsafe { list.list7.DispatchMesh(x, y, z) };
         } else {
             crate::gates::count(&crate::gates::G1_DRAWS_NOT_RUN);
         }
@@ -5826,7 +5836,9 @@ impl State {
 
 impl State {
     /// Indirect execution of a one-argument signature of `kind` (PC
-    /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
+    /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch; with
+    /// it the records' stride, the host signature made for them and the most
+    /// records) with
     /// the title signature's records (`stride` bytes apart) at title address
     /// `arguments`, and the record count at `count` if the title gives one:
     /// the GPU reads them from the buffer's host copy, where earlier
@@ -5835,7 +5847,7 @@ impl State {
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
-        signature: (u32, &crate::signature::Signature, u32),
+        signature: IndirectRecords,
         arguments: u64,
         count: Option<u64>,
     ) -> Result<(), &'static str> {
@@ -5859,11 +5871,10 @@ impl State {
         &mut self,
         list: &HostList,
         p: &HostPipeline,
-        (kind, layout, max): (u32, &crate::signature::Signature, u32),
+        (kind, stride, host_signature_of, max): IndirectRecords,
         arguments: u64,
         count: Option<u64>,
     ) -> Result<(), &'static str> {
-        let stride = layout.stride;
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
@@ -5909,7 +5920,7 @@ impl State {
             },
             None => None,
         };
-        let Some(signature) = layout.host else {
+        let Some(signature) = host_signature_of else {
             return Err("the host made no signature for it");
         };
         let offset = args.offset(arguments);
@@ -6010,6 +6021,11 @@ fn groups_of(p: &HostPipeline, threads: [u32; 3]) -> [u32; 3] {
     std::array::from_fn(|d| threads[d].div_ceil(group[d]))
 }
 
+
+/// What an indirect execution runs ([`State::execute_indirect`]): the kind
+/// of its one argument, its records' stride, the host signature made for
+/// them (none: it cannot run) and the most records.
+pub(crate) type IndirectRecords = (u32, u32, Option<&'static ID3D12CommandSignature>, u32);
 
 /// The host command signatures made, by kind and stride.
 type Signatures = Vec<((u32, u32), &'static ID3D12CommandSignature)>;

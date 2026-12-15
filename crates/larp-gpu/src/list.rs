@@ -2619,13 +2619,20 @@ mod state {
         with_draw(this, Count::Dispatches, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
-    /// programs take `x` groups only.
-    pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, _y: u32, _z: u32) {
-        with_draw(this, Count::Draws, |list, s| s.dispatch_mesh(list, x));
+    /// programs take `x` groups only (bench mode passes the host all three,
+    /// `State::dispatch_mesh`).
+    pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        with_draw(this, Count::Draws, |list, s| s.dispatch_mesh(list, x, y, z));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
     /// are dropped; make them ExecuteIndirect when the title uses them.
+    /// Bench mode (`crate::gates`) does: the record at `indirect` (taken as
+    /// the card address of its three counts, 12 bytes; the title makes no
+    /// such call that is known, so that reading is not confirmed by one)
+    /// runs through the host's indirect execution with a mesh dispatch
+    /// signature, as the title's own indirect mesh dispatches do
+    /// ([`execute_indirect`]).
     pub(super) extern "system" fn dispatch_mesh_x(
         this: This,
         x: u32,
@@ -2633,12 +2640,26 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
+        if indirect != 0 && crate::gates::on() {
+            const MESH: u32 = 10;
+            with_draw(this, Count::Draws, |list, s| {
+                let records = (MESH, 12, crate::draw::host_signature_made(MESH, 12), 1);
+                let ran = s.execute_indirect(list, records, indirect, None);
+                s.queried(list, ran.is_ok());
+                if let Err(why) = ran {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| tracing::warn!(why, "mesh dispatches: an indirect one did not run (said once)"));
+                }
+            });
+            return;
+        }
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        with_draw(this, Count::Draws, |list, s| s.dispatch_mesh(list, x));
+        // (the console's call has the one count)
+        with_draw(this, Count::Draws, |list, s| s.dispatch_mesh(list, x, 1, 1));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2743,7 +2764,7 @@ extern "system" fn execute_indirect(
         why = Some("the list has no host list");
         with_state_raw(this, true, |list, s| {
             reached = true;
-            let ran = s.execute_indirect(list, (kind, layout, max), address, counter);
+            let ran = s.execute_indirect(list, (kind, layout.stride, layout.host, max), address, counter);
             if kind != DISPATCH {
                 s.queried(list, ran.is_ok());
             }

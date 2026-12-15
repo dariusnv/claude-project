@@ -44,6 +44,10 @@ use crate::native::RootType;
 /// under the DXIL RayQuery contract, `rayQuery_Abort` halts traversal while
 /// preserving any triangle hit already committed (`COMMITTED_TRIANGLE_HIT` = `1`),
 /// whereas an uncommitted query keeps `COMMITTED_NOTHING` (`0`, clean miss).
+///
+/// Not where translated loops have no limit (`super::super::loop_limit` 0, bench mode): the
+/// walk then goes on until the query has no candidate left, with no count of its steps and
+/// no abort.
 const RAY_PROCEED_LIMIT: u32 = 65_536;
 
 /// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): all BLASes built by
@@ -468,14 +472,11 @@ fn emit_ray_query(
     let fls = s.m.bool(false);
     let no_t = s.m.f32(0);
     let (valid, tmin) = emit_ray_valid(s, block, tmin, tmax, origin, direction);
-    let (trace, walk, check, abort, done, join) = (
-        s.m.new_block(),
-        s.m.new_block(),
-        s.m.new_block(),
-        s.m.new_block(),
-        s.m.new_block(),
-        s.m.new_block(),
-    );
+    // (the two blocks of the step limit only where there is one)
+    let capped = super::super::loop_limit() != 0;
+    let (trace, walk) = (s.m.new_block(), s.m.new_block());
+    let limited = capped.then(|| (s.m.new_block(), s.m.new_block()));
+    let (done, join) = (s.m.new_block(), s.m.new_block());
     s.m.terminate(block, Term::CondBr(valid, trace, join));
     let flags = s.m.i32(flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
     let rq = s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
@@ -488,18 +489,27 @@ fn emit_ray_query(
     s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
     s.m.terminate(trace, Term::Br(walk));
     // Every candidate is an opaque triangle: nothing to decide between the steps.
-    let iter = s.m.phi(walk, i32t);
-    let zero = s.m.i32(0);
-    let one = s.m.i32(1);
-    let limit = s.m.i32(RAY_PROCEED_LIMIT);
-    let next = s.m.bin(walk, Bin::Add, iter, one);
-    let more = s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-    s.m.terminate(walk, Term::CondBr(more, check, done));
-    let below = s.m.cmp(check, pred::IULT, next, limit);
-    s.m.terminate(check, Term::CondBr(below, walk, abort));
-    s.op(abort, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
-    s.m.terminate(abort, Term::Br(done));
-    s.m.set_phi(iter, vec![(zero, trace), (next, check)]);
+    let one;
+    if let Some((check, abort)) = limited {
+        let iter = s.m.phi(walk, i32t);
+        let zero = s.m.i32(0);
+        one = s.m.i32(1);
+        let limit = s.m.i32(RAY_PROCEED_LIMIT);
+        let next = s.m.bin(walk, Bin::Add, iter, one);
+        let more = s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+        s.m.terminate(walk, Term::CondBr(more, check, done));
+        let below = s.m.cmp(check, pred::IULT, next, limit);
+        s.m.terminate(check, Term::CondBr(below, walk, abort));
+        s.op(abort, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
+        s.m.terminate(abort, Term::Br(done));
+        s.m.set_phi(iter, vec![(zero, trace), (next, check)]);
+        super::super::note_abort_tail();
+    } else {
+        // No step limit: the walk goes on while the query has a candidate.
+        one = s.m.i32(1);
+        let more = s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+        s.m.terminate(walk, Term::CondBr(more, walk, done));
+    }
     // Per the DXIL RayQuery spec contract, `rayQuery_Abort` (181) stops further traversal
     // while keeping committed hit state intact: `done` reads `CommittedStatus` (`184`,
     // `COMMITTED_TRIANGLE_HIT = 1`) and `CommittedRayT` (`200`) safely after abort so any

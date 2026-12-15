@@ -6368,8 +6368,14 @@ impl<'a> Lower<'a> {
         // Loop headers count iterations (`LOOP_LIMIT`), but those of loops
         // that count to a literal (`super::counted`): they end by what
         // the code states.
+        // None counts where there is no limit ([`super::loop_limit`] 0,
+        // bench mode): no header has a counter then, so no back edge is
+        // counted or compared and no abort block is made ([`Self::exit`]).
         let mut counted = None;
         for &b in &order {
+            if super::loop_limit() == 0 {
+                break;
+            }
             let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
             let header = p.blocks[b].preds.iter().any(|&q| back(q))
                 && counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();
@@ -17445,6 +17451,7 @@ impl<'a> Lower<'a> {
             return a;
         }
         let a = self.s.m.new_block();
+        super::note_abort_tail();
         if self.s.pixel {
             let t = self.s.m.bool(true);
             self.s

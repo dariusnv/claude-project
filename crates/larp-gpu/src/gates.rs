@@ -18,6 +18,9 @@ static BENCH: AtomicBool = AtomicBool::new(false);
 /// the title is loaded (so before anything is translated or recorded).
 pub fn set_bench(on: bool) {
     BENCH.store(on, Ordering::Relaxed);
+    // Gate 4's loops: the translator's own switch, which is in the shader
+    // cache's key (`crate::shader_cache`), set before anything is translated.
+    larp_shader::emit::set_loops_uncapped(on);
     if on {
         tracing::info!("bench mode: on (the gates' shortcuts are off, their counters are logged as `gates:` lines)");
     }
@@ -89,6 +92,14 @@ pub(crate) static G3_UNMET_WAITS: AtomicU64 = AtomicU64::new(0);
 /// and waited for it.
 pub(crate) static G3_PRESENTS_WAITED: AtomicU64 = AtomicU64::new(0);
 
+/// Gate 4, "cut shader/mesh work short": direct mesh dispatches whose
+/// counts, passed whole in bench mode, are more than the host runs (65,535
+/// in a dimension, 2^22 groups in all): undefined on the host
+/// (`crate::draw` `dispatch_mesh`). The gate's other two numbers are the
+/// translator's: its loop limit and the ways out of a loop cut short that
+/// it has emitted (`larp_shader::emit::loop_limit`, `abort_tails`).
+pub(crate) static G4_MESH_OVER_HOST_LIMIT: AtomicU64 = AtomicU64::new(0);
+
 /// How often the lines are written, in milliseconds.
 const EVERY_MS: u64 = 10_000;
 
@@ -145,5 +156,11 @@ fn log() {
         "gates: G3 unmet_waits={} presents_waited={}",
         n(&G3_UNMET_WAITS),
         n(&G3_PRESENTS_WAITED)
+    );
+    tracing::info!(
+        "gates: G4 loop_limit={} abort_tail={} mesh_over_host_limit={}",
+        larp_shader::emit::loop_limit(),
+        larp_shader::emit::abort_tails(),
+        n(&G4_MESH_OVER_HOST_LIMIT)
     );
 }

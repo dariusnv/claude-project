@@ -31,6 +31,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 const FILE: &str = "warm-manifest-v1.bin";
+/// Bench mode's (`crate::gates`): its translations differ (no loop limit),
+/// so its identity does, and one file would be written anew by each mode
+/// after the other. Each mode keeps its own.
+const FILE_BENCH: &str = "warm-manifest-v1-bench.bin";
 const MAGIC: &[u8; 8] = b"VICMAN01";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
@@ -72,7 +76,7 @@ pub(crate) fn load() {
         return;
     };
     let Some(identity) = identity_now(dir) else { return };
-    let path = dir.join(FILE);
+    let path = dir.join(if crate::gates::on() { FILE_BENCH } else { FILE });
     let entries = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes, &identity)).unwrap_or_default();
     let _ = MANIFEST.set(Loaded { path, identity, state: Mutex::new(State { entries, dirty: false }) });
 }
