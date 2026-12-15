@@ -2917,6 +2917,26 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             };
             // The structure there now: the map does not change before `put` below.
             let current = m.get(&job.dest);
+            // The update and its kept indices were chosen from the map before this lock, and a
+            // title thread may have taken out or replaced the structure since ([`released`]):
+            // an update of one no longer there, or with indices not its own, is undefined on
+            // the card. Refused (the title's next build makes it again).
+            if (updating || job.kept.is_some())
+                && !current.is_some_and(|s| {
+                    updating
+                        && s.top == job.top
+                        && s.updatable
+                        && s.gpu == gpu
+                        && match (&job.kept, &s.indices) {
+                            (Some(k), Some(i)) => Arc::ptr_eq(k, i),
+                            (Some(_), None) => false,
+                            (None, _) => true,
+                        }
+                })
+            {
+                _ended = refused(m, job.dest);
+                continue;
+            }
             // A build writes no more than the bytes the title gave its destination and, in a
             // reserved block, the span taken at the call ([`built`]): an update the structure
             // there no longer takes is a full build here, larger than a compacted structure's
