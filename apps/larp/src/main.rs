@@ -58,8 +58,9 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory): Series X,
-        /// whether named or not.
+        /// The console model the title sees (device type, memory): Series X
+        /// unless `series-s` is named (the profile of the outside
+        /// benchmark's fair test).
         #[arg(long, value_enum)]
         console: Option<Console>,
         /// Bench mode: run without the shortcuts the "4-Gate Benchmark
@@ -92,6 +93,7 @@ enum Command {
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Console {
     SeriesX,
+    SeriesS,
 }
 
 fn main() -> Result<()> {
@@ -101,7 +103,7 @@ fn main() -> Result<()> {
         Command::Run {
             exe,
             execute,
-            console: _,
+            console,
             bench,
             title_args,
         } => {
@@ -111,7 +113,7 @@ fn main() -> Result<()> {
             if execute && !bench {
                 mods::load_mods();
             }
-            run::run(&exe, execute, &title_args)
+            run::run(&exe, execute, console, &title_args)
         }
         Command::NvProfile { mb, remove, exes } => {
             let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);

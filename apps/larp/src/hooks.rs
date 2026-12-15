@@ -73,18 +73,26 @@ pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 
-/// Patches the Series X UI memory pool size (`+0x247AD4A`) in the retail
-/// build when a custom output resolution is requested, preventing the
-/// `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
-pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, (w, h): (u32, u32)) {
+/// Patches the UI memory pool size of the console the title sees, Series X
+/// (`+0x247AD4A`) or Series S (`+0x247AD45`), in the retail build when a
+/// custom output resolution is requested, preventing the `+0x247AF2D`
+/// (`exit -2147483645`) assert at `System Init`. The Series S's own pool is
+/// for its 1920x1080 output under a 3840x2160 interface plane; a requested
+/// size puts the plane at that size (`larp_hle::settings`), 3840x2160
+/// leaves it as it is, and [`ui_pool_bytes_for`] is the pool of both.
+pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
     const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
+    const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
     if blake3_hex != RETAIL_BUILD {
         return;
     }
     let pool = ui_pool_bytes_for(w, h);
     let bytes = pool.to_le_bytes();
-    let (rva, expected, replacement) =
-        (UI_POOL_X, [0xB9, 0x00, 0x00, 0x00, 0x04], [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let (rva, expected, replacement) = if series_s {
+        (UI_POOL_S, [0xB8, 0x00, 0x00, 0x20, 0x05], [0xB8, bytes[0], bytes[1], bytes[2], bytes[3]])
+    } else {
+        (UI_POOL_X, [0xB9, 0x00, 0x00, 0x00, 0x04], [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]])
+    };
     // SAFETY: verified retail build hash and exact stock opcode bytes before patching.
     match unsafe { larp_loader::patch(base + rva, &expected, &replacement) } {
         Ok(()) => (),
@@ -1549,9 +1557,17 @@ static PICK_MODE: AtomicUsize = AtomicUsize::new(0);
 static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 
 /// Maps the title's native upscaler mode pick using its capability byte and whether
-/// a PC upscaler (DLSS/FSR) is answering in this run.
+/// a PC upscaler (DLSS/FSR) is answering in this run. Without one, a
+/// FidelityFX pick (7), which the title makes by itself only as a Series S,
+/// becomes its own upscaler (6): nothing here runs the console's FidelityFX.
 fn map_upscaler_mode(picked: u32, caps: u8, pc_upscaler_answers: bool) -> u32 {
-    if pc_upscaler_answers && picked == 6 && caps & 0x40 != 0 { 7 } else { picked }
+    if pc_upscaler_answers {
+        if picked == 6 && caps & 0x40 != 0 { 7 } else { picked }
+    } else if picked == 7 {
+        6
+    } else {
+        picked
+    }
 }
 
 /// In place of `frame_upscaler_pick_mode() -> u32`: the function itself,
@@ -1685,6 +1701,24 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
         height.write(h);
     }
     h
+}
+
+/// Detours only the title's upscaler pick in the image at `base`, for a
+/// Series S where DLSS cannot answer in this run: its FidelityFX pick (7)
+/// becomes the title's own upscaler (6, [`map_upscaler_mode`]). Nothing if
+/// [`upscaler_mode`] placed the detour already.
+pub fn upscaler_mode_pick_only(base: usize, mode: &larp_game::hooks::UpscalerMode) {
+    if PICK_MODE.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
+    let f = &mode.pick;
+    let entry = upscaler_mode_picked as *const () as usize;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    if let Err(e) = unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
+        tracing::warn!("upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
+    }
 }
 
 /// Detours the title's upscaler pick in the image at `base` so that the

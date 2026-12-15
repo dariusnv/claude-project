@@ -9,6 +9,7 @@ Plain `.bat` files for the top of your larp folder, next to `bin\`. Copy them al
 | `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` | administrator, optional | Adds or removes a Windows Defender real-time scanning exclusion for `cache\pipelines` only. |
 | `4-Play-SeriesX-Gamepad-Xbox.bat` | you (not as administrator) | Starts the game. |
 | `5-Bench-SeriesX-Gamepad-Xbox.bat` | you (not as administrator) | Starts the game in bench mode (`--bench`): the same launcher with that one flag, and a log named `larp-seriesx-xbox-bench-<date>-<time>.log`. For benchmark runs that must pass the "4-Gate Benchmark Integrity" check; mods in `mods\` are not loaded; slower, and not for play. |
+| `6-Bench-SeriesS-Gamepad-Xbox.bat` | you (not as administrator) | Bench mode as a Series S: launcher 5 with `--console series-s`, and a log named `larp-seriess-xbox-bench-<date>-<time>.log`. For the benchmark's "fair test", which uses the Series S profile; see [the Series S profile](../environment-variables.md#the-series-s-profile) for the settings it needs. |
 
 ## What the play launcher does
 

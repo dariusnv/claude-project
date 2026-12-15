@@ -1262,7 +1262,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
-    let (gpu_optimal, standard) = larp_gpu::console::TITLE_MEMORY;
+    let (gpu_optimal, standard) = larp_gpu::console::current().title_memory();
     // "Used" was all the process has committed, the layer's own memory and
     // the card's included: a title that budgets its streaming from these
     // two figures believes it is far over its limit.
@@ -1288,7 +1288,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     let Some(size) = size.checked_next_multiple_of(2 * MIB) else {
         return 0;
     };
-    let standard = larp_gpu::console::TITLE_MEMORY.1;
+    let standard = larp_gpu::console::current().title_memory().1;
     let moved = kind == TITLE_TO_SYSTEM
         && TRANSFERRED
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |t| {

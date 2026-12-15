@@ -46,6 +46,13 @@ pub use larp_gpu::pipeline::{save_pipeline_cache, wait_until_all_made};
 /// translator.
 pub use larp_gpu::shader_replace;
 
+/// The most a picture sized by the title's planes may be (`larp_gpu`
+/// `output_mode`): for the Series S, whose interface plane is larger than
+/// its output.
+pub fn set_default_present_cap(width: u32, height: u32) {
+    larp_gpu::set_default_present_cap(width, height);
+}
+
 /// The title's watchdog heartbeat is at `at`: it is fed while the title's
 /// threads wait for pipelines.
 pub fn feed_watchdog_at(at: usize) {

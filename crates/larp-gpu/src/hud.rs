@@ -74,7 +74,11 @@ pub fn above(list: &[(String, String)]) {
     let at = list.iter().map(|(name, _)| name.chars().count()).max().unwrap_or(0) as u16 + 1;
     let mut rows = Vec::with_capacity(list.len() + 1);
     if !list.is_empty() {
-        rows.push(Line::new().put("ABOVE SERIES X", Tone::Dim).row());
+        let header = match crate::console::current() {
+            crate::console::Console::SeriesX => "ABOVE SERIES X",
+            crate::console::Console::SeriesS => "ABOVE SERIES S",
+        };
+        rows.push(Line::new().put(header, Tone::Dim).row());
     }
     for (name, value) in list {
         let span = |column, text: &String, tone| Span { column, text: text.clone(), tone };
