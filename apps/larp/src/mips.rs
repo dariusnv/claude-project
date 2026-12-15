@@ -493,10 +493,6 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
         && flags12 & 0x10 == 0
         && first != u32::from(levels).wrapping_sub(1);
     let range = Range {
-        kind,
-        texinfo,
-        // SAFETY: the class entry's first qword.
-        class: unsafe { get(class.0) },
         desc: std::array::from_fn(|i| desc.get32(4 * i)),
         first,
         size: u64::from(size),

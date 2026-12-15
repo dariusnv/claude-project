@@ -277,11 +277,6 @@ pub enum Kind {
 /// A range the title asks for.
 #[derive(Clone, Copy, Debug)]
 pub struct Range {
-    pub kind: Kind,
-    /// The title's texinfo (its address).
-    pub texinfo: usize,
-    /// The class's key (the class table entry's first qword).
-    pub class: u64,
     /// The console description of the class's full texture, as the title's
     /// `tex_desc_to_d3d_desc_thunk(class + 8, bind 8, allow_swizzle 1)`
     /// writes it and as the title's views of the texture carry it.
@@ -1446,31 +1441,9 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
 
-/// Texture handle abstraction for [`Store`] so unit tests can exercise real
-/// store state transitions without constructing live D3D12 resources.
-trait StoreTexture: Clone {
-    fn same(&self, other: &Self) -> bool;
-    fn unmade(&self) -> bool;
-    fn bytes(&self) -> Option<u64>;
-}
-
-impl StoreTexture for Arc<Hosted> {
-    fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(self, other)
-    }
-
-    fn unmade(&self) -> bool {
-        Hosted::unmade(self)
-    }
-
-    fn bytes(&self) -> Option<u64> {
-        Hosted::bytes(self)
-    }
-}
-
 /// A texture of the store.
-struct Stored<T = Arc<Hosted>> {
-    hosted: T,
+struct Stored {
+    hosted: Arc<Hosted>,
     /// The description it is of: a name found with another is not taken.
     key: [u32; 14],
     /// The handles that show it and the open changes that took it; none:
@@ -1518,13 +1491,12 @@ impl ContentIndex {
 
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
-struct Store<T = Arc<Hosted>> {
-    by_name: crate::host::FastMap<Name, Stored<T>>,
+struct Store {
+    by_name: crate::host::FastMap<Name, Stored>,
     by_content: ContentIndex,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
-    kept_bytes: u64,
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
@@ -1535,14 +1507,13 @@ struct Store<T = Arc<Hosted>> {
     asked: Option<u64>,
 }
 
-impl<T> Default for Store<T> {
+impl Default for Store {
     fn default() -> Self {
         Self {
             by_name: crate::host::FastMap::default(),
             by_content: ContentIndex::default(),
             kept: BTreeMap::new(),
             tick: 0,
-            kept_bytes: 0,
             going: VecDeque::new(),
             looked: None,
             asked: None,
@@ -1550,13 +1521,13 @@ impl<T> Default for Store<T> {
     }
 }
 
-impl<T: StoreTexture> Store<T> {
-    fn insert_entry(&mut self, name: Name, stored: Stored<T>) {
+impl Store {
+    fn insert_entry(&mut self, name: Name, stored: Stored) {
         self.by_name.insert(name, stored);
         self.by_content.insert(name);
     }
 
-    fn remove_entry(&mut self, name: Name) -> Option<Stored<T>> {
+    fn remove_entry(&mut self, name: Name) -> Option<Stored> {
         let removed = self.by_name.remove(&name)?;
         self.by_content.remove(name);
         Some(removed)
@@ -1581,14 +1552,13 @@ impl<T: StoreTexture> Store<T> {
         for candidate in coarser {
             if let Some(s) = self.remove_entry(candidate) {
                 self.kept.remove(&s.since);
-                self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
                 self.going.push_back((crate::host::started(), frame, s.bytes));
             }
         }
     }
     /// The texture of `name` for a change of a handle of description `key`,
     /// now one of its users; none: not on the card.
-    fn find(&mut self, name: Name, key: &[u32; 14]) -> Option<T> {
+    fn find(&mut self, name: Name, key: &[u32; 14]) -> Option<Arc<Hosted>> {
         let Some(s) = self.by_name.get_mut(&name) else {
             return None;
         };
@@ -1600,7 +1570,6 @@ impl<T: StoreTexture> Store<T> {
         }
         if s.users == 0 {
             self.kept.remove(&s.since);
-            self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         }
         s.users += 1;
         Some(s.hosted.clone())
@@ -1611,19 +1580,15 @@ impl<T: StoreTexture> Store<T> {
     /// handle its user, unless a texture of the name has users already (it
     /// was read again while another was on its way: shown, not indexed). A
     /// kept one of the name is dropped for it.
-    fn enter(&mut self, name: Name, key: [u32; 14], hosted: &T) -> bool {
-        self.enter_at(name, key, hosted, crate::frame::current())
-    }
-
-    fn enter_at(&mut self, name: Name, key: [u32; 14], hosted: &T, frame: u64) -> bool {
+    fn enter(&mut self, name: Name, key: [u32; 14], hosted: &Arc<Hosted>) -> bool {
+        let frame = crate::frame::current();
         if let Some(s) = self.by_name.get(&name) {
             if s.users > 0 {
                 return false;
             }
             self.kept.remove(&s.since);
-            self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             // A kept texture replaced by another goes, as one dropped does.
-            if !s.hosted.same(hosted) {
+            if !Arc::ptr_eq(&s.hosted, hosted) {
                 self.going.push_back((crate::host::started(), frame, s.bytes));
             }
         }
@@ -1636,20 +1601,10 @@ impl<T: StoreTexture> Store<T> {
     /// another texture shown in its place, a found change discarded). With
     /// none left it is kept, if the host made it (and no finer mip set of
     /// the same texture is already in the store); else it leaves the store.
-    fn release(&mut self, name: Name, hosted: &T) {
-        self.release_with(name, hosted, crate::frame::current(), crate::cardmem::figures, crate::texheap::bytes);
-    }
-
-    fn release_with(
-        &mut self,
-        name: Name,
-        hosted: &T,
-        frame: u64,
-        figures: impl FnOnce() -> Option<crate::cardmem::Figures>,
-        texheap_bytes: impl FnOnce() -> Option<[u64; 2]>,
-    ) {
+    fn release(&mut self, name: Name, hosted: &Arc<Hosted>) {
+        let frame = crate::frame::current();
         let bytes = {
-            let Some(s) = self.by_name.get_mut(&name).filter(|s| s.hosted.same(hosted)) else { return };
+            let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return };
             s.users = s.users.saturating_sub(1);
             if s.users > 0 {
                 return;
@@ -1670,9 +1625,8 @@ impl<T: StoreTexture> Store<T> {
             (s.since, s.bytes) = (self.tick, bytes);
         }
         self.kept.insert(self.tick, name);
-        self.kept_bytes += bytes;
         self.drop_coarser_kept(name, frame);
-        self.trim_with(frame, figures, texheap_bytes);
+        self.trim_at(frame);
     }
 
     /// Drops kept textures, least recently kept first, until the host
@@ -1685,15 +1639,10 @@ impl<T: StoreTexture> Store<T> {
     /// textures the card had room for dropped, to be read, detiled and
     /// uploaded again where the title came back to them (larpcity #2784).
     fn trim(&mut self) {
-        self.trim_with(crate::frame::current(), crate::cardmem::figures, crate::texheap::bytes);
+        self.trim_at(crate::frame::current());
     }
 
-    fn trim_with(
-        &mut self,
-        frame: u64,
-        figures: impl FnOnce() -> Option<crate::cardmem::Figures>,
-        texheap_bytes: impl FnOnce() -> Option<[u64; 2]>,
-    ) {
+    fn trim_at(&mut self, frame: u64) {
         if self.kept.is_empty() {
             return;
         }
@@ -1701,7 +1650,7 @@ impl<T: StoreTexture> Store<T> {
             self.looked = Some(frame);
             let finished = crate::host::finished();
             self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-            self.asked = figures().map(|f| f.used.saturating_add(f.reserve()).saturating_sub(f.target()));
+            self.asked = crate::cardmem::figures().map(|f| f.used.saturating_add(f.reserve()).saturating_sub(f.target()));
         }
         let Some(asked) = self.asked else {
             while self.drop_oldest(frame).is_some() {}
@@ -1710,7 +1659,7 @@ impl<T: StoreTexture> Store<T> {
         if asked == 0 {
             return;
         }
-        let Some([heaps, taken]) = texheap_bytes() else { return };
+        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
@@ -1731,7 +1680,6 @@ impl<T: StoreTexture> Store<T> {
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.remove_entry(name)?;
-        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         Some(s.bytes)
     }
@@ -1903,9 +1851,6 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     }
     let land = defer.then(Land::fresh).map(Arc::new);
     let range = Range {
-        kind: Kind::Whole,
-        texinfo: l.texture,
-        class: 0,
         desc: l.desc,
         first: 0,
         size: l.size,
@@ -2067,20 +2012,7 @@ const STAGED_BUDGET_SHARE: u64 = 8;
 /// [`STAGED_BUDGET_MAX`]. Where no sample is available yet or the probe
 /// failed, the budget is zero — the detile stays on the placing thread.
 fn staged_cap() -> usize {
-    let measured = crate::ahead::available_ram_and_commit();
-    staged_cap_for(measured.map(|(phys, _)| phys), measured.map(|(_, commit)| commit))
-}
-
-/// [`staged_cap`]'s arithmetic: an
-/// eighth of the least the probes measured, under the ceiling — no
-/// floor — and zero where nothing was measured, which stages nothing.
-fn staged_cap_for(phys: Option<u64>, commit: Option<u64>) -> usize {
-    let measured = match (phys, commit) {
-        (Some(p), Some(c)) => p.min(c),
-        (Some(p), None) => p,
-        (None, Some(c)) => c,
-        (None, None) => 0,
-    };
+    let measured = crate::ahead::available_ram_and_commit().map_or(0, |(phys, commit)| phys.min(commit));
     usize::try_from(measured / STAGED_BUDGET_SHARE)
         .unwrap_or(STAGED_BUDGET_MAX)
         .min(STAGED_BUDGET_MAX)
