@@ -71,9 +71,10 @@ pub(crate) struct Shadow {
     /// the chunk's pages in the buffer stale; 0: none did, or a page of it
     /// was noted copied apart from such a refresh since. While the journal
     /// has noted no page of the chunk since that change, a refresh there
-    /// has nothing to copy ([`Shadow::update_free`]). Locked inside
-    /// `copied`'s lock, or alone.
-    verified: Mutex<Vec<u64>>,
+    /// has nothing to copy ([`Shadow::update_free`]). As many as the copy
+    /// had chunks at its making, each a word of its own: written inside
+    /// `copied`'s lock, read with no lock.
+    verified: Box<[AtomicU64]>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -1712,7 +1713,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
-            verified: Mutex::new(vec![0; ((start + len).div_ceil(PAGE as u64) as usize).div_ceil(CHUNK) - start as usize / PAGE / CHUNK]),
+            verified: (0..((start + len).div_ceil(PAGE as u64) as usize).div_ceil(CHUNK) - start as usize / PAGE / CHUNK).map(|_| AtomicU64::new(0)).collect(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             pending_count: AtomicUsize::new(0),
@@ -2452,7 +2453,7 @@ impl Shadow {
                     if let Some(at) = copied.get_mut(page - base) {
                         *at = now;
                         // (Found stale before this lock: not as a refresh's walk notes it.)
-                        self.verified.lock().unwrap_or_else(|e| e.into_inner())[page / CHUNK - base / CHUNK] = 0;
+                        self.verified[page / CHUNK - base / CHUNK].store(0, Ordering::Release);
                     }
                 }
             }
@@ -2585,7 +2586,6 @@ impl Shadow {
         let first = pieces[0].0 / PAGE;
         let last = (pieces[pieces.len() - 1].1 - 1) / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let mut verified = self.verified.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().skip_while(|&&(p, _)| p < first).peekable();
         // Per page of the pieces: stale, and why.
         let mut stale: Vec<Option<bool>> = Vec::with_capacity(last + 1 - first);
@@ -2603,12 +2603,11 @@ impl Shadow {
                 if (page * PAGE).max(start) >= span.0 && ((page + 1) * PAGE).min(end) <= span.1 {
                     *at = now;
                 }
-                verified[page / CHUNK - base / CHUNK] = 0;
+                self.verified[page / CHUNK - base / CHUNK].store(0, Ordering::Release);
             } else {
                 stale.push(None);
             }
         }
-        drop(verified);
         let mut bytes = 0;
         for &(a, b) in pieces {
             let mut run: Option<usize> = None;
@@ -2635,9 +2634,8 @@ impl Shadow {
             // note nothing (most refreshes of a frame; the walk is by page,
             // 256 of them for 16 MiB, here and in the journal).
             {
-                let verified = self.verified.lock().unwrap_or_else(|e| e.into_inner());
                 let base = self.start as usize / PAGE / CHUNK;
-                if crate::watch::unchanged(from, to, |chunk| verified[chunk - base]) {
+                if crate::watch::unchanged(from, to, |chunk| self.verified[chunk - base].load(Ordering::Acquire)) {
                     return 0;
                 }
             }
@@ -2659,7 +2657,6 @@ impl Shadow {
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], change: u64) -> usize {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let mut verified = self.verified.lock().unwrap_or_else(|e| e.into_inner());
         let pages = base..base + copied.len();
         let mut writes = written.iter().peekable();
         let (mut bytes, mut run) = (0, None);
@@ -2696,16 +2693,15 @@ impl Shadow {
                 let chunk = page / CHUNK;
                 let whole = (chunk * CHUNK).max(from / PAGE) <= (chunk * CHUNK).max(pages.start)
                     && page + 1 >= ((chunk + 1) * CHUNK).min(pages.end);
-                let seen = &mut verified[chunk - pages.start / CHUNK];
+                let seen = &self.verified[chunk - pages.start / CHUNK];
                 if whole && !left {
-                    *seen = change + 1;
+                    seen.store(change + 1, Ordering::Release);
                 } else if stale {
-                    *seen = 0;
+                    seen.store(0, Ordering::Release);
                 }
                 (stale, left) = (false, false);
             }
         }
-        drop(verified);
         // Cut to the range: next to it shaders may be writing the copy.
         if let Some(first) = run {
             bytes += self.copy((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
