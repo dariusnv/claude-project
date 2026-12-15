@@ -1096,21 +1096,57 @@ pub(crate) fn readable(at: u64) -> u64 {
     p.system as u64 + (at - a)
 }
 
-/// [`readable`] for a piece no program was declared to write: None for
-/// the address of one that was (its bytes on the card are not the system
-/// copy's).
-pub(crate) fn readable_unwritten(at: u64) -> Option<u64> {
-    if !holds(at) {
-        return Some(at);
+/// Which piece a system address was found in ([`readable_piece`]), for
+/// the read of its bytes later, with the table's lock let go in between.
+#[derive(Clone, Copy)]
+pub(crate) struct PieceRead {
+    base: u64,
+    id: u64,
+}
+
+impl PieceRead {
+    /// Runs `copy`, which reads the `len` bytes of the piece's system copy
+    /// at `from`, with the table's lock held: only if the piece is still
+    /// the one found (not released, nor another made at its address
+    /// since), the bytes are all in its system copy and no program was
+    /// declared to write it meanwhile; else None, and nothing is read. The
+    /// lock keeps the piece's system copy the piece's over the copy: the
+    /// streaming allocator releases the pieces of memory it takes back
+    /// under its own lock ([`released`], which waits for this one) before
+    /// it hands that memory out again. `copy` reads with a read that fails
+    /// instead of faulting (`crate::safecopy::copy_known`), and takes no
+    /// lock of the allocator's nor waits for a change of mapping.
+    pub(crate) fn with_source<T>(self, from: usize, len: usize, copy: impl FnOnce() -> Option<T>) -> Option<T> {
+        let g = state();
+        let p = g.as_ref()?.pieces.get(&self.base)?;
+        if p.id != self.id || p.written || from.checked_sub(p.system)?.checked_add(len)? > p.used {
+            return None;
+        }
+        let result = copy();
+        drop(g);
+        result
     }
-    let g = state();
-    let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
-        return Some(at);
-    };
-    if p.written {
+}
+
+/// Where the layer reads `[at, at + len)` of a piece no program was
+/// declared to write: the address in its system copy, how many of the
+/// `len` bytes lie in it (at least one; the piece's room on the card is
+/// rounded up past them, and a view may reach past the piece), and the
+/// piece they were found in ([`PieceRead::with_source`] asks again before
+/// the bytes are read). None for an address with no live piece, past a
+/// piece's system copy, or in a piece a program was declared to write
+/// (its bytes on the card are not the system copy's).
+pub(crate) fn readable_piece(at: u64, len: usize) -> Option<(usize, usize, PieceRead)> {
+    if !holds(at) {
         return None;
     }
-    Some(p.system as u64 + (at - a))
+    let g = state();
+    let (a, p) = g.as_ref()?.at(at)?;
+    let offset = usize::try_from(at - a).ok()?;
+    if p.written || offset >= p.used {
+        return None;
+    }
+    Some((p.system + offset, len.min(p.used - offset), PieceRead { base: *a, id: p.id }))
 }
 
 /// Shaders were declared to write `[address, address + len)`, piece

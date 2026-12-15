@@ -1437,22 +1437,44 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
 /// system copy is final while the piece lives (a placed buffer's from its
 /// place to its release; a vertex copy is not filled again after a bind).
 /// None where a program was declared to write it (the card's bytes are not
-/// the system copy's) or with no scratch memory: the copy on the card is
-/// kept.
+/// the system copy's), with no live piece there, with no scratch memory,
+/// or where the bytes cannot be read now as that piece's ([`piece_bytes`]):
+/// the copy on the card is kept.
 fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants> {
-    let Some(from) = crate::pieces::readable_unwritten(address) else {
-        return None;
-    };
-    let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
-        return None;
-    };
-    // SAFETY: `size` bytes of the list's scratch memory, which it holds
-    // until its reset.
-    let into = unsafe { std::slice::from_raw_parts_mut(to, size as usize) };
-    if !crate::host::read_title(from as *const u8, into) {
-        return None;
-    }
+    let (buffer, offset) = piece_bytes(address, size as usize, || {
+        let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
+        Some(((buffer, offset), to))
+    })?;
     Some(Constants::At(lent(&buffer), offset))
+}
+
+/// The `len` bytes at piece address `address` (`crate::pieces`), read now
+/// from the piece's system copy into the `len` bytes of the list's scratch
+/// memory that `scratch` cuts, whose place it gives with their pointer:
+/// that place. The bytes past the system copy's end (a view may reach past
+/// the piece) are no bytes of the piece's: zeros. None with no live piece
+/// there, where a program was declared to write the piece, with no scratch
+/// memory, or where the bytes cannot be read now.
+///
+/// The piece is found, then the scratch memory is cut, then the bytes are
+/// read. Cutting scratch memory may make a buffer (a call into D3D12), so
+/// the pieces' lock is not held over it, and meanwhile the piece may be
+/// released and its system memory handed out again, another piece made at
+/// its address, or a program declared to write it: the piece is asked
+/// again and its bytes are read under the pieces' lock
+/// (`PieceRead::with_source`; larpcity@bca9a3d1f). The mapping is held
+/// still before that lock is taken, never the other way, and not waited
+/// for: while the runtime changes it there are no bytes.
+fn piece_bytes<T>(address: u64, len: usize, scratch: impl FnOnce() -> Option<(T, *mut u8)>) -> Option<T> {
+    let (from, n, piece) = crate::pieces::readable_piece(address, len)?;
+    let (place, to) = scratch()?;
+    let mapped = crate::watch::title_memory_reading_now(from, n)?;
+    piece.with_source(from, n, || crate::safecopy::copy_known(from as *const u8, to, n).then_some(()))?;
+    drop(mapped);
+    // SAFETY: `to` is `len` bytes of the list's scratch memory, which it
+    // holds until its reset, and `n` is at most `len`.
+    unsafe { std::ptr::write_bytes(to.add(n), 0, len - n) };
+    Some(place)
 }
 
 /// The interface pointer of `buffer`, not counted ([`Constants::At`]).
@@ -1556,6 +1578,15 @@ fn table_constants(
         && let Some(at) = on_card(shadow, 3)
     {
         return Some(at);
+    }
+    // A piece's address with no copy on the card to be had: a fill at
+    // submission would keep only the system address behind it, with
+    // nothing to say then that the piece still lives there unwritten
+    // (released, its memory is another's). Its system copy's bytes are
+    // read now as the piece's ([`piece_constants`]), or the view reads
+    // zeros (larpcity@bca9a3d1f).
+    if crate::pieces::holds(address) {
+        return piece_constants(list, address, size);
     }
     let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
     list.defer_fill(to, address as *const u8, size as usize, true);
@@ -2080,6 +2111,17 @@ fn root_view(
     if let Some(&(gpu, made)) = fills.get(&(address, len))
         && made == key
     {
+        return Some((gpu, true));
+    }
+    // A piece's address with no copy on the card: a fill at submission
+    // would keep only the system address behind it, with nothing to say
+    // then that the piece still lives there unwritten (released, its
+    // memory is another's). Its bytes are read now as the piece's
+    // ([`piece_bytes`]: final while it lives), or the view reads zeros
+    // (larpcity@bca9a3d1f).
+    if crate::pieces::holds(address) {
+        let gpu = piece_bytes(address, len as usize, || list.scratch(len))?;
+        fills.insert((address, len), (gpu, key));
         return Some((gpu, true));
     }
     let (gpu, to) = list.scratch(len)?;
