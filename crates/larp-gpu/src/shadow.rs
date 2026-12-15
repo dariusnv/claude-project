@@ -2740,15 +2740,16 @@ impl Shadow {
             // Final ranges there (`crate::finals`): taken once per
             // generation, then left alone.
             let once = |a: usize, b: usize| self.copy(a, b);
-            let plain = match crate::finals::refresh(&self.held, lo, hi, once) {
+            match crate::finals::refresh(&self.held, lo, hi, once) {
                 Some((plain, bytes)) => {
                     copied += bytes;
-                    plain
+                    for (a, b) in plain {
+                        copied += self.copy(a, b);
+                    }
                 }
-                None => vec![(lo, hi)],
-            };
-            for (a, b) in plain {
-                copied += self.copy(a, b);
+                // (No final range there, as for nearly every range: no
+                // list of one made.)
+                None => copied += self.copy(lo, hi),
             }
         }
         let free_bytes: usize = free.iter().map(|r| r.1 - r.0).sum();
