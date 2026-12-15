@@ -295,8 +295,11 @@
     // chooses for its four rows alone. With the squares the atlas layout left (code.rs) gone,
     // blocky squares stayed on floors, walls and signs in lit interiors at that setting
     // (RTX 4080 SUPER, driver 621.47), gone with this program and the path's classifier
-    // (2620618869072a85) both as the console runs them. The classifier has no rule here: nothing
-    // in its code shows its half-wave form wrong (its wave-wide values are the slot allocation
-    // and waterfall reads), and the two were not tried apart.
+    // (2620618869072a85) both as the console runs them; the two were not tried apart.
     (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
+    // CS_RTConstantCostShadowsTileClassificationNormalCones (8 x 8 threads: one console wave), the
+    // classifier of that path. Without a rule it ran as approximate local waves, each half-wave
+    // classifying its four rows of the tile. It has no code that moves values between lanes and
+    // lane pairs take it with no barrier (as vodka and larpcity fa3870da run it).
+    (0x2620_6188_6907_2a85, Rule::LanePairs),
 ]
