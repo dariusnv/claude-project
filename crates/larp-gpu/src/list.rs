@@ -285,6 +285,11 @@ unsafe impl Send for Idle {}
 /// kernel's time to free them).
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
+/// How many lists [`IDLE`] holds: stored under its lock wherever it gains
+/// or loses one. For [`recycle`], which asks how full the pool is before
+/// it has anything to put in, and took the lock for that alone.
+static IDLE_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
 /// above what a frame's flights hold at once, not a budget: a list dropped
@@ -374,6 +379,7 @@ fn idle_list() -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
     let Idle(list, bytes) = idle.0.pop()?;
     idle.1 -= bytes;
+    IDLE_LEN.store(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
     Some(list)
 }
 
@@ -403,6 +409,7 @@ fn idle_lists(n: usize) -> Vec<Idle> {
     let at = idle.0.len().saturating_sub(n);
     let taken: Vec<Idle> = idle.0.drain(at..).collect();
     idle.1 -= taken.iter().map(|Idle(_, bytes)| bytes).sum::<u64>();
+    IDLE_LEN.store(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
     taken
 }
 
@@ -424,6 +431,7 @@ fn keep_idle(lists: Vec<Idle>) {
                 over.push(list);
             }
         }
+        IDLE_LEN.store(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
     }
     drop(over);
 }
@@ -450,21 +458,30 @@ fn spare_list(idle: &mut Vec<Idle>) -> Option<crate::host::HostList> {
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     let mut states = Vec::with_capacity(lists.len());
     let mut to_idle = Vec::with_capacity(lists.len());
-    let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
-    let mut projected = idle_len;
-    let mut runs = vec![false; lists.len()];
+    let mut projected = IDLE_LEN.load(std::sync::atomic::Ordering::Relaxed);
+    // Which of `lists` ran: a bit each for up to 64 of them, a list of
+    // flags for more.
+    let few = lists.len() <= 64;
+    let mut bits = 0u64;
+    let mut flags = if few { Vec::new() } else { vec![false; lists.len()] };
     for &i in ran {
-        if let Some(run) = runs.get_mut(i) {
-            *run = true;
+        if i >= lists.len() {
+            continue;
+        }
+        if few {
+            bits |= 1 << i;
+        } else {
+            flags[i] = true;
         }
     }
+    let ran = |i: usize| if few { (bits >> i) & 1 != 0 } else { flags[i] };
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         if let Some(mut state) = _state {
             state.clear_for_recycle();
             states.push(state);
         }
         drop(_uploads);
-        if !runs[i] {
+        if !ran(i) {
             continue;
         }
         if projected >= IDLE_MOST.0 {
@@ -488,6 +505,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 idle.1 += bytes;
             }
         }
+        IDLE_LEN.store(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
     }
 }
 
