@@ -2924,15 +2924,20 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
-        self.heaps = [0; 2];
-        self.heap_tables = Default::default();
-        self.tables_epoch = self.tables_epoch.wrapping_add(1);
+        let mut bound = [0; 2];
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
-                self.heaps[usize::from(samplers)] = h as usize;
+                bound[usize::from(samplers)] = h as usize;
             }
         }
+        // The same heaps bound again (titles do after a reset or a replay):
+        // the table lists stand as they were.
+        if bound != self.heaps {
+            self.tables_epoch = self.tables_epoch.wrapping_add(1);
+        }
+        self.heaps = bound;
+        self.heap_tables = Default::default();
     }
 
     fn sync_heaps(&mut self, list: &HostList) {
@@ -3022,6 +3027,8 @@ impl State {
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        // The table lists move only when the slot's table does.
+        let mut moved = !matches!(self.roots_ref(compute).get(slot as usize), Some(&Root::Table(t)) if t == handle);
         let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
         if slots.len() <= s {
@@ -3033,11 +3040,15 @@ impl State {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
+            moved = true;
         } else if at.table != handle || at.described == Described::None {
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
+            moved = true;
         }
         set(self.roots(compute), slot, Root::Table(handle));
-        self.tables_epoch = self.tables_epoch.wrapping_add(1);
+        if moved {
+            self.tables_epoch = self.tables_epoch.wrapping_add(1);
+        }
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
