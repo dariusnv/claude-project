@@ -79,30 +79,40 @@ extern "system" fn sweep(context: *mut u8) {
     unsafe { sweep_group::<8>(context, at, slot) };
 }
 
-/// The `N` slots at `at` in `context` (`N` a multiple of 4), as the sweep
-/// does them, skipped at once when all are zero. A slot is read after the
-/// calls for the slots before it, as the title's loop reads it.
+/// The `N` slots at `at` in `context` (`N` 8 or 16), as the sweep does
+/// them, skipped at once when all are zero, and otherwise from the four
+/// that hold the first that is not (those before it were zero when tested,
+/// and nothing is called between the test and the reading of them). A slot
+/// from there on is read after the calls for the slots before it, as the
+/// title's loop reads it.
 ///
 /// # Safety
 /// `context` is a render context of the title's with its slots.
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx512f")]
 unsafe fn sweep_group<const N: usize>(context: *mut u8, at: usize, slot: SlotFn) {
-    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256};
+    use std::arch::x86_64::{_mm512_loadu_si512, _mm512_test_epi64_mask};
+    const _: () = assert!(cfg!(target_feature = "avx512f"));
+    const { assert!(N == 8 || N == 16) };
     // SAFETY: N slots of the context, by contract, unaligned loads.
     let slots = unsafe { context.add(at) } as *mut u64;
-    let mut any = unsafe { _mm256_loadu_si256(slots as *const __m256i) };
-    for i in 1..N / 4 {
-        any = _mm256_or_si256(any, unsafe { _mm256_loadu_si256(slots.add(4 * i) as *const __m256i) });
+    // A bit for each slot that is not zero.
+    let mut set = 0u32;
+    for i in 0..N / 8 {
+        let eight = unsafe { _mm512_loadu_si512(slots.add(8 * i).cast()) };
+        set |= u32::from(_mm512_test_epi64_mask(eight, eight)) << (8 * i);
     }
-    if _mm256_testz_si256(any, any) != 0 {
+    if set == 0 {
         return;
     }
-    for i in 0..N {
-        // SAFETY: as above.
-        let value = unsafe { slots.add(i).read() };
-        if value != 0 {
-            slot(context, value);
-            unsafe { slots.add(i).write(0) };
+    // From the four slots that hold the first set one.
+    for four in (set.trailing_zeros() as usize / 4 * 4..N).step_by(4) {
+        for i in four..four + 4 {
+            // SAFETY: as above.
+            let value = unsafe { slots.add(i).read() };
+            if value != 0 {
+                slot(context, value);
+                unsafe { slots.add(i).write(0) };
+            }
         }
     }
 }
