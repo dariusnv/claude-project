@@ -1239,7 +1239,9 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)
 /// acceleration structure invalidates its contents). Else refused, and the record at
 /// `dest` ends (the title's structure there is not built); refused too where no heap memory can
 /// be had for the span (said by `crate::sparse`). `what`: the kind of call, for the line.
-fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>)> {
+/// With the block and the span, the range itself: a build is held to it again where it is
+/// recorded ([`record_jobs`]), where no lock of the title's may be taken.
+fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>, u64)> {
     let refuse = || {
         let old = map().as_mut().and_then(|m| gone(m, dest));
         drop(old);
@@ -1261,9 +1263,9 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
             }
             refuse()
         }
-        Some((block, _, None)) => Some((block, None)),
-        Some((block, _, Some((sparse, at)))) => match sparse.span(at, need) {
-            Some(span) => Some((block, Some(Arc::new(span)))),
+        Some((block, range, None)) => Some((block, None, range)),
+        Some((block, range, Some((sparse, at)))) => match sparse.span(at, need) {
+            Some(span) => Some((block, Some(Arc::new(span)), range)),
             None => refuse(),
         },
     }
@@ -1663,6 +1665,9 @@ struct Job {
     /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
     /// taken for ([`placed`]).
     span: Option<(Arc<Span>, u64)>,
+    /// A build's: the bytes the title gave its destination, read at the call ([`placed`]); 0 for
+    /// a rehydrate's (no block).
+    range: u64,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
     /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
     /// and the layer's own is used.
@@ -1729,10 +1734,11 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
-            let Some((block, span)) = placed(dest, need, what) else { continue };
+            let Some((block, span, range)) = placed(dest, need, what) else { continue };
             let Some(scratch) = title_scratch(dest, scratches[i as usize], ordered) else { continue };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
+            job.range = range;
             job.scratch = Some(scratch);
             jobs.push(job);
         }
@@ -1864,7 +1870,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     // At the destination, in its block, when it fits the range the title gave it.
-    let Some((block, span)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
+    let Some((block, span, _)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
         return;
     };
     crate::list::with_recording(list as crate::object::This, |l, state| {
@@ -2018,6 +2024,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         block: None,
         span: None,
+        range: 0,
         scratch: None,
         posts: Vec::new(),
     };
@@ -2850,14 +2857,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             };
             // The structure there now: the map does not change before `put` below.
             let current = m.get(&job.dest);
-            // In a reserved block the build writes only bytes its span was taken for at the call
-            // ([`built`]): an update the structure there no longer takes is a full build here,
-            // larger than the standing structure the span covers, and is refused as a structure
-            // larger than its range.
-            if let Some((_, spanned)) = &job.span {
+            // A build writes no more than the bytes the title gave its destination and, in a
+            // reserved block, the span taken at the call ([`built`]): an update the structure
+            // there no longer takes is a full build here, larger than a compacted structure's
+            // range, and written there it runs over the structures packed after it (the next
+            // top-level build then reads garbage: a device lost). Refused as a structure larger
+            // than its range. (A rehydrate's has no block: its range of a slab is taken for it.)
+            if job.block.is_some() {
                 let full = info.ResultDataMaxSizeInBytes;
                 let writes = if updating { current.map_or(full, |s| s.size) } else { full };
-                if writes > *spanned {
+                if writes > job.span.as_ref().map_or(job.range, |s| s.1.min(job.range)) {
                     _ended = gone(m, job.dest);
                     continue;
                 }
