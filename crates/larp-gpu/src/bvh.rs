@@ -83,15 +83,39 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
 /// block records read (empty where there are none or they could not be
 /// read, in which case the furthest placement is the format's maximum).
 fn packed_indices_len(d0: u32, d1: u32, records: &[u8]) -> u64 {
+    use std::arch::x86_64::{
+        _mm512_and_si512, _mm512_loadu_si512, _mm512_max_epu64, _mm512_reduce_max_epu64, _mm512_rol_epi64,
+        _mm512_set4_epi64, _mm512_setzero_si512,
+    };
+    const _: () = assert!(cfg!(target_feature = "avx512f"));
+
     let blocks = u64::from(d0 & 0x1FFFF);
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
-    let mut furthest = 0u64;
-    for r in records.chunks_exact(16) {
+    // A record's placement is 17 bits: bit 14 of its first dword above the
+    // low 16 of its second. Four records a step: those bits of each one's
+    // first quadword, its halves swapped, are a number that is greater
+    // exactly when the placement is (bit 46 over bits 0 to 15), so the
+    // greatest of them is the furthest placement's.
+    let (fours, rest) = records.as_chunks::<64>();
+    // SAFETY: AVX-512F is enabled for the build (asserted above), and each
+    // load is of one whole 64-byte chunk of `records`.
+    let greatest = unsafe {
+        let bits = _mm512_set4_epi64(0, 0xFFFF_0000_4000, 0, 0xFFFF_0000_4000);
+        let mut greatest = _mm512_setzero_si512();
+        for four in fours {
+            let r = _mm512_and_si512(_mm512_loadu_si512(four.as_ptr().cast()), bits);
+            greatest = _mm512_max_epu64(greatest, _mm512_rol_epi64::<32>(r));
+        }
+        _mm512_reduce_max_epu64(greatest)
+    };
+    let mut furthest = ((greatest >> 30) as u32 & 0x1_0000) | (greatest as u32 & 0xFFFF);
+    for r in rest.chunks_exact(16) {
         let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
         let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
-        furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
+        furthest = furthest.max(((x << 2) & 0x1_0000) | (y & 0xFFFF));
     }
+    let mut furthest = u64::from(furthest);
     // (No records read: the format's furthest, unless there is nothing to
     // place, larpcity@de4ae5b48.)
     if records.is_empty() && (blocks > 0 || d1 > 0) {
