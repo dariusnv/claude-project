@@ -2143,13 +2143,16 @@ impl Drop for Resource {
         // The views of it first: their kept views hold its host copy, which
         // then goes with the lists that hold it alone.
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        // Out of the first copies before its host copy retires: a later
+        // submission must not start a copy from a texture being retired
+        // (one that took it already holds it until it has run).
+        crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self.host.made.take();
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some(made) = made {
             crate::host::retire(made);
         }
-        crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,

@@ -41,6 +41,7 @@ use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::{Host, HostList};
+use crate::resource::HostTexture;
 
 pub mod buffers;
 pub(crate) mod readbacks;
@@ -60,9 +61,13 @@ pub(crate) fn writes(state: u32) -> bool {
 }
 
 /// A copy into a texture's readback buffer recorded behind a submission:
-/// its buffer is held until the submission has run ([`ran`]).
+/// its buffer and the texture it copies are held until the submission has
+/// run ([`ran`]).
 pub(crate) struct Back {
     _kept: Arc<buffers::Kept>,
+    /// The texture copied from: a first copy's may have no other owner
+    /// once the title releases it.
+    _source: Arc<HostTexture>,
 }
 
 /// Whether an `Arc` in `items[index]` is the first occurrence of that allocation.
@@ -231,7 +236,7 @@ pub(crate) fn behind(
     };
     readbacks::recorded(last, buffer_copies);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back { _kept: k }).collect());
+        last.defer_texture_backs(kept.into_iter().map(|(k, copy)| Back { _kept: k, _source: copy }).collect());
     }
     Some(list)
 }
