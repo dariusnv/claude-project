@@ -3989,7 +3989,7 @@ fn owned_upload(shadow: &Arc<Shadow>) {
             Err(want) => {
                 drop(sends);
                 drop(made.take());
-                match want.make() {
+                match want.make_for_close() {
                     Some(m) => made = Some(m),
                     None => {
                         // The bytes kept hold what did not go up.
