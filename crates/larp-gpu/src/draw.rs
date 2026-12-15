@@ -5002,7 +5002,7 @@ impl State {
                     entry
                 } else {
                     let staged = title(k).and_then(|_| crate::descriptor::staged_record(handle(k)));
-                    let (entry, bytes) = match staged.as_ref().and_then(|r| bytes_word(list, host, r, matches!(entry_kind(e), ResourceType::Cbv))) {
+                    let (entry, bytes) = match staged.as_ref().and_then(|r| bytes_word(list, host, r, entry_kind(e))) {
                         Some(word) => {
                             built.bytes.push(slot);
                             (Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }, true)
@@ -6154,22 +6154,31 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// they are complete before the list is closed, and its submission goes
 /// behind their copies. No view is made and nothing is held; the word
 /// stands while the list does. None for any other record, and for bytes the
-/// heap view does not show on 16 bytes (or with no heap view): that entry
+/// heap view does not show on 16 bytes, or on 4 at an entry made readable
+/// (`kind`) as a shader resource view (or with no heap view): that entry
 /// is a view like any other. So is one the layout names as constants
-/// (`constants`) whose window of the heap view's constant buffer views does
-/// not show all its 64 KiB (`HostHeap::window_whole`): its rows at fixed
-/// offsets are read through that window.
+/// whose window of the heap view's constant buffer views does not show all
+/// its 64 KiB (`HostHeap::window_whole`): its rows at fixed offsets are
+/// read through that window.
 fn bytes_word(
     list: &HostList,
     host: &crate::descriptor::host::HostHeap,
     r: &crate::descriptor::Record,
-    constants: bool,
+    kind: ResourceType,
 ) -> Option<u32> {
     let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
-    let units = host.heap_view(at, len).filter(|&units| !constants || host.window_whole(units))?;
+    // (Translated shaders read the place of a word's bytes,
+    // `larp_shader::emit::BYTES_PLACE`, where they read raw bytes through
+    // a table: constants are read on 16 bytes, and an unordered access
+    // view's word keeps the 16-byte form.)
+    let named = if kind == ResourceType::Srv {
+        host.heap_bytes(at, len)?
+    } else {
+        host.heap_view(at, len).filter(|&units| kind != ResourceType::Cbv || host.window_whole(units))?
+    };
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len));
-    Some(larp_shader::emit::BYTES_IN_HEAP | units)
+    Some(larp_shader::emit::BYTES_IN_HEAP | named)
 }
 
 /// A list's entry (its index and class) with what a walk found: what its

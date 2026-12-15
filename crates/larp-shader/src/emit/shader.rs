@@ -111,10 +111,17 @@ pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
 /// that says its bytes lie in title memory the card reads in place, in the
 /// form of [`CONSTANTS_IN_HEAP`]: the view's first byte is at the offset in
 /// the dword's low 28 bits, in units of 16 bytes, of the raw view at heap
-/// slot [`heap_view_slot`]. The view has no end there: a read past its
-/// bytes reads what lies after them in the title's memory. At no entry of
+/// slot [`heap_view_slot`], and [`BYTES_PLACE`] steps of 4 bytes into that
+/// unit. The view has no end there: a read past its bytes reads what lies
+/// after them in the title's memory. At no entry of
 /// [`super::HostShader::slot_views`].
 pub const BYTES_IN_HEAP: u32 = CONSTANTS_IN_HEAP;
+
+/// The bits of a [`BYTES_IN_HEAP`] dword that say how many steps of 4 bytes
+/// into its first 16-byte unit the view's bytes begin (the host sets them
+/// at shader resource view entries only). Clear in a [`CONSTANTS_IN_HEAP`]
+/// dword: constants begin on 16 bytes.
+pub const BYTES_PLACE: u32 = 0x3000_0000;
 
 /// The most bytes the view at [`heap_view_slot`] may show: a list's dword
 /// names an offset in 28 bits of 16 bytes ([`CONSTANTS_IN_HEAP`]), and the
