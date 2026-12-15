@@ -198,8 +198,9 @@ struct SwizzleTable {
     axes: [Box<[u32]>; 3],
     /// Contiguous X run length in bytes (`4`, `8`, `16`, or `32`).
     run_bytes: usize,
-    /// Elements per contiguous X run.
-    run_elems: usize,
+    /// log2 of the elements per contiguous X run (1, doubled while the run
+    /// goes on: a power of two).
+    run_shift: u32,
     /// Aligned X run byte offsets inside a macro-tile divided by `run_bytes`.
     col_runs: Box<[u16]>,
     /// Aligned X run byte offsets inside a macro-tile divided by 64 (`Rows4x16`,
@@ -297,7 +298,7 @@ impl SwizzleTable {
         Self {
             axes,
             run_bytes,
-            run_elems,
+            run_shift: run_elems.trailing_zeros(),
             col_runs,
             col_strips,
             strip,
@@ -892,7 +893,7 @@ impl Layout {
 
         if let Some(tail) = m.tail {
             // Mip tails lie inside a single block of `block_bytes` at a
-            // `(tx, ty, tz)` origin aligned to `table.run_elems` and strip rows.
+            // `(tx, ty, tz)` origin aligned to the table's X runs and strip rows.
             let [tx, ty, tz] = [tail.x as usize, tail.y as usize, tail.z as usize];
             for z in 0..depth {
                 let (s, inner) = self.split(first + z);
@@ -1090,9 +1091,9 @@ fn copy_block<const DETILE: bool>(
     block_log2: u32,
 ) {
     let table = block.table;
-    let col_start = tx / table.run_elems;
-    let full_cols = tile_w / table.run_elems;
-    let rem_start = full_cols * table.run_elems;
+    let col_start = tx >> table.run_shift;
+    let full_cols = tile_w >> table.run_shift;
+    let rem_start = full_cols << table.run_shift;
     let mut ly = 0usize;
 
     if full_cols > 0 {
@@ -1169,7 +1170,7 @@ fn copy_block<const DETILE: bool>(
         }
     }
 
-    // Trailing partial-run elements lie inside one contiguous aligned `run_elems` slice.
+    // Trailing partial-run elements lie inside one contiguous aligned X run.
     if rem_start < tile_w {
         let x_off = table.axes[0][tx + rem_start] as usize;
         let rem_lin = block.lin_base + rem_start * block.elem_bytes;
@@ -1307,7 +1308,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
                 let tile32 = src[block.block_start..block_end].as_chunks::<32>().0;
                 while ly < end {
                     let y_chunk = ((table.axes[1][ty + ly] as usize) | block.z_off) >> 5;
-                    detile_strip_2::<32, 16, CHUNKS32>(
+                    detile_strip_2x16::<CHUNKS32>(
                         tile32,
                         col_strips,
                         y_chunk,
@@ -1320,7 +1321,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
                 let tile32 = dst[block.block_start..block_end].as_chunks_mut::<32>().0;
                 while ly < end {
                     let y_chunk = ((table.axes[1][ty + ly] as usize) | block.z_off) >> 5;
-                    tile_strip_2::<32, 16, CHUNKS32>(
+                    tile_strip_2x16::<CHUNKS32>(
                         tile32,
                         col_strips,
                         y_chunk,
@@ -1521,6 +1522,133 @@ fn tile_strip_2<const STRIP: usize, const RUN: usize, const BLOCK_CHUNKS: usize>
         let chunks = tile[idx & mask].as_chunks_mut::<RUN>().0;
         chunks[0] = s0[i];
         chunks[1] = s1[i];
+    }
+}
+
+/// [`detile_strip_2`] of 32-byte chunks (`Rows2x16`), four chunks a step:
+/// 64-byte stores in place of 16-byte ones. (`Rows2x32` keeps
+/// [`detile_strip_2`], whose 32-byte copies the compiler already makes
+/// vector moves: 512-bit shuffles there timed no faster.) Not inlined, a
+/// call for two rows of a macro-tile: forced inline it timed no faster,
+/// and the more of such code `copy_strips` held for its three block sizes,
+/// the slower the other plans' 256-byte blocks timed.
+#[inline(never)]
+fn detile_strip_2x16<const BLOCK_CHUNKS: usize>(
+    tile32: &[[u8; 32]],
+    col_strips: &[u16],
+    y_chunk: usize,
+    dst: &mut [u8],
+    row_pitch: usize,
+) {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm_storeu_si128, _mm256_loadu_si256, _mm512_castsi256_si512,
+        _mm512_inserti64x4, _mm512_shuffle_i64x2, _mm512_storeu_si512,
+    };
+    let mask = BLOCK_CHUNKS - 1;
+    let n = col_strips.len();
+    let strip_bytes = n * 16;
+    assert!(tile32.len() == BLOCK_CHUNKS);
+    assert!(row_pitch >= strip_bytes);
+    assert!(
+        row_pitch
+            .checked_add(strip_bytes)
+            .is_some_and(|need| dst.len() >= need)
+    );
+    let tile_ptr = tile32.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    let mut i = 0usize;
+    // SAFETY: `tile32.len() == BLOCK_CHUNKS` (power of two, so `idx & mask < BLOCK_CHUNKS`),
+    // `dst` covers `row_pitch + n * 16` bytes with non-overlapping rows (`row_pitch >= n * 16`),
+    // and AVX-512F is enabled for the build (asserted above).
+    unsafe {
+        let r0 = dst_ptr;
+        let r1 = dst_ptr.add(row_pitch);
+        while i + 4 <= n {
+            let idx0 = (y_chunk | usize::from(*col_strips.get_unchecked(i))) & mask;
+            let idx1 = (y_chunk | usize::from(*col_strips.get_unchecked(i + 1))) & mask;
+            let idx2 = (y_chunk | usize::from(*col_strips.get_unchecked(i + 2))) & mask;
+            let idx3 = (y_chunk | usize::from(*col_strips.get_unchecked(i + 3))) & mask;
+            let c0 = _mm256_loadu_si256(tile_ptr.add(idx0).cast());
+            let c1 = _mm256_loadu_si256(tile_ptr.add(idx1).cast());
+            let c2 = _mm256_loadu_si256(tile_ptr.add(idx2).cast());
+            let c3 = _mm256_loadu_si256(tile_ptr.add(idx3).cast());
+            // Two chunks to a register: its even 128-bit lanes are row 0, its odd ones row 1.
+            let z0 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(c0), c1);
+            let z1 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(c2), c3);
+            let off = i * 16;
+            _mm512_storeu_si512(r0.add(off).cast(), _mm512_shuffle_i64x2::<0x88>(z0, z1));
+            _mm512_storeu_si512(r1.add(off).cast(), _mm512_shuffle_i64x2::<0xDD>(z0, z1));
+            i += 4;
+        }
+        while i < n {
+            let idx = (y_chunk | usize::from(*col_strips.get_unchecked(i))) & mask;
+            let src = tile_ptr.add(idx).cast::<u8>();
+            let off = i * 16;
+            _mm_storeu_si128(r0.add(off).cast(), _mm_loadu_si128(src.cast()));
+            _mm_storeu_si128(r1.add(off).cast(), _mm_loadu_si128(src.add(16).cast()));
+            i += 1;
+        }
+    }
+}
+
+/// [`tile_strip_2`] of 32-byte chunks (`Rows2x16`), four chunks a step, as
+/// [`detile_strip_2x16`].
+#[inline(never)]
+fn tile_strip_2x16<const BLOCK_CHUNKS: usize>(
+    tile32: &mut [[u8; 32]],
+    col_strips: &[u16],
+    y_chunk: usize,
+    src: &[u8],
+    row_pitch: usize,
+) {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm_storeu_si128, _mm256_storeu_si256, _mm512_castsi512_si256,
+        _mm512_extracti64x4_epi64, _mm512_loadu_si512, _mm512_shuffle_i64x2,
+    };
+    let mask = BLOCK_CHUNKS - 1;
+    let n = col_strips.len();
+    let strip_bytes = n * 16;
+    assert!(tile32.len() == BLOCK_CHUNKS);
+    assert!(
+        row_pitch
+            .checked_add(strip_bytes)
+            .is_some_and(|need| src.len() >= need)
+    );
+    let tile_ptr = tile32.as_mut_ptr();
+    let src_ptr = src.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: `tile32.len() == BLOCK_CHUNKS` (power of two, so `idx & mask < BLOCK_CHUNKS`),
+    // `src` covers `row_pitch + n * 16` bytes, and AVX-512F is enabled (asserted above).
+    unsafe {
+        let r0 = src_ptr;
+        let r1 = src_ptr.add(row_pitch);
+        while i + 4 <= n {
+            let off = i * 16;
+            let z0 = _mm512_loadu_si512(r0.add(off).cast());
+            let z1 = _mm512_loadu_si512(r1.add(off).cast());
+            // Chunks 0 and 1 (each 16 bytes of row 0, then 16 of row 1), and chunks 2 and 3.
+            let lo = _mm512_shuffle_i64x2::<0x44>(z0, z1);
+            let hi = _mm512_shuffle_i64x2::<0xEE>(z0, z1);
+            let lo = _mm512_shuffle_i64x2::<0xD8>(lo, lo);
+            let hi = _mm512_shuffle_i64x2::<0xD8>(hi, hi);
+            let idx0 = (y_chunk | usize::from(*col_strips.get_unchecked(i))) & mask;
+            let idx1 = (y_chunk | usize::from(*col_strips.get_unchecked(i + 1))) & mask;
+            let idx2 = (y_chunk | usize::from(*col_strips.get_unchecked(i + 2))) & mask;
+            let idx3 = (y_chunk | usize::from(*col_strips.get_unchecked(i + 3))) & mask;
+            _mm256_storeu_si256(tile_ptr.add(idx0).cast(), _mm512_castsi512_si256(lo));
+            _mm256_storeu_si256(tile_ptr.add(idx1).cast(), _mm512_extracti64x4_epi64::<1>(lo));
+            _mm256_storeu_si256(tile_ptr.add(idx2).cast(), _mm512_castsi512_si256(hi));
+            _mm256_storeu_si256(tile_ptr.add(idx3).cast(), _mm512_extracti64x4_epi64::<1>(hi));
+            i += 4;
+        }
+        while i < n {
+            let idx = (y_chunk | usize::from(*col_strips.get_unchecked(i))) & mask;
+            let dst = tile_ptr.add(idx).cast::<u8>();
+            let off = i * 16;
+            _mm_storeu_si128(dst.cast(), _mm_loadu_si128(r0.add(off).cast()));
+            _mm_storeu_si128(dst.add(16).cast(), _mm_loadu_si128(r1.add(off).cast()));
+            i += 1;
+        }
     }
 }
 
