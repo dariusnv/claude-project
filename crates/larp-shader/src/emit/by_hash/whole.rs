@@ -302,4 +302,16 @@
     // classifying its four rows of the tile. It has no code that moves values between lanes and
     // lane pairs take it with no barrier (as vodka and larpcity fa3870da run it).
     (0x2620_6188_6907_2a85, Rule::LanePairs),
+    // Six more programs of one console wave to a group (64 threads) that ran as approximate
+    // local waves, each 32-lane half giving its own wave-wide values, and that lane pairs take
+    // with no barrier now that the pairing joins the least, the greatest and the bit reductions
+    // of its two halves. The four with reductions (`moves_lanes`) were refused before that; the
+    // halves-exchange rules also take them, with 17 to 45 group barriers each, some inside
+    // loops (the form in which the light atlas programs once lost the card).
+    (0x89ed_0b98_1f99_573c, Rule::LanePairs), // CS_ResolveVolumetrics (sr_tracing)
+    (0x2e92_491c_2ae5_472b, Rule::LanePairs), // CS_EntityFireResolve_Scalarized (firevbuffer)
+    (0xda90_3250_b26c_2b55, Rule::LanePairs), // CS_EntityFireResolve_Scalarized (firevbuffer_emissive)
+    (0xc9da_71da_40af_2e28, Rule::LanePairs), // ptfx_CS_PreRenderSprite
+    (0x7709_5215_a4b3_60e5, Rule::LanePairs), // ptfx_CS_PreRenderTrail
+    (0xc06a_a621_12ff_ba4c, Rule::LanePairs), // ptfx_CS_lightAtlas_Trail
 ]
