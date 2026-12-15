@@ -10609,19 +10609,31 @@ impl Host {
     /// PC's memory shared with the card (where the system moves what does
     /// not fit on the card).
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
+        let [budget, used] = self.card_memory()?;
         let adapter = self.adapter.as_ref()?;
-        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        // SAFETY: plain queries that fill our structures.
+        // SAFETY: a plain query that fills our structure.
         unsafe {
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
-                .ok()?;
             adapter
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
-        Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        Some([budget, used, shared.Budget, shared.CurrentUsage])
+    }
+
+    /// The budget and the use of the card's own memory alone
+    /// ([`Host::video_memory`]'s first two): one query, for the
+    /// once-a-frame look (`crate::cardmem`).
+    pub(crate) fn card_memory(&self) -> Option<[u64; 2]> {
+        let adapter = self.adapter.as_ref()?;
+        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: a plain query that fills our structure.
+        unsafe {
+            adapter
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
+                .ok()?;
+        }
+        Some([own.Budget, own.CurrentUsage])
     }
 
     /// Ticks per second of the card's timestamps on the graphics queue.

@@ -116,7 +116,7 @@ fn refresh(l: &mut Look, host: &crate::host::Host) {
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return;
     }
-    l.figures = host.video_memory().map(|[budget, used, ..]| Figures { budget, used });
+    l.figures = host.card_memory().map(|[budget, used]| Figures { budget, used });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.reset_charges();
     (l.frame, l.at) = (frame, Some(Instant::now()));
