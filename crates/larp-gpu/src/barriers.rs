@@ -760,25 +760,44 @@ impl Read {
     }
 
     /// Takes out of `textures` the entries that change no layout ([`Read::texture`]) and
-    /// whose sync and access a global barrier kept from the same call orders all of
-    /// ([`Global::covers`]): all barriers of one `Barrier` call execute together, and a
-    /// global barrier orders its accesses of every resource, this texture among them, so
-    /// such an entry is a texture barrier that does nothing. (After the list was told what
-    /// the entries state: the places in `textures` no longer match `says`.)
+    /// that a global barrier of the same call stands for: all barriers of one `Barrier`
+    /// call execute together, and a global barrier orders its accesses of every resource,
+    /// this texture among them.
+    /// - One that names stages and accesses on both sides (no sync ALL, no access COMMON:
+    ///   the title's wait between two passes that write one texture, say) goes as the
+    ///   global barrier of its sync and access ([`Read::take`]), which is kept once
+    ///   however many textures of the call state it.
+    /// - Any other is left out where a global barrier kept from the call orders all of
+    ///   its sync and access ([`Global::covers`]), and stays a texture barrier otherwise:
+    ///   as a global barrier it would be a wait for everything.
+    ///
+    /// (After the list was told what the entries state: the places in `textures` no
+    /// longer match `says`.)
     /// After MrEikka/jaxe@c3a9cd2d, crates/jaxe-gpu/src/barriers.rs (`noop_tex_drop`).
     fn drop_ordered(&mut self) {
-        if self.kept.is_empty() {
-            self.same.clear();
+        if self.same.is_empty() {
             return;
         }
-        // (from the last: an entry moved into a place taken out was looked at already)
-        while let Some(at) = self.same.pop() {
-            let t = &self.textures[at];
-            let g = Global { sync: t.sync, access: t.access };
-            if self.kept.iter().any(|k| k.covers(&g)) {
-                self.textures.swap_remove(at);
+        let mut same = std::mem::take(&mut self.same);
+        let scoped = |g: &Global| g.sync.iter().all(|s| s & SYNC_ALL == 0) && g.access.iter().all(|&a| a != ACCESS_COMMON);
+        let global = |t: &Texture| Global { sync: t.sync, access: t.access };
+        // The global barriers first: every one is kept before any is asked what it orders.
+        for &at in &same {
+            let g = global(&self.textures[at]);
+            if scoped(&g) {
+                self.take(g);
             }
         }
+        same.retain(|&at| {
+            let g = global(&self.textures[at]);
+            scoped(&g) || self.kept.iter().any(|k| k.covers(&g))
+        });
+        // (from the last: the entry moved into a place taken out is one that stays)
+        for &at in same.iter().rev() {
+            self.textures.swap_remove(at);
+        }
+        same.clear();
+        self.same = same;
     }
 
     /// One entry of a group: kept, dropped (SyncBefore or SyncAfter NONE),
