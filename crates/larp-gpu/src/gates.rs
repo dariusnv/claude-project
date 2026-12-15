@@ -58,6 +58,27 @@ pub(crate) static G1_DRAWS_NOT_RUN: AtomicU64 = AtomicU64::new(0);
 /// pipeline to run them with (`crate::draw`).
 pub(crate) static G1_DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Gate 2, "miss RT geometry": dispatches that trace a host structure and
+/// were dropped at their bind for want of the host side or of what they
+/// read of it (`crate::rt::structure`, `heap_structures`, the positions in
+/// `crate::draw`). Each is a draw or dispatch not run of gate 1 as well.
+pub(crate) static G2_DISPATCHES_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Gate 2: binds of a program that walks the console's own structures in
+/// title memory, which nothing builds on the host (`crate::draw`): it runs,
+/// and its rays find nothing.
+pub(crate) static G2_UNBUILT_WALK_BINDS: AtomicU64 = AtomicU64::new(0);
+/// Gate 2: binds of a structure view at whose address no host top level
+/// stands, bound our empty one (`crate::rt::structure`): the title built
+/// none there, or its build was refused ([`G2_REFUSED_BUILDS`]).
+pub(crate) static G2_EMPTY_TLAS_BINDS: AtomicU64 = AtomicU64::new(0);
+/// Gate 2: instances of top levels built that name a bottom level with no
+/// host structure (`crate::rt::count_misses`).
+pub(crate) static G2_INSTANCE_MISSES: AtomicU64 = AtomicU64::new(0);
+/// Gate 2: structures of the title's builds, rehydrates and copies that
+/// got no host structure, and prebuilds answered "no structure"
+/// (`crate::rt::refusal`).
+pub(crate) static G2_REFUSED_BUILDS: AtomicU64 = AtomicU64::new(0);
+
 /// How often the lines are written, in milliseconds.
 const EVERY_MS: u64 = 10_000;
 
@@ -96,5 +117,18 @@ fn log() {
         n(&G1_NOT_READY_SKIPS),
         n(&G1_DRAWS_NOT_RUN),
         n(&G1_DROPPED)
+    );
+    // (skipped: the dispatches dropped and the binds of programs whose
+    // structures nothing builds, each also given by itself)
+    let (dropped, walks) = (n(&G2_DISPATCHES_DROPPED), n(&G2_UNBUILT_WALK_BINDS));
+    tracing::info!(
+        "gates: G2 skipped={} instance_misses={} refused_builds={} dispatches_dropped={} unbuilt_walk_binds={} \
+         empty_tlas_binds={}",
+        dropped + walks,
+        n(&G2_INSTANCE_MISSES),
+        n(&G2_REFUSED_BUILDS),
+        dropped,
+        walks,
+        n(&G2_EMPTY_TLAS_BINDS)
     );
 }

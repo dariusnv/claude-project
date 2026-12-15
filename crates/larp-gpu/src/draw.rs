@@ -3665,6 +3665,10 @@ impl State {
                 plan.walks_said.store(true, Ordering::Relaxed);
                 crate::rt::walks_unbuilt(&stage.shader.hash);
             }
+            // (bench mode counts every bind of such a program, `crate::gates`)
+            if crate::gates::on() && plan.memory && !plan.structures {
+                crate::gates::count(&crate::gates::G2_UNBUILT_WALK_BINDS);
+            }
             STORES.set(t.stores);
             // A stage that reads a view descriptor through a table reads
             // its view tables through lists (`t<SLOT_TABLES>`).
@@ -3856,6 +3860,7 @@ impl State {
                         None => crate::rt::pool(),
                     };
                     let Some(gpu) = gpu else {
+                        crate::gates::count(&crate::gates::G2_DISPATCHES_DROPPED);
                         once!(slot, "dispatch: dropped, its shader reads positions the host side does not have (or its structure view is not bound)");
                         return false;
                     };
