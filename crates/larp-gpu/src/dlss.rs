@@ -141,6 +141,11 @@ pub fn not_used() {
     render_size_unknown();
 }
 
+/// DLSS is asked for (the default too) and not ruled out for this run.
+pub fn asked() -> bool {
+    !NOT_USED.load(Relaxed) && ASKED_UPSCALER.load(Relaxed) != OWN
+}
+
 /// What is asked for is taken while the title runs.
 pub fn live() -> bool {
     !NOT_USED.load(Relaxed) && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
@@ -292,12 +297,14 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K` and `_M`, the presets requested:
-/// K for DLAA, ultra quality, quality and balanced (the model NVIDIA means
-/// for them, and the cheaper one: 0.6 to 0.7 ms less of the card's frame at
-/// quality than M), M for performance and ultra performance.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K` and `_L`, the presets requested:
+/// K for DLAA (at native the second-generation model adds cost for no
+/// visible gain), L, the newest (DLSS 4.5) model, for every scaled mode:
+/// at quality on this card it costs 1.52 ms of the frame against K's 0.69
+/// and M's 1.17, and resolves the title's fine geometry and ray-traced
+/// shadow noise closest to the console's picture.
 const PRESET_K: u32 = 11;
-const PRESET_M: u32 = 13;
+const PRESET_L: u32 = 12;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -904,11 +911,11 @@ fn make_feature(
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
     for (hint, preset) in [
         (c"DLSS.Hint.Render.Preset.DLAA", PRESET_K),
-        (c"DLSS.Hint.Render.Preset.Quality", PRESET_K),
-        (c"DLSS.Hint.Render.Preset.Balanced", PRESET_K),
-        (c"DLSS.Hint.Render.Preset.Performance", PRESET_M),
-        (c"DLSS.Hint.Render.Preset.UltraPerformance", PRESET_M),
-        (c"DLSS.Hint.Render.Preset.UltraQuality", PRESET_K),
+        (c"DLSS.Hint.Render.Preset.Quality", PRESET_L),
+        (c"DLSS.Hint.Render.Preset.Balanced", PRESET_L),
+        (c"DLSS.Hint.Render.Preset.Performance", PRESET_L),
+        (c"DLSS.Hint.Render.Preset.UltraPerformance", PRESET_L),
+        (c"DLSS.Hint.Render.Preset.UltraQuality", PRESET_L),
     ] {
         map.set_u32(hint, preset);
     }

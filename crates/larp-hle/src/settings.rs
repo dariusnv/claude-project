@@ -549,7 +549,15 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        let mut written = o.written();
+        // `taa = 0` under DLSS turns nothing off (the title runs its
+        // FidelityFX path, which DLSS answers) but freezes the frame index
+        // its ray-traced shadow tracers vary their samples by, so their
+        // noise stands still on screen: keep the title's value then.
+        if o.def.key == "taa" && written == Some(0.0) && larp_gpu::dlss::asked() {
+            written = None;
+        }
+        match written {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
