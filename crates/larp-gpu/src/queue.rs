@@ -862,6 +862,7 @@ extern "system" fn present(
     }
     drop(time);
     crate::perf::frame();
+    crate::gates::tick();
     S_OK
 }
 

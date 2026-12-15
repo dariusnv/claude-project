@@ -2718,6 +2718,7 @@ extern "system" fn execute_indirect(
         return;
     }
     let Some(layout) = crate::signature::layout(signature) else {
+        crate::gates::count(&crate::gates::G1_DRAWS_NOT_RUN);
         return;
     };
     let (stride, args) = (layout.stride, layout.arguments.as_slice());
@@ -2729,6 +2730,10 @@ extern "system" fn execute_indirect(
         .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4));
     // Why it did not run, if it did not.
     let mut why = Some("not one argument of a kind the host runs, or records outside their buffer");
+    // Whether it got as far as the draw state, which counts its own for
+    // bench mode (`State::execute_indirect`); one that did not is counted
+    // below.
+    let mut reached = false;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -2737,6 +2742,7 @@ extern "system" fn execute_indirect(
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         why = Some("the list has no host list");
         with_state_raw(this, true, |list, s| {
+            reached = true;
             let ran = s.execute_indirect(list, (kind, layout, max), address, counter);
             if kind != DISPATCH {
                 s.queried(list, ran.is_ok());
@@ -2747,6 +2753,9 @@ extern "system" fn execute_indirect(
     let Some(why) = why else {
         return;
     };
+    if !reached {
+        crate::gates::count(&crate::gates::G1_DRAWS_NOT_RUN);
+    }
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&(signature as usize)) {

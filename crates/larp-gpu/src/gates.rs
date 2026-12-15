@@ -3,8 +3,13 @@
 //! the counters of each gate. Off, which is the default, the layer runs as
 //! it does without this module: every gate's code is behind [`on`], one
 //! byte read once at the start and tested where a path differs.
+//!
+//! The counters: one log line a gate, written every [`EVERY_MS`] (looked at
+//! once a present) and at the process's end, in bench mode only. Each is
+//! counted where its event happens ([`count`], [`add`], which count in
+//! bench mode only); none is set anywhere else.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Whether the run is in bench mode ([`set_bench`]).
 static BENCH: AtomicBool = AtomicBool::new(false);
@@ -22,4 +27,74 @@ pub fn set_bench(on: bool) {
 #[inline]
 pub fn on() -> bool {
     BENCH.load(Ordering::Relaxed)
+}
+
+/// One more of `counter`'s events, in bench mode.
+#[inline]
+pub(crate) fn count(counter: &AtomicU64) {
+    add(counter, 1);
+}
+
+/// `n` more of `counter`'s events, in bench mode.
+#[inline]
+pub(crate) fn add(counter: &AtomicU64, n: u64) {
+    if on() {
+        counter.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Gate 1, "skip geometry while compiling": asks for a host pipeline that
+/// came back with the pipeline not made (`crate::pipeline::make::ready`,
+/// which in bench mode waits until it is made: an ask that ends without
+/// one made).
+pub(crate) static G1_NOT_READY_SKIPS: AtomicU64 = AtomicU64::new(0);
+/// Gate 1: draws and dispatches of the title's (direct, mesh, indirect)
+/// that had a host pipeline and were not recorded on the host list
+/// (`crate::draw`, `crate::list`: the bind, the draw's buffers or the
+/// records' host copy failed, or the pipeline is of another kind than the
+/// call).
+pub(crate) static G1_DRAWS_NOT_RUN: AtomicU64 = AtomicU64::new(0);
+/// Gate 1: draws and dispatches of the title's dropped with no host
+/// pipeline to run them with (`crate::draw`).
+pub(crate) static G1_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// How often the lines are written, in milliseconds.
+const EVERY_MS: u64 = 10_000;
+
+/// At a present: in bench mode the lines, if [`EVERY_MS`] passed since they
+/// were written.
+pub(crate) fn tick() {
+    if !on() {
+        return;
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= EVERY_MS
+        && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        log();
+    }
+}
+
+/// Where the process ends (every exit path of `larp_hle`'s goes through
+/// `gameinput::shutdown`, which calls this): in bench mode the lines once
+/// more, at the first call.
+pub fn at_exit() {
+    if !on() {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(log);
+}
+
+/// Writes the gates' lines.
+fn log() {
+    let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
+    tracing::info!(
+        "gates: G1 not_ready_skips={} draws_not_run={} dropped={}",
+        n(&G1_NOT_READY_SKIPS),
+        n(&G1_DRAWS_NOT_RUN),
+        n(&G1_DROPPED)
+    );
 }

@@ -724,6 +724,24 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
     }
     let asked = Instant::now();
     start(p, REQUESTED);
+    if crate::gates::on() {
+        // Bench mode: the draw or dispatch waits until its pipeline is made,
+        // however long that takes ([`wait_for`]): none is skipped while its
+        // pipeline compiles (no skip of one new to the cache, no wait budget
+        // that drops the draw when it runs out), and a quad mask variant is
+        // waited for too, so its draw does not run whole with the base
+        // pipeline meanwhile. `None` only for a pipeline that cannot be
+        // made, and, counted, should the wait ever end with nothing made.
+        wait_for(p);
+        let Some(made) = p.made.get_cloned() else {
+            crate::gates::count(&crate::gates::G1_NOT_READY_SKIPS);
+            return None;
+        };
+        if made.is_some() {
+            lru_record(p, frame);
+        }
+        return made;
+    }
     if skips_new(p) {
         // New to the cache: a worker makes it, asked ahead of the queue
         // (`start` above). On the first ask, wait briefly (shared 4 ms per
