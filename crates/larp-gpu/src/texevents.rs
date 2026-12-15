@@ -616,20 +616,6 @@ fn try_init_non_caching<T>(cell: &OnceLock<Option<T>>, lock: &Mutex<()>, make: i
     }
 }
 
-/// Authoritatively populates `cell` under `lock` (caching `None` on failure),
-/// serialized against [`try_init_non_caching`].
-fn get_or_init_serialized<'a, T>(
-    cell: &'a OnceLock<Option<T>>,
-    lock: &Mutex<()>,
-    make: impl FnOnce() -> Option<T>,
-) -> &'a Option<T> {
-    if let Some(existing) = cell.get() {
-        return existing;
-    }
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    cell.get_or_init(make)
-}
-
 impl Hosted {
     /// For the levels of `shape`: described, not made yet. `None`: the
     /// description is no texture's.
@@ -688,18 +674,31 @@ impl Hosted {
 
     /// The texture, made now if none needed it before (`by`: who asks; one
     /// that asks while another makes it waits for that one's). `None`:
-    /// the host had no memory for it, and has none at any later ask.
+    /// the host had no memory for it, and has none at any later ask; or
+    /// no allocator was made for it yet (`crate::texheap::allocator_ready`),
+    /// which is not kept: a later ask makes it again.
     pub(crate) fn texture(&self) -> Option<&ID3D12Resource> {
-        get_or_init_serialized(&self.made, &self.make_lock, || {
-            // One made early is taken; one being made early is waited
-            // for. From here on none is made early.
-            if let Some(made) = self.early.close() {
-                return Some(made);
+        if let Some(made) = self.made.get() {
+            return made.as_ref().map(|(texture, _)| texture);
+        }
+        let _making = lock(&self.make_lock);
+        if let Some(made) = self.made.get() {
+            return made.as_ref().map(|(texture, _)| texture);
+        }
+        // One made early is taken; one being made early is waited for.
+        // From here on none is made early.
+        let made = match self.early.close() {
+            Some(made) => Some(made),
+            None => {
+                let was = crate::texheap::allocator_ready();
+                let made = self.make_texture();
+                if made.is_none() && !(was && crate::texheap::allocator_ready()) {
+                    return None;
+                }
+                made
             }
-            self.make_texture()
-        })
-        .as_ref()
-        .map(|(texture, _)| texture)
+        };
+        self.made.get_or_init(|| made).as_ref().map(|(texture, _)| texture)
     }
 
     /// Speculatively pre-creates the host texture off the submit thread

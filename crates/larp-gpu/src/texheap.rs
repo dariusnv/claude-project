@@ -49,7 +49,7 @@
 //! (`crate::texevents`).
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
@@ -99,39 +99,56 @@ unsafe impl Send for Allocator {}
 // SAFETY: as above.
 unsafe impl Sync for Allocator {}
 
-static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
+static ALLOCATOR: OnceLock<Allocator> = OnceLock::new();
+/// The allocator's makings that failed, and when ([`crate::host::now_ms`])
+/// the next may be tried: one that fails is tried again after a delay
+/// doubling from 1 s to 60 s, not given up for the run.
+static FAILED: Mutex<(u32, u64)> = Mutex::new((0, 0));
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
-    ALLOCATOR
-        .get_or_init(|| {
-            // SAFETY: plain queries and object creation; the allocator
-            // holds the device and the adapter it is given.
-            let made = unsafe {
-                (|| -> windows::core::Result<Allocator> {
-                    let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
-                        .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
-                    let mut allocator = std::ptr::null_mut();
-                    let residency_priority = i32::from(true);
-                    larp_d3d12ma_create(
-                        host.device.as_raw(),
-                        adapter.as_raw(),
-                        BLOCK,
-                        residency_priority,
-                        &mut allocator,
-                    )
-                    .ok()?;
-                    Ok(Allocator(allocator))
-                })()
-            };
-            match made {
-                Ok(allocator) => Some(allocator),
-                Err(e) => {
-                    tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
-                    None
-                }
+    if let Some(allocator) = ALLOCATOR.get() {
+        return Some(allocator);
+    }
+    let mut failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(allocator) = ALLOCATOR.get() {
+        return Some(allocator);
+    }
+    let now = crate::host::now_ms();
+    if now < failed.1 {
+        return None;
+    }
+    match make_allocator(host) {
+        Ok(allocator) => Some(ALLOCATOR.get_or_init(|| allocator)),
+        Err(e) => {
+            let delay = (1000u64 << failed.0.min(6)).min(60_000);
+            if failed.0 == 0 {
+                tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made until one is (tried again after a delay)");
+            } else {
+                tracing::debug!(error = %e, failures = failed.0 + 1, "placed textures: still no allocator");
             }
-        })
-        .as_ref()
+            *failed = (failed.0 + 1, now + delay);
+            None
+        }
+    }
+}
+
+/// Whether the allocator is made: a texture not placed while it is not was
+/// refused for want of it, and may be placed at a later ask.
+pub(crate) fn allocator_ready() -> bool {
+    ALLOCATOR.get().is_some()
+}
+
+fn make_allocator(host: &crate::host::Host) -> windows::core::Result<Allocator> {
+    // SAFETY: plain queries and object creation; the allocator holds the
+    // device and the adapter it is given.
+    unsafe {
+        let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
+            .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+        let mut allocator = std::ptr::null_mut();
+        let residency_priority = i32::from(true);
+        larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, residency_priority, &mut allocator).ok()?;
+        Ok(Allocator(allocator))
+    }
 }
 
 /// What the host's device answers a texture of `desc` takes, asked once
@@ -200,7 +217,7 @@ pub(crate) fn texture(
 /// there is, as before, and the next ask looks again.
 pub(crate) fn make_ahead() -> crate::ahead::Step {
     use crate::ahead::Step;
-    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return Step::Done };
+    let Some(allocator) = ALLOCATOR.get() else { return Step::Done };
     for on_small in [0, 1] {
         if !crate::cardmem::may_grow(BLOCK) {
             return Step::Done;
@@ -226,7 +243,7 @@ fn small_candidate(desc: &D3D12_RESOURCE_DESC) -> bool {
 /// textures go lowers the second figure and, as a rule, not the card's
 /// memory in use.
 pub(crate) fn bytes() -> Option<[u64; 2]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
