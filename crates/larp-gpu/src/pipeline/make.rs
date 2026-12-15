@@ -136,6 +136,10 @@ fn lru_evict_cold(target_keep: usize, current_frame: u64) {
         if let Some(p) = entries[i].pending.upgrade()
             && p.made.evict()
         {
+            // Not made any more: a draw that asks again waits for the
+            // remake as for a first making (its budget), not dropped at
+            // once, frame after frame, on a `done` left from before.
+            p.done.store(false, Ordering::SeqCst);
             p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
             p.last_lru_frame.store(u64::MAX, Ordering::Relaxed);
             excess -= 1;
