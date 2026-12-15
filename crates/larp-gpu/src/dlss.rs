@@ -1039,7 +1039,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         let exposure = input(list, exposure);
         let raw = list.list.as_raw();
-        let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
+        // (the context's largest render size held to the output: NGX
+        // refuses a feature that renders larger than it outputs)
+        let wanted_render: [u32; 2] = std::array::from_fn(|i| ctx.max_render[i].min(upscale[i]).max(render[i]));
         // The feature for these sizes, made on this list if it is not yet.
         // NGX's creation records into the list (`make_feature`), failed or
         // not: the list's state is NGX's from then on.
