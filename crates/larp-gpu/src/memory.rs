@@ -79,6 +79,9 @@ struct Memory {
     free: Vec<CopyNumber>,
     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
     handed: u64,
+    /// Moves at each hand-out and each time an idle copy is named again
+    /// ([`Memory::touch`]): what a list looks over the copies again for.
+    active: u64,
     /// Per host view heap (by address): the first slot of its run, the
     /// hand-out whose view each slot shows (0: the null view), and
     /// `handed` when the run was last brought up to date.
@@ -148,7 +151,8 @@ pub(crate) struct Ready {
 }
 
 /// Moves at each new frame and at every hand-out or give-back of a copy
-/// number (`Memory::handed` / `Memory::take_back`): [`ready_cached`] may
+/// number (`Memory::handed` / `Memory::take_back`) and when an idle copy is
+/// named again (`Memory::touch`): [`ready_cached`] may
 /// reuse an answer only while this has not moved.
 static MEMORY_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -217,6 +221,7 @@ impl Memory {
             by_shadow: HashMap::new(),
             free: Vec::new(),
             handed: 0,
+            active: 0,
             heaps: HashMap::new(),
             frame: u64::MAX,
             now: crate::frame::current(),
@@ -235,9 +240,7 @@ impl Memory {
         }
         let n = self.copy_number(page);
         if n != 0 {
-            if let Some(Some(c)) = self.copies.get(usize::from(n) - 1) {
-                c_used(c, self.now);
-            }
+            self.touch(usize::from(n) - 1);
             return false;
         }
         let start = page * PAGE;
@@ -289,6 +292,7 @@ impl Memory {
                     return true;
                 };
                 self.handed += 1;
+                self.active += 1;
                 MEMORY_GEN.fetch_add(1, Ordering::Release);
                 self.by_shadow.insert(
                     key,
@@ -343,10 +347,22 @@ impl Memory {
                 c.pages.push(page as u32);
             }
         }
-        if let Some(Some(c)) = self.copies.get(n) {
-            c_used(c, self.now);
-        }
+        self.touch(n);
         false
+    }
+
+    /// Notes copy `n` (an index) named this frame. One idle until now
+    /// ([`IDLE_FRAMES`]) is active again: lists that passed it over look
+    /// again ([`ready_inner`]), and answers kept for this frame
+    /// ([`ready_cached`]) stand no longer.
+    fn touch(&mut self, n: usize) {
+        if let Some(Some(c)) = self.copies.get(n) {
+            if c.used.get() + IDLE_FRAMES <= self.now {
+                self.active += 1;
+                MEMORY_GEN.fetch_add(1, Ordering::Release);
+            }
+            c.used.set(c.used.get().max(self.now));
+        }
     }
 
     /// Copy number for a directory page (0: no copy).
@@ -462,11 +478,6 @@ impl Memory {
         let b = self.map((address & !(CELL - 1)) + CELL);
         a || b
     }
-}
-
-/// Notes copy `c` named in frame `now`.
-fn c_used(c: &Numbered, now: u64) {
-    c.used.set(c.used.get().max(now));
 }
 
 fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
@@ -630,7 +641,8 @@ fn ready_inner(
     // it has not brought up to date, or not declared written, would be read
     // as it stands and its stores never looked for. Keyed by hand-out (a
     // number given back and handed out again is another copy), and looked
-    // over only when numbers were handed out since the list last looked.
+    // over only when numbers were handed out, or idle copies named again
+    // (`Memory::active`), since the list last looked.
     // Keys: bits 63 and 62 set, then the kind in bits 61..59, apart from
     // textures' and the others'.
     //
@@ -648,7 +660,7 @@ fn ready_inner(
     let looks = [(0, 2, true), (1, 3, writes)];
     let now = m.now;
     for (epoch, each, wanted) in looks {
-        if !wanted || !list.first_use(key(epoch, m.handed)) {
+        if !wanted || !list.first_use(key(epoch, m.active)) {
             continue;
         }
         for c in m.copies.iter().flatten() {
