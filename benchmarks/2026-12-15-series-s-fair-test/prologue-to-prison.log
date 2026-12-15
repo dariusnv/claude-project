@@ -1,0 +1,110 @@
+2026-12-15T09:59:07.245940Z  INFO larp_gpu::gates: bench mode: on (the gates' shortcuts are off, their counters are logged as `gates:` lines)
+console        Xbox Series S
+perf           frame log: <user folder>\Desktop\larp\experiment-bin\logs\perf-20261215-115907.csv
+2026-12-15T09:59:19.809531Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T09:59:19.809545Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=0
+2026-12-15T09:59:19.809549Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T09:59:19.809551Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 86.4 fps, 1% low 82.0, worst 277.8 ms; per frame: busy 1.0 ms, cpu 66.8 ms; layer ms draw 0.13 state 0.00 copy 0.02 list 0.03 submit 0.09 present 0.34 stall 0.06 translate 0.86 wait 0.00; per frame 4.5 draws 0.8 dispatches 0.0 indirect 2.8 lists 2.0 submits; in the 10 s 1 stalls 16 translations
+2026-12-15T09:59:29.809651Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T09:59:29.809665Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=0
+2026-12-15T09:59:29.809668Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T09:59:29.809670Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 89.6 fps, 1% low 85.6, worst 38.1 ms; per frame: busy 1.8 ms, cpu 13.2 ms; layer ms draw 0.04 state 0.00 copy 0.03 list 0.02 submit 0.15 present 0.17 stall 0.00 translate 0.00 wait 0.00; per frame 15.3 draws 1.0 dispatches 0.0 indirect 4.0 lists 2.0 submits; in the 10 s 0 stalls 0 translations
+2026-12-15T09:59:39.809315Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T09:59:39.809327Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=0
+2026-12-15T09:59:39.809330Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T09:59:39.809332Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 90.0 fps, 1% low 86.7, worst 11.7 ms; per frame: busy 0.2 ms, cpu 3.9 ms; layer ms draw 0.03 state 0.00 copy 0.01 list 0.02 submit 0.05 present 0.16 stall 0.00 translate 0.00 wait 0.00; per frame 8.8 draws 1.0 dispatches 0.0 indirect 4.0 lists 2.0 submits; in the 10 s 0 stalls 0 translations
+2026-12-15T09:59:49.818179Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T09:59:49.818196Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=3
+2026-12-15T09:59:49.818201Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T09:59:49.818203Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 82.2 fps, 1% low 56.9, worst 454.1 ms; per frame: busy 3.9 ms, cpu 61.3 ms; layer ms draw 6.33 state 0.25 copy 0.77 list 0.62 submit 1.04 present 0.26 stall 0.00 translate 0.00 wait 0.00; per frame 103.7 draws 695.2 dispatches 728.3 indirect 42.7 lists 3.2 submits; in the 10 s 1 stalls 0 translations
+2026-12-15T09:59:59.819414Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T09:59:59.819431Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=3
+2026-12-15T09:59:59.819435Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T09:59:59.819438Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 80.7 fps, 1% low 50.5, worst 66.2 ms; per frame: busy 12.4 ms, cpu 138.1 ms; layer ms draw 21.24 state 0.90 copy 1.73 list 1.81 submit 2.68 present 0.33 stall 0.00 translate 0.00 wait 0.00; per frame 504.0 draws 1482.5 dispatches 2825.6 indirect 197.0 lists 7.4 submits; in the 10 s 0 stalls 0 translations
+2026-12-15T10:00:09.828696Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T10:00:09.828714Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=3
+2026-12-15T10:00:09.828718Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T10:00:09.828721Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 77.8 fps, 1% low 58.3, worst 29.6 ms; per frame: busy 12.8 ms, cpu 148.5 ms; layer ms draw 25.34 state 1.14 copy 1.85 list 1.94 submit 2.58 present 0.33 stall 0.00 translate 0.00 wait 0.00; per frame 812.7 draws 1636.2 dispatches 3768.8 indirect 206.0 lists 8.0 submits; in the 10 s 0 stalls 0 translations
+perf           session 1.0 min, 5071 frames: 84.4 fps, 1% low 57.9, 0.1% low 26.3; frame p50 11.2 p99 17.3 ms; busy p50 0.4 p99 17.2 ms; 7 frames over 33.3 ms
+2026-12-15T10:00:19.832300Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T10:00:19.832320Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=3
+2026-12-15T10:00:19.832324Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T10:00:19.832326Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 79.4 fps, 1% low 57.7, worst 24.5 ms; per frame: busy 12.4 ms, cpu 144.6 ms; layer ms draw 22.78 state 1.00 copy 1.85 list 1.90 submit 2.55 present 0.33 stall 0.00 translate 0.00 wait 0.00; per frame 880.8 draws 1932.0 dispatches 2846.3 indirect 201.9 lists 7.8 submits; in the 10 s 0 stalls 0 translations
+2026-12-15T10:00:29.839571Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T10:00:29.839588Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=3
+2026-12-15T10:00:29.839592Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T10:00:29.839594Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 75.7 fps, 1% low 49.5, worst 25.4 ms; per frame: busy 13.2 ms, cpu 155.5 ms; layer ms draw 23.76 state 1.06 copy 1.87 list 1.93 submit 2.62 present 0.32 stall 0.00 translate 0.00 wait 0.00; per frame 997.2 draws 2320.0 dispatches 3082.9 indirect 197.6 lists 7.5 submits; in the 10 s 0 stalls 0 translations
+2026-12-15T10:00:39.840560Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T10:00:39.840577Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=3
+2026-12-15T10:00:39.840581Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T10:00:39.840583Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 78.0 fps, 1% low 61.4, worst 22.3 ms; per frame: busy 12.8 ms, cpu 148.8 ms; layer ms draw 21.93 state 0.99 copy 1.82 list 1.87 submit 2.50 present 0.30 stall 0.00 translate 0.00 wait 0.00; per frame 866.7 draws 2282.6 dispatches 2778.0 indirect 194.6 lists 7.5 submits; in the 10 s 0 stalls 0 translations
+2026-12-15T10:00:49.840653Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T10:00:49.840674Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=3
+2026-12-15T10:00:49.840678Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T10:00:49.840682Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 79.8 fps, 1% low 63.0, worst 18.1 ms; per frame: busy 12.5 ms, cpu 142.4 ms; layer ms draw 21.04 state 0.93 copy 1.76 list 1.85 submit 2.54 present 0.31 stall 0.00 translate 0.00 wait 0.00; per frame 599.8 draws 1784.2 dispatches 2837.7 indirect 195.5 lists 7.5 submits; in the 10 s 0 stalls 0 translations
+2026-12-15T10:00:59.841902Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T10:00:59.841929Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=3
+2026-12-15T10:00:59.841933Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T10:00:59.841937Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 80.3 fps, 1% low 44.9, worst 65.6 ms; per frame: busy 12.4 ms, cpu 146.2 ms; layer ms draw 25.00 state 1.13 copy 1.77 list 1.86 submit 2.51 present 0.32 stall 0.00 translate 0.00 wait 0.00; per frame 629.9 draws 3114.2 dispatches 3916.5 indirect 194.6 lists 7.6 submits; in the 10 s 0 stalls 0 translations
+2026-12-15T10:01:09.847565Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T10:01:09.847591Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=3
+2026-12-15T10:01:09.847597Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T10:01:09.847601Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 83.2 fps, 1% low 76.8, worst 14.0 ms; per frame: busy 12.0 ms, cpu 139.9 ms; layer ms draw 27.53 state 1.31 copy 1.76 list 1.88 submit 2.23 present 0.31 stall 0.00 translate 0.00 wait 0.00; per frame 774.9 draws 3372.6 dispatches 4874.0 indirect 201.0 lists 8.0 submits; in the 10 s 0 stalls 0 translations
+perf           session 2.0 min, 9838 frames: 81.9 fps, 1% low 55.2, 0.1% low 38.7; frame p50 11.7 p99 18.1 ms; busy p50 11.7 p99 18.1 ms; 8 frames over 33.3 ms
+2026-12-15T10:01:19.849429Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T10:01:19.849447Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=3
+2026-12-15T10:01:19.849451Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T10:01:19.849454Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 84.2 fps, 1% low 77.4, worst 14.4 ms; per frame: busy 11.9 ms, cpu 135.5 ms; layer ms draw 26.82 state 1.29 copy 1.74 list 1.86 submit 2.26 present 0.31 stall 0.00 translate 0.00 wait 0.00; per frame 752.4 draws 3057.5 dispatches 4769.5 indirect 201.6 lists 8.0 submits; in the 10 s 0 stalls 0 translations
+2026-12-15T10:01:29.857869Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T10:01:29.857894Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=3
+2026-12-15T10:01:29.857899Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T10:01:29.857903Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 83.0 fps, 1% low 67.7, worst 17.6 ms; per frame: busy 12.0 ms, cpu 134.8 ms; layer ms draw 27.29 state 1.37 copy 1.96 list 2.04 submit 2.42 present 0.31 stall 0.00 translate 0.00 wait 0.00; per frame 1048.6 draws 2253.1 dispatches 4960.5 indirect 209.6 lists 8.0 submits; in the 10 s 0 stalls 0 translations
+2026-12-15T10:01:39.860393Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T10:01:39.860417Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=3
+2026-12-15T10:01:39.860421Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T10:01:39.860425Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 83.0 fps, 1% low 72.5, worst 15.0 ms; per frame: busy 12.0 ms, cpu 138.0 ms; layer ms draw 26.75 state 1.33 copy 1.90 list 2.01 submit 2.41 present 0.31 stall 0.00 translate 0.00 wait 0.00; per frame 921.3 draws 2315.8 dispatches 4897.5 indirect 208.2 lists 8.0 submits; in the 10 s 0 stalls 0 translations
+2026-12-15T10:01:49.866990Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T10:01:49.867016Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=3
+2026-12-15T10:01:49.867020Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T10:01:49.867024Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 84.7 fps, 1% low 79.7, worst 13.3 ms; per frame: busy 11.8 ms, cpu 137.1 ms; layer ms draw 29.07 state 1.51 copy 1.97 list 2.10 submit 2.32 present 0.30 stall 0.00 translate 0.00 wait 0.00; per frame 1160.6 draws 2486.7 dispatches 5758.1 indirect 214.4 lists 8.0 submits; in the 10 s 0 stalls 0 translations
+2026-12-15T10:01:59.872511Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T10:01:59.872531Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=3
+2026-12-15T10:01:59.872535Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T10:01:59.872538Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 84.7 fps, 1% low 78.9, worst 13.2 ms; per frame: busy 11.8 ms, cpu 137.3 ms; layer ms draw 28.84 state 1.49 copy 1.97 list 2.12 submit 2.38 present 0.32 stall 0.00 translate 0.00 wait 0.00; per frame 1163.6 draws 2539.8 dispatches 5599.6 indirect 215.2 lists 8.0 submits; in the 10 s 0 stalls 0 translations
+2026-12-15T10:02:09.872420Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T10:02:09.872441Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=3
+2026-12-15T10:02:09.872446Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T10:02:09.872449Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 83.6 fps, 1% low 76.4, worst 13.8 ms; per frame: busy 12.0 ms, cpu 139.1 ms; layer ms draw 28.66 state 1.46 copy 1.99 list 2.13 submit 2.39 present 0.31 stall 0.00 translate 0.00 wait 0.00; per frame 1131.4 draws 2538.0 dispatches 5410.2 indirect 215.3 lists 8.0 submits; in the 10 s 0 stalls 0 translations
+perf           session 3.0 min, 14874 frames: 82.6 fps, 1% low 59.6, 0.1% low 40.0; frame p50 11.8 p99 16.8 ms; busy p50 11.8 p99 16.8 ms; 8 frames over 33.3 ms
+2026-12-15T10:02:19.875600Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T10:02:19.875617Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=3
+2026-12-15T10:02:19.875621Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T10:02:19.875625Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 86.7 fps, 1% low 78.4, worst 14.0 ms; per frame: busy 11.5 ms, cpu 132.6 ms; layer ms draw 22.74 state 1.06 copy 1.85 list 1.92 submit 2.42 present 0.30 stall 0.00 translate 0.00 wait 0.00; per frame 731.6 draws 2674.6 dispatches 3334.6 indirect 202.7 lists 8.0 submits; in the 10 s 0 stalls 0 translations
+2026-12-15T10:02:29.886064Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T10:02:29.886087Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=3
+2026-12-15T10:02:29.886092Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T10:02:29.886095Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
+perf           10 s: 83.9 fps, 1% low 76.4, worst 15.8 ms; per frame: busy 11.9 ms, cpu 139.4 ms; layer ms draw 25.80 state 1.24 copy 1.85 list 1.95 submit 2.35 present 0.30 stall 0.00 translate 0.00 wait 0.00; per frame 957.2 draws 4004.2 dispatches 3930.9 indirect 204.9 lists 8.0 submits; in the 10 s 0 stalls 0 translations
+2026-12-15T10:02:37.797828Z  INFO larp_gpu::gates: gates: G1 not_ready_skips=0 draws_not_run=0 dropped=0
+2026-12-15T10:02:37.797861Z  INFO larp_gpu::gates: gates: G2 skipped=0 instance_misses=0 refused_builds=0 dispatches_dropped=0 unbuilt_walk_binds=0 empty_tlas_binds=3
+2026-12-15T10:02:37.797865Z  INFO larp_gpu::gates: gates: G3 unmet_waits=0 presents_waited=0
+2026-12-15T10:02:37.797868Z  INFO larp_gpu::gates: gates: G4 loop_limit=0 abort_tail=0 mesh_over_host_limit=0
