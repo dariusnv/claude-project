@@ -690,6 +690,27 @@ impl Drop for Pace {
     }
 }
 
+/// The first generated picture of the title's frame, from the present until
+/// the card has made it.
+///
+/// Only the generation's own time puts the pictures that wait off, not the
+/// card's lag behind the present: a list sent later waits behind the title's
+/// next frame by that same lag, so the title's own picture, sent at its step
+/// after the present, reaches the window that step after the first. (Put off
+/// by the whole wait, it went to the card a lag late, behind most of the next
+/// frame, and reached the window just before that frame's first picture:
+/// two pictures on one refresh, one of them never shown.)
+#[derive(Clone, Copy)]
+struct Anchor {
+    /// The graphics fence's value behind the title's frame (all sent before
+    /// the evaluation), and behind the first generated picture's copy.
+    title: u64,
+    made: u64,
+    /// The title's present, and when the card was seen to have run its frame.
+    since: Instant,
+    title_done: Option<Instant>,
+}
+
 /// What the pacer does next ([`Presenting::next`]).
 enum Next {
     /// Nothing waits: until woken.
@@ -737,14 +758,17 @@ struct Presenting {
     anew: bool,
     failures: u32,
     /// The first generated picture of the title's last frame, until the card
-    /// has made it: the graphics fence's value behind it, and the title's
-    /// present. The pictures that wait are shown at their steps from when
-    /// it is made ([`Presenting::next`]), not from the present: it reaches
-    /// the window the moment it is made, a generation's time after the
-    /// present, and the title's own picture, ready long before its time,
-    /// would otherwise follow it by that much less than a step (short and
-    /// long steps in turn).
-    anchor: Option<(u64, Instant)>,
+    /// has made it ([`Anchor`]). The pictures that wait are shown at their
+    /// steps from the present put off by the generation's time: the first
+    /// reaches the window a generation's time after the card has run the
+    /// title's frame, and the title's own picture, ready long before its
+    /// time, would otherwise follow it by that much less than a step.
+    anchor: Option<Anchor>,
+    /// The card's time from the end of the title's frame to the first
+    /// generated picture made (the evaluation and its copy), smoothed: what
+    /// the pictures that wait are put off by where the card is too far
+    /// behind to measure it in time.
+    generation: Duration,
     pace: Arc<Pace>,
     pacer: Option<std::thread::JoinHandle<()>>,
 }
@@ -833,6 +857,7 @@ impl Presenting {
             anew: true,
             failures: 0,
             anchor: None,
+            generation: Duration::ZERO,
             pace,
             pacer: Some(pacer),
         })
@@ -990,16 +1015,38 @@ impl Presenting {
     /// what it waits for then comes back.
     fn next(&mut self, host: &Host) -> Next {
         loop {
-            if let Some((value, since)) = self.anchor {
-                let took = since.elapsed();
+            if let Some(mut a) = self.anchor.take() {
+                let now = Instant::now();
+                let done = host.graphics_done();
                 let most = anchor_wait_cap(self.interval, self.each);
-                if host.graphics_done() < value && took < most {
-                    return Next::Made(value, since + most);
+                // Seen just now: the card may have run it a while ago.
+                let mut seen_now = false;
+                if a.title_done.is_none() && done >= a.title {
+                    a.title_done = Some(now);
+                    seen_now = true;
                 }
-                // Made (or not waited for any longer): what waits keeps its
-                // steps from here.
-                self.anchor = None;
-                let shift = took.min(most);
+                let mut shift = None;
+                if done >= a.made {
+                    if let Some(title_done) = a.title_done.filter(|_| !seen_now) {
+                        let took = now.saturating_duration_since(title_done);
+                        self.generation =
+                            if self.generation.is_zero() { took } else { (self.generation * 3 + took) / 4 };
+                        shift = Some(took);
+                    } else {
+                        shift = Some(self.generation);
+                    }
+                } else if now >= a.since + most {
+                    // Not made by the cap: by the estimate, and not waited
+                    // for any longer.
+                    shift = Some(self.generation);
+                }
+                let Some(shift) = shift else {
+                    let fence = if a.title_done.is_none() { a.title } else { a.made };
+                    self.anchor = Some(a);
+                    return Next::Made(fence, a.since + most);
+                };
+                // What waits keeps its steps from here.
+                let shift = shift.min(most);
                 for (at, _) in &mut self.waiting {
                     *at += shift;
                 }
@@ -1464,7 +1511,9 @@ pub(crate) fn present(
         }
         p.waiting.push_back((now + step * (each + 1), Shown::Kept));
     } else {
-        p.anchor = p.show(host, Shown::Generated(0)).map(|fence| (fence, now));
+        p.anchor = p
+            .show(host, Shown::Generated(0))
+            .map(|made| Anchor { title: read_until - 1, made, since: now, title_done: None });
         let step = p.interval / (each + 1);
         for k in 1..each {
             p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
