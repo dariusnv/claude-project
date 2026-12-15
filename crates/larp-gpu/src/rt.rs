@@ -623,6 +623,38 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     old
 }
 
+/// [`put`] of a structure whose build or copy is recorded on `l`: what a top level it takes
+/// the place of held (its bottom levels, their copies, its bytes' span) is kept until `l` has
+/// run ([`keep_until_run`]).
+fn put_on(l: &HostList, m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Structure> {
+    if s.top
+        && let Some(old) = m.get(&at).filter(|old| old.top)
+    {
+        let kept =
+            (unless_same(&old.holds, &s.holds), unless_same(&old.ranges, &s.ranges), unless_same(&old.span, &s.span));
+        if kept.0.is_some() || kept.1.is_some() || kept.2.is_some() {
+            keep_until_run(l, kept);
+        }
+    }
+    put(m, at, s)
+}
+
+/// `old`, unless it is `new` itself.
+fn unless_same<T>(old: &Option<Arc<T>>, new: &Option<Arc<T>>) -> Option<Arc<T>> {
+    old.clone().filter(|o| !new.as_ref().is_some_and(|n| Arc::ptr_eq(o, n)))
+}
+
+/// Keeps `kept`, what a top level held before a build or copy over it recorded on `l`, until
+/// `l`'s submission and every submission before it have finished. A list that names the top
+/// level after the new record is in place keeps what the new one holds ([`structure`],
+/// [`heap_structures`]); run before `l`, it still traces the bytes of before, whose instances
+/// name the bottom levels of before. Let go at the record, those could lose their memory under
+/// that list (their slab ranges another structure's, their chunks unmapped): a page fault on
+/// the card, and the device removed.
+fn keep_until_run<T: Clone + Send + 'static>(l: &HostList, kept: T) {
+    l.defer_host(move || crate::host::retire(kept.clone()));
+}
+
 /// Appends bottom-level entries and their optional holds. The table and offsets have one
 /// item per bottom level; the hold lists and ranges contain only present values; the buffers
 /// each once, by `buffer_key` (bottom levels in one slab share its buffer).
@@ -1366,23 +1398,22 @@ fn shown_built(
     span: &Option<Arc<Span>>,
     holds: &Option<Arc<Holds>>,
 ) {
-    {
+    let before = {
         let mut s = heap_slots();
-        if let Some(s) = s.as_mut()
-            && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
-        {
-            // Built in place: the slots show this buffer already, and keep what it holds now
-            // (the bottom levels of before go once the submissions running now have finished;
-            // a list that binds the slots keeps them too, `heap_structures`).
-            let keep = |now: &mut Shown| {
+        s.as_mut().filter(|s| s.built.get(&dest).is_some_and(|b| b.gpu == gpu)).map(|s| {
+            // Built in place: the slots show this buffer already, and keep what it holds now.
+            // What they held before stays until this build has run ([`keep_until_run`]): a
+            // list that binds the slots from now on keeps only the new bottom levels
+            // (`heap_structures`), and may run before the build.
+            let mut before = Vec::new();
+            let mut keep = |now: &mut Shown| {
                 if now.gpu != gpu {
                     return;
                 }
-                if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
-                    crate::host::retire(old);
-                }
-                if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
-                    crate::host::retire(old);
+                let held = unless_same(&std::mem::replace(&mut now.holds, holds.clone()), holds);
+                let spanned = unless_same(&std::mem::replace(&mut now.span, span.clone()), span);
+                if held.is_some() || spanned.is_some() {
+                    before.push((held, spanned));
                 }
             };
             if let Some(now) = s.built.get_mut(&dest) {
@@ -1393,8 +1424,15 @@ fn shown_built(
                     keep(now);
                 }
             }
-            return;
+            before
+        })
+    };
+    if let Some(before) = before {
+        // (with the slots' lock let go: the list's own is taken here)
+        if !before.is_empty() {
+            keep_until_run(l, before);
         }
+        return;
     }
     let shown = Shown { resource: resource.clone(), gpu, span: span.clone(), holds: holds.clone() };
     l.defer_host(move || {
@@ -1929,7 +1967,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
-        let old = put(
+        let old = put_on(
+            l,
             map().get_or_insert_with(BTreeMap::new),
             dest,
             Structure {
@@ -2537,8 +2576,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     let (call_base, own_base) = unsafe {
         (out.as_ref().map(|o| o.GetGPUVirtualAddress()), own.as_ref().map(|o| o.GetGPUVirtualAddress()))
     };
+    // Whether nothing the title's shaders wrote on this list is still running where our passes
+    // begin ([`after_title_writes`]). So it is for a call that follows builds still owed their
+    // wait: every list call of the title's settles that wait first (`crate::list::host_list`),
+    // so none was recorded since the wait of the first call of that run.
+    let mut waited = l.rt_owed.load(Ordering::Relaxed);
     if jobs.iter().any(|j| j.kept.is_none() && !j.decodes.is_empty()) {
         ready.decode.bind(l);
+        after_title_writes(l, &mut waited);
         passes = true;
     }
     // The kept buffer's decodes so far (key, offset) and its next byte.
@@ -2591,6 +2636,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     if let Some(base) = call_base {
         if jobs.iter().any(|j| !j.positions.is_empty()) {
             ready.positions.bind(l);
+            after_title_writes(l, &mut waited);
         }
         for job in &mut jobs {
             for &(g, (source, bias), vertices, stride) in &job.positions {
@@ -2659,9 +2705,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
         let array_gpu = ready.copies.gpu + array.at;
         // The array may be written again in place: after any dispatch on this list that read
         // it. Before the first dispatch here, and before one whose array a dispatch here wrote
-        // already; the others write arrays of their own and read none.
+        // already; the others write arrays of their own and read none. The first of our passes
+        // waits for the title's writes too, on all resources: that wait is this one as well.
         let again = arrays_written.iter().any(|a| Arc::ptr_eq(a, &array));
-        let order = arrays_written.is_empty() || again;
+        let order = (arrays_written.is_empty() || again) && !after_title_writes(l, &mut waited);
         if !again {
             arrays_written.push(array.clone());
         }
@@ -2893,7 +2940,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             // is its newest update's, [`Structure::compacted_size`])
             let (compacted, updated) =
                 if updating { (current.and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
-            _ended = put(
+            _ended = put_on(
+                l,
                 m,
                 job.dest,
                 Structure {
@@ -3191,6 +3239,21 @@ pub(crate) fn settle(l: &HostList) -> bool {
         return false;
     }
     // SAFETY: an open list (the wait is owed only while it records, `HostList::close`).
+    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    true
+}
+
+/// Before the first of a call's own passes that run ahead of its builds (the decodes, the
+/// instance pass): a wait on all resources, once a call (`waited`; whether it is recorded
+/// here). Those passes read title memory that the title's shaders may have written just before
+/// on this list (skinned positions, packed indices, instance descriptions), in buffers not
+/// known here. With a wait on our own buffers alone, or none, the card may start the pass while
+/// those writes are still running, and the pass reads a half-written mesh or instance.
+fn after_title_writes(l: &HostList, waited: &mut bool) -> bool {
+    if std::mem::replace(waited, true) {
+        return false;
+    }
+    // SAFETY: an open list.
     unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
     true
 }
