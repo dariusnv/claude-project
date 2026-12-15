@@ -614,6 +614,51 @@ impl Pending {
     fn closed(&self, range: &(usize, usize)) -> bool {
         !self.closed.is_empty() && self.closed.contains(range)
     }
+
+    /// Into `parts`: the parts of `range` (title addresses) that no other
+    /// declared range holds, cut to the copy at `base` of `len` bytes, as
+    /// offsets in it. A closed range holds no bytes in the snapshot. One
+    /// pass: ranges over either end trim it (many views of a heap run to
+    /// its end), the others are kept, nearby ones merged, and the gaps
+    /// between them taken once sorted.
+    fn snapshot_parts(&self, range: (usize, usize), base: usize, len: usize, parts: &mut Vec<(usize, usize)>) {
+        let (mut from, mut to) = (range.0.max(base), range.1.min(base + len));
+        parts.clear();
+        if from >= to {
+            return;
+        }
+        for &(a, b) in &self.list {
+            // (Most declared ranges lie elsewhere in the copy.)
+            if b <= from || a >= to || (a, b) == range || self.closed(&(a, b)) {
+                continue;
+            }
+            if a <= from {
+                from = b;
+            } else if b >= to {
+                to = a;
+            } else if let Some(hit) = parts.iter_mut().rev().take(4).find(|r| a <= r.1 && b >= r.0) {
+                (hit.0, hit.1) = (hit.0.min(a), hit.1.max(b));
+            } else {
+                parts.push((a, b));
+            }
+            if from >= to {
+                parts.clear();
+                return;
+            }
+        }
+        // Each held part leaves at most one gap before it (with the ends
+        // trimmed after it was kept): its place takes the gap.
+        parts.sort_unstable();
+        parts.retain_mut(|part| {
+            let (start, end) = (from, part.0.min(to));
+            from = from.max(part.1);
+            *part = (start - base, end - base);
+            start < end
+        });
+        if from < to {
+            parts.push((from - base, to - base));
+        }
+    }
 }
 
 impl std::ops::Deref for Pending {
@@ -1076,9 +1121,9 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 const WIDE_JOB: usize = 1 << 20;
 
 thread_local! {
-    /// A thread's two lists for [`Shadow::writing`]'s parts of a range no
+    /// A thread's list for [`Shadow::writing`]'s parts of a range no
     /// declared range holds yet, kept between calls.
-    static PARTS: std::cell::RefCell<(Vec<(usize, usize)>, Vec<(usize, usize)>)> = std::cell::RefCell::default();
+    static PARTS: std::cell::RefCell<Vec<(usize, usize)>> = std::cell::RefCell::default();
 }
 
 /// The snapshots noted while a submission is prepared
@@ -2082,31 +2127,9 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        // (In the thread's two kept lists, one cut into the other.)
-        let (mut parts, mut rest) = PARTS.take();
-        parts.push(self.inside(address, len));
-        for &(a, e) in pending.iter() {
-            // (Most declared ranges lie elsewhere in the copy. A closed
-            // range has no bytes in the snapshot.)
-            if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
-                continue;
-            }
-            let (a, e) = self.inside(a, e - a);
-            rest.clear();
-            for &(from, to) in &parts {
-                if e <= from || a >= to {
-                    rest.push((from, to));
-                    continue;
-                }
-                if from < a {
-                    rest.push((from, a));
-                }
-                if e < to {
-                    rest.push((e, to));
-                }
-            }
-            std::mem::swap(&mut parts, &mut rest);
-        }
+        // (In the thread's kept list.)
+        let mut parts = PARTS.take();
+        pending.snapshot_parts(range, self.start as usize, self.len as usize, &mut parts);
         pending.push(range);
         self.pending_count.store(pending.len(), Ordering::Release);
         let total = self.len as usize;
@@ -2118,8 +2141,7 @@ impl Shadow {
         let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
         let data = self.data as usize;
         snaps.extend(parts.drain(..).filter(|&(from, to)| from < to).map(|(from, to)| (data + from, at + from, to - from)));
-        rest.clear();
-        PARTS.set((parts, rest));
+        PARTS.set(parts);
     }
 
     /// After the submission ran: copies the bytes its shaders wrote back
