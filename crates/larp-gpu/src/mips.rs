@@ -335,8 +335,9 @@ struct Change {
     issued: bool,
     /// One of its storage reads failed: it is not published.
     read_failed: bool,
-    /// The new levels' pieces detiled from its buffers, (level, slice).
-    done: BTreeSet<(u32, u32)>,
+    /// The new levels' pieces detiled from its buffers: per slice (volumes:
+    /// slice 0), bit `level` set for each level done.
+    done: Vec<u16>,
     /// With `range.cpu_read`: level 0's slices detiled for it.
     cpu_slices: BTreeMap<u32, Vec<u8>>,
     /// The name of its texture, if the handle's content has one.
@@ -551,7 +552,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         open: 0,
         issued: false,
         read_failed: false,
-        done: BTreeSet::new(),
+        done: Vec::new(),
         cpu_slices: BTreeMap::new(),
         name,
         found,
@@ -951,7 +952,15 @@ pub fn landed(into: Destination, ok: bool) {
         {
             queue([upload]);
             c.cpu_slices.extend(d.cpu);
-            c.done.extend(d.done);
+            for (level, slice) in d.done {
+                // (A layout has 16 levels at most.)
+                let Some(bit) = 1u16.checked_shl(level) else { continue };
+                let slice = slice as usize;
+                if c.done.len() <= slice {
+                    c.done.resize(slice + 1, 0);
+                }
+                c.done[slice] |= bit;
+            }
         }
         c.open -= 1;
         advance(&mut m.store, handle, r);
@@ -1356,9 +1365,12 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         return;
     }
     let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = (c.new.0..c.new.1.min(layout.desc.mips))
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .any(|p| !c.done.contains(&p));
+    // Every slice holds every new level: a count of bits, per slice.
+    let (low, high) = (c.new.0, c.new.1.min(layout.desc.mips));
+    let from = |level: u32| u16::MAX.checked_shl(level).unwrap_or(0);
+    let levels = from(low) & !from(high);
+    let present: u32 = c.done.iter().take(slices as usize).map(|b| (b & levels).count_ones()).sum();
+    let missing = u64::from(present) != u64::from(high.saturating_sub(low)) * u64::from(slices);
     if missing {
         return;
     }
