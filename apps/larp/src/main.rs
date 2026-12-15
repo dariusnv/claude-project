@@ -107,7 +107,8 @@ fn main() -> Result<()> {
         } => {
             // Before anything is translated, recorded or made.
             larp_hle::modules::d3d12x::set_bench(bench);
-            if execute {
+            // Bench mode runs the title as shipped: no mods.
+            if execute && !bench {
                 mods::load_mods();
             }
             run::run(&exe, execute, &title_args)
