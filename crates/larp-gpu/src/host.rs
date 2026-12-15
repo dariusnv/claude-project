@@ -6111,6 +6111,8 @@ impl Host {
             self.behind_copies(crate::queues::GRAPHICS);
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
+        // The send-up's list and the copies' list, closed: sent together below.
+        let mut both: [Option<ID3D12CommandList>; 2] = [None, None];
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -6192,7 +6194,7 @@ impl Host {
                     }
                     (|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        both[0] = Some(list.cast()?);
                         Ok(())
                     })()?;
                     Ok(())
@@ -6227,7 +6229,7 @@ impl Host {
                     }
                     (|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        both[1] = Some(list.cast()?);
                         Ok(())
                     })()?;
                     Ok(())
@@ -6237,6 +6239,20 @@ impl Host {
                 fail(format_args!("copies between host copies on the card could not be sent ({e})"));
             }
             used.push((false, sync));
+        }
+        // The two lists go to the queue in one call, in their order: nothing is sent
+        // between them, and each call into the queue is a round through the driver
+        // whatever the number of its lists (MrEikka/jaxe@c3a9cd2d,
+        // crates/jaxe-gpu/src/host.rs, `layer_execute` of `card_before`'s lists).
+        let sent = match (&both[0], &both[1]) {
+            (None, None) => &both[..0],
+            (Some(_), None) => &both[..1],
+            (None, Some(_)) => &both[1..],
+            (Some(_), Some(_)) => &both[..],
+        };
+        if !sent.is_empty() {
+            // SAFETY: closed lists of our own and our queue.
+            unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(sent) };
         }
         // The copies' buffers live until the flight lands.
         let held: Vec<Arc<crate::shadow::Shadow>> = copies.into_iter().flat_map(|c| [c.src, c.dst]).collect();
