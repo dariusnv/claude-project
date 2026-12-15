@@ -1810,8 +1810,8 @@ impl Shadow {
     /// the CPU maps (the owner's card has Resizable BAR), which the feed
     /// alone writes, through [`Shadow::fed_mapped`]; nothing reads the
     /// mapping, and to everything else the copy is one no CPU maps. (Where
-    /// such a heap cannot be made, it is one in the card's memory proper,
-    /// and the feed sends copies.) Shaped as [`Shadow::owned_copy`]'s, so that
+    /// such a heap cannot be made there is no fed copy, and the heap is not
+    /// fed.) Shaped as [`Shadow::owned_copy`]'s, so that
     /// everything that binds, views or keeps a copy works on it unchanged:
     /// nothing refreshes it, guards it, compares it or copies it back
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
@@ -1820,13 +1820,8 @@ impl Shadow {
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
-        let (buffer, heap, mapped) = match host.uav_buffer_in_mapped_heap(size, LEAD) {
-            Some((buffer, heap, data)) => (buffer, heap, data as usize),
-            None => {
-                let (buffer, heap) = host.uav_buffer_in_heap(size, LEAD)?;
-                (buffer, heap, 0)
-            }
-        };
+        let (buffer, heap, data) = host.uav_buffer_in_mapped_heap(size, LEAD)?;
+        let mapped = data as usize;
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);

@@ -168,12 +168,6 @@ impl Staging {
         len.max(1).next_multiple_of(16)
     }
 
-    /// Whether a cut of `len` bytes comes from an arena: a piece of more than
-    /// [`ARENA_PIECE_MOST`] bytes is an upload buffer of its own.
-    pub(crate) fn from_arena(len: u64) -> bool {
-        len <= ARENA_PIECE_MOST
-    }
-
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
     /// over [`ARENA_PIECE_MOST`]. Makes nothing: where that takes upload
     /// memory not yet made, what is wanted, which the caller makes with its

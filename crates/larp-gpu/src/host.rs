@@ -983,7 +983,6 @@ fn sweep() {
     let finished = finished();
     let_go_finished_small(finished);
     crate::shadow::trim_uploads(finished, now);
-    crate::heapfeed::trim_uploads(finished, now);
     crate::heaps::trim_idle();
 }
 
@@ -5266,8 +5265,8 @@ impl Host {
     /// the caller to send once the submission's texture uploads are on the
     /// graphics queue ([`Host::readback_send`]).
     ///
-    /// Drains disjoint `pieces_send`, `small_send` (non-readback), and
-    /// `heapfeed` copies into a single `copy_send_refs` submission with zero
+    /// Drains disjoint `pieces_send` and `small_send` (non-readback)
+    /// copies into a single `copy_send_refs` submission with zero
     /// per-copy COM clones and batched retirement.
     fn small_and_heap_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
         let pieces = crate::pieces::take();
@@ -5276,12 +5275,7 @@ impl Host {
         } else {
             Vec::new()
         };
-        let heap = if crate::heapfeed::queued() {
-            crate::heapfeed::take_for_send(number)
-        } else {
-            None
-        };
-        if pieces.is_empty() && owned_all.is_empty() && heap.as_ref().is_none_or(|(q, _)| q.is_empty()) {
+        if pieces.is_empty() && owned_all.is_empty() {
             return Vec::new();
         }
         thread_local! {
@@ -5305,7 +5299,7 @@ impl Host {
                     up.push(send);
                 }
             }
-            let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+            let total = pieces.len() + up.len();
             if total > 0 {
                 let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
                 for c in &pieces {
@@ -5323,17 +5317,6 @@ impl Host {
                         copies.push(CopyRef { to: &send.copy.buffer, from: &send.upload, offset, at, len });
                     }
                 }
-                if let Some((ref queued, ref buffer)) = heap {
-                    for q in queued {
-                        copies.push(CopyRef {
-                            to: buffer,
-                            from: &q.buffer,
-                            offset: q.offset,
-                            at: q.at,
-                            len: q.len,
-                        });
-                    }
-                }
                 self.copy_send_refs(number, &copies);
                 drop(copies);
                 let mut retired_bytes: usize = pieces
@@ -5345,14 +5328,6 @@ impl Host {
                         retired_up.extend(send.upload.into_owned());
                     }
                     retired_shadows.push(send.copy);
-                }
-                if let Some((queued, _buffer)) = heap {
-                    for q in queued {
-                        if q.arena.is_none() {
-                            retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                            retired_up.extend(q.buffer.into_owned());
-                        }
-                    }
                 }
                 if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
                     retire_release(
@@ -10839,18 +10814,7 @@ impl Host {
         }
     }
 
-    /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of
-    /// 64 KiB) placed at byte `lead` (a multiple of 64 KiB) of a heap of its
-    /// own in the card's memory, `lead + size` bytes, running to its end,
-    /// with the heap: the buffer's bytes are the heap's, so a further buffer
-    /// placed in the heap shows the same bytes from another first byte
-    /// ([`Host::uav_buffer_from`]), also one from below the buffer's.
-    /// Zeroed, as a committed buffer is: the heap is new and made zeroed.
-    pub(crate) fn uav_buffer_in_heap(&self, size: u64, lead: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
-        self.uav_buffer_in_heap_of(D3D12_HEAP_TYPE_DEFAULT, size, lead)
-    }
-
-    /// [`Host::uav_buffer_in_heap`], the heap in the card's memory that the
+    /// [`Host::uav_buffer_in_heap_of`], the heap in the card's memory that the
     /// CPU maps ([`Host::card_mapped_buffer`]) and the buffer mapped: with
     /// its first byte for the CPU, write-combined (to be written, not
     /// read). The buffers placed in the heap from other lines show the same
@@ -10869,7 +10833,13 @@ impl Host {
         }
     }
 
-    /// [`Host::uav_buffer_in_heap`], in a heap of type `kind`.
+    /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of
+    /// 64 KiB) placed at byte `lead` (a multiple of 64 KiB) of a heap of its
+    /// own of type `kind`, `lead + size` bytes, running to its end, with the
+    /// heap: the buffer's bytes are the heap's, so a further buffer placed in
+    /// the heap shows the same bytes from another first byte
+    /// ([`Host::uav_buffer_from`]), also one from below the buffer's.
+    /// Zeroed, as a committed buffer is: the heap is new and made zeroed.
     fn uav_buffer_in_heap_of(&self, kind: D3D12_HEAP_TYPE, size: u64, lead: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: lead.saturating_add(size).max(1),
@@ -10897,7 +10867,7 @@ impl Host {
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes placed at byte
     /// `from` (a multiple of 64 KiB) of `heap`, a heap of
-    /// [`Host::uav_buffer_in_heap`]'s: it takes no memory of its own and
+    /// [`Host::uav_buffer_in_heap_of`]'s: it takes no memory of its own and
     /// shows the heap's bytes from `from` on.
     pub(crate) fn uav_buffer_from(&self, heap: &ID3D12Heap, from: u64, size: u64) -> Option<ID3D12Resource> {
         let desc = buffer_desc(size.max(1), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
