@@ -897,13 +897,20 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
 /// that must not push a host into the pagefile, since free physical RAM
 /// alone says nothing about the commit charge already standing against it.
 pub(crate) fn available_ram_and_commit() -> Option<(u64, u64)> {
+    ram_and_commit().map(|(_, available, commit)| (available, commit))
+}
+
+/// Installed physical RAM, available physical RAM and commit headroom
+/// ([`available_ram_and_commit`]) on the host in bytes, from one
+/// `GlobalMemoryStatusEx`.
+pub(crate) fn ram_and_commit() -> Option<(u64, u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some((m.ullAvailPhys, m.ullAvailPageFile))
+    ok.then_some((m.ullTotalPhys, m.ullAvailPhys, m.ullAvailPageFile))
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose

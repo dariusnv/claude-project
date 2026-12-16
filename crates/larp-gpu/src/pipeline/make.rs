@@ -1067,17 +1067,41 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// unread.
 const WORLD_LOAD_FLOOR: u64 = 256;
 
-/// The larger caps, the highest first: from this much Windows commit
-/// headroom (bytes), at most this many creations. (With 1,024 kept the
-/// source's process held 0.35 GB more.)
-const WORLD_LOAD_TIERS: [(u64, u64); 2] = [(16 << 30, 1024), (8 << 30, 512)];
+/// One of [`WORLD_LOAD_TIERS`]: from this much Windows commit headroom,
+/// installed RAM and available RAM (bytes), at most `cap` creations.
+struct WorldLoadTier {
+    commit_headroom: u64,
+    installed: u64,
+    available: u64,
+    cap: u64,
+}
 
-/// The most creations the world's load marks to keep, for the Windows commit
-/// headroom when the menu's hold ended.
-fn world_load_cap(headroom_bytes: Option<u64>) -> u64 {
-    headroom_bytes
-        .and_then(|headroom| WORLD_LOAD_TIERS.iter().find(|(from, _)| headroom >= *from))
-        .map_or(WORLD_LOAD_FLOOR, |(_, cap)| *cap)
+/// The larger caps, the highest first. (With 1,024 kept the source's process
+/// held 0.35 GB more.) Those past 1,024 ask for physical RAM as well, so
+/// that a large page file on a small PC does not reach them: a world load
+/// that marked more than 1,024 creations made the rest, let them go and made
+/// them again at their first draws. The 2,048 tier asks for no more commit
+/// headroom than the 1,024 one (LarpCity's asks for 32 GiB, which a 32 GB
+/// PC with the title loaded has only with a page file of some 20 GB).
+const WORLD_LOAD_TIERS: [WorldLoadTier; 4] = [
+    WorldLoadTier { commit_headroom: 48 << 30, installed: 46 << 30, available: 16 << 30, cap: 4096 },
+    WorldLoadTier { commit_headroom: 16 << 30, installed: 30 << 30, available: 12 << 30, cap: 2048 },
+    WorldLoadTier { commit_headroom: 16 << 30, installed: 0, available: 0, cap: 1024 },
+    WorldLoadTier { commit_headroom: 8 << 30, installed: 0, available: 0, cap: 512 },
+];
+
+/// The most creations the world's load marks to keep, for the installed
+/// RAM, available RAM and Windows commit headroom when the menu's hold
+/// ended (`crate::host::ram_and_commit`): the cap of the first of
+/// [`WORLD_LOAD_TIERS`] they reach, else (or unread) [`WORLD_LOAD_FLOOR`].
+fn world_load_cap(memory: Option<(u64, u64, u64)>) -> u64 {
+    memory
+        .and_then(|(installed, available, headroom)| {
+            WORLD_LOAD_TIERS
+                .iter()
+                .find(|t| headroom >= t.commit_headroom && installed >= t.installed && available >= t.available)
+        })
+        .map_or(WORLD_LOAD_FLOOR, |t| t.cap)
 }
 
 /// [`world_load_cap`] as read when the hold ended ([`note_hold_ended`]).
@@ -1149,8 +1173,7 @@ const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 fn note_hold_ended() {
     // One `GlobalMemoryStatusEx`: the call that lists the whole system's
     // counts (`K32GetPerformanceInfo`) takes milliseconds on a busy PC.
-    let headroom = crate::host::available_ram_and_commit().map(|(_, commit)| commit);
-    WORLD_LOAD_CAP.store(world_load_cap(headroom), Ordering::Relaxed);
+    WORLD_LOAD_CAP.store(world_load_cap(crate::host::ram_and_commit()), Ordering::Relaxed);
     HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     crate::drivercache::trim_after_menu(|| WAITING.load(Ordering::Relaxed) != 0);
 }
@@ -1905,11 +1928,25 @@ mod tests {
         assert!(world_load_trims(DRAWN_COMMIT_CHECK_STRIDE, cap));
         assert!(!world_load_trims(DRAWN_COMMIT_CHECK_STRIDE + 1, cap));
         // Every cap is a multiple of the stride: at the cap the count stands still.
-        for (_, cap) in WORLD_LOAD_TIERS {
-            assert!(cap.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE));
-            assert!(!world_load_trims(cap, cap));
+        for tier in &WORLD_LOAD_TIERS {
+            assert!(tier.cap.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE));
+            assert!(!world_load_trims(tier.cap, tier.cap));
         }
         assert!(!world_load_trims(cap, cap));
+    }
+
+    #[test]
+    fn the_world_load_cap_follows_commit_headroom_and_ram() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(world_load_cap(None), WORLD_LOAD_FLOOR);
+        assert_eq!(world_load_cap(Some((32 * GIB, 20 * GIB, 4 * GIB))), WORLD_LOAD_FLOOR);
+        assert_eq!(world_load_cap(Some((16 * GIB, 8 * GIB, 8 * GIB))), 512);
+        // A large page file on a 16 GB PC reaches 1,024 and no more.
+        assert_eq!(world_load_cap(Some((16 * GIB, 10 * GIB, 64 * GIB))), 1024);
+        // A 32 GB PC reports a little under 32 GiB installed.
+        assert_eq!(world_load_cap(Some((31 * GIB + GIB / 2, 14 * GIB, 18 * GIB))), 2048);
+        assert_eq!(world_load_cap(Some((31 * GIB + GIB / 2, 11 * GIB, 18 * GIB))), 1024);
+        assert_eq!(world_load_cap(Some((63 * GIB, 40 * GIB, 60 * GIB))), 4096);
     }
 
     #[test]
