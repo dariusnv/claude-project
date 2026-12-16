@@ -35,6 +35,7 @@ impl Shader {
         let _ = self.original.set(Arc::new(Shader {
             stage: self.stage,
             hash: self.hash.clone(),
+            cull: self.cull,
             container: self.container.clone(),
             translated: OnceLock::from(Some(translated)),
             quad: OnceLock::new(),

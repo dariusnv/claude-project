@@ -752,6 +752,20 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
         }
         return made;
     }
+    if p.base.is_none() && super::requires_cull_wait(&p.shaders) {
+        // A pipeline of the title's culling chain (`crate::cullfirst`): its
+        // first use waits until it is made, with no skip while it is new to
+        // the cache and outside the frame's wait budget. A pass of the chain
+        // that does not run leaves the draws after it reading another
+        // frame's visibility. Not its quad mask variant, which keeps the
+        // frame's budget: its draw runs whole with the base pipeline.
+        wait_for(p);
+        let made = p.made.get_cloned()?;
+        if made.is_some() {
+            lru_record(p, frame);
+        }
+        return made;
+    }
     if skips_new(p) {
         // New to the cache: a worker makes it, asked ahead of the queue
         // (`start` above). On the first ask, wait briefly (shared 4 ms per
