@@ -1129,6 +1129,79 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, made: Made) -> Option<NgxFeature> 
     Some(NgxFeature { handle: handle as usize, params: params as usize, made_for: made })
 }
 
+/// A feature made off the presenting thread ([`feature_ahead`]).
+enum Ahead {
+    Making,
+    Made(Arc<NgxFeature>),
+    /// NGX would not make it.
+    Refused(Made),
+    /// Frame generation went off while one was being made: it is let go
+    /// when it is there.
+    Cancelled,
+}
+
+static AHEAD: Mutex<Option<Ahead>> = Mutex::new(None);
+
+/// The longest the card is waited for to run the list a feature is made on.
+const AHEAD_WAIT: Duration = Duration::from_secs(20);
+
+/// The feature for `wanted` once it has been made. Until then its making is
+/// begun, on a thread and a list of its own, unless one is under way:
+/// NGX's creation takes long enough that the title's present, which made
+/// the feature on its own list, stood for it. `Err(true)`: NGX refused it.
+fn feature_ahead(wanted: Made) -> Result<Arc<NgxFeature>, bool> {
+    let mut ahead = held(&AHEAD);
+    let stale = match ahead.take() {
+        Some(Ahead::Made(feature)) if feature.made_for == wanted => return Ok(feature),
+        Some(Ahead::Refused(made)) if made == wanted => return Err(true),
+        Some(under_way @ (Ahead::Making | Ahead::Cancelled)) => {
+            *ahead = Some(under_way);
+            return Err(false);
+        }
+        // One made or refused for sizes no longer asked.
+        stale => stale,
+    };
+    *ahead = Some(Ahead::Making);
+    drop(ahead);
+    drop(stale);
+    let spawned = std::thread::Builder::new().name("larp-fg-make".into()).spawn(move || {
+        let feature = made_on_own_list(wanted);
+        let mut ahead = held(&AHEAD);
+        let cancelled = matches!(*ahead, Some(Ahead::Cancelled));
+        *ahead = match &feature {
+            _ if cancelled => None,
+            Some(feature) => Some(Ahead::Made(feature.clone())),
+            None => Some(Ahead::Refused(wanted)),
+        };
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "DLSS frame generation: no thread to make the feature on");
+        *held(&AHEAD) = Some(Ahead::Refused(wanted));
+    }
+    Err(false)
+}
+
+/// Makes the feature for `made` on a list of its own and waits until the
+/// card has run it.
+fn made_on_own_list(made: Made) -> Option<Arc<NgxFeature>> {
+    let host = crate::host::host()?;
+    let own = host.new_list().ok()?;
+    let feature = make_ngx(&own.list, made);
+    own.close();
+    let (number, _) = host.fly_own(&own, std::iter::empty());
+    let began = Instant::now();
+    while crate::host::finished() < number {
+        if began.elapsed() > AHEAD_WAIT {
+            tracing::warn!("DLSS frame generation: the list the feature was made on did not run in {AHEAD_WAIT:?}");
+            // Neither may go while the list may still run.
+            std::mem::forget((own, feature));
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    feature.map(Arc::new)
+}
+
 /// What one of NGX's evaluations is told, besides its index.
 struct Evaluation<'a> {
     feature: &'a NgxFeature,
@@ -1235,6 +1308,19 @@ fn stop(mut old: Presenting) {
     if let Some(pacer) = old.pacer.take() {
         let _ = pacer.join();
     }
+    // A feature made ahead and not taken goes; one still being made goes
+    // when it is there.
+    let ahead = {
+        let mut ahead = held(&AHEAD);
+        match ahead.take() {
+            Some(Ahead::Making | Ahead::Cancelled) => {
+                *ahead = Some(Ahead::Cancelled);
+                None
+            }
+            made => made,
+        }
+    };
+    drop(ahead);
     // Every list of ours has run: nothing names our textures or the feature.
     crate::host::settle_now();
     drop(old);
@@ -1352,6 +1438,19 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return p.aside(host);
     }
+    // The feature is made off this thread ([`feature_ahead`]); until it is
+    // there the title's frames are presented as they are.
+    if !p.feature.as_ref().is_some_and(|f| f.made_for == wanted) {
+        match feature_ahead(wanted) {
+            Ok(feature) => p.feature = Some(feature),
+            Err(refused) => {
+                if refused {
+                    p.refused = Some(wanted);
+                }
+                return p.aside(host);
+            }
+        }
+    }
     // What still waits is shown from the pictures it was made in, before
     // they are written or made again. (The window is the one they were made
     // for: a change of it let them go, [`before_resize`].)
@@ -1369,16 +1468,11 @@ pub(crate) fn present(
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = p.earlier.unwrap_or(view);
-    let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
-    let mut made = None;
+    let feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut failed: Option<u32> = None;
     let own = &p.lists[i].0;
     own.reset();
     let list = &own.list;
-    if feature.is_none() {
-        made = Some(make_ngx(list, wanted).map(Arc::new));
-        feature = made.clone().flatten();
-    }
     let kept = &pictures.kept;
     let mut state = PICTURE_REST;
     let mut to = |next: D3D12_RESOURCE_STATES| {
@@ -1483,11 +1577,6 @@ pub(crate) fn present(
     let (number, read_until) = host.fly_own(own, textures);
     p.lists[i].1 = number;
     READ_UNTIL.fetch_max(read_until, SeqCst);
-    match made {
-        Some(Some(new)) => p.feature = Some(new),
-        Some(None) => p.refused = Some(wanted),
-        None => {}
-    }
     if feature.is_none() || failed.is_some() {
         if let Some(result) = failed {
             static SAID: AtomicBool = AtomicBool::new(false);
