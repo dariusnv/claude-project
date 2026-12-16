@@ -367,22 +367,22 @@ pub(crate) fn dispatched(list: &HostList, d: &Dispatched) {
             back.push(from);
         }
     }
-    crate::barriers::record_textures7(&list.list7, &there);
+    crate::barriers::record_textures7(&list.list7(), &there);
     // SAFETY: an open host list; the title's two textures in a layout a
     // copy reads; our two, which every list leaves in their state of rest.
     unsafe {
-        list.list.ResourceBarrier(&[
+        list.list().ResourceBarrier(&[
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
             transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
         ]);
-        list.list.CopyResource(&copies.depth, &depth.texture);
-        list.list.CopyResource(&copies.vectors, &vectors.texture);
-        list.list.ResourceBarrier(&[
+        list.list().CopyResource(&copies.depth, &depth.texture);
+        list.list().CopyResource(&copies.vectors, &vectors.texture);
+        list.list().ResourceBarrier(&[
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);
     }
-    crate::barriers::record_textures7(&list.list7, &back);
+    crate::barriers::record_textures7(&list.list7(), &back);
     list.hold(Box::new(copies.clone()));
     let inputs = Inputs {
         copies,
@@ -958,7 +958,7 @@ impl Presenting {
         };
         let own = if queue.is_some() { &self.shows[i].0 } else { &self.lists[i].0 };
         own.reset();
-        let list = &own.list;
+        let list = own.own();
         let mut state = D3D12_RESOURCE_STATE_PRESENT;
         let mut to = |next: D3D12_RESOURCE_STATES| {
             if state != next {
@@ -992,7 +992,7 @@ impl Presenting {
             // Behind what wrote the picture, and behind nothing the title
             // sent after: the picture reaches the window at its time.
             let written = self.written;
-            self.shows[i].1 = queue.present(Some((host.graphics_fence(), written)), Some(&own.list), &swap_chain);
+            self.shows[i].1 = queue.present(Some((host.graphics_fence(), written)), Some(own.own()), &swap_chain);
             return Some(written);
         }
         let (number, fence) = host.fly_own(own, std::iter::empty());
@@ -1253,7 +1253,7 @@ fn feature_ahead(wanted: Made) -> Result<Arc<NgxFeature>, bool> {
 fn made_on_own_list(made: Made) -> Option<Arc<NgxFeature>> {
     let host = crate::host::host()?;
     let own = host.new_list().ok()?;
-    let feature = make_ngx(&own.list, made);
+    let feature = make_ngx(own.own(), made);
     own.close();
     let (number, _) = host.fly_own(&own, std::iter::empty());
     let began = Instant::now();
@@ -1540,7 +1540,7 @@ pub(crate) fn present(
     let mut failed: Option<u32> = None;
     let own = &p.lists[i].0;
     own.reset();
-    let list = &own.list;
+    let list = own.own();
     let kept = &pictures.kept;
     let mut state = PICTURE_REST;
     let mut to = |next: D3D12_RESOURCE_STATES| {
@@ -1561,7 +1561,7 @@ pub(crate) fn present(
         for plane in over {
             crate::barriers::bracket_into(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE, &mut read, &mut unread);
         }
-        crate::barriers::record_textures7(&own.list7, &read);
+        crate::barriers::record_textures7(&own.list7(), &read);
         // The title's picture at the window's size.
         if whole {
             to(D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1595,7 +1595,7 @@ pub(crate) fn present(
                 crate::planes::record(host, list, kept, window, format, &plane.0.texture, plane.1, true);
             }
         }
-        crate::barriers::record_textures7(&own.list7, &unread);
+        crate::barriers::record_textures7(&own.list7(), &unread);
         if let Some(feature) = &feature {
             to(INPUT_REST);
             let to_write: Vec<_> = pictures

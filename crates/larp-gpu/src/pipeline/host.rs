@@ -640,6 +640,11 @@ impl HostPipeline {
     /// in NVIDIA's driver (`nvwgf2umx`, 621.24 and 621.47). Graphics
     /// pipelines a worker makes are bound first there (`super::firstbind`);
     /// compute pipelines and those made on a title thread are not.
+    /// Whether a first bind has returned: any thread may bind it now.
+    pub(crate) fn first_bound(&self) -> bool {
+        self.first_bind.load(Ordering::Acquire)
+    }
+
     pub(crate) fn first_bind<R>(&self, bind: impl FnOnce() -> R) -> R {
         if self.first_bind.load(Ordering::Acquire) {
             return bind();

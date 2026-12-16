@@ -102,7 +102,7 @@ impl Drop for Home {
 pub(crate) struct Lease {
     pooled: Arc<Pooled>,
     /// The list is recording (opened and not closed yet).
-    recording: AtomicBool,
+    recording: Arc<AtomicBool>,
 }
 
 impl Lease {
@@ -112,12 +112,23 @@ impl Lease {
             lock(&self.pooled).recording = false;
         }
     }
+
+    /// [`Lease::closed`] for a thread that closes the list later
+    /// (`crate::record`): what it calls then.
+    pub(crate) fn closer(&self) -> impl FnOnce() + Send + 'static {
+        let (pooled, recording) = (self.pooled.clone(), self.recording.clone());
+        move || {
+            if recording.swap(false, Relaxed) {
+                lock(&pooled).recording = false;
+            }
+        }
+    }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut state = lock(&self.pooled);
-        if *self.recording.get_mut() {
+        if self.recording.load(Relaxed) {
             state.recording = false;
         }
         state.leases -= 1;
@@ -359,7 +370,7 @@ fn open_with<T>(
             claim(&p, frame);
             Ok(p)
         })?;
-    let lease = Lease { pooled, recording: AtomicBool::new(true) };
+    let lease = Lease { pooled, recording: Arc::new(AtomicBool::new(true)) };
     let made = with(&lease.pooled.allocator)?;
     Ok((lease, made))
 }

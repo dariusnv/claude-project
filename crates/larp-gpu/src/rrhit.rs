@@ -170,11 +170,12 @@ pub(crate) fn capture(list: &HostList, source: This, said: Option<[f32; 2]>, ren
     unsafe {
         let mut there = vec![ours_there];
         there.extend(around.as_ref().map(|[to, _]| *to));
-        crate::barriers::record_textures(&list.list, &there);
-        list.list.CopyTextureRegion(&location(&to), 0, 0, 0, &location(&copy.texture), Some(&whole));
+        let l = list.list();
+        crate::barriers::record_textures(&l, &there);
+        l.CopyTextureRegion(&location(&to), 0, 0, 0, &location(&copy.texture), Some(&whole));
         let mut back = vec![ours_back];
         back.extend(around.as_ref().map(|[_, back]| *back));
-        crate::barriers::record_textures(&list.list, &back);
+        crate::barriers::record_textures(&l, &back);
     }
     list.keep(&to);
     list.hold(Box::new(copy));

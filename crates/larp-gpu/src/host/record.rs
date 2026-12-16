@@ -1,0 +1,275 @@
+// Copyright (C) 2026 the Kelvaroq contributors.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A host list's two ways in: borrowed for calls made directly
+//! ([`HostList::list`]), or given the draw path's commands, which are
+//! captured and issued by another thread (`crate::record`). Each method
+//! here makes its call itself where the list is recorded directly now.
+
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
+
+use super::HostList;
+use crate::record::{Command, Native, View};
+
+impl Drop for HostList {
+    /// Nothing is issued any more that names what the list kept, and its
+    /// allocator is not given back under a thread that still records.
+    fn drop(&mut self) {
+        self.settle_recording();
+    }
+}
+
+impl HostList {
+    /// A borrow starts: what was captured is issued first, and a close
+    /// handed to the stream has been made.
+    #[inline]
+    fn native(&self) -> Option<&crate::record::Stream> {
+        let (entered, closed) = self.stream.enter_native();
+        if let Some(Err(e)) = closed {
+            self.close_failed(&e);
+        }
+        entered.then_some(&*self.stream)
+    }
+
+    /// The list, for calls made directly: every command captured before is
+    /// issued first, and none is captured while the borrow lasts.
+    #[inline]
+    pub(crate) fn list(&self) -> Native<'_, ID3D12GraphicsCommandList> {
+        Native { stream: self.native(), list: &self.raw }
+    }
+
+    /// The list, of a list of the layer's own: nothing of those is ever
+    /// captured, so the borrow has nothing to wait for or to hold off.
+    pub(crate) fn own(&self) -> &ID3D12GraphicsCommandList {
+        debug_assert!(!self.title, "a title's list is borrowed by `list`");
+        &self.raw
+    }
+
+    /// [`HostList::list`], as `ID3D12GraphicsCommandList7`.
+    #[inline]
+    pub(crate) fn list7(&self) -> Native<'_, ID3D12GraphicsCommandList7> {
+        Native { stream: self.native(), list: &self.raw7 }
+    }
+
+    /// The list's commands are captured from here on (a title's list, just
+    /// opened).
+    pub(super) fn capture_begin(&self) {
+        self.stream.begin();
+    }
+
+    /// The rest of the list is recorded directly: for a caller that hands
+    /// the list to code of another's (NGX), which leaves it in a state the
+    /// layer does not know.
+    pub(crate) fn record_directly(&self) {
+        self.stream.direct();
+    }
+
+    /// Everything captured is issued, and a close handed to the stream has
+    /// been made: before the list is run, reset or let go.
+    pub(super) fn settle_recording(&self) {
+        if let Some(Err(e)) = self.stream.join() {
+            self.close_failed(&e);
+        }
+    }
+
+    /// Hands the close to the stream, behind what it still has to issue
+    /// (true), with the allocator told behind it; false: the caller closes.
+    pub(super) fn close_deferred(&self, closed: impl FnOnce() -> Box<dyn FnOnce() + Send>) -> bool {
+        self.stream.close(closed)
+    }
+
+    /// One `Barrier` call of `globals` and `textures` (not both empty,
+    /// `crate::barriers::record`). The list keeps the textures.
+    pub(crate) fn barrier_groups(&self, globals: &[crate::barriers::Global], textures: &[crate::barriers::Texture]) {
+        if self.stream.capture(|chunk| Command::Barriers(chunk.stash(globals), chunk.stash(textures))) {
+            // (Alive here: the caller holds them. Issued later, they are
+            // the list's.)
+            for texture in textures {
+                self.keep_raw(texture.resource());
+            }
+            return;
+        }
+        crate::barriers::record(&self.raw7, globals, textures);
+    }
+
+    pub(crate) fn set_heaps(&self, heaps: &[Option<ID3D12DescriptorHeap>]) {
+        if heaps.len() <= 2 {
+            let mut raw = [0usize; 2];
+            for (to, heap) in raw.iter_mut().zip(heaps) {
+                *to = heap.as_ref().map_or(0, |h| h.as_raw() as usize);
+            }
+            if self.stream.capture(|_| Command::Heaps(raw, heaps.len() as u8)) {
+                return;
+            }
+        }
+        // SAFETY: an open list and live heaps.
+        unsafe { self.list().SetDescriptorHeaps(heaps) };
+    }
+
+    /// The root signature for compute or graphics. The list keeps it
+    /// (`HostList::keep_pipeline`).
+    pub(crate) fn set_root(&self, compute: bool, root: &ID3D12RootSignature) {
+        if self.stream.capture(|_| Command::Root(compute, root.as_raw() as usize)) {
+            return;
+        }
+        // SAFETY: an open list and a live root signature.
+        unsafe {
+            if compute { self.raw.SetComputeRootSignature(root) } else { self.raw.SetGraphicsRootSignature(root) }
+        }
+    }
+
+    /// A pipeline bound before (`HostPipeline::first_bind`'s first one is
+    /// made by the thread that records). The list keeps it.
+    pub(crate) fn set_pipeline(&self, pso: &ID3D12PipelineState) {
+        if self.stream.capture(|_| Command::Pipeline(pso.as_raw() as usize)) {
+            return;
+        }
+        // SAFETY: an open list and a live pipeline.
+        unsafe { self.raw.SetPipelineState(pso) };
+    }
+
+    pub(crate) fn root_view(&self, compute: bool, kind: View, param: u32, value: u64) {
+        if self.stream.capture(|_| Command::View(compute, kind, param, value)) {
+            return;
+        }
+        let l = &self.raw;
+        // SAFETY: the caller's: an open list with the parameter's root
+        // signature set, and a view that fits it.
+        unsafe {
+            match (kind, compute) {
+                (View::Srv, false) => l.SetGraphicsRootShaderResourceView(param, value),
+                (View::Srv, true) => l.SetComputeRootShaderResourceView(param, value),
+                (View::Cbv, false) => l.SetGraphicsRootConstantBufferView(param, value),
+                (View::Cbv, true) => l.SetComputeRootConstantBufferView(param, value),
+                (View::Uav, false) => l.SetGraphicsRootUnorderedAccessView(param, value),
+                (View::Uav, true) => l.SetComputeRootUnorderedAccessView(param, value),
+                (View::Table, false) => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
+                (View::Table, true) => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
+            }
+        }
+    }
+
+    /// `words` of root parameter `param`, from its word `offset` on.
+    pub(crate) fn root_constants(&self, compute: bool, param: u32, words: &[u32], offset: u32) {
+        if self.stream.capture(|chunk| Command::Constants(compute, param, chunk.stash(words), offset)) {
+            return;
+        }
+        let l = &self.raw;
+        // SAFETY: the caller's: the words are inside the parameter.
+        unsafe {
+            if compute {
+                l.SetComputeRoot32BitConstants(param, words.len() as u32, words.as_ptr().cast(), offset);
+            } else {
+                l.SetGraphicsRoot32BitConstants(param, words.len() as u32, words.as_ptr().cast(), offset);
+            }
+        }
+    }
+
+    /// One word of compute root parameter `param`.
+    pub(crate) fn compute_constant(&self, param: u32, value: u32, offset: u32) {
+        if self.stream.capture(|_| Command::Word(param, value, offset)) {
+            return;
+        }
+        // SAFETY: the caller's: the word is inside the parameter.
+        unsafe { self.raw.SetComputeRoot32BitConstant(param, value, offset) };
+    }
+
+    pub(crate) fn dispatch(&self, x: u32, y: u32, z: u32) {
+        if self.stream.capture(|_| Command::Dispatch(x, y, z)) {
+            return;
+        }
+        // SAFETY: an open list with a compute pipeline and its arguments.
+        unsafe { self.raw.Dispatch(x, y, z) };
+    }
+
+    pub(crate) fn dispatch_mesh(&self, x: u32, y: u32, z: u32) {
+        if self.stream.capture(|_| Command::Mesh(x, y, z)) {
+            return;
+        }
+        // SAFETY: an open list with a mesh pipeline and its arguments.
+        unsafe { self.raw7.DispatchMesh(x, y, z) };
+    }
+
+    pub(crate) fn draw(&self, count: u32, instances: u32, first: u32, first_instance: u32) {
+        if self.stream.capture(|_| Command::Draw(count, instances, first, first_instance)) {
+            return;
+        }
+        // SAFETY: an open list with a graphics pipeline and its arguments.
+        unsafe { self.raw.DrawInstanced(count, instances, first, first_instance) };
+    }
+
+    pub(crate) fn draw_indexed(&self, count: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
+        if self.stream.capture(|_| Command::DrawIndexed(count, instances, first, base, first_instance)) {
+            return;
+        }
+        // SAFETY: as [`HostList::draw`], with an index buffer set.
+        unsafe { self.raw.DrawIndexedInstanced(count, instances, first, base, first_instance) };
+    }
+
+    pub(crate) fn topology(&self, topology: i32) {
+        if self.stream.capture(|_| Command::Topology(topology)) {
+            return;
+        }
+        // SAFETY: an open list.
+        unsafe { self.raw.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(topology)) };
+    }
+
+    pub(crate) fn vertex_buffers(&self, slot: u32, views: &[D3D12_VERTEX_BUFFER_VIEW]) {
+        if self.stream.capture(|chunk| Command::VertexBuffers(slot, chunk.stash(views))) {
+            return;
+        }
+        // SAFETY: an open list.
+        unsafe { self.raw.IASetVertexBuffers(slot, Some(views)) };
+    }
+
+    pub(crate) fn index_buffer(&self, view: &D3D12_INDEX_BUFFER_VIEW) {
+        if self.stream.capture(|_| Command::IndexBuffer(view.BufferLocation, view.SizeInBytes, view.Format.0)) {
+            return;
+        }
+        // SAFETY: an open list.
+        unsafe { self.raw.IASetIndexBuffer(Some(view)) };
+    }
+
+    pub(crate) fn viewports(&self, viewports: &[D3D12_VIEWPORT]) {
+        if self.stream.capture(|chunk| Command::Viewports(chunk.stash(viewports))) {
+            return;
+        }
+        // SAFETY: an open list.
+        unsafe { self.raw.RSSetViewports(viewports) };
+    }
+
+    pub(crate) fn scissors(&self, rects: &[RECT]) {
+        if self.stream.capture(|chunk| Command::Scissors(chunk.stash(rects))) {
+            return;
+        }
+        // SAFETY: an open list.
+        unsafe { self.raw.RSSetScissorRects(rects) };
+    }
+
+    pub(crate) fn blend_factor(&self, factor: Option<&[f32; 4]>) {
+        if self.stream.capture(|_| Command::BlendFactor(factor.copied())) {
+            return;
+        }
+        // SAFETY: an open list.
+        unsafe { self.raw.OMSetBlendFactor(factor) };
+    }
+
+    pub(crate) fn stencil_ref(&self, reference: u32) {
+        if self.stream.capture(|_| Command::StencilRef(reference)) {
+            return;
+        }
+        // SAFETY: an open list.
+        unsafe { self.raw.OMSetStencilRef(reference) };
+    }
+
+    pub(crate) fn depth_bounds(&self, min: f32, max: f32) {
+        if self.stream.capture(|_| Command::DepthBounds(min, max)) {
+            return;
+        }
+        // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1); the
+        // card has the depth bounds test.
+        unsafe { self.raw7.OMSetDepthBounds(min, max) };
+    }
+}

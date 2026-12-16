@@ -191,7 +191,8 @@ pub(crate) fn record(list: &HostList, colour: *mut c_void, output: *mut c_void, 
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
     let words = [render[0], render[1], upscale[0], upscale[1]];
-    let l = &list.list;
+    let native = list.list();
+    let l: &ID3D12GraphicsCommandList = &native;
     // SAFETY: an open host list; live textures, views in our heap, our root
     // signature and pipeline.
     unsafe {

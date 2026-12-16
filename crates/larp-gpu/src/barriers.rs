@@ -210,6 +210,13 @@ pub(crate) struct Texture {
     pub(crate) flags: u32,
 }
 
+impl Texture {
+    /// The texture's interface pointer.
+    pub(crate) fn resource(&self) -> *mut core::ffi::c_void {
+        self.resource
+    }
+}
+
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
@@ -426,7 +433,7 @@ pub(crate) fn discard_textures_with_layouts(
     let barriers = discard_texture_barriers(texture.as_raw(), subs);
     if !barriers.is_empty() {
         list.noted_barrier();
-        record(&list.list7, &[], &barriers);
+        list.barrier_groups(&[], &barriers);
     }
 }
 
@@ -936,19 +943,19 @@ pub(crate) fn wait_buffers(
     list.noted_barrier();
     // SAFETY: an open list; `BufferBarrier` matches `D3D12_BUFFER_BARRIER`
     // layout (checked at compile time) and `buffers` outlive the call.
-    unsafe { list.list7.Barrier(&[group]) };
+    unsafe { list.list7().Barrier(&[group]) };
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
     list.noted_barrier();
-    record(&list.list7, &[wait.global()], &[]);
+    list.barrier_groups(&[wait.global()], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
-fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+pub(crate) fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1002,7 +1009,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> Ve
             if !read.kept.is_empty() {
                 list.noted_barrier();
             }
-            record(&list.list7, &read.kept, &read.textures);
+            list.barrier_groups(&read.kept, &read.textures);
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
@@ -1094,7 +1101,7 @@ fn transition_runs<'a>(
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
-    record(&list.list7, &[FULL], &[]);
+    list.barrier_groups(&[FULL], &[]);
 }
 
 /// The title's wait for earlier work as [`sync_wait`] records it, into

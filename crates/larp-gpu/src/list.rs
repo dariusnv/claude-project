@@ -1186,7 +1186,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 )
             };
             // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+            unsafe { list.list().ResourceBarrier(host) };
         }
         // Buffers have host copies, not resources the legacy barrier can
         // name: `sync_wait` emits a global FULL enhanced barrier
@@ -1301,16 +1301,16 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             .or_else(|| host.uav_buffer(len)) else {
                 return true;
             };
-            list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
-            list.list.ResourceBarrier(&[crate::host::transition(
+            list.list().CopyBufferRegion(&through, 0, &from.buffer, at, len);
+            list.list().ResourceBarrier(&[crate::host::transition(
                 &through,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
+            list.list().CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
-            list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
+            list.list().CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
     crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyAfter, &[&from.buffer, &to.buffer]);
@@ -1369,7 +1369,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         uses(list, src, COPY_SOURCE);
         crate::texture::host_written(dst);
         // SAFETY: an open list and live textures.
-        unsafe { list.list.CopyResource(to, from) };
+        unsafe { list.list().CopyResource(to, from) };
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
@@ -1489,7 +1489,7 @@ extern "system" fn copy_texture_region(
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {
-        list.list.CopyTextureRegion(
+        list.list().CopyTextureRegion(
             (&raw const to_location).cast(),
             x,
             y,
@@ -1538,8 +1538,8 @@ fn owned_footprint_source(
     // SAFETY: an open list; the range lies in the live copy (checked
     // above); `through` is fresh, so in the common state until this copy.
     unsafe {
-        list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
-        list.list.ResourceBarrier(&[crate::host::transition(
+        list.list().CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
+        list.list().ResourceBarrier(&[crate::host::transition(
             &through,
             D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -1613,7 +1613,7 @@ fn read_back(
         // footprint lies in the copy (checked above); the box is the
         // title's.
         unsafe {
-            list.list
+            list.list()
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
         crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyAfter, &[&buffer]);
@@ -1631,7 +1631,7 @@ fn read_back(
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
     unsafe {
-        list.list
+        list.list()
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
@@ -1673,7 +1673,7 @@ pub(crate) fn copy_into_block(
             .then(|| crate::barriers::around(&copy.texture, [subresource, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
     };
     match &around {
-        Some([to, _]) => crate::barriers::record_textures7(&list.list7, std::slice::from_ref(to)),
+        Some([to, _]) => crate::barriers::record_textures7(&list.list7(), std::slice::from_ref(to)),
         None if copy.rest().is_none() => crate::barriers::wait(list, Wait::CopyBefore),
         None => {}
     }
@@ -1690,10 +1690,10 @@ pub(crate) fn copy_into_block(
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
-        list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        list.list().CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
     match &around {
-        Some([_, back]) => crate::barriers::record_textures7(&list.list7, std::slice::from_ref(back)),
+        Some([_, back]) => crate::barriers::record_textures7(&list.list7(), std::slice::from_ref(back)),
         None if copy.rest().is_none() => crate::barriers::wait(list, Wait::CopyAfter),
         None => {}
     }
@@ -1746,7 +1746,7 @@ extern "system" fn resolve(
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
             if (a.Width, a.Height) == (b.Width, b.Height) {
-                list.list
+                list.list()
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
             } else {
                 // The console clips a larger source to the destination.
@@ -1756,7 +1756,7 @@ extern "system" fn resolve(
                     right: a.Width.min(b.Width) as i32,
                     bottom: a.Height.min(b.Height) as i32,
                 };
-                list.list7.ResolveSubresourceRegion(
+                list.list7().ResolveSubresourceRegion(
                     to,
                     dst_sub,
                     0,
@@ -1835,7 +1835,7 @@ extern "system" fn clear_rtv(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
-        list.list.ClearRenderTargetView(rtv, color, rects);
+        list.list().ClearRenderTargetView(rtv, color, rects);
     }
 }
 
@@ -1876,7 +1876,7 @@ extern "system" fn clear_dsv(
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
-        list.list
+        list.list()
             .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
     };
 }
@@ -2017,7 +2017,7 @@ extern "system" fn clear_uav_uint(
     clear_uav_with(this, gpu, cpu, resource, values, count, rects, |list, host_gpu, host_cpu, host_res, values, rects| {
         // SAFETY: an open list; matching shader-visible and non-shader-visible UAV handles for `host_res`.
         unsafe {
-            list.list.ClearUnorderedAccessViewUint(host_gpu, host_cpu, host_res, values, rects);
+            list.list().ClearUnorderedAccessViewUint(host_gpu, host_cpu, host_res, values, rects);
         }
     });
 }
@@ -2035,7 +2035,7 @@ extern "system" fn clear_uav_float(
     clear_uav_with(this, gpu, cpu, resource, values, count, rects, |list, host_gpu, host_cpu, host_res, values, rects| {
         // SAFETY: an open list; matching shader-visible and non-shader-visible UAV handles for `host_res`.
         unsafe {
-            list.list.ClearUnorderedAccessViewFloat(host_gpu, host_cpu, host_res, values, rects);
+            list.list().ClearUnorderedAccessViewFloat(host_gpu, host_cpu, host_res, values, rects);
         }
     });
 }
@@ -2217,7 +2217,7 @@ extern "system" fn discard_resource(
                     NumSubresources: count,
                 });
                 // SAFETY: an open list, a live discardable texture with target subresources in a writable layout, and validated region.
-                unsafe { list.list.DiscardResource(&copy.texture, sub_region.as_ref().map(std::ptr::from_ref)) };
+                unsafe { list.list().DiscardResource(&copy.texture, sub_region.as_ref().map(std::ptr::from_ref)) };
             }
             DiscardStep::Barriers(subs) => {
                 crate::barriers::discard_textures_with_layouts(list, &copy.texture, &subs);
@@ -2920,7 +2920,7 @@ fn zero_discarded(this: This, resource: This) {
         note_uav_clear_use(list, &view, resource, &host_res);
         // SAFETY: an open list; matching shader-visible and non-shader-visible UAV handles for `host_res`.
         unsafe {
-            list.list.ClearUnorderedAccessViewFloat(host_gpu, host_cpu, &host_res, &[0.0; 4], &[]);
+            list.list().ClearUnorderedAccessViewFloat(host_gpu, host_cpu, &host_res, &[0.0; 4], &[]);
         }
     });
 }

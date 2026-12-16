@@ -176,16 +176,16 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // which the first copy into it promotes it to a copy's write.
     unsafe {
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
-            list.list
+            list.list()
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
-        list.list
+        list.list()
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            list.list
+            list.list()
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
-        list.list
+        list.list()
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);

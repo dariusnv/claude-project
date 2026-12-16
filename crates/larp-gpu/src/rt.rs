@@ -406,7 +406,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     let scratch =
         buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
     let list = host.new_list().ok()?;
-    let l4 = &list.list7;
+    let l4 = &list.list7();
     // SAFETY: an open list of ours and live buffers.
     unsafe {
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -2052,7 +2052,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     crate::list::with_recording(list as crate::object::This, |l, state| {
-        let l4 = &l.list7;
+        let l4 = &l.list7();
         // (the source may be one of the builds the list still owes a wait, [`Owed`])
         settle(l);
         // What the copy takes of the map, under its lock; the copy is recorded with the lock let
@@ -2134,9 +2134,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             // the list holds them.
             unsafe {
                 let constants = [f.at as u32, r.at as u32, quads, groups * 64];
-                l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
-                l.list.Dispatch(groups, 1, 1);
+                l.list().SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                l.list().SetComputeRootUnorderedAccessView(1, copies.gpu);
+                l.list().Dispatch(groups, 1, 1);
             }
             l.hold(Box::new([f.clone(), r.clone()]));
             l.structure_read(copies.gpu + f.at, f.len);
@@ -2772,7 +2772,7 @@ fn next_indexed<'a, T>(items: &'a [(usize, T)], cursor: &mut usize, index: usize
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
-    let l4 = &l.list7;
+    let l4 = &l.list7();
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
@@ -2871,10 +2871,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
                     let constants = [triangles, u32::from(swap), bias as u32, 0];
-                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                    l.list.SetComputeRootShaderResourceView(1, source);
-                    l.list.SetComputeRootUnorderedAccessView(2, to);
-                    l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
+                    l.list().SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    l.list().SetComputeRootShaderResourceView(1, source);
+                    l.list().SetComputeRootUnorderedAccessView(2, to);
+                    l.list().Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
                 }
             }
             job.geometries[g].Anonymous.Triangles.IndexBuffer = to;
@@ -2900,10 +2900,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
                     let constants = [vertices, stride, bias as u32, 0];
-                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                    l.list.SetComputeRootShaderResourceView(1, source);
-                    l.list.SetComputeRootUnorderedAccessView(2, base + at);
-                    l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
+                    l.list().SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    l.list().SetComputeRootShaderResourceView(1, source);
+                    l.list().SetComputeRootUnorderedAccessView(2, base + at);
+                    l.list().Dispatch(vertices.div_ceil(64).max(1), 1, 1);
                     job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
                 }
             }
@@ -2976,16 +2976,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
         // SAFETY: an open list, live buffers.
         unsafe {
             let constants = [job.count, (table.len() / 2) as u32, bias, 0];
-            l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-            l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
-            l.list.SetComputeRootShaderResourceView(2, table_gpu);
-            l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
-            l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
-            l.list.SetComputeRootUnorderedAccessView(5, array_gpu);
+            l.list().SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            l.list().SetComputeRootShaderResourceView(1, source - u64::from(bias));
+            l.list().SetComputeRootShaderResourceView(2, table_gpu);
+            l.list().SetComputeRootShaderResourceView(3, offsets_gpu);
+            l.list().SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
+            l.list().SetComputeRootUnorderedAccessView(5, array_gpu);
             if order {
-                l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+                l.list().ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
             }
-            l.list.Dispatch(job.count.div_ceil(64), 1, 1);
+            l.list().Dispatch(job.count.div_ceil(64), 1, 1);
         }
         passes = true;
         tables.push((k, (out.clone(), holds, ranges)));
@@ -3002,7 +3002,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
         // SAFETY: an open list, live buffers in unordered access.
-        unsafe { l.list.ResourceBarrier(&barriers) };
+        unsafe { l.list().ResourceBarrier(&barriers) };
         l.keep_resources(&written);
     }
     // The builds.
@@ -3479,7 +3479,7 @@ fn give_sizes(
                 settle(l);
                 // SAFETY: an open list; the buffer was written by this list's builds.
                 unsafe {
-                    l.list.ResourceBarrier(&[
+                    l.list().ResourceBarrier(&[
                         transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
                         uav_barrier(),
                     ]);
@@ -3489,12 +3489,12 @@ fn give_sizes(
             copy.gpu_writes(l, dest, 8);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
-            unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            unsafe { l.list().CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
         }
     }
     if copied {
         // SAFETY: an open list.
-        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+        unsafe { l.list().ResourceBarrier(&[uav_barrier()]) };
     }
 }
 
@@ -3564,7 +3564,7 @@ pub(crate) fn settle(l: &HostList) -> bool {
         return false;
     }
     // SAFETY: an open list (the wait is owed only while it records, `HostList::close`).
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    unsafe { l.list().ResourceBarrier(&[uav_barrier()]) };
     true
 }
 
@@ -3579,7 +3579,7 @@ fn after_title_writes(l: &HostList, waited: &mut bool) -> bool {
         return false;
     }
     // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    unsafe { l.list().ResourceBarrier(&[uav_barrier()]) };
     true
 }
 
@@ -3726,12 +3726,12 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             // SAFETY: an open list; the inputs live while the list holds them (their copies, the
             // call's decode buffer), the pool as long as the process.
             unsafe {
-                l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-                l.list.SetComputeRootShaderResourceView(1, vb);
-                l.list.SetComputeRootShaderResourceView(2, ib);
-                l.list.SetComputeRootShaderResourceView(3, tf);
-                l.list.SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
-                l.list.Dispatch(groups, 1, 1);
+                l.list().SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+                l.list().SetComputeRootShaderResourceView(1, vb);
+                l.list().SetComputeRootShaderResourceView(2, ib);
+                l.list().SetComputeRootShaderResourceView(3, tf);
+                l.list().SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
+                l.list().Dispatch(groups, 1, 1);
             }
             first += triangles;
         }
@@ -3774,8 +3774,8 @@ impl Pass {
     fn bind(&self, l: &HostList) {
         // SAFETY: an open list; the objects live as long as the process.
         unsafe {
-            l.list.SetComputeRootSignature(&self.root);
-            l.list.SetPipelineState(&self.pso);
+            l.list().SetComputeRootSignature(&self.root);
+            l.list().SetPipelineState(&self.pso);
         }
     }
 }

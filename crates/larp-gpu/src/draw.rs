@@ -15,7 +15,6 @@ use larp_shader::{ResourceType, RootType, UsedResource};
 
 use crate::descriptor::View;
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
@@ -2438,21 +2437,16 @@ impl Sent {
             return;
         }
         (had.kind, had.value) = (kind as u8, value);
-        let l = &list.list;
-        // SAFETY: the caller's.
-        unsafe {
-            match (kind, compute) {
-                (Arg::Srv, false) => l.SetGraphicsRootShaderResourceView(param, value),
-                (Arg::Srv, true) => l.SetComputeRootShaderResourceView(param, value),
-                (Arg::Cbv, false) => l.SetGraphicsRootConstantBufferView(param, value),
-                (Arg::Cbv, true) => l.SetComputeRootConstantBufferView(param, value),
-                (Arg::Uav, false) => l.SetGraphicsRootUnorderedAccessView(param, value),
-                (Arg::Uav, true) => l.SetComputeRootUnorderedAccessView(param, value),
-                (Arg::Table, false) => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
-                (Arg::Table, true) => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
-                (Arg::Constants, _) => unreachable!("constants use Sent::constants"),
-            }
-        }
+        use crate::record::View;
+        let kind = match kind {
+            Arg::Srv => View::Srv,
+            Arg::Cbv => View::Cbv,
+            Arg::Uav => View::Uav,
+            Arg::Table => View::Table,
+            Arg::Constants => unreachable!("constants use Sent::constants"),
+        };
+        // (The caller's: the view fits the parameter.)
+        list.root_view(compute, kind, param, value);
     }
 
     /// Update the same per-list state used by begin and forget, returning
@@ -2487,16 +2481,9 @@ impl Sent {
             return;
         }
         let changed = &values[range.clone()];
-        let (l, count, offset) = (&list.list, changed.len() as u32, range.start as u32);
-        // SAFETY: the caller covers the parameter. Words outside the span are
+        // The caller covers the parameter. Words outside the span are
         // already set on this list for this signature and bind point.
-        unsafe {
-            if compute {
-                l.SetComputeRoot32BitConstants(param, count, changed.as_ptr().cast(), offset);
-            } else {
-                l.SetGraphicsRoot32BitConstants(param, count, changed.as_ptr().cast(), offset);
-            }
-        }
+        list.root_constants(compute, param, changed, range.start as u32);
     }
 }
 
@@ -3050,8 +3037,8 @@ impl State {
                     }
                 }
             }
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
+            // (An open list and shader-visible heaps, which it keeps.)
+            list.set_heaps(&heaps[..n]);
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
@@ -3080,8 +3067,8 @@ impl State {
             let h = std::ptr::from_ref(heap) as usize;
             let host_heap = heap.host()?;
             list.keep(&host_heap.heap);
-            // SAFETY: an open list and a live shader-visible view heap.
-            unsafe { list.list.SetDescriptorHeaps(&[Some(host_heap.heap.clone())]) };
+            // (An open list and a live shader-visible view heap, kept.)
+            list.set_heaps(&[Some(host_heap.heap.clone())]);
             // Mark bound heaps dirty so the next draw/dispatch restores `self.heaps`.
             self.host_heaps = [usize::MAX; 2];
             self.host_roots = [0; 2];
@@ -3254,7 +3241,7 @@ impl State {
         });
         // SAFETY: an open list; the views were just made.
         unsafe {
-            list.list.OMSetRenderTargets(
+            list.list().OMSetRenderTargets(
                 rtvs.len() as u32,
                 (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
                 false,
@@ -3389,7 +3376,7 @@ impl State {
             // The title set none: none of ours stays set (the depth target
             // of the pass that draws a twin into its depth plane).
             // SAFETY: an open list.
-            unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
+            unsafe { list.list().OMSetRenderTargets(0, None, false, None) };
         }
         if self.topology_set {
             emit_topology(list, self.topology);
@@ -3595,7 +3582,6 @@ impl State {
         if slots == 0 && !indexed {
             return true;
         }
-        let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
@@ -3660,10 +3646,8 @@ impl State {
                     &views[..count],
                 );
             if emit_vb {
-                // SAFETY: an open list; the views name live host buffers.
-                unsafe {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
-                }
+                // (An open list; the views name live host buffers.)
+                list.vertex_buffers(0, &views[..count]);
                 self.host_input.vertex[..count].copy_from_slice(&views[..count]);
                 self.host_input.vertex_count = count as u8;
             }
@@ -3691,8 +3675,8 @@ impl State {
                 Format: DXGI_FORMAT(v.format as i32),
             };
             if !index_view_match(self.host_input.index, view) {
-                // SAFETY: an open list; the view names a live host buffer.
-                unsafe { l.IASetIndexBuffer(Some(&view)) };
+                // (An open list; the view names a live host buffer.)
+                list.index_buffer(&view);
                 self.host_input.index = Some(view);
             }
             self.input_copies.push((true, shadow.clone()));
@@ -3733,27 +3717,24 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
-        let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         self.sync_heaps(list);
         let root = p.root.as_raw() as usize;
-        self.bind_root_if_changed(compute, root, || {
-            // SAFETY: an open list and a live root signature.
-            unsafe {
-                if compute {
-                    l.SetComputeRootSignature(&p.root);
-                } else {
-                    l.SetGraphicsRootSignature(&p.root);
-                }
-            }
-        });
+        // (An open list and a live root signature, kept with the pipeline.)
+        self.bind_root_if_changed(compute, root, || list.set_root(compute, &p.root));
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
-            // SAFETY: an open list and a live pipeline.
-            p.first_bind(|| unsafe { l.SetPipelineState(&p.pso) });
+            if p.first_bound() {
+                list.set_pipeline(&p.pso);
+            } else {
+                // The first bind is made here, one thread at a time
+                // (`HostPipeline::first_bind`), not by a thread that issues.
+                // SAFETY: an open list and a live pipeline.
+                p.first_bind(|| unsafe { list.list().SetPipelineState(&p.pso) });
+            }
             self.host_pipeline = p.pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
             list.keep_pipeline(&p.pso, &p.root);
@@ -4439,21 +4420,19 @@ impl State {
         match p.group.map(|(base, _)| base) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
-                // SAFETY: an open list with everything set; the parameter
-                // and dword are the pipeline's.
-                unsafe {
-                    let mut base = 0;
-                    while base < x {
-                        list.list.SetComputeRoot32BitConstant(param, base, dword);
-                        list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
-                        base += crate::indirect::PART;
-                    }
-                    list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                // (An open list with everything set; the parameter and
+                // dword are the pipeline's.)
+                let mut base = 0;
+                while base < x {
+                    list.compute_constant(param, base, dword);
+                    list.dispatch((x - base).min(crate::indirect::PART), y, z);
+                    base += crate::indirect::PART;
                 }
+                list.compute_constant(param, 0, dword);
                 self.sent.forget(true, param);
             }
-            // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
+            // (An open list with everything set.)
+            _ => list.dispatch(x, y, z),
         }
         if let Some(wait) = p.wait_after {
             crate::barriers::wait(list, wait);
@@ -4491,8 +4470,8 @@ impl State {
         if ready {
             // (The list's `list7`, cast once when it was made: a cast here
             // asked the list for its interface at every mesh dispatch.)
-            // SAFETY: an open list with everything set.
-            unsafe { list.list7.DispatchMesh(x, y, z) };
+            // (An open list with everything set.)
+            list.dispatch_mesh(x, y, z);
         } else {
             crate::gates::count(&crate::gates::G1_DRAWS_NOT_RUN);
         }
@@ -5864,11 +5843,8 @@ impl State {
             } else {
                 (vertices, first)
             };
-            // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            // (An open list with everything set.)
+            list.draw(count, instances, from, first_instance);
         } else {
             crate::gates::count(&crate::gates::G1_DRAWS_NOT_RUN);
         }
@@ -5985,8 +5961,8 @@ impl State {
                 SizeInBytes: scratch_len as u32,
                 StrideInBytes: v.stride,
             };
-            // SAFETY: an open list; the view names live scratch memory.
-            unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+            // (An open list; the view names live scratch memory.)
+            list.vertex_buffers(slot, &[view]);
         }
         true
     }
@@ -6018,11 +5994,8 @@ impl State {
         let ran = !lost && self.prepare(list, &p, true, false);
         self.pipeline_back(p);
         if ran {
-            // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            // (An open list with everything set.)
+            list.draw_indexed(indices, instances, first, base, first_instance);
         } else {
             crate::gates::count(&crate::gates::G1_DRAWS_NOT_RUN);
         }
@@ -6214,14 +6187,14 @@ impl State {
         unsafe {
             if let Some(((param, dword), signature)) = parts {
                 for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
+                    list.list().SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
+                    list.list().ExecuteIndirect(signature, 1, bounded, at, None, 0);
                 }
-                list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                list.list().SetComputeRoot32BitConstant(param, 0, dword);
                 self.sent.forget(true, param);
             } else {
-                list.list.ExecuteIndirect(
+                list.list().ExecuteIndirect(
                     signature,
                     max,
                     bounded,
@@ -6745,28 +6718,24 @@ impl CastUse {
 
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-    // SAFETY: an open list.
-    unsafe { list.list.RSSetViewports(viewports) };
+    list.viewports(viewports);
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
-    // SAFETY: an open list.
-    unsafe { list.list.RSSetScissorRects(rects) };
+    list.scissors(rects);
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
-    // SAFETY: an open list.
-    unsafe { list.list.OMSetBlendFactor(factor) };
+    list.blend_factor(factor);
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
-    // SAFETY: an open list.
-    unsafe { list.list.OMSetStencilRef(reference) };
+    list.stencil_ref(reference);
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
-    // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1); the card has the depth bounds test.
-    unsafe { list.list7.OMSetDepthBounds(min, max) };
+    // (The card has the depth bounds test.)
+    list.depth_bounds(min, max);
 }
 
 fn emit_topology(list: &HostList, topology: u32) {
@@ -6775,11 +6744,7 @@ fn emit_topology(list: &HostList, topology: u32) {
         TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => 4,
         t => t,
     };
-    // SAFETY: an open list.
-    unsafe {
-        list.list
-            .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
-    };
+    list.topology(host as i32);
 }
 
 fn f32_array_eq<const N: usize>(a: &[f32; N], b: &[f32; N]) -> bool {

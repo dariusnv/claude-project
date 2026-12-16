@@ -362,7 +362,7 @@ pub(crate) fn record(list: &HostList, output: *mut c_void, hdr: bool) -> bool {
         return false;
     };
     let words = constants(strength, desc.Width as u32, desc.Height);
-    pass.encode(&host.device, &list.list, output, &copy, &desc, pipeline, &words);
+    pass.encode(&host.device, &list.list(), output, &copy, &desc, pipeline, &words);
     list.keep(&copy);
     list.keep(&pass.views);
     true

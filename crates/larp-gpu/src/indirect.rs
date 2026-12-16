@@ -124,11 +124,11 @@ pub(crate) fn bound_split(list: &HostList, (src, offset): (&ID3D12Resource, u64)
     // implicit buffer promotion, and the scratch stays `COMMON`, as the host
     // copies do.
     unsafe {
-        list.list.SetComputeRootSignature(&c.root);
-        list.list.SetPipelineState(&c.pso);
-        list.list.SetComputeRootShaderResourceView(0, src_gpu);
-        list.list.SetComputeRootUnorderedAccessView(1, dst_gpu);
-        list.list.Dispatch(1, 1, 1);
+        list.list().SetComputeRootSignature(&c.root);
+        list.list().SetPipelineState(&c.pso);
+        list.list().SetComputeRootShaderResourceView(0, src_gpu);
+        list.list().SetComputeRootUnorderedAccessView(1, dst_gpu);
+        list.list().Dispatch(1, 1, 1);
     }
     crate::barriers::wait_buffers(list, crate::barriers::Wait::ClampAfter, &[&dst]);
     Some((dst, at))

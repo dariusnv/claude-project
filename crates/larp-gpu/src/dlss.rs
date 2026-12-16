@@ -1267,7 +1267,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         let exposure = input(list, exposure);
-        let raw = list.list.as_raw();
+        // NGX records into the list itself: nothing of it is captured from
+        // here on (`crate::record`).
+        list.record_directly();
+        let raw = list.list().as_raw();
         // The mode of the render size at hand. Not of the context's most
         // render size: that is the output size on this title, which made
         // every mode's feature a DLAA one with DLAA's preset.

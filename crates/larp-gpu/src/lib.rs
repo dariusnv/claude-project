@@ -68,6 +68,7 @@ pub mod pipeline;
 mod primitive;
 pub mod query;
 pub mod queue;
+mod record;
 mod queues;
 mod nativecolour;
 pub mod reflex;
