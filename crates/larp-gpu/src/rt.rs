@@ -584,8 +584,15 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
     true
 }
 
+/// Changes of [`MAP`]: bumped under its write lock by every taker ([`map`]), so what a reader
+/// saw under the read lock with the count read beside it stands while the count is unchanged
+/// ([`heap_structures`]' memo).
+static MAP_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 fn map() -> std::sync::RwLockWriteGuard<'static, Option<BTreeMap<u64, Structure>>> {
-    MAP.write().unwrap_or_else(|e| e.into_inner())
+    let guard = MAP.write().unwrap_or_else(|e| e.into_inner());
+    MAP_EPOCH.fetch_add(1, Ordering::Release);
+    guard
 }
 
 #[inline]
@@ -855,7 +862,7 @@ fn end_at(at: u64) {
 /// its range of a [`Slab`], live on while a top level or a list holds them.
 fn ended(at: u64, gone: Option<Structure>) {
     // The heap slots that show it keep it until the title writes them again.
-    if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
+    if let Some(old) = heap_slots_mut().as_mut().and_then(|s| s.built.remove(&at)) {
         crate::host::retire(old);
     }
     drop(gone);
@@ -1374,9 +1381,17 @@ impl Slots {
 unsafe impl Send for Slots {}
 
 static HEAP_SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
+/// Changes of [`HEAP_SLOTS`]: bumped under its lock by every mutator ([`heap_slots_mut`]).
+static SLOTS_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
     HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn heap_slots_mut() -> std::sync::MutexGuard<'static, Option<Slots>> {
+    let guard = HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    SLOTS_EPOCH.fetch_add(1, Ordering::Release);
+    guard
 }
 
 
@@ -1385,7 +1400,7 @@ fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
 /// one. What the slot keeps; `None` before [`Ready`] is made (the slot is made null, and made
 /// again at the first bind of a program that reads it).
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
-    let mut s = heap_slots();
+    let mut s = heap_slots_mut();
     let s = s.get_or_insert_with(Slots::default);
     let shown = s.built.get(&title).cloned().or_else(|| {
         made().map(|r| Shown {
@@ -1431,7 +1446,7 @@ fn shown_built(
     holds: &Option<Arc<Holds>>,
 ) {
     let before = {
-        let mut s = heap_slots();
+        let mut s = heap_slots_mut();
         s.as_mut().filter(|s| s.built.get(&dest).is_some_and(|b| b.gpu == gpu)).map(|s| {
             // Built in place: the slots show this buffer already, and keep what it holds now.
             // What they held before stays until this build has run ([`keep_until_run`]): a
@@ -1482,7 +1497,7 @@ impl Drop for Remake {
     fn drop(&mut self) {
         let Some(shown) = self.shown.take() else { return };
         let handles: Vec<u64> = {
-            let mut s = heap_slots();
+            let mut s = heap_slots_mut();
             let s = s.get_or_insert_with(Slots::default);
             let gpu = shown.gpu;
             if let Some(old) = s.built.insert(self.dest, shown) {
@@ -1499,7 +1514,7 @@ impl Drop for Remake {
         let (now, stale): (Vec<u64>, Vec<u64>) =
             handles.into_iter().partition(|&h| crate::descriptor::structure_view_at(h) == Some(self.dest));
         if !stale.is_empty() {
-            let mut s = heap_slots();
+            let mut s = heap_slots_mut();
             if let Some(s) = s.as_mut() {
                 for &h in &stale {
                     if let Some((_, Some(old))) = s.remove(h) {
@@ -1514,6 +1529,46 @@ impl Drop for Remake {
     }
 }
 
+/// The last full pass of [`heap_structures`] on this thread: the list it kept for (its id, new
+/// at every reset), the epochs it stood at ([`SLOTS_EPOCH`], [`MAP_EPOCH`]), the slots it read
+/// (handle and title address) and how many showed a structure. While the list and both epochs are
+/// unchanged, the list already keeps everything a full pass would keep again.
+struct HeapMemo {
+    list: u64,
+    stands: (u64, u64),
+    slots: Vec<(u64, u64)>,
+    shown: usize,
+}
+
+thread_local! {
+    static HEAP_MEMO: std::cell::RefCell<Option<HeapMemo>> = const { std::cell::RefCell::new(None) };
+}
+
+fn heap_memo(list: &HostList) -> Option<usize> {
+    HEAP_MEMO.with(|cell| {
+        let borrow = cell.borrow();
+        let m = borrow.as_ref()?;
+        let stands = (SLOTS_EPOCH.load(Ordering::Acquire), MAP_EPOCH.load(Ordering::Acquire));
+        (m.list == list.id()
+            && m.stands == stands
+            && m.slots
+                .iter()
+                .all(|&(handle, title)| crate::descriptor::structure_view_at(handle) == Some(title)))
+        .then_some(m.shown)
+    })
+}
+
+fn warn_no_heap_structures(hash: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            hash,
+            "host ray tracing: a program that picks structures from the view heap is dispatched while no heap slot \
+             shows a structure: a slot its records name holds no structure view of the layer's"
+        );
+    });
+}
+
 /// At a bind of a program that picks structures from the view heap (`shader_replace`, a
 /// `.views` file's `heap` line) on `list`: the slots made before the host side was ready are
 /// made, and the list keeps what every slot shows and the structure at its title address now
@@ -1524,102 +1579,112 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         crate::gates::count(&crate::gates::G2_DISPATCHES_DROPPED);
         return false;
     }
-    // A slot the title wrote with another view since is let go of here.
-    thread_local! {
-        static SCRATCH: std::cell::RefCell<(Vec<u64>, Vec<u64>, Vec<u64>)> = const {
-            std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new()))
-        };
+    // Nothing changed since this list's last pass on this thread: it keeps all it would keep.
+    if let Some(shown) = heap_memo(list) {
+        if shown == 0 {
+            warn_no_heap_structures(hash);
+        }
+        return true;
     }
-    let (stale, unmade, titles, mut shown) = SCRATCH.with(|cell| {
-        let (stale, unmade, titles) = &mut *cell.borrow_mut();
-        stale.clear();
-        unmade.clear();
-        titles.clear();
-        let mut s = heap_slots();
-        let s = s.get_or_insert_with(Slots::default);
-        for (&h, &(t, _)) in &s.by_handle {
-            if crate::descriptor::structure_view_at(h) != Some(t) {
-                stale.push(h);
-            }
+    // Snapshot the slot handles and titles without doing descriptor reads or list keeps
+    // under `HEAP_SLOTS`.
+    let (mut snapshot, mut slots_epoch): (Vec<(u64, u64, Option<Shown>)>, u64) = {
+        let s = heap_slots();
+        let epoch = SLOTS_EPOCH.load(Ordering::Acquire);
+        let items = s.as_ref().map_or_else(Vec::new, |s| {
+            s.by_handle.iter().map(|(&h, (t, now))| (h, *t, now.clone())).collect()
+        });
+        (items, epoch)
+    };
+    // A slot the title wrote with another view since is let go of here (checked outside locks).
+    let mut stale = Vec::new();
+    let mut unmade = Vec::new();
+    for &(h, t, ref now) in &snapshot {
+        if crate::descriptor::structure_view_at(h) != Some(t) {
+            stale.push((h, t));
+        } else if now.is_none() {
+            unmade.push(h);
         }
-        for &h in stale.iter() {
-            if let Some((_, Some(old))) = s.remove(h) {
-                crate::host::retire(old);
-            }
-        }
-        let mut shown = 0usize;
-        for (&h, (title, now)) in &s.by_handle {
-            if let Some(now) = now {
-                shown += 1;
-                list.keep(&now.resource);
-                keep_span(list, &now.span);
-                if let Some(holds) = &now.holds {
-                    keep_holds(list, holds);
-                }
-            } else {
-                unmade.push(h);
-            }
-            if !titles.contains(title) {
-                titles.push(*title);
-            }
-        }
-        (std::mem::take(stale), std::mem::take(unmade), std::mem::take(titles), shown)
-    });
-    let had_unmade = !unmade.is_empty();
-    for handle in unmade {
-        crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
     }
-    if had_unmade {
-        shown = 0;
-        if let Some(s) = heap_slots().as_ref() {
-            for (_, now) in s.by_handle.values() {
-                if let Some(now) = now {
-                    shown += 1;
-                    list.keep(&now.resource);
-                    keep_span(list, &now.span);
-                    if let Some(holds) = &now.holds {
-                        keep_holds(list, holds);
+    if !stale.is_empty() {
+        let mut retired = Vec::new();
+        {
+            let mut s = heap_slots_mut();
+            if let Some(s) = s.as_mut() {
+                for &(h, t) in &stale {
+                    // Still the slot that was seen stale: one the title wrote with a
+                    // structure view since the look ([`show`]) is the new one's, and stays.
+                    if s.by_handle.get(&h).is_some_and(|&(now, _)| now == t)
+                        && crate::descriptor::structure_view_at(h) != Some(t)
+                        && let Some((_, Some(old))) = s.remove(h)
+                    {
+                        retired.push(old);
                     }
                 }
             }
         }
+        for old in retired {
+            crate::host::retire(old);
+        }
     }
-    if let Some(m) = map_read().as_ref() {
-        for title in &titles {
-            if let Some(s) = m.get(title).filter(|s| s.top) {
-                list.keep(&s.resource);
-                keep_span(list, &s.span);
-                if let Some(holds) = &s.holds {
-                    keep_holds(list, holds);
+    let had_unmade = !unmade.is_empty();
+    for handle in unmade {
+        crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+    }
+    // Consistent snapshot of `MAP` and (if changed) `HEAP_SLOTS`, in lock order `MAP` -> `HEAP_SLOTS`.
+    // Keep all list holds outside both locks so recording threads do not serialize on `HEAP_SLOTS`.
+    let mut extra_keeps: Vec<(ID3D12Resource, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    let stands = {
+        let m = map_read();
+        let map_epoch = MAP_EPOCH.load(Ordering::Acquire);
+        let need_resnapshot = had_unmade || !stale.is_empty() || SLOTS_EPOCH.load(Ordering::Acquire) != slots_epoch;
+        if need_resnapshot {
+            let s = heap_slots();
+            slots_epoch = SLOTS_EPOCH.load(Ordering::Acquire);
+            snapshot.clear();
+            if let Some(s) = s.as_ref() {
+                snapshot.extend(s.by_handle.iter().map(|(&h, (t, now))| (h, *t, now.clone())));
+            }
+        }
+        if let Some(m) = m.as_ref() {
+            let mut titles: Vec<u64> = Vec::new();
+            for &(_, title, _) in &snapshot {
+                if !titles.contains(&title) {
+                    titles.push(title);
+                    if let Some(s) = m.get(&title).filter(|s| s.top) {
+                        extra_keeps.push((s.resource.clone(), s.span.clone(), s.holds.clone()));
+                    }
                 }
             }
         }
-    }
-    SCRATCH.with(|cell| {
-        let mut c = cell.borrow_mut();
-        const CAP: usize = 256;
-        let mut stale = stale;
-        let mut titles = titles;
-        stale.clear();
-        titles.clear();
-        if stale.capacity() > CAP {
-            stale.shrink_to(CAP);
-        }
-        if titles.capacity() > CAP {
-            titles.shrink_to(CAP);
-        }
-        c.0 = stale;
-        c.2 = titles;
+        (slots_epoch, map_epoch)
+    };
+    let shown = snapshot.iter().filter(|(_, _, now)| now.is_some()).count();
+    let memo = (shown == snapshot.len()).then(|| HeapMemo {
+        list: list.id(),
+        stands,
+        slots: snapshot.iter().map(|&(h, t, _)| (h, t)).collect(),
+        shown,
     });
+    HEAP_MEMO.with(|cell| *cell.borrow_mut() = memo);
+    for (_, _, now) in snapshot {
+        if let Some(now) = now {
+            list.keep(&now.resource);
+            keep_span(list, &now.span);
+            if let Some(holds) = &now.holds {
+                keep_holds(list, holds);
+            }
+        }
+    }
+    for (resource, span, holds) in extra_keeps {
+        list.keep(&resource);
+        keep_span(list, &span);
+        if let Some(holds) = &holds {
+            keep_holds(list, holds);
+        }
+    }
     if shown == 0 {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            tracing::warn!(
-                hash,
-                "host ray tracing: a program that picks structures from the view heap is dispatched while no heap slot \
-                 shows a structure: a slot its records name holds no structure view of the layer's"
-            );
-        });
+        warn_no_heap_structures(hash);
     }
     true
 }
@@ -1634,6 +1699,19 @@ pub(crate) fn pool() -> Option<u64> {
 /// nor replaced, whose walks read title memory where nothing
 /// builds a structure. The first of each program is said once.
 pub(crate) fn walks_unbuilt(hash: &str) {
+    use std::hash::{Hash, Hasher};
+    thread_local! {
+        static SEEN: std::cell::RefCell<crate::host::FastSet<u64>> =
+            std::cell::RefCell::new(crate::host::FastSet::default());
+    }
+    let key = {
+        let mut h = std::hash::DefaultHasher::new();
+        hash.hash(&mut h);
+        h.finish()
+    };
+    if SEEN.with(|s| s.borrow().contains(&key)) {
+        return;
+    }
     static SAID: OnceLock<std::sync::RwLock<crate::host::FastSet<String>>> = OnceLock::new();
     let lock = SAID.get_or_init(|| std::sync::RwLock::new(crate::host::FastSet::default()));
     if !lock.read().unwrap_or_else(|e| e.into_inner()).contains(hash) {
@@ -1645,6 +1723,7 @@ pub(crate) fn walks_unbuilt(hash: &str) {
             );
         }
     }
+    SEEN.with(|s| s.borrow_mut().insert(key));
 }
 
 // ---- the hooks ----
