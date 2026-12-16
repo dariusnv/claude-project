@@ -1238,6 +1238,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize) -> Result<(), String> {
             budget: base + p.budget,
             starved: base + p.starved,
             peak: base + p.peak,
+            pause: base + p.pause,
         },
         larp_hle::modules::dstorage::destinations_in_flight,
     );

@@ -113,7 +113,15 @@ pub struct Title {
     pub budget: usize,
     pub starved: usize,
     pub peak: usize,
+    /// `g_sys_pause_q`, the title's pause reasons (a byte), of which
+    /// [`STREAMING_PAUSE`] is the one looked at.
+    pub pause: usize,
 }
+
+/// The bit of `g_sys_pause_q` held while the title holds the game until the streaming around
+/// a point is in: `sys_pause_update_q` holds a bit for each kind of pause request held, bit 1
+/// for kind 2, and the title makes a request of kind 2 at that one site only.
+pub const STREAMING_PAUSE: u8 = 1 << 1;
 
 /// Where the title keeps the allocator's lock and counters ([`install`]).
 static TITLE: OnceLock<Title> = OnceLock::new();
@@ -213,6 +221,14 @@ impl Locked {
     fn starve(&self) {
         // SAFETY: the title's flag, a byte in its image.
         unsafe { (self.0.starved as *mut u8).write_volatile(1) }
+    }
+    /// Whether the title holds its streaming pause ([`STREAMING_PAUSE`]).
+    fn streaming_pause(&self) -> bool {
+        // SAFETY: the title's pause reasons, a byte in its image, written under the title's
+        // own lock of its pause requests: a read without it sees the byte before or after a
+        // change, either of which is a state the title was in.
+        let reasons = unsafe { (self.0.pause as *const u8).read_volatile() };
+        reasons & STREAMING_PAUSE != 0
     }
     fn peak(&self) {
         let used = self.used();
@@ -360,6 +376,9 @@ struct State {
     late: Vec<(u32, usize, u32)>,
     /// Which arena this is, of those opened ([`open`]).
     opened: u64,
+    /// A commit was refused for the system's commit limit since [`alloc_map_once`] last
+    /// looked.
+    commit_limit: bool,
 }
 
 /// Blocks of one arena on their way back to the system ([`State::take_late`]).
@@ -446,6 +465,7 @@ impl State {
             kept: 0,
             late: Vec::new(),
             opened: OPENED.fetch_add(1, Ordering::Relaxed) + 1,
+            commit_limit: false,
         }
     }
 
@@ -578,15 +598,60 @@ impl State {
             done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
         }
         if done.is_null() {
+            let error = std::io::Error::last_os_error();
+            if crate::commit::spent_code(error.raw_os_error().unwrap_or(0)) {
+                self.commit_limit = true;
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::error!(
+                        at = format_args!("{at:#x}"),
+                        len = format_args!("{len:#x}"),
+                        %error,
+                        "streamed memory: Windows refused to commit pages of the arena at its commit limit; the \
+                         hand-out is refused, the pages the arena left committed go back and the title is told to \
+                         evict streamed data. Close other applications or make the Windows page file larger (the \
+                         first of these said)"
+                    );
+                });
+                return false;
+            }
             tracing::error!(
                 at = format_args!("{at:#x}"),
                 len = format_args!("{len:#x}"),
-                error = std::io::Error::last_os_error().to_string(),
+                %error,
                 "streamed memory: the host refused to commit pages of the arena; the hand-out is refused"
             );
             return false;
         }
         self.unkeep(page, pages);
+        true
+    }
+
+    /// Every page left committed among the free ones ([`KEEP_PAGES`]) goes back to the system:
+    /// whether any did. Under the lock (they are free ones a hand-out could take), which the
+    /// system's commit limit is reason enough for.
+    fn drain_kept(&mut self) -> bool {
+        if self.kept == 0 {
+            return false;
+        }
+        let mut run: Option<(u32, u32)> = None;
+        for p in 0..self.pages {
+            let on = self.kept_bits[(p / 64) as usize] & 1 << (p % 64) != 0;
+            match (run, on) {
+                (Some((from, n)), true) => run = Some((from, n + 1)),
+                (None, true) => run = Some((p, 1)),
+                (Some((from, n)), false) => {
+                    Self::decommit_at(self.base, from, n);
+                    run = None;
+                }
+                (None, false) => {}
+            }
+        }
+        if let Some((from, n)) = run {
+            Self::decommit_at(self.base, from, n);
+        }
+        self.kept_bits.fill(0);
+        self.kept = 0;
         true
     }
 
@@ -908,12 +973,23 @@ unsafe fn alloc_map_once(map: *mut u8, again: bool) -> Option<bool> {
                 let _ = st.unblock(at, round64k(s), kind);
             }
         }
+        // The system's commit limit (larpcity #6784): the pages the arena left committed go
+        // back, and the title is told its pool is starved, so that it evicts and commit comes
+        // back. Not inside its streaming pause: there the pool cannot evict, and starving it
+        // for three looks walks the title into its streaming deadlock break.
+        let mut drained = false;
+        if std::mem::take(&mut st.commit_limit) {
+            drained = st.drain_kept();
+            if !t.streaming_pause() {
+                t.starve();
+            }
+        }
         let late = st.take_late();
         drop(g);
         drop(t);
         let others = FREE_GEN.load(Ordering::Acquire) != arrived || LATE_BATCHES.load(Ordering::Acquire) > usize::from(late.is_some());
         finish_late(late);
-        if again && others {
+        if again && (others || drained) {
             return None;
         }
         backoff_refusal();
