@@ -3658,6 +3658,13 @@ pub(super) fn take_needs() -> Vec<usize> {
     NEEDS.take()
 }
 
+/// Notes `blocks` again as wanting every lane (blocks [`take_needs`] took).
+pub(super) fn put_needs(blocks: Vec<usize>) {
+    for b in blocks {
+        need(b);
+    }
+}
+
 fn need(block: usize) {
     NEEDS.with_borrow_mut(|n| {
         if !n.contains(&block) {

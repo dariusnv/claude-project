@@ -682,6 +682,11 @@ impl Bools {
     }
 
     /// `b` with each atom that `known` decides replaced by its value.
+    /// `b` where `known` holds: each variable `known` decides set to that value.
+    pub(crate) fn decided(&mut self, b: Bool, known: Bool) -> Bool {
+        self.given(b, known)
+    }
+
     fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
         let mut memo: Map<Bool, Bool> = Map::default();
         for v in self.vars(b) {

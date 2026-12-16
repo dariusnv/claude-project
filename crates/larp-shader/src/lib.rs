@@ -77,6 +77,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/ray_id_reads.rs"),
         include_str!("emit/rayquery.rs"),
         include_str!("emit/sampler.rs"),
+        include_str!("emit/scalar_wave.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),

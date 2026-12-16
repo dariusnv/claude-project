@@ -109,6 +109,7 @@ mod out_rows;
 mod own_bits;
 mod rect;
 mod sampler;
+mod scalar_wave;
 mod shader;
 mod threading;
 mod wave;
@@ -1090,6 +1091,31 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
 
 /// The translated program, and the wave size it requires of the host.
 fn emit_program(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    // Scalars the per-lane form would take apart: first with the branches that part them
+    // taken by the whole wave ([`scalar_wave`]); as before where that form does not
+    // translate or asks for 64 lanes.
+    if let Some((wide, tracked)) = scalar_wave::for_the_wave(native, p, st, res) {
+        let before = lower::take_needs();
+        let r = emit_program_as(c, native, p, &wide, io, &tracked);
+        if matches!(&r, Ok((_, wave)) if !(native.wave64 && *wave == Some(64))) {
+            lower::put_needs(before);
+            return r;
+        }
+        lower::take_needs();
+        lower::put_needs(before);
+    }
+    emit_program_as(c, native, p, st, io, res)
+}
+
+/// [`emit_program`] of the program in the form `st` gives it.
+fn emit_program_as(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
