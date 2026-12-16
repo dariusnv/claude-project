@@ -662,6 +662,22 @@ fn tried_forms(
                         return again.map(|(shader, _)| shader);
                     }
                 }
+                // A group of one console wave: the per-lane branches around the places still
+                // stopped taken by the whole wave ([`widen`], exact) before any approximate
+                // form. No other wave of the group waits at its barriers, so none can hang
+                // there; groups of several waves keep the order below (`widen` refuses them
+                // anyway). After Kelvaroq, which tries every exact form first.
+                if one_console_wave(native) {
+                    let deep = deep.as_ref();
+                    let bases = [deep.map(|f| &f.0), forms[1].as_ref().map(|f| &f.0), forms[0].as_ref().map(|f| &f.0), Some(p)];
+                    if let Some(base) = bases.into_iter().flatten().next() {
+                        let first = std::ptr::eq(base, p).then_some((st, io, res));
+                        let again = widen(c, native, base, false, first);
+                        if done(&again) {
+                            return again.map(|(shader, _)| shader);
+                        }
+                    }
+                }
             }
             if exact_only {
                 continue;
