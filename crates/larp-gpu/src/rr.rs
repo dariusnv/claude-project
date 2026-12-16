@@ -24,8 +24,8 @@
 //! without fresh guides takes the last ones for up to [`STALE_MOST`]
 //! dispatches, then Super Resolution answers for [`PAUSE_FRAMES`] frames
 //! (`crate::dlss` keeps that feature beside this one). A guides pass that
-//! cannot be made, or a creation or evaluation NGX refuses, ends it for the
-//! run. Off, or where NGX does not offer it, the title's setting of its
+//! cannot be made, a creation NGX refuses, or [`GIVE_UP_AFTER`] evaluations it
+//! refuses in a row, end it for the run. Off, or where NGX does not offer it, the title's setting of its
 //! targets pays one length test and nothing else runs.
 //!
 //! After `presentation/upscale/rr.rs`, `rr/camera.rs`, `rr/guides.rs` and
@@ -708,9 +708,30 @@ pub(crate) fn ready(list: &HostList, d: &Dispatch) -> Option<Ready> {
     Some(Ready { diffuse, specular, normals, matrices: Box::new([matrices.world_to_view, matrices.view_to_clip]) })
 }
 
-/// NGX refused an evaluation of the feature.
-pub(crate) fn evaluated(result: u32) {
-    end_for_the_run(format_args!("NGX refused an evaluation ({result:#x})"));
+/// Evaluations NGX refused in a row after which the feature ends for the run (larpcity #189,
+/// `GIVE_UP_AFTER`): one refusal can be of the moment (a size or a device state in change),
+/// and ended the feature until the next start; a feature that refuses every frame is given
+/// up within a third of a second.
+const GIVE_UP_AFTER: u32 = 30;
+
+/// An evaluation of the feature came back with `result`; `ok`: NGX took it. A refused one is
+/// answered by the frame's own colour (`crate::dlss`), and the next is asked with a reset.
+pub(crate) fn evaluated(result: u32, ok: bool) {
+    static REFUSED: AtomicU32 = AtomicU32::new(0);
+    if ok {
+        REFUSED.store(0, Relaxed);
+        return;
+    }
+    let n = REFUSED.fetch_add(1, Relaxed) + 1;
+    if n >= GIVE_UP_AFTER {
+        end_for_the_run(format_args!("NGX refused {n} evaluations in a row (the last {result:#x})"));
+    } else if n == 1 {
+        tracing::warn!(
+            result = format_args!("{result:#x}"),
+            "DLSS Ray Reconstruction: NGX refused an evaluation; asked again at the next frame, {GIVE_UP_AFTER} \
+             in a row end it for the run"
+        );
+    }
 }
 
 /// NGX would not make the feature.

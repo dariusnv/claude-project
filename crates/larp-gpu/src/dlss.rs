@@ -1543,8 +1543,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
-        if feature.kind == Kind::Reconstruction && !succeeded(result) {
-            crate::rr::evaluated(result);
+        if feature.kind == Kind::Reconstruction {
+            crate::rr::evaluated(result, succeeded(result));
         }
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
