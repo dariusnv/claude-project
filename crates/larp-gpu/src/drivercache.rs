@@ -7,6 +7,9 @@
 //! there (skuza-oss/vodka@a40d8cf8). A pipeline of ours that the driver
 //! cannot have cached is compiled here instead, on a thread of its own,
 //! while the title is at its menu.
+//!
+//! Once the menu's hold ends, the views of that cache are taken out of the
+//! working set once ([`trim_after_menu`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, Once};
@@ -71,4 +74,107 @@ fn probe() -> windows::core::Result<()> {
         &[host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)],
     )?;
     host::compute_pipeline(device, &source, &root).map(drop)
+}
+
+/// The pieces the driver cache's views are taken out of the working set in.
+const PIECE: usize = 64 << 20;
+/// The longest the trim waits for the pipelines' workers to be idle, from
+/// the end of the menu's hold.
+const TRIM_WITHIN: Duration = Duration::from_secs(95);
+
+/// Once the menu's hold ends (`crate::pipeline::make`): the views of its
+/// shader cache the driver has mapped (`\DXCache\`, `\NV_Cache\`; gigabytes
+/// where the cache is unlimited) are taken out of the working set, once, on
+/// a thread of its own at the lowest priority, while `busy` (pipelines
+/// queued) says no. Their clean file pages go to the standby list, with no
+/// write; a page the driver reads again comes back from there. After
+/// GimzzyLarp V5 (`drivercache.rs`, its default one-shot mode).
+pub(crate) fn trim_after_menu(busy: fn() -> bool) {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("larp-driver-cache-trim".into()).spawn(move || {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
+            // SAFETY: a priority of our own thread.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
+            let from = std::time::Instant::now();
+            let over = || from.elapsed() >= TRIM_WITHIN;
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+                if over() {
+                    return;
+                }
+                if busy() {
+                    continue;
+                }
+                let Some(views) = cache_views(&over) else { return };
+                if views.is_empty() {
+                    continue;
+                }
+                // (A pipeline queued midway: all of them again once the workers are idle.)
+                let mut cut = false;
+                'views: for (base, len) in views {
+                    let mut at = base;
+                    while at < base + len {
+                        if busy() || over() {
+                            cut = true;
+                            break 'views;
+                        }
+                        let n = PIECE.min(base + len - at);
+                        // SAFETY: a view mapped in our process, not locked: unlocking it takes
+                        // its pages out of the working set (and fails with ERROR_NOT_LOCKED).
+                        unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, n) };
+                        at += n;
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                if !cut {
+                    return;
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "driver shader cache: no thread for its trim");
+        }
+    });
+}
+
+/// The views of the driver's shader cache mapped in this process, `(base,
+/// len)`; none if `stop` says so midway.
+fn cache_views(stop: &dyn Fn() -> bool) -> Option<Vec<(usize, usize)>> {
+    use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let query = |at: usize| {
+        // SAFETY: plain data, filled by VirtualQuery.
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: an out pointer of the size given.
+        (unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } != 0).then_some(m)
+    };
+    let mut views = Vec::new();
+    let mut name = [0u16; 1024];
+    let mut at = 0usize;
+    while let Some(m) = query(at) {
+        if stop() {
+            return None;
+        }
+        let base = m.BaseAddress as usize;
+        if m.Type == MEM_MAPPED && m.AllocationBase as usize == base {
+            // SAFETY: our own process, into a buffer of the length given.
+            let n = unsafe { K32GetMappedFileNameW(GetCurrentProcess(), base as *const _, name.as_mut_ptr(), name.len() as u32) };
+            let path = String::from_utf16_lossy(&name[..n as usize]).to_ascii_lowercase();
+            if n > 0 && (path.contains("\\dxcache\\") || path.contains("\\nv_cache\\")) {
+                // The view's regions, to the first of another allocation.
+                let mut end = base;
+                while let Some(r) = query(end).filter(|r| r.AllocationBase as usize == base) {
+                    end = r.BaseAddress as usize + r.RegionSize;
+                }
+                views.push((base, end - base));
+            }
+        }
+        match base.checked_add(m.RegionSize) {
+            Some(next) if next > at => at = next,
+            _ => break,
+        }
+    }
+    Some(views)
 }

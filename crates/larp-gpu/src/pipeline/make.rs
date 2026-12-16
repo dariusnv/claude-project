@@ -1125,6 +1125,7 @@ const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 fn note_hold_ended() {
     WORLD_LOAD_CAP.store(world_load_cap(SystemCommit::sample().map(|c| c.headroom())), Ordering::Relaxed);
     HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
+    crate::drivercache::trim_after_menu(|| WAITING.load(Ordering::Relaxed) != 0);
 }
 
 /// Whether a creation now falls in the world's load: the hold is over, the
