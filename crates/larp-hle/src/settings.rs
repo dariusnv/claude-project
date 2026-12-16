@@ -66,6 +66,9 @@ impl Opt {
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
                 When::Start("DLSS is not there, or no hook of the title's frame reset")
             }
+            When::Reset if self.def.key == GI_QUALITY && GI_RESOLVE_PLACED.load(Ordering::Relaxed) => {
+                When::Start("the reflections' direct resolve was placed at the start for ultra, and fits no other level")
+            }
             When::Now if density_group(self.def.target).is_some_and(|g| !larp_gpu::density::live(g)) => {
                 When::Start("its hooks are placed at the start when a density other than 100% is set; the log says if they were not")
             }
@@ -194,6 +197,25 @@ fn ours(target: Target, value: Option<f64>) {
         Target::SkipIntro => SKIP_INTRO_OFF.store(value == Some(0.0), Ordering::Relaxed),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
+}
+
+/// The option whose ultra level traces the reflections at the screen's size.
+const GI_QUALITY: &str = "global_illumination_quality";
+/// The reflections' direct resolve is placed for this run ([`ultra_gi_kept_for_run`]).
+static GI_RESOLVE_PLACED: AtomicBool = AtomicBool::new(false);
+
+/// Whether this run writes `global_illumination_quality` ultra into the title at its start:
+/// the one level the reflections' direct resolve is for (`apps/larp` `hooks.rs`
+/// `reflections`). Call after [`load`].
+pub fn ultra_gi_at_start() -> bool {
+    const ULTRA: f64 = 3.0;
+    state().as_ref().is_some_and(|s| s.opts.iter().any(|o| o.def.key == GI_QUALITY && o.written() == Some(ULTRA)))
+}
+
+/// The reflections' direct resolve is placed: `global_illumination_quality` then takes
+/// effect at the next start, since the resolve fits ultra's grid alone.
+pub fn ultra_gi_kept_for_run() {
+    GI_RESOLVE_PLACED.store(true, Ordering::Relaxed);
 }
 
 /// The `film_grain` and `lens_flare` options are off.

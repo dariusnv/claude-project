@@ -135,6 +135,7 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::hair_box(&hash, image.base());
     crate::hooks::heat_haze(&hash, image.base());
+    crate::hooks::reflections(&hash, image.base(), series_s);
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::screen_fx(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());

@@ -2115,6 +2115,87 @@ pub fn heat_haze(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The teardown of the reflections' tile lists as it was, and the two pairs of list arrays
+/// (`larp_game::hooks::Reflections`).
+static REFLECTION_TEARDOWN: AtomicUsize = AtomicUsize::new(0);
+static REFLECTION_LISTS: std::sync::OnceLock<[[usize; 2]; 2]> = std::sync::OnceLock::new();
+
+/// In place of the teardown of the reflections' tile lists: a layer whose first pair of
+/// lists is the second's (borrowed, with the direct resolve) has the first cleared, so the
+/// function frees each list once; then the function.
+extern "system" fn reflection_teardown() -> usize {
+    if let Some(&[first, second]) = REFLECTION_LISTS.get() {
+        for layer in 0..3 {
+            // SAFETY: the title's arrays of three list pointers, on the thread that tears
+            // them down.
+            unsafe {
+                let slots = first.map(|a| (a as *mut usize).add(layer));
+                if slots.map(|p| p.read()) == second.map(|a| (a as *const usize).add(layer).read()) {
+                    for p in slots {
+                        p.write(0);
+                    }
+                }
+            }
+        }
+    }
+    // SAFETY: the function as it was; it takes no argument.
+    let original: extern "system" fn() -> usize = unsafe { std::mem::transmute(REFLECTION_TEARDOWN.load(Ordering::Acquire)) };
+    original()
+}
+
+/// From fablinoo/kelvaroq@0.3.1-test.46 (`apps/kelvaroq-engine/src/hooks/reflections.rs`,
+/// `crates/kelvaroq-gpu/src/raytracing/reflections.rs`, its "spec lattice fix";
+/// GPL-3.0-or-later, the Kelvaroq contributors): with `global_illumination_quality` ultra at
+/// the start, the title traces its reflections at the screen's size and still brings the
+/// result to the screen by its upscale from a coarser grid, which shows as a grid pattern.
+/// The upscale's selector is set to 0 (the direct resolve) in the image at `base`, and the
+/// title's own store of it is made to store 0; the grid's shifts are left as they are. Only
+/// for a Series X, only if the build's grid and selector are the ones this was made for, and
+/// only with ultra written at the start: the option then takes effect at the next start
+/// (`larp_hle::settings::ultra_gi_kept_for_run`). Call after the settings are loaded and
+/// before the title runs.
+pub fn reflections(blake3_hex: &str, base: usize, series_s: bool) {
+    if series_s || !larp_hle::settings::ultra_gi_at_start() {
+        return;
+    }
+    let Some(sites) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.reflections) else {
+        return;
+    };
+    const WITHOUT: &str = "the reflections keep the title's grid and upscale";
+    let upscale = (base + sites.upscale) as *mut u8;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`: its data.
+    let grid = unsafe { (sites.shifts.map(|rva| ((base + rva) as *const [u32; 3]).read()), upscale.read()) };
+    if grid != ([[1; 3], [1; 3], [1; 3], [0; 3]], 1) {
+        tracing::warn!("hook: the reflections' direct resolve not placed: the image's grid is {grid:?}; {WITHOUT}");
+        return;
+    }
+    // The store, `seta byte [rip + disp]`, must aim at the selector; it becomes
+    // `mov byte [rip + disp], 0`, whose displacement counts from the same place.
+    let (at, old) = sites.update;
+    let [0x0F, 0x97, 0x05, a, b, c, d] = old else {
+        return;
+    };
+    if (at + 7).checked_add_signed(i32::from_le_bytes([a, b, c, d]) as isize) != Some(sites.upscale) {
+        tracing::warn!("hook: the reflections' direct resolve not placed: the store at title+{at:#x} is not the selector's; {WITHOUT}");
+        return;
+    }
+    let f = sites.teardown;
+    // SAFETY: as above, and no title code runs yet.
+    let placed = unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, reflection_teardown as *const () as usize, &REFLECTION_TEARDOWN)
+            .and_then(|()| larp_loader::patch(base + at, &old, &[0xC6, 0x05, a, b, c, d, 0]))
+    };
+    match placed {
+        Ok(()) => {
+            REFLECTION_LISTS.get_or_init(|| sites.lists.map(|row| row.map(|rva| base + rva)));
+            // SAFETY: the selector's byte, in the image's data.
+            unsafe { upscale.write(0) };
+            larp_hle::settings::ultra_gi_kept_for_run();
+        }
+        Err(e) => tracing::warn!("hook: the reflections' direct resolve not placed: {e}; {WITHOUT}"),
+    }
+}
+
 /// The post-processing settings build as it was, and where its values are
 /// (`larp_game::hooks::Hooks::screen_fx`).
 static SCREEN_FX_BUILD: AtomicUsize = AtomicUsize::new(0);
