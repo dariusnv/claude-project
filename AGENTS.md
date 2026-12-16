@@ -30,6 +30,6 @@ This fork of larp is cut down to one supported setup. Keep it that way unless th
 - There are no tests: the owner removed them to keep the tree small. Done means the release build passes with no warnings, and, for a change to what runs in play, a start of the game from `experiment-bin` with no new errors in its log. Say what you ran and what only the owner can judge (how it plays, long sessions).
 
 ## Code notes
-- The translator's sources are hashed verbatim into the translated-shader cache key (`.gitattributes` keeps them LF). Editing `crates/larp-shader/src` makes players' caches translate again; a new module there must be listed in `larp_shader::sources()` (`crates/larp-shader/src/lib.rs`).
+- The code of the translator's sources is hashed into the translated-shader cache key, without comments and with white space runs as one space (`larp_shader::code_only`). Editing code in `crates/larp-shader/src` makes players' caches translate again; editing only comments or layout does not. A new module there must be listed in `larp_shader::sources()` (`crates/larp-shader/src/lib.rs`).
 - Hooks into the game are per build (`crates/larp-game`, `apps/larp/src/hooks.rs`); check the build hash before patching anything.
 - Keep the docs (`docs/`, whose `README.md` was the front page) in line with the code when you change behaviour. The root `README.md` is the owner's: an emoji, the benchmark's FPS numbers and the warning for people who try to build this fork; keep that warning true when the setup changes.

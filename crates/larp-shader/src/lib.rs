@@ -7,6 +7,7 @@
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
 pub mod bvh;
+pub mod code_only;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
@@ -40,7 +41,9 @@ pub enum ShaderError {
 /// The translator's own sources, by which translations kept on disk tell
 /// whether this translator made them (`larp-gpu` `shader_cache`): a
 /// rebuild that changed no file here keeps them (the fork larp-amd,
-/// 4436f8f1). Every source file of the crate but the data files of the
+/// 4436f8f1), and so does one that changed only comments or white space,
+/// since the key takes each text through [`code_only::code_only`]. Every
+/// source file of the crate but the data files of the
 /// rules by hash (`emit/by_hash/*.rs` and `emit/sites/table.rs`, the
 /// tables read by the code of `emit::by_hash` and `emit::sites`): each
 /// translation is kept by what of them applies to its program instead
@@ -48,6 +51,7 @@ pub enum ShaderError {
 pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
+        include_str!("code_only.rs"),
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/alike.rs"),

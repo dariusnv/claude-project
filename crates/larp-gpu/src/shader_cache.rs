@@ -41,18 +41,19 @@ pub fn use_shader_cache(dir: PathBuf) {
     }
 }
 
-/// What identifies this translator: the BLAKE3 of its sources
+/// What identifies this translator: the BLAKE3 of the code of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
-/// the package version, and of the translation settings it runs with (the loop limit and the
-/// clean-up passes).
+/// program's key takes its own, [`cached`]) and of this file (the entries' encoding), and of
+/// the translation settings it runs with (the loop limit and the clean-up passes). The code
+/// alone (`larp_shader::code_only`): an edit of a comment or of the layout of a source, and a
+/// new package version over the same code, translate the same, so they keep every entry.
 fn build_hash_with(limit: u32, shader_opt: u32) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-        hash.update(&(source.len() as u64).to_le_bytes());
-        hash.update(source.as_bytes());
+        let code = larp_shader::code_only::code_only(source);
+        hash.update(&(code.len() as u64).to_le_bytes());
+        hash.update(&code);
     }
-    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
     hash.update(&limit.to_le_bytes());
     // And which clean-up passes ran over the translated code.
     hash.update(&shader_opt.to_le_bytes());
