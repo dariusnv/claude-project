@@ -16,6 +16,7 @@ mod startcheck;
 mod phase_split;
 mod phases;
 mod pieces;
+mod record_pools;
 mod run;
 mod subrender;
 mod title_patches;

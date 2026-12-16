@@ -283,6 +283,30 @@ pub struct Capacities {
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
 }
 
+/// Two of the title's GPU record pools, 20,000 records each in its config:
+/// the 48-byte render records in GPU slab R3 and the 32-byte GPU records
+/// (sub-pool 9, hash 0x037D22C8) in slab R4. With every record live the
+/// take finds the empty free-list mark and the title writes through a null
+/// record at title+0x4F3FC13. From gimzzy/GimzzyLarp@d9fd3b1
+/// (`apps/larp/src/poolfix.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct RecordPools {
+    /// `gpu_slabs_init() -> u64` (low byte: made): makes slabs R3 and R4
+    /// from the u64 byte sizes at `r3_slab_size` and `r4_slab_size`.
+    pub slabs_init: Function,
+    pub r3_slab_size: usize,
+    pub r4_slab_size: usize,
+    /// `frameheap_layout_init(cfg, r4_bytes, flag)`: slices R3 and R4; the
+    /// 48-byte record count is the u32 at `cfg + record48_count_at`.
+    pub layout_init: Function,
+    pub record48_count_at: usize,
+    /// `gpupool_count_lookup(pool) -> count`: the count of each of the 24
+    /// GPU sub-pools, read by R4's sizing, the pools' setup and their binds.
+    pub count_lookup: Function,
+    /// The 32-byte record pool's index.
+    pub record32_pool: u32,
+}
+
 /// The frame task graph's pool of parallel-for batch contexts. Each batch
 /// of a parallel-for takes one context (0x9660 bytes) from a free list made
 /// once at boot; when every context is taken the next batch asserts (`int3`
@@ -1149,6 +1173,9 @@ pub struct Hooks {
     /// The frame task graph's pool of parallel-for batch contexts, scaled
     /// at its making (`apps/larp` `hooks.rs` `job_pool`).
     pub job_pool: Option<JobPool>,
+    /// Two GPU record pools with twice their stock records
+    /// (`apps/larp` `record_pools.rs`).
+    pub record_pools: Option<RecordPools>,
     /// Guard against 16-bit capacity overflow in type-`0x1a` record sets
     /// (`apps/larp` `hooks.rs` `record_set_guard`).
     pub record_set_guard: Option<RecordSetGuard>,
@@ -1659,6 +1686,34 @@ const HOOKS: &[Hooks] = &[Hooks {
         rva: 0xC3_263B,
         old: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xCC, 0x31, 0xFF],
         new: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xEB, 0xF7, 0xCC],
+    }),
+    record_pools: Some(RecordPools {
+        // push r15, r14, rsi, rdi, rbx; sub rsp, 40h. It adds the two u64
+        // sizes at title+0xA943918 (vpaddq) and rounds them to 64 KiB.
+        slabs_init: Function {
+            rva: 0x5C5_FF00,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40],
+            rip_relative: &[],
+        },
+        r3_slab_size: 0xA94_3918,
+        r4_slab_size: 0xA94_3920,
+        // push r15, r14, r13, r12, rsi, rdi, rbp, rbx; its one caller
+        // (title+0xCBA720) passes a 32-byte config copied to its stack, and
+        // at title+0xCC83ED it reads the count at +0x18 and stores it times 48.
+        layout_init: Function {
+            rva: 0x0CC_8170,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        record48_count_at: 0x18,
+        // mov rax, [rip + 0x5AEFFD9] (the pool config); then the pool's hash
+        // from a table by index and a jump to the size lookup, default 1.
+        count_lookup: Function {
+            rva: 0x50C_EF10,
+            entry: &[0x48, 0x8B, 0x05, 0xD9, 0xFF, 0xAE, 0x05],
+            rip_relative: &[3],
+        },
+        record32_pool: 9,
     }),
     job_pool: Some(JobPool {
         // In the pool's maker (title+0x5ADA140): `mov r8d, 2B868553h; mov
