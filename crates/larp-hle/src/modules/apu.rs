@@ -185,7 +185,12 @@ struct StreamLane {
 }
 
 struct LaneState {
+    /// The stream, while the title has it active.
     stream: Option<Stream>,
+    /// The stream the title deactivated last, kept for the next activation:
+    /// a stream is a decoder of about 10 KiB and its converter's queues,
+    /// and the title starts and stops one with every sound.
+    spare: Option<Stream>,
     /// Reusable Opus decode scratch buffer.
     pcm_scratch: Vec<f32>,
 }
@@ -271,7 +276,8 @@ pub extern "system" fn XApuConnect(
         process: input.process,
         chunk: input.frames_per_output as usize,
         results: Mutex::new(Results {
-            entries: VecDeque::new(),
+            // As many as the title may have queued at once: it never grows.
+            entries: VecDeque::with_capacity(streams * input.commands_per_stream as usize),
             first: 0,
             queued: vec![0; streams],
             commands: 0,
@@ -282,7 +288,7 @@ pub extern "system" fn XApuConnect(
         .map(|_| {
             Arc::new(StreamLane {
                 shared: shared.clone(),
-                state: Mutex::new(LaneState { stream: None, pcm_scratch: Vec::new() }),
+                state: Mutex::new(LaneState { stream: None, spare: None, pcm_scratch: Vec::new() }),
                 jobs: offload::Jobs::default(),
             })
         })
@@ -411,11 +417,17 @@ impl StreamLane {
     fn run(&self, command: &Command, result: &mut ApuResult) {
         let shared = &*self.shared;
         let mut state = lock(&self.state);
-        let LaneState { stream: slot, pcm_scratch } = &mut *state;
+        let LaneState { stream: slot, spare, pcm_scratch } = &mut *state;
         match *command {
             Command::Activate { channels, start_pitch } => {
                 result.error = if slot.is_some() {
                     ALREADY_ACTIVE
+                } else if let Some(mut kept) = spare.take_if(|kept| kept.channels == channels as usize) {
+                    // The stream of the activation before, as a new one
+                    // would be: nothing is allocated.
+                    kept.restart(start_pitch);
+                    *slot = Some(kept);
+                    S_OK
                 } else {
                     match Stream::new(shared.process, channels, start_pitch) {
                         Some(s) => {
@@ -429,7 +441,11 @@ impl StreamLane {
                     }
                 };
             }
-            Command::Deactivate => *slot = None,
+            Command::Deactivate => {
+                if let Some(kept) = slot.take() {
+                    *spare = Some(kept);
+                }
+            }
             Command::Reset { decoder_only } => {
                 if let Some(s) = slot {
                     s.reset(decoder_only);
@@ -483,6 +499,7 @@ impl Shared {
 /// An active stream: its Opus decoder (decoding kinds) and its converter
 /// (converting kinds).
 struct Stream {
+    channels: usize,
     decoder: Option<OpusDecoder>,
     converter: Option<Converter>,
 }
@@ -498,7 +515,18 @@ impl Stream {
             _ => Some(OpusDecoder::new(48_000, channels).ok()?),
         };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
-        Some(Stream { decoder, converter })
+        Some(Stream { channels, decoder, converter })
+    }
+
+    /// A deactivated stream made as [`Stream::new`] makes one, for an
+    /// activation with the same channels: the decoder's history, the
+    /// converter's queues and cursors and its pitch all start over; the
+    /// queues keep their room.
+    fn restart(&mut self, start_pitch: f32) {
+        if let Some(c) = &mut self.converter {
+            c.start_pitch = Converter::first_pitch(start_pitch);
+        }
+        self.reset(false);
     }
 
     /// Back to as activated: the decoder and the converter, or with
@@ -673,8 +701,13 @@ struct Converter {
 }
 
 impl Converter {
+    /// The pitch a stream starts at for the one the title gave.
+    fn first_pitch(start_pitch: f32) -> f32 {
+        if start_pitch.is_finite() { start_pitch.clamp(*PITCHES.start(), *PITCHES.end()) } else { 1.0 }
+    }
+
     fn new(channels: usize, start_pitch: f32) -> Converter {
-        let start_pitch = if start_pitch.is_finite() { start_pitch.clamp(*PITCHES.start(), *PITCHES.end()) } else { 1.0 };
+        let start_pitch = Self::first_pitch(start_pitch);
         Converter {
             channels,
             start_pitch,

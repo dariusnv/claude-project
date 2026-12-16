@@ -559,6 +559,17 @@ struct Voice {
     head: Option<Head>,
 }
 
+/// A voice's three buffers (`pcm`, `scratch`, `frame_buf`), which outlive
+/// it: the title enables and disables a context with every sound, and each
+/// enable used to allocate all three anew.
+type Buffers = (VecDeque<i16>, Vec<i16>, Vec<u8>);
+
+impl Voice {
+    fn into_buffers(self) -> Buffers {
+        (self.pcm, self.scratch, self.frame_buf)
+    }
+}
+
 /// The head of a frame that runs past the end of its input buffer: that
 /// buffer's packets from the frame's own on, and the frame's first bit in
 /// them.
@@ -647,6 +658,9 @@ fn frames_for_frame_time() -> usize {
 #[derive(Default)]
 struct Slot {
     voice: Mutex<Option<Voice>>,
+    /// The buffers of the voice disabled last, for the next enable. Taken
+    /// alone or with `voice` held, never the other way round.
+    spare: Mutex<Option<Buffers>>,
     ring: Mutex<()>,
     /// Lock-free state (`SLOT_INACTIVE` / `SLOT_ACTIVE` / `SLOT_DRAINED`) so
     /// `pump` skips idle slots without locking `voice`.
@@ -816,11 +830,24 @@ impl Xma {
         // Going on from the context before it, if that one kept its carry.
         let channels = words.channels();
         let decoder = resume_carry(words, channels, words.rate());
+        // The buffers of the voice this one replaces or of the one disabled
+        // last, emptied; new ones only for a context's first voice.
+        let (mut pcm, mut scratch, mut frame_buf) =
+            voice.take().map(Voice::into_buffers).or_else(|| lock(&slot.spare).take()).unwrap_or_else(|| {
+                (
+                    VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
+                    Vec::with_capacity(xma::FRAME_SAMPLES * channels),
+                    Vec::with_capacity(xma::PACKET_BYTES),
+                )
+            });
+        pcm.clear();
+        scratch.clear();
+        frame_buf.clear();
         *voice = Some(Voice {
             decoder,
-            pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
-            scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
-            frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
+            pcm,
+            scratch,
+            frame_buf,
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             head: None,
@@ -835,12 +862,15 @@ impl Xma {
             return;
         }
         let slot = &self.slots[index as usize];
-        let _voice = {
+        let voice = {
             let mut voice = lock(&slot.voice);
             let _ring = lock(&slot.ring);
             slot.state.store(SLOT_INACTIVE, Ordering::Release);
             voice.take()
         };
+        if let Some(voice) = voice {
+            *lock(&slot.spare) = Some(voice.into_buffers());
+        }
     }
 
     /// Moves the title's read block on, which frees output space.
