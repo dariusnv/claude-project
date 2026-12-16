@@ -94,6 +94,68 @@ const DEVICES: usize = PADS + 2;
 const HISTORY: usize = 32;
 const POLL: Duration = Duration::from_millis(8);
 
+/// The longest the game tick waits for its reading ([`before_tick`]).
+const FRESH_WAIT: Duration = Duration::from_millis(2);
+
+/// Readings asked for out of turn and readings taken since, by count
+/// (from fablinoo/kelvaroq@0.3.1-test.46,
+/// `crates/kelvaroq-hle/src/modules/input/gameinput/fresh.rs`;
+/// GPL-3.0-or-later, the Kelvaroq contributors).
+#[derive(Default)]
+struct Turns {
+    asked: u64,
+    served: u64,
+}
+
+struct Fresh {
+    turns: Mutex<Turns>,
+    wake: Condvar,
+    done: Condvar,
+}
+
+impl Fresh {
+    /// The poll thread's wait for its next reading: `period`, or until one
+    /// is asked for. The turn the reading serves.
+    fn next_turn(&self, period: Duration) -> u64 {
+        let turns = lock(&self.turns);
+        let turns = if turns.asked == turns.served {
+            self.wake.wait_timeout_while(turns, period, |t| t.asked == t.served).unwrap_or_else(|e| e.into_inner()).0
+        } else {
+            turns
+        };
+        turns.asked
+    }
+
+    fn served(&self, turn: u64) {
+        let mut turns = lock(&self.turns);
+        turns.served = turns.served.max(turn);
+        self.done.notify_all();
+    }
+
+    /// Asks the poll thread for a reading now and waits for it, `most` at
+    /// the longest.
+    fn ask(&self, most: Duration) {
+        let mut turns = lock(&self.turns);
+        turns.asked += 1;
+        let mine = turns.asked;
+        self.wake.notify_one();
+        drop(self.done.wait_timeout_while(turns, most, |t| t.served < mine).unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+static FRESH: Fresh = Fresh { turns: Mutex::new(Turns { asked: 0, served: 0 }), wake: Condvar::new(), done: Condvar::new() };
+/// The poll thread runs: the title made its input hub.
+static POLLING: AtomicBool = AtomicBool::new(false);
+
+/// A reading of the pads right before the game's tick reads them, after the
+/// driver's latency sleep (`apps/larp` `hooks.rs` `ingame_ticking`): the
+/// tick otherwise uses the poll thread's last one, up to [`POLL`] old.
+pub fn before_tick() {
+    if POLLING.load(Ordering::Relaxed) {
+        FRESH.ask(FRESH_WAIT);
+    }
+}
+
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -406,9 +468,13 @@ impl Hub {
         let hub = Hub::new();
         hub.poll();
         std::thread::spawn(move || {
+            POLLING.store(true, Ordering::Relaxed);
             loop {
-                std::thread::sleep(POLL);
+                // A period from the last reading, or at once when the game
+                // tick asks for one.
+                let turn = FRESH.next_turn(POLL);
                 hub.poll();
+                FRESH.served(turn);
             }
         });
         let rumble = std::thread::spawn(move || {

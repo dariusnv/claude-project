@@ -1091,11 +1091,14 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `frame_game_state_ingame_tick_q(state)`: the function,
 /// between the driver's sleep with the start of a frame's simulation and
-/// that simulation's end (`larp_gpu::reflex`).
+/// that simulation's end (`larp_gpu::reflex`), with a reading of the pads
+/// taken after the sleep (`larp_hle::modules::gameinput::before_tick`).
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     larp_hle::reflex::tick_begin();
+    // The pads read now, not up to a poll period ago.
+    larp_hle::modules::gameinput::before_tick();
     let result = original(state);
     larp_hle::reflex::tick_end();
     result
