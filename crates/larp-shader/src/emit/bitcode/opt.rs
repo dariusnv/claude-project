@@ -80,12 +80,14 @@
 //!   table once, not once per turn; the driver's compiler cannot do this
 //!   itself, since it cannot tell that nothing writes the table.
 //! - [`HEAP_SIGN`] and [`TABLE_BASE`]: see `opt/table.rs`.
+//! - [`FLAT`]: see `opt/flow.rs`.
 //!
 //! Which passes run is `emit::shader_opt()`, part of the translation and so
 //! of the shader cache's key.
 
 use std::hash::{Hash, Hasher};
 
+mod flow;
 mod guarded_facts;
 mod table;
 
@@ -122,7 +124,9 @@ pub const HEAP_SIGN: u32 = 256;
 /// Table addresses of one base in a block share its shift (`opt/table.rs`).
 pub const TABLE_BASE: u32 = 512;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | HEAP_SIGN | TABLE_BASE;
+/// A branch around a few instructions that may run either way becomes selects (`flow`).
+pub const FLAT: u32 = 1024;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | HEAP_SIGN | TABLE_BASE | FLAT;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -634,6 +638,36 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        self.rounds(passes);
+        // A flattened branch leaves its block to continue into the join, and its selects to
+        // the folds.
+        if passes & FLAT != 0 && self.flow() {
+            self.rounds(passes);
+        }
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 && passes & FOLD != 0 {
+            if self.fold_simple_diamonds() {
+                self.merge_linear_blocks();
+            }
+            self.add_zero_to_legacy_muls();
+        }
+        // After the rounds: what moved before a loop may be the value of a read above it.
+        if passes & HOIST != 0 && self.hoist() && passes & (REUSE | FIXED) != 0 {
+            self.merge(passes);
+        }
+        if passes & DEAD != 0 {
+            if passes & (HEAP_SIGN | TABLE_BASE) != 0 {
+                self.table_words(passes);
+            }
+            self.drop_dead();
+            self.dedup_barriers();
+        }
+        if passes & LOADS != 0 {
+            self.sink();
+        }
+    }
+
+    /// The passes that go round until nothing changes.
+    fn rounds(&mut self, passes: u32) {
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -663,26 +697,6 @@ impl Module {
                     break;
                 }
             }
-            if passes & FOLD != 0 {
-                if self.fold_simple_diamonds() {
-                    self.merge_linear_blocks();
-                }
-                self.add_zero_to_legacy_muls();
-            }
-        }
-        // After the rounds: what moved before a loop may be the value of a read above it.
-        if passes & HOIST != 0 && self.hoist() && passes & (REUSE | FIXED) != 0 {
-            self.merge(passes);
-        }
-        if passes & DEAD != 0 {
-            if passes & (HEAP_SIGN | TABLE_BASE) != 0 {
-                self.table_words(passes);
-            }
-            self.drop_dead();
-            self.dedup_barriers();
-        }
-        if passes & LOADS != 0 {
-            self.sink();
         }
     }
 
@@ -5181,6 +5195,22 @@ impl Module {
     pub(super) fn drop_dead(&mut self) {
         let effects = self.effects();
         let reached = self.reached();
+        let live = self.alive(&effects, &reached);
+        for (b, blk) in self.blocks.iter_mut().enumerate() {
+            if reached[b] {
+                blk.body.retain(|&i| live[i as usize]);
+                blk.phis.retain(|&i| live[i as usize]);
+            } else {
+                blk.body.clear();
+                blk.phis.clear();
+            }
+        }
+        self.drop_unused_functions();
+        self.drop_unused_tables();
+    }
+
+    /// Per instruction, whether [`Self::drop_dead`] keeps it.
+    fn alive(&self, effects: &[Effect], reached: &[bool]) -> Vec<bool> {
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
         let mark = |live: &mut [bool], work: &mut Vec<u32>, v: V| {
@@ -5196,7 +5226,7 @@ impl Module {
                 continue;
             }
             for &i in &blk.body {
-                if self.has_effect(&effects, i) {
+                if self.has_effect(effects, i) {
                     mark(&mut live, &mut work, V::Inst(i));
                 }
             }
@@ -5209,17 +5239,7 @@ impl Module {
                 mark(&mut live, &mut work, v)
             });
         }
-        for (b, blk) in self.blocks.iter_mut().enumerate() {
-            if reached[b] {
-                blk.body.retain(|&i| live[i as usize]);
-                blk.phis.retain(|&i| live[i as usize]);
-            } else {
-                blk.body.clear();
-                blk.phis.clear();
-            }
-        }
-        self.drop_unused_functions();
-        self.drop_unused_tables();
+        live
     }
 
     /// See [`Usage`]: over the blocks reached from the entry.
