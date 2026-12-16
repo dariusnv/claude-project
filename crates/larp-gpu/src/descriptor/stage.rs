@@ -1978,7 +1978,17 @@ struct Mine {
     heap_told: u64,
 }
 
-static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
+impl Drop for Mine {
+    fn drop(&mut self) {
+        // Only unused slots return immediately. The set's
+        // own Drop retires its views after this free-list guard is gone.
+        if !self.slots.is_empty() && let Some(heap) = heap() {
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).append(&mut self.slots);
+        }
+    }
+}
+
+static MINES: Mutex<Vec<Weak<Mutex<Mine>>>> = Mutex::new(Vec::new());
 
 thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
@@ -1991,7 +2001,7 @@ thread_local! {
             heap: Vec::new(),
             heap_told: u64::MAX,
         }));
-        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
+        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&mine));
         mine
     };
 }
@@ -2313,7 +2323,21 @@ pub(crate) fn sweep() {
         retire_all(retired);
     }
     // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // Release the registry before locking a mine or dropping its last strong
+    // reference: a worker can exit while the sweep holds that reference.
+    let mines = {
+        let mut registry = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::with_capacity(registry.len());
+        registry.retain(|entry| {
+            if let Some(mine) = entry.upgrade() {
+                live.push(mine);
+                true
+            } else {
+                false
+            }
+        });
+        live
+    };
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
         if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
