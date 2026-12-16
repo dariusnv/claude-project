@@ -16,7 +16,7 @@ mimalloc.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 tracing.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
 
 [lints]
 workspace = true

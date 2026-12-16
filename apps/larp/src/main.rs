@@ -7,6 +7,7 @@ mod agility;
 mod copyback;
 mod heap_events;
 mod hooks;
+mod join_wake;
 mod mips;
 mod mods;
 mod nvprofile;

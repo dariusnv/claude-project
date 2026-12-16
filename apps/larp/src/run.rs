@@ -121,6 +121,7 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
+    crate::join_wake::install(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
