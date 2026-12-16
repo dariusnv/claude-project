@@ -432,6 +432,24 @@ pub fn pool_walk(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Turns the trap of the title's element pool take into its empty return, in
+/// the image at `base`, if it is a build we have it for
+/// (`larp_game::hooks::Hooks::pool_take_trap`): a full pool then gives its
+/// caller 0, which every caller tests, instead of ending the game with
+/// 0x80000003. From gimzzy/GimzzyLarp@d9fd3b1 (`apps/larp/src/poolfull.rs`,
+/// GPL-3.0-or-later), without its count of empty takes. Call before the
+/// title runs.
+pub fn pool_take_trap(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.pool_take_trap) else {
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // `patch` compares the bytes first, and no title code runs yet.
+    if let Err(e) = unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        tracing::warn!("hook: the pool take's trap at title+{:#x} not turned: {e}; a full pool ends the game", l.rva);
+    }
+}
+
 /// Wraps the title's 16-bit range allocator's slot ensure in the allocator's
 /// own lock and makes its free-node check reject the -1 link, in the image at
 /// `base`, if it is a build we have them for

@@ -1120,6 +1120,17 @@ pub struct Hooks {
     /// The range allocator's free-list walks, checked to end
     /// (`apps/larp` `hooks.rs` `pool_walk`).
     pub pool_walk: Option<PoolWalk>,
+    /// The element pools' take (title+0xC32580): when the pool's free list
+    /// is empty (head 0x1FFFE) or its storage was never made, both checks
+    /// branch to an `int3` (title+0xC32642) and the process dies with
+    /// 0x80000003. Its other empty return (`xor edi, edi; jmp` to the
+    /// epilogue, just before the trap) gives 0, which all of the take's
+    /// callers test (title+0x665418, +0x6655F4, +0x1BD8CCD, +0x549D228, and
+    /// +0x1BD8C2A for the one that hands it on). `new` turns the trap into
+    /// a short jump back to that return; the two bytes after it are dead
+    /// code no branch reaches. gimzzy/GimzzyLarp@d9fd3b1 `poolfull.rs`
+    /// (`apps/larp` `hooks.rs` `pool_take_trap`).
+    pub pool_take_trap: Option<Load>,
     /// Guard against 16-bit capacity overflow in type-`0x1a` record sets
     /// (`apps/larp` `hooks.rs` `record_set_guard`).
     pub record_set_guard: Option<RecordSetGuard>,
@@ -1625,6 +1636,11 @@ const HOOKS: &[Hooks] = &[Hooks {
             old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
             new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
         },
+    }),
+    pool_take_trap: Some(Load {
+        rva: 0xC3_263B,
+        old: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xCC, 0x31, 0xFF],
+        new: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xEB, 0xF7, 0xCC],
     }),
     // Both: push rsi; sub rsp, 20h.
     pool_walk: Some(PoolWalk {
