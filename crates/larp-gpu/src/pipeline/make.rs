@@ -321,7 +321,10 @@ impl Pending {
         // (Upstream larpcity/larp `8f49177b`, #4499, by hand.)
         let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
         // One the title created during its world's load is made and kept
-        // too, under the same commit guard ([`world_load_admits`]).
+        // too, under the same commit guard ([`mark_for_world_load`]). Read
+        // again under the queue's lock before it is let go
+        // ([`Pending::release_if_unasked`]): the title may mark it while the
+        // driver builds it.
         let world = !compute && self.world.load(Ordering::Relaxed);
         let guarded = keep_drawn || keep_quad || world;
         let keep_resident = compute || kept_under_commit_guard(guarded, commit_low);
@@ -369,7 +372,13 @@ impl Pending {
         // list is reset when this returns, after the waiting are told.
         let _first_bind = if kept { made.as_ref().and_then(super::firstbind::bind) } else { None };
         if kept {
+            let unmakeable = made.is_none();
             let _ = self.made.set(made);
+            if unmakeable && !compute {
+                // One that cannot be made keeps no place of the world's load.
+                let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                return_world_place(self);
+            }
             self.done.store(true, Ordering::SeqCst);
         } else {
             drop(made);
@@ -384,14 +393,19 @@ impl Pending {
             return false;
         }
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if self.asked.load(Ordering::Relaxed) != u64::MAX {
+        // One the world's load marked since the caller read it
+        // ([`mark_for_world_load`], under this lock) is kept after all.
+        if self.asked.load(Ordering::Relaxed) != u64::MAX
+            || kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed))
+        {
             return false;
         }
         self.warmed.store(true, Ordering::Relaxed);
         // Let go after all (low commit headroom, or retention paused): a
         // later creation of its key is as any other released one's, left
-        // to its first draw, not made again from its blob.
-        self.world.store(false, Ordering::Relaxed);
+        // to its first draw, not made again from its blob. Its place in the
+        // world's load goes to another.
+        return_world_place(self);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
         true
     }
@@ -1041,9 +1055,8 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
             HOLD_ENDED_MS.load(Ordering::Relaxed),
             crate::host::now_ms(),
         )
-        && world_load_admits(&p)
     {
-        p.world.store(true, Ordering::Relaxed);
+        mark_for_world_load(&p);
     }
     queue(&p);
     p
@@ -1070,36 +1083,52 @@ fn world_load_cap(headroom_bytes: Option<u64>) -> u64 {
 /// [`world_load_cap`] as read when the hold ended ([`note_hold_ended`]).
 static WORLD_LOAD_CAP: AtomicU64 = AtomicU64::new(WORLD_LOAD_FLOOR);
 
-/// Creations the world's load has marked ([`world_load_admits`]).
+/// The places the world's load has taken ([`mark_for_world_load`]): those
+/// marked, less those given back ([`return_world_place`]).
 static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
 
-/// Whether one more creation in the world's load is marked to keep: not past
-/// [`WORLD_LOAD_CAP`], and not once Windows commit headroom is low (the
-/// 4 GiB floor that pauses the drawn pipelines' retention). One that is made
-/// already, or that a draw of an earlier run asked for (kept anyway,
-/// [`keep_drawn_pipeline`]), takes no place: the places go to those that
-/// would be let go.
-fn world_load_admits(p: &Pending) -> bool {
-    if p.world.load(Ordering::Relaxed) {
-        return true;
-    }
-    if p.made.is_some() || drawn_before(&p.key) {
-        return false;
+/// Marks one more creation in the world's load to keep, if there is a place
+/// for it: not past [`WORLD_LOAD_CAP`], and not once Windows commit headroom
+/// is low (the 4 GiB floor that pauses the drawn pipelines' retention). One
+/// that is made already, or that a draw of an earlier run asked for (kept
+/// anyway, [`keep_drawn_pipeline`]), takes no place: the places go to those
+/// that would be let go.
+///
+/// The place is taken and the mark set under the queue's lock, where a
+/// worker decides whether to let a pipeline go
+/// ([`Pending::release_if_unasked`]): a worker that began making this one
+/// before it was marked, and read it as not marked, finds the mark there
+/// and keeps it. Marked without the lock, such a pipeline was let go on the
+/// worker's earlier reading and its place stayed taken: the world's first
+/// frames made it again at its draw, on a thread that draws.
+fn mark_for_world_load(p: &Pending) {
+    if p.world.load(Ordering::Relaxed) || p.made.is_some() || drawn_before(&p.key) {
+        return;
     }
     let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
+    // (Before the queue's lock: the trim takes the kept pipelines' own.)
     if world_load_trims(WORLD_LOAD_MARKED.load(Ordering::Relaxed), cap) {
         lru_trim();
     }
-    if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
-        return false;
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.world.load(Ordering::Relaxed) || p.made.is_some() || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+        return;
     }
-    // Threads that ask at once for the last place get it once.
-    WORLD_LOAD_MARKED
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < cap).then_some(n + 1))
-        .is_ok()
+    if WORLD_LOAD_MARKED.load(Ordering::Relaxed) < cap {
+        WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed);
+        p.world.store(true, Ordering::Relaxed);
+    }
 }
 
-/// Whether [`world_load_admits`] trims the kept pipelines first: at every
+/// Gives back the place `p` holds in the world's load, if it holds one. With
+/// the queue's lock held, as [`mark_for_world_load`] takes it.
+fn return_world_place(p: &Pending) {
+    if p.world.swap(false, Ordering::Relaxed) {
+        WORLD_LOAD_MARKED.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether [`mark_for_world_load`] trims the kept pipelines first: at every
 /// [`DRAWN_COMMIT_CHECK_STRIDE`]th place, and not once the cap is reached.
 /// There the count stands still, at a multiple of the stride as every cap
 /// is, and each creation of the rest of the load would trim: the title's
@@ -1881,5 +1910,24 @@ mod tests {
             assert!(!world_load_trims(cap, cap));
         }
         assert!(!world_load_trims(cap, cap));
+    }
+
+    #[test]
+    fn a_pipeline_marked_while_it_is_made_is_not_let_go() {
+        let p = Pending::new(Vec::new(), None);
+        let before = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
+        // A worker read it as not marked and is about to let it go; the
+        // title marks it first.
+        mark_for_world_load(&p);
+        assert!(p.world.load(Ordering::Relaxed));
+        assert_eq!(WORLD_LOAD_MARKED.load(Ordering::Relaxed), before + 1);
+        assert!(!p.release_if_unasked(false));
+        assert!(!p.warmed.load(Ordering::Relaxed));
+        // Marked once only, and its place comes back when it is given up.
+        mark_for_world_load(&p);
+        assert_eq!(WORLD_LOAD_MARKED.load(Ordering::Relaxed), before + 1);
+        return_world_place(&p);
+        assert_eq!(WORLD_LOAD_MARKED.load(Ordering::Relaxed), before);
+        assert!(p.release_if_unasked(false));
     }
 }
