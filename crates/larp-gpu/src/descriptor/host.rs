@@ -103,6 +103,10 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    /// Raw COM pointer shadow of `kept` (0 = none), updated under the slot's
+    /// mutex so repeat `keep_shown`, `keeps`, `unmake_shown` and empty dynamic
+    /// slot releases skip the slot mutex.
+    kept_raw: Vec<std::sync::atomic::AtomicUsize>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset): a bit a slot, 64 to a word, so the search
     /// passes 64 taken slots at a step ([`free_run`]).
@@ -410,6 +414,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            kept_raw: (0..slots_end).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             // (A view heap's first dynamic slots are the heap view's, its
             // constant windows' and the null constants' for good: [`FIXED`],
             // `HostHeap::heap_view`.)
@@ -727,9 +732,10 @@ impl HostHeap {
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let shows = self.kept.get(index as usize).is_some_and(|k| {
-            k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
-        });
+        let shows = self
+            .kept_raw
+            .get(index as usize)
+            .is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == texture.as_raw() as usize);
         if !shows {
             return false;
         }
@@ -742,7 +748,9 @@ impl HostHeap {
 
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
-        self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+        self.kept_raw
+            .get(index as usize)
+            .is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) != 0)
     }
 
     /// Whether host slot `index` currently has a non-null made view recorded.
@@ -939,7 +947,7 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-        let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
+        let old = give_back(&self.next, &self.kept, &self.kept_raw, self.dynamic_base, self.dynamic, at, n, |given| {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         });
@@ -1023,8 +1031,15 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+        use std::sync::atomic::Ordering::Release;
+        use windows::core::Interface;
+        let idx = index as usize;
+        if let Some(slot) = self.kept.get(idx) {
+            let raw = resource.as_ref().map_or(0, |r| r.as_raw() as usize);
+            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let old = std::mem::replace(&mut *kept, resource);
+            self.kept_raw[idx].store(raw, Release);
+            drop(kept);
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
@@ -1039,13 +1054,23 @@ impl HostHeap {
     /// retired for each is a count all recording threads write, and with a
     /// submission running a lock they share and an allocation.
     fn keep_shown(&self, index: u32, resource: &ID3D12Resource) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
         use windows::core::Interface;
-        if let Some(slot) = self.kept.get(index as usize) {
+        let idx = index as usize;
+        let raw = resource.as_raw() as usize;
+        if let Some(cell) = self.kept_raw.get(idx)
+            && cell.load(Acquire) == raw
+        {
+            return;
+        }
+        if let Some(slot) = self.kept.get(idx) {
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
             if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
+                self.kept_raw[idx].store(raw, Release);
                 return;
             }
             let old = kept.replace(resource.clone());
+            self.kept_raw[idx].store(raw, Release);
             drop(kept);
             // As in `keep`.
             if let Some(old) = old {
@@ -3233,12 +3258,14 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 fn give_back<T>(
     next: &Mutex<(u32, Vec<u64>)>,
     kept: &[Mutex<Option<T>>],
+    kept_raw: &[std::sync::atomic::AtomicUsize],
     base: u32,
     dynamic: u32,
     at: u32,
     n: u32,
     given: impl FnOnce(u32),
 ) -> Vec<T> {
+    use std::sync::atomic::Ordering::{Acquire, Release};
     let mut old = Vec::new();
     let mut guard = next.lock().unwrap_or_else(|e| e.into_inner());
     let end = at.saturating_add(n).min(dynamic) as usize;
@@ -3248,10 +3275,15 @@ fn give_back<T>(
         while let Some(slot) = first_slot(taken, from, end, true) {
             count += 1;
             let index = (base as usize).saturating_add(slot);
-            if let Some(kept) = kept.get(index)
-                && let Some(resource) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()
+            if let Some(raw) = kept_raw.get(index)
+                && raw.load(Acquire) != 0
+                && let Some(kept) = kept.get(index)
             {
-                old.push(resource);
+                let mut slot_guard = kept.lock().unwrap_or_else(|e| e.into_inner());
+                raw.store(0, Release);
+                if let Some(resource) = slot_guard.take() {
+                    old.push(resource);
+                }
             }
             taken[slot >> 6] &= !(1u64 << (slot & 63));
             from = slot + 1;
