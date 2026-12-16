@@ -19,10 +19,19 @@
 //! thread that needs one. The lists the card may still run hold their
 //! leases, and only those: that is what keeps an allocator from being reset
 //! under them, whichever thread recorded, submitted or landed them.
+//!
+//! A reset frees what the driver holds for the lists recorded and can take
+//! hundreds of microseconds, so it is not made on the thread that gave the
+//! last lease back (one that records, submits or lands): the allocator is
+//! handed to a thread of its own ([`retire`]) and, reset, goes back to the
+//! stock of the thread that took it ([`Home`]), which takes it again with
+//! no lock another recording thread wants. Its memory has then the size
+//! that thread's lists need.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -58,6 +67,34 @@ struct State {
     taken: bool,
     /// The last frame a list was opened on it, for the counts.
     frame: u64,
+    /// The stock of the thread that took it last: where it goes once reset.
+    home: Option<Weak<Home>>,
+}
+
+/// Reset allocators a thread keeps for itself, by kind: the ones it took
+/// before, back from their resets.
+#[derive(Default)]
+struct Home {
+    stock: Mutex<[Vec<Arc<Pooled>>; 2]>,
+}
+
+/// The most reset allocators of a kind a thread's stock keeps; more go to
+/// [`FREE`].
+const KEEP: usize = 8;
+
+impl Drop for Home {
+    /// The thread ended: what it kept is for any thread.
+    fn drop(&mut self) {
+        let stock = self.stock.get_mut().unwrap_or_else(|e| e.into_inner());
+        for (kind, kept) in stock.iter_mut().enumerate() {
+            let excess = {
+                let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+                free[kind].append(kept);
+                trim_pool_to(&mut free[kind], MAX_FREE_ALLOCATORS)
+            };
+            drop(excess);
+        }
+    }
 }
 
 /// What a list holds of the allocator it was opened on, until its recording
@@ -117,17 +154,129 @@ fn trim_pool_to<T>(pool: &mut Vec<T>, max: usize) -> Vec<T> {
     drained
 }
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse up
-/// to [`MAX_FREE_ALLOCATORS`] per kind, releasing older excess allocators back
-/// to D3D12.
+/// An allocator no lease and no thread holds is to be reset and kept for
+/// reuse: handed to the retire thread, or reset here when that thread
+/// cannot take it (it is behind by [`DUE_MOST`], it did not start, or this
+/// is it).
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
+    let pooled = match hand_over(pooled) {
+        Ok(()) => return,
+        Err(pooled) => pooled,
+    };
+    reset(&pooled);
+    park(pooled);
+}
+
+/// Resets an allocator no lease and no thread holds.
+fn reset(pooled: &Pooled) {
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
+}
+
+/// The most allocators that wait for their reset on the retire thread; one
+/// more is reset by the thread that frees it.
+const DUE_MOST: usize = 128;
+
+/// Allocators that wait for their reset, by kind, oldest first, and
+/// whether the retire thread was woken for them.
+struct Due {
+    by_kind: [VecDeque<Arc<Pooled>>; 2],
+    woken: bool,
+}
+
+static DUE: Mutex<Due> = Mutex::new(Due { by_kind: [VecDeque::new(), VecDeque::new()], woken: false });
+static DUE_READY: Condvar = Condvar::new();
+
+thread_local! {
+    /// This thread is the retire thread.
+    static RETIRING: Cell<bool> = const { Cell::new(false) };
+}
+
+fn due() -> std::sync::MutexGuard<'static, Due> {
+    DUE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the retire thread runs (started at the first ask).
+fn retiring() -> bool {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    *STARTED.get_or_init(|| match std::thread::Builder::new().name("larp-retire".into()).spawn(retire) {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!("no thread for command allocator resets ({e}): they are made in place");
+            false
+        }
+    })
+}
+
+/// Gives `pooled` to the retire thread for its reset, or back when that
+/// thread cannot take it.
+fn hand_over(pooled: Arc<Pooled>) -> Result<(), Arc<Pooled>> {
+    if RETIRING.try_with(Cell::get).unwrap_or(true) || !retiring() {
+        return Err(pooled);
+    }
+    let mut due = due();
+    if due.by_kind.iter().map(VecDeque::len).sum::<usize>() >= DUE_MOST {
+        return Err(pooled);
+    }
     let kind = pooled.kind;
+    due.by_kind[kind].push_back(pooled);
+    due.woken = true;
+    drop(due);
+    DUE_READY.notify_one();
+    Ok(())
+}
+
+/// An allocator of `kind` that waits for its reset, for a thread that has
+/// none reset to take: one that thread (`home`) took before, else one no
+/// living thread's stock waits for. The taker resets it.
+fn take_back(kind: usize, home: Option<&Arc<Home>>) -> Option<Arc<Pooled>> {
+    let mut due = due();
+    let whose = |p: &Arc<Pooled>| lock(p).home.as_ref().and_then(Weak::upgrade);
+    let own = home.and_then(|h| due.by_kind[kind].iter().position(|p| whose(p).is_some_and(|w| Arc::ptr_eq(&w, h))));
+    let at = own.or_else(|| due.by_kind[kind].iter().position(|p| whose(p).is_none()))?;
+    due.by_kind[kind].remove(at)
+}
+
+/// The retire thread: resets the allocators handed over and keeps them.
+fn retire() {
+    RETIRING.with(|r| r.set(true));
+    loop {
+        let next = {
+            let mut due = due();
+            loop {
+                let [direct, copy] = &mut due.by_kind;
+                if let Some(next) = direct.pop_front().or_else(|| copy.pop_front()) {
+                    break next;
+                }
+                due.woken = false;
+                while !due.woken {
+                    due = DUE_READY.wait(due).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        };
+        reset(&next);
+        park(next);
+    }
+}
+
+/// Keeps a reset allocator for reuse: in the stock of the thread that took
+/// it last, if that thread lives and keeps fewer than [`KEEP`], else in
+/// [`FREE`] up to [`MAX_FREE_ALLOCATORS`] per kind, releasing older excess
+/// allocators back to D3D12.
+fn park(pooled: Arc<Pooled>) {
+    let kind = pooled.kind;
+    let home = lock(&pooled).home.as_ref().and_then(Weak::upgrade);
+    if let Some(home) = home {
+        let mut stock = home.stock.lock().unwrap_or_else(|e| e.into_inner());
+        if stock[kind].len() < KEEP {
+            stock[kind].push(pooled);
+            return;
+        }
+    }
     let excess = {
         let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
         free[kind].push(pooled);
@@ -140,6 +289,8 @@ fn free(pooled: Arc<Pooled>) {
 struct Taken {
     frame: u64,
     by_kind: [Vec<Arc<Pooled>>; 2],
+    /// The thread's stock of reset allocators, from its first take.
+    home: Option<Arc<Home>>,
 }
 
 fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
@@ -172,7 +323,7 @@ impl Drop for Taken {
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()] }) };
+    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()], home: None }) };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -194,7 +345,8 @@ fn open_with<T>(
             match found {
                 Some(p) => Ok(p),
                 None => {
-                    let p = take(kind, true)?;
+                    let home = taken.home.get_or_insert_with(Arc::default).clone();
+                    let p = take(kind, Some(&home))?;
                     claim(&p, frame);
                     taken.by_kind[kind].push(p.clone());
                     Ok(p)
@@ -203,7 +355,7 @@ fn open_with<T>(
         })
         .unwrap_or_else(|_| {
             // The thread is ending: one allocator for this list alone.
-            let p = take(kind, false)?;
+            let p = take(kind, None)?;
             claim(&p, frame);
             Ok(p)
         })?;
@@ -226,10 +378,16 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     true
 }
 
-/// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
-/// or by one list alone.
-fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+/// A reset allocator of `kind`, kept or made, taken by a thread (`home`,
+/// its stock) or by one list alone: from the thread's stock, else from
+/// [`FREE`], else one that waits for its reset, reset here.
+fn take(kind: usize, home: Option<&Arc<Home>>) -> windows::core::Result<Arc<Pooled>> {
+    let own = home.and_then(|h| h.stock.lock().unwrap_or_else(|e| e.into_inner())[kind].pop());
+    let kept = own.or_else(|| FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop()).or_else(|| {
+        let back = take_back(kind, home)?;
+        reset(&back);
+        Some(back)
+    });
     let pooled = match kept {
         Some(p) => p,
         None => {
@@ -241,7 +399,11 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             Arc::new(Pooled { allocator, kind, state: Mutex::default() })
         }
     };
-    lock(&pooled).taken = taken;
+    {
+        let mut state = lock(&pooled);
+        state.taken = home.is_some();
+        state.home = home.map(Arc::downgrade);
+    }
     Ok(pooled)
 }
 
