@@ -76,7 +76,7 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
-mod sampler;
+pub mod sampler;
 mod cache_space;
 pub mod shader_cache;
 pub mod shader_replace;

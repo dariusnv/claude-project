@@ -51,6 +51,10 @@ pub enum Target {
     /// The preset of DLSS Ray Reconstruction's model (`larp_gpu::rr::ask_preset`): 0 the
     /// layer's choice by mode, 4 D, 5 E, 6 F.
     RayReconstructionPreset,
+    /// How far the title's texture bias for its upscaler is eased toward none
+    /// (`larp_gpu::sampler::ask_bias_offset`): 0 the title's own, a negative
+    /// number by the render scale, else levels.
+    TextureBias,
     /// The title's vignette in its composite pixel programs
     /// (`larp_shader::emit::set_vignette`): 0 skipped, 1 kept.
     Vignette,
@@ -98,6 +102,7 @@ impl Target {
             Target::Reflex | Target::FrameGeneration | Target::Sharpening => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::RayReconstructionPreset => Some("auto"),
+            Target::TextureBias => Some("game"),
             Target::ReactiveMask | Target::RayReconstruction | Target::Vignette | Target::DepthOfField | Target::HeatHaze | Target::AimVignette | Target::FilmGrain
             | Target::LensFlare | Target::WeatherFix | Target::RainFix | Target::SkipIntro => Some("on"),
         }
@@ -116,6 +121,7 @@ impl Target {
             | Target::Sharpening
             | Target::RayReconstruction
             | Target::RayReconstructionPreset
+            | Target::TextureBias
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::Vignette
@@ -212,7 +218,7 @@ impl Setting {
             // The layer's upscaler is ranked apart (`larp_hle::settings`);
             // the others are a matter of taste, of pacing, or of the work's
             // order on the card, or have no reader.
-            "upscaler" | "upscaler_mode" | "dlss_reactive_mask" | "dlss_sharpening" | "dlss_ray_reconstruction" | "dlss_rr_preset" | "reflex" | "frame_generation" | "scaling_mode" | "taa" | "motion_blur" | "motion_blur_limit"
+            "upscaler" | "upscaler_mode" | "dlss_reactive_mask" | "dlss_sharpening" | "dlss_ray_reconstruction" | "dlss_rr_preset" | "texture_bias" | "reflex" | "frame_generation" | "scaling_mode" | "taa" | "motion_blur" | "motion_blur_limit"
             | "motion_blur_scale" | "gamma" | "sync_interval" | "desired_fps" | "graphics_quality_preset"
             | "async_compute_enabled" | "damage_models_enabled" | "texture_upgrades_a_frame" | "sharpen_intensity"
             | "transfer_queues_enabled" | "texture_level_bias" | "crowd_density" | "traffic_density" | "vignette" | "depth_of_field" | "heat_haze"
@@ -402,6 +408,15 @@ pub const SETTINGS: &[Setting] = &[
         about: "Which of the Ray Reconstruction model's presets answers. Auto asks E at native, ultra quality, quality and balanced and F at performance and ultra performance; left to itself the model takes F at every mode. D, E and F ask that one at every mode. A change makes the feature again at the next frame.",
         target: Target::RayReconstructionPreset,
         choices: &[c("auto", 0.0), c("d", 4.0), c("e", 5.0), c("f", 6.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "texture_bias",
+        page: Page::Picture,
+        label: "Texture bias under the upscaler",
+        about: "The title samples textures sharper while an upscaler runs (by NVIDIA's rule for DLSS: the render scale's levels and one more, -1.58 at quality), which can shimmer in fine patterns. Game keeps the title's bias, as the console has it. Auto eases it by the render scale (to -1 at quality); 0.25 to 1 ease it by that many levels. Never past none. Applies at once.",
+        target: Target::TextureBias,
+        choices: &[c("game", 0.0), c("auto", -1.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)],
         when: When::Now,
     },
     Setting {

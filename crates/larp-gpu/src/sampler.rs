@@ -3,6 +3,10 @@
 //! fields. (Immediate samplers in shader code come decoded with the
 //! translation.)
 
+use std::collections::HashSet;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// The host's anisotropy for a sampler with D3D12 filter `filter` that the
@@ -121,12 +125,66 @@ fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
 /// bias at +0x30 of the description). Left out, every texture is sampled
 /// as the render size would sample it, not the output's, and the upscaler
 /// has a level or two less to work with.
-fn level_bias(first: f32, second: f32) -> f32 {
+///
+/// A negative second is eased toward none by `offset` levels, never past
+/// it ([`ask_bias_offset`]).
+fn level_bias(first: f32, second: f32, offset: f32) -> f32 {
     /// `LOD_BIAS_SEC`'s range: six bits, four of them fraction.
     const SECOND: (f32, f32) = (-2.0, 31.0 / 16.0);
     let number = |v: f32| if v.is_finite() { v } else { 0.0 };
-    let sum = number(first) + number(second).clamp(SECOND.0, SECOND.1);
+    let second = number(second).clamp(SECOND.0, SECOND.1);
+    let second = if second < 0.0 { (second + offset_for(second, offset)).min(0.0) } else { second };
+    let sum = number(first) + second;
     sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
+/// What the upscaler's bias is eased by ([`ask_bias_offset`]): 0 none (the
+/// title's own, the default), negative by the render scale, else levels.
+static OFFSET_BITS: AtomicU32 = AtomicU32::new(0);
+/// The title's sampler slots that hold an upscaler's bias (a negative second
+/// bias), made again when the offset changes.
+static MARKED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+
+/// The levels `second` (negative) is eased by at `offset`. By the render
+/// scale (`offset` negative): the title's second is the scale's levels and
+/// one more, `log2(scale) - 1`; eased by the scale's levels up to one, a
+/// quarter of a level for each 0.585 beyond, and at least 0.58, the
+/// quality mode's, so that native and ultra quality sample no sharper than
+/// quality (GimzzyLarp V5's `auto_offset_for_scale`).
+fn offset_for(second: f32, offset: f32) -> f32 {
+    if offset >= 0.0 {
+        return offset;
+    }
+    let x = (-(second + 1.0)).max(0.0);
+    let v = if x <= 1.0 { x } else { 1.0 + (x - 1.0) * (0.25 / 0.585) };
+    ((v * 100.0).round() / 100.0).max(0.58)
+}
+
+/// Eases the title's texture bias for its upscaler by `offset` levels (0
+/// to 2), or by the render scale where `offset` is negative; 0 keeps the
+/// title's. The title's samplers that hold that bias are made again at once.
+pub fn ask_bias_offset(offset: f32) {
+    let v = if !offset.is_finite() { 0.0 } else if offset < 0.0 { -1.0 } else { offset.min(2.0) };
+    if OFFSET_BITS.swap(v.to_bits(), Relaxed) == v.to_bits() {
+        return;
+    }
+    let handles: Vec<u64> = MARKED.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().copied().collect();
+    for handle in handles {
+        crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+    }
+}
+
+/// The title wrote the console sampler `words` at `handle`: noted if it
+/// holds an upscaler's bias, forgotten if the slot held one before.
+pub(crate) fn written(handle: u64, words: &[u32; 27]) {
+    let second = f32::from_bits(words[12]);
+    let marked = second.is_finite() && second < 0.0;
+    let mut m = MARKED.lock().unwrap_or_else(|e| e.into_inner());
+    if marked {
+        m.get_or_insert_with(HashSet::new).insert(handle);
+    } else if let Some(m) = m.as_mut() {
+        m.remove(&handle);
+    }
 }
 
 /// The console's sampler description (27 words): flags, magnification,
@@ -146,7 +204,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: level_bias(f(11), f(12)),
+        bias: level_bias(f(11), f(12), f32::from_bits(OFFSET_BITS.load(Relaxed))),
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
