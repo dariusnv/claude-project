@@ -255,6 +255,8 @@ pub extern "system" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
 }
 
 extern "system" fn title_unhandled(info: *const c_void) -> i32 {
+    // The process is about to end: the log's queued lines first.
+    larp_core::logging::shutdown();
     match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
         0 => 0, // EXCEPTION_CONTINUE_SEARCH
         filter => {
@@ -272,6 +274,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
     if process as isize == -1 {
         super::gameinput::shutdown();
         super::xgamesave::finish_saves(super::lifecycle::SAVE_DEADLINE);
+        larp_core::logging::shutdown();
     }
     host::terminate_process(process, code)
 }
@@ -497,6 +500,7 @@ mod host {
     }
 
     pub(super) fn abort() -> ! {
+        larp_core::logging::shutdown();
         // SAFETY: see above.
         unsafe { crt_abort() }
     }

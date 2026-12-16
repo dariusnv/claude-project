@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+larp-core.workspace = true
 larp-gpu.workspace = true
 larp-loader.workspace = true
 larp-pe.workspace = true

@@ -98,6 +98,14 @@ enum Console {
 
 fn main() -> Result<()> {
     larp_core::logging::init();
+    // The log's queued lines are written before `main` returns.
+    struct LogGuard;
+    impl Drop for LogGuard {
+        fn drop(&mut self) {
+            larp_core::logging::shutdown();
+        }
+    }
+    let _log = LogGuard;
     let cli = Cli::parse();
     match cli.command {
         Command::Run {

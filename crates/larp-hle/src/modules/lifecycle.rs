@@ -372,6 +372,7 @@ fn end() {
     larp_gpu::pipeline::save_pipeline_cache();
     // A save the title submitted while suspending is written first.
     super::xgamesave::finish_saves(SAVE_DEADLINE);
+    larp_core::logging::shutdown();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

@@ -43,6 +43,7 @@ pub fn stop_rumble_on_console_close() {
         // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
         if ctrl_type <= 2 {
             shutdown();
+            larp_core::logging::shutdown();
         }
         0 // FALSE: continue to default handler after pads are released.
     }
