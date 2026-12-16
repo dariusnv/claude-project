@@ -1163,9 +1163,12 @@ pub(crate) fn left(start: u64, end: u64) {
 /// hash. A record's map is locked for writing while its view is made, so it
 /// is made once; a look that finds its view reads the map under the read
 /// lock.
+/// The kept views of placed memory, in [`SHARDS`] cache-line-isolated maps by
+/// the record's hash. A record's map is locked while its view is made, so it is
+/// made once.
 const SHARDS: usize = 64;
 type Map<T> = HashMap<u64, T, BuildHasherDefault<KeyHasher>>;
-static SHARED: [RwLock<Option<Map<Arc<Kept>>>>; SHARDS] = [const { RwLock::new(None) }; SHARDS];
+static SHARED: [Apart<RwLock<Option<Map<Arc<Kept>>>>>; SHARDS] = [const { Apart(RwLock::new(None)) }; SHARDS];
 /// The views of [`SHARED`] with a range: by the record's words, with the
 /// view. A view is put here and taken out with its map locked, where it is
 /// put into and taken out of the map (the map's lock first, then this one;
@@ -1180,10 +1183,32 @@ fn unranged(key: u64) -> Option<Arc<Kept>> {
 }
 
 /// The map of [`SHARED`] the record `key` is in.
+#[inline]
 fn shard(key: u64) -> &'static RwLock<Option<Map<Arc<Kept>>>> {
     let mut h = KeyHasher::default();
     h.write_u64(key);
-    &SHARED[(h.finish() >> 40) as usize % SHARDS]
+    &SHARED[(h.finish() >> 40) as usize & (SHARDS - 1)]
+}
+
+thread_local! {
+    /// Lock-free per-thread mirror of `(crate::regions::told(), graphics_heap())`
+    /// so [`take_placed`] skips locking `MINE` for every placed texture and
+    /// non-heap buffer view.
+    static HEAP_RUNS_TLS: std::cell::RefCell<(u64, Vec<(u64, u64)>)> =
+        const { std::cell::RefCell::new((u64::MAX, Vec::new())) };
+}
+
+#[inline]
+fn in_graphics_heap_tls(address: u64) -> bool {
+    let told = crate::regions::told();
+    HEAP_RUNS_TLS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.0 != told {
+            cache.0 = told;
+            cache.1 = crate::regions::graphics_heap();
+        }
+        within(&cache.1, address, address.saturating_add(1))
+    })
 }
 
 /// Whether `[start, end)` lies in one of `runs`.
@@ -1690,39 +1715,43 @@ fn is_other(view: &View) -> bool {
 /// `make` made now.
 fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     let key = u64::from(generation) << 32 | u64::from(i);
-    let framed = with_mine(|m| {
-        m.begin();
-        let address = super::placed_address(i, generation)?;
-        if !within(&m.heap, address, address + 1) {
-            return None;
-        }
-        let heap = heap()?;
-        if let Some(f) = m.fallback.get(&key)
-            && heap.owner[f.slot as usize].load(Acquire) == m.set.serial
-        {
-            return Some(Got::Staged(Taken::framed(Arc::as_ptr(f))));
-        }
-        if !make {
-            return Some(Got::Gone);
-        }
-        // Made again in another slot if a change met it (the old one stays
-        // its set's until the set goes).
-        let view = view_at(i, generation)?;
-        let range = range(&view).filter(|r| within(&m.heap, r.0, r.1))?;
-        if !matches!(&view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
-            return None;
-        }
-        Some(match m.frame(heap, view, range) {
-            Ok((framed, _)) => {
-                let taken = Taken::framed(Arc::as_ptr(&framed));
-                m.fallback.insert(key, framed);
-                Got::Staged(taken)
+    if generation >> KIND_SHIFT == PLACED
+        && let Some(address) = super::placed_address(i, generation)
+        && in_graphics_heap_tls(address)
+    {
+        let framed = with_mine(|m| {
+            m.begin();
+            if !within(&m.heap, address, address + 1) {
+                return None;
             }
-            Err(got) => got,
-        })
-    });
-    if let Some(got) = framed {
-        return got;
+            let heap = heap()?;
+            if let Some(f) = m.fallback.get(&key)
+                && heap.owner[f.slot as usize].load(Acquire) == m.set.serial
+            {
+                return Some(Got::Staged(Taken::framed(Arc::as_ptr(f))));
+            }
+            if !make {
+                return Some(Got::Gone);
+            }
+            // Made again in another slot if a change met it (the old one stays
+            // its set's until the set goes).
+            let view = view_at(i, generation)?;
+            let range = range(&view).filter(|r| within(&m.heap, r.0, r.1))?;
+            if !matches!(&view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
+                return None;
+            }
+            Some(match m.frame(heap, view, range) {
+                Ok((framed, _)) => {
+                    let taken = Taken::framed(Arc::as_ptr(&framed));
+                    m.fallback.insert(key, framed);
+                    Got::Staged(taken)
+                }
+                Err(got) => got,
+            })
+        });
+        if let Some(got) = framed {
+            return got;
+        }
     }
     // (A placed texture, or a view that runs past the heap: kept across
     // frames, by address.)
