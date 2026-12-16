@@ -977,13 +977,13 @@ fn make_here(p: &Pending) {
 static HERE_NOW: AtomicU64 = AtomicU64::new(0);
 
 /// Waits until `p` is made or `left` has passed. At each wake the worker
-/// making it, once one has taken it, is raised to normal priority
+/// making it, once one has taken it, is raised above normal priority
 /// ([`boost_maker`]), outside `DONE`'s lock; `made` is looked at under the
 /// lock before each wait, and set before the lock is taken to notify, so no
 /// notification is missed. A pipeline still queued when the wait begins has
 /// no maker to raise, and the next wake may be its own completion: the
-/// worker that takes it raises itself then, the ask being made before
-/// ([`boost_on_pop`]).
+/// worker that takes it raises itself to normal then, the ask being made
+/// before ([`boost_on_pop`]).
 fn until_made(p: &Pending, left: Duration) {
     until_made_in(p, left, &DONE, boost_maker);
 }
@@ -1642,17 +1642,22 @@ const BOOSTABLE: usize = 64;
 static WORKER_HANDLES: [AtomicUsize; BOOSTABLE] = [const { AtomicUsize::new(0) }; BOOSTABLE];
 
 /// Boost state per worker in [`BOOSTED`]: unboosted, provisionally
-/// checking ownership under [`PRIORITY_LOCKS`], or raised to normal priority.
-/// Separating `BOOST_CHECKING` from `BOOST_RAISED` keeps `after_made`
+/// checking ownership under [`PRIORITY_LOCKS`], raised to normal priority
+/// (it took a pipeline a draw had asked for, [`boost_on_pop`]), or raised
+/// above normal (a thread waits for the pipeline it makes, [`boost_maker`]).
+/// In rising order: a raise is skipped only by a worker marked that high
+/// already, so a waiter still raises one that raised itself to normal.
+/// Separating `BOOST_CHECKING` from the raised marks keeps `after_made`
 /// lock-free when unboosted without letting a stale waiter's provisional
 /// check make a live waiter (or `boost_on_pop`) skip raising on its
 /// lock-free fast path.
 const BOOST_NONE: u8 = 0;
 const BOOST_CHECKING: u8 = 1;
 const BOOST_RAISED: u8 = 2;
+const BOOST_WAITED: u8 = 3;
 
-/// Workers raised to normal priority by a thread waiting for the pipeline
-/// they make ([`boost_maker`]), until they set themselves back
+/// Workers raised for the pipeline they make ([`boost_on_pop`],
+/// [`boost_maker`]), until they set themselves back
 /// ([`after_made`]). Set and cleared only under the worker's lock
 /// ([`PRIORITY_LOCKS`]); read without it only to skip taking it.
 static BOOSTED: [AtomicU8; BOOSTABLE] = [const { AtomicU8::new(BOOST_NONE) }; BOOSTABLE];
@@ -1715,10 +1720,11 @@ fn boost_target(maker: u32, made: bool) -> Option<usize> {
     (!made && i < BOOSTABLE).then_some(i)
 }
 
-/// Raises a worker (`raise`) and marks it raised (`mark`), under its lock
-/// (`lock`), if it is not marked yet and still makes the pipeline the raise
-/// is for (`still_making`): whether it raised it. A `raise` that fails
-/// (false) leaves it unmarked. Once at most, never retried: the worker
+/// Raises a worker (`raise`) and marks it raised to `level` (`mark`,
+/// [`BOOST_RAISED`] or [`BOOST_WAITED`]), under its lock (`lock`), if it is
+/// not marked that high yet and still makes the pipeline the raise is for
+/// (`still_making`): whether it raised it. A `raise` that fails (false)
+/// leaves the mark as it was. Once at most a level, never retried: the worker
 /// clears the mark and sets itself back only under the same lock
 /// ([`after_made`], [`set_own_priority`]), so no raise lands unmarked after
 /// it set itself back, and none outlasts the pipeline it was for.
@@ -1728,28 +1734,35 @@ fn boost_target(maker: u32, made: bool) -> Option<usize> {
 /// ([`after_made`]), all sequentially consistent: either the worker sees
 /// `!= BOOST_NONE` and waits for the lock to clear it, or `still_making`
 /// sees the pipeline given up and the mark returns to `BOOST_NONE` with no
-/// raise. Because the lock-free fast path only skips on `BOOST_RAISED`, a
-/// stale waiter checking an already-finished pipeline never causes a
-/// concurrent live waiter or `boost_on_pop` to skip raising.
+/// raise (a worker marked raised already takes the lock at [`after_made`]
+/// whatever this stores). Because the lock-free fast path only skips on a
+/// raised mark, a stale waiter checking an already-finished pipeline never
+/// causes a concurrent live waiter or `boost_on_pop` to skip raising.
 fn raise_marked(
     lock: &Mutex<()>,
     mark: &AtomicU8,
+    level: u8,
     still_making: impl FnOnce() -> bool,
     raise: impl FnOnce() -> bool,
 ) -> bool {
-    if mark.load(Ordering::Acquire) == BOOST_RAISED {
+    if mark.load(Ordering::Acquire) >= level {
         return false;
     }
     let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if mark.load(Ordering::Relaxed) == BOOST_RAISED {
+    // Unboosted or raised to normal: the checking mark is only ever set
+    // and replaced under this lock.
+    let before = mark.load(Ordering::Relaxed);
+    if before >= level {
         return false;
     }
-    mark.store(BOOST_CHECKING, Ordering::SeqCst);
+    if before == BOOST_NONE {
+        mark.store(BOOST_CHECKING, Ordering::SeqCst);
+    }
     if still_making() && raise() {
-        mark.store(BOOST_RAISED, Ordering::SeqCst);
+        mark.store(level, Ordering::SeqCst);
         return true;
     }
-    mark.store(BOOST_NONE, Ordering::SeqCst);
+    mark.store(before, Ordering::SeqCst);
     false
 }
 
@@ -1763,7 +1776,7 @@ fn after_made(lock: &Mutex<()>, mark: &AtomicU8, raised: Option<bool>) -> Option
         return raised;
     }
     let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if mark.swap(BOOST_NONE, Ordering::SeqCst) == BOOST_RAISED { None } else { raised }
+    if mark.swap(BOOST_NONE, Ordering::SeqCst) >= BOOST_RAISED { None } else { raised }
 }
 
 /// Sets a worker's own priority (`set`, normal if true) to `want` for its
@@ -1782,7 +1795,7 @@ fn set_own_priority(
         return raised;
     }
     let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if mark.load(Ordering::Relaxed) == BOOST_RAISED {
+    if mark.load(Ordering::Relaxed) >= BOOST_RAISED {
         return raised;
     }
     set(want);
@@ -1791,11 +1804,11 @@ fn set_own_priority(
 
 /// Raises a worker that just took `p` ([`Queue::pop`]) itself (`raise`), if
 /// a draw asked for `p` before ([`ready`] marks the ask before it queues it,
-/// under the queue's lock): whether it did ([`raise_marked`]). A thread that
-/// waits for `p` and looks at its maker later ([`boost_maker`]) finds it
-/// marked and leaves it.
+/// under the queue's lock): whether it did ([`raise_marked`]). To normal
+/// only: a thread that waits for `p` and looks at its maker later
+/// ([`boost_maker`]) raises it the rest of the way.
 fn boost_on_pop(lock: &Mutex<()>, mark: &AtomicU8, p: &Pending, raise: impl FnOnce() -> bool) -> bool {
-    p.asked.load(Ordering::Relaxed) != u64::MAX && raise_marked(lock, mark, || true, raise)
+    p.asked.load(Ordering::Relaxed) != u64::MAX && raise_marked(lock, mark, BOOST_RAISED, || true, raise)
 }
 
 /// Raises the worker making `p` (`raise`, given its index), through its
@@ -1806,22 +1819,25 @@ fn boost_maker_in(p: &Pending, locks: &[Mutex<()>], marks: &[AtomicU8], raise: i
     let target = || boost_target(p.maker.load(Ordering::SeqCst), p.made.is_some());
     let Some(i) = target() else { return false };
     let (Some(lock), Some(mark)) = (locks.get(i), marks.get(i)) else { return false };
-    raise_marked(lock, mark, || target() == Some(i), || raise(i))
+    raise_marked(lock, mark, BOOST_WAITED, || target() == Some(i), || raise(i))
 }
 
-/// Raises the worker making `p` to normal priority, for a thread that waits
-/// for it: a below-normal worker is otherwise preempted by the title's own
-/// threads while the title's render thread waits on it (priority
-/// inversion). Once per worker until it sets itself back ([`after_made`]);
-/// never one that is done with `p` ([`boost_maker_in`]).
+/// Raises the worker making `p` above normal priority, for a thread that
+/// waits for it: a below-normal worker is otherwise preempted by the
+/// title's own threads while the title's render thread waits on it
+/// (priority inversion), and one at normal still takes turns with the
+/// storage workers and the title's loading threads, which are busiest
+/// while the world streams in at speed. Once per worker until it sets
+/// itself back ([`after_made`]); never one that is done with `p`
+/// ([`boost_maker_in`]).
 fn boost_maker(p: &Pending) {
     boost_maker_in(p, &PRIORITY_LOCKS, &BOOSTED, |i| {
         let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
         // SAFETY: a handle of ours with the right to set the priority, never closed.
         handle != 0
             && unsafe {
-                use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
-                SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) != 0
+                use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+                SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_ABOVE_NORMAL) != 0
             }
     });
 }
