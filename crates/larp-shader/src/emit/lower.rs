@@ -7932,7 +7932,6 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
-        let c = self.cur;
         // Between two constants that are numbers, a clamp: the maximum with the lower,
         // then the minimum with the upper. A NaN gives the lower constant here as below
         // (the least of the three: FMax and FMin pass the operand that is a number).
@@ -7951,17 +7950,16 @@ impl<'a> Lower<'a> {
             let raised = self.binary(35, v, lower);
             return self.binary(36, raised, upper);
         }
-        let lo = self.binary(36, a, b);
-        let hi = self.binary(35, a, b);
-        let t = self.binary(36, hi, third);
-        let median = self.binary(35, lo, t);
-        let least = self.binary(36, lo, third);
-        let nan_a = self.is_nan_f32(a);
-        let nan_b = self.is_nan_f32(b);
-        let nan_3 = self.is_nan_f32(third);
-        let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
-        let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
-        self.s.m.select(c, nan, least, median)
+        // The least of the three pairwise maxima: the median of three numbers, in five
+        // operations and no test. A NaN among them drops out of the two maxima it is in,
+        // which are then the other two operands, and the third maximum is the greater of
+        // those: the least of the three is the smaller number, the minimum the hardware
+        // gives. Two NaNs give the one number, three give NaN.
+        let ab = self.binary(35, a, b);
+        let ac = self.binary(35, a, third);
+        let bc = self.binary(35, b, third);
+        let least = self.binary(36, ab, ac);
+        self.binary(36, least, bc)
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
