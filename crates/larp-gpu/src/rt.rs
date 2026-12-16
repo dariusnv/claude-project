@@ -465,6 +465,9 @@ struct Structure {
     top: bool,
     /// Built with `ALLOW_UPDATE`.
     updatable: bool,
+    /// The title's build flags it was built with (`PERFORM_UPDATE` apart): its updates repeat
+    /// them, as D3D12 requires of an update. A copy keeps its source's.
+    flags: u32,
     /// A top level: the bottom levels alive when it was built (what its instances may name).
     holds: Option<Arc<Holds>>,
     /// A bottom level's copy of its positions, a top level's instance
@@ -2022,7 +2025,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                         None => (from.updatable, from.compactable, from.compacted.clone(), from.updated.clone()),
                     };
                     let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
-                    let indices = from.indices.clone();
+                    let (indices, flags) = (from.indices.clone(), from.flags);
                     let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
                     // The copy's positions: the destination's own range again where it holds
                     // them, else a new one.
@@ -2037,7 +2040,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                         Err(refused(m, dest))
                     } else {
                         Ok((
-                            (from_gpu, top, holds, indices),
+                            (from_gpu, top, holds, indices, flags),
                             (updatable, compactable, compacted, updated),
                             (from_resource, from_span, from_range, ranges, range),
                         ))
@@ -2046,7 +2049,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             }
         };
         let Ok((
-            (from_gpu, top, holds, indices),
+            (from_gpu, top, holds, indices, flags),
             (updatable, compactable, compacted, updated),
             (from_resource, from_span, from_range, ranges, range),
         )) = taken
@@ -2106,6 +2109,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 span,
                 top,
                 updatable,
+                flags,
                 holds,
                 range,
                 ranges,
@@ -2950,18 +2954,35 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                     s.lease.clone(),
                     s.range.as_ref().map(|r| r.len),
                     s.compactable,
+                    s.flags,
                 )
             });
             let mapped_copy = mapped.as_ref().and_then(|s| Some((s.4, s.6?)));
             let mut flags = job.flags;
             let update = flags & 0x20 != 0;
-            if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
-                flags &= !0x20;
+            // An update runs with the flags its structure was built with: D3D12 requires an
+            // update to repeat its build's flags, and with others what the card does is
+            // undefined. The title's own updates repeat them; a structure the layer built from
+            // other inputs than the title's update names (a rehydrate's, from the stored
+            // descriptions) is where the two differ. The sizes are then those of the build's
+            // flags too.
+            let mut info = job.info;
+            match mapped.as_ref().filter(|s| update && s.0 == job.top && s.1) {
+                Some(s) => {
+                    if s.8 != flags & !0x20 {
+                        let stand_in = if job.top && job.count > 0 { ready.empty_gpu } else { 0 };
+                        info = prebuild_info(
+                            &ready.device,
+                            &host_inputs(job.top, s.8, job.count, &job.geometries, stand_in),
+                        );
+                    }
+                    flags = s.8 | 0x20;
+                }
+                None => flags &= !0x20,
             }
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.0.GetGPUVirtualAddress() });
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
-            let info = job.info;
             let updating = flags & 0x20 != 0;
             // An update leaves its structure as compactable as it was (a compacted one is not
             // compacted again, [`copied`]) unless the title asks its size; it is given a size
@@ -3134,6 +3155,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                     span,
                     top: job.top,
                     updatable: flags & 0x1 != 0,
+                    flags: flags & !0x20,
                     holds,
                     range,
                     ranges,
