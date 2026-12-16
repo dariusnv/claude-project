@@ -927,9 +927,8 @@ extern "system" fn present(
             // SAFETY: each plane lists `count` resources.
             .filter_map(|plane| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
-        let reflex = crate::reflex::present_begin();
         host.present(&texture, &over);
-        crate::reflex::present_end(reflex);
+        crate::reflex::frame_presented();
     }
     drop(time);
     crate::perf::frame();

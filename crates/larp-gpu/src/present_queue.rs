@@ -151,8 +151,10 @@ impl PresentQueue {
         if let Err(e) = made {
             crate::host::fail(format_args!("{FAILED} ({e})"));
         }
+        let frame = crate::reflex::present_start();
         // SAFETY: the caller's swap chain, made on this queue.
         let _ = unsafe { swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING) };
+        crate::reflex::present_end(frame);
         let value = *sent;
         drop(sent);
         self.passed();

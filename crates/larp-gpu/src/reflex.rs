@@ -15,10 +15,13 @@
 //!   thread: the tick runs the job graph that reads the pads, updates the
 //!   game, then waits for the render thread and builds the frame's draws.
 //! - The submission begins where the title's submit thread begins a frame
-//!   (the origin event, [`crate::frame`]) and ends at its present; the
-//!   present's markers stand around the layer's present of it. With frame
-//!   generation that is where the frame is handed over: the driver puts the
-//!   number on the swap chain's next present, whichever picture that shows.
+//!   (the origin event, [`crate::frame`]) and ends where the list that
+//!   makes the picture to show has been sent to the card
+//!   ([`submit_end`]); the present's markers stand around the swap chain's
+//!   `Present` alone ([`present_start`]), the first one after that. With
+//!   frame generation that is the first picture shown of the frame,
+//!   whichever thread shows it; the pictures the pacer shows after it carry
+//!   no markers.
 //!
 //! A frame's present takes a number of its own, carried from the render
 //! thread to the present:
@@ -199,6 +202,9 @@ fn give(wanted: u8) {
             }
         }
     };
+    // The frames numbered so far were begun under the mode of before: none
+    // of their markers goes to the driver under this one ([`mark`]).
+    STALE.store(LAST.load(Relaxed), Relaxed);
     ACTIVE.store(active, Relaxed);
     GIVEN.store(wanted, Relaxed);
 }
@@ -273,7 +279,18 @@ fn submitting() -> std::sync::MutexGuard<'static, Submitting> {
     SUBMITTING.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The last frame numbered when the mode was last given to the driver
+/// ([`give`]): a frame up to it has no more markers.
+static STALE: AtomicU64 = AtomicU64::new(0);
+
+/// The frame whose submission has ended and whose present has not begun
+/// ([`submit_end`], [`present_start`]); 0 for none.
+static TO_PRESENT: AtomicU64 = AtomicU64::new(0);
+
 fn mark(api: &Api, frame: u64, kind: Kind) {
+    if frame <= STALE.load(Relaxed) {
+        return;
+    }
     let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
     // SAFETY: the host device and a structure of the version it names.
     unsafe { (api.marker)(api.device as *mut c_void, &mut marker) };
@@ -353,17 +370,51 @@ pub(crate) fn submit_begin() {
     mark(api, frame, Kind::SubmitStart);
 }
 
-/// The title presents: the frame its submission ends and its present
-/// begins with, for [`present_end`]; 0 without the mode.
-pub(crate) fn present_begin() -> u64 {
-    let Some(api) = api() else { return 0 };
+/// The list that makes the picture the title presents has been sent to
+/// the card: the frame's submission ends, and the swap chain's next
+/// `Present` is the frame's ([`present_start`]). Before, both markers stood
+/// ahead of the layer's whole present, which records that list and sends
+/// it: the driver saw a submission that ended before its last list was
+/// there and a present that held recording and sending.
+pub(crate) fn submit_end() {
+    let Some(api) = api() else { return };
     let frame = submitting().current.take().unwrap_or_else(number);
     mark(api, frame, Kind::SubmitEnd);
-    mark(api, frame, Kind::PresentStart);
+    TO_PRESENT.store(frame, Relaxed);
+}
+
+/// The title's present has returned: a frame whose submission was not
+/// ended on the way (no picture was sent: no window, or none it could be
+/// shown in) ends here, with no present.
+pub(crate) fn frame_presented() {
+    if !ACTIVE.load(Relaxed) {
+        return;
+    }
+    let open = submitting().current.take();
+    if let Some(frame) = open
+        && let Some(api) = api()
+    {
+        mark(api, frame, Kind::SubmitEnd);
+    }
+}
+
+/// The swap chain is about to be presented, by any thread: the frame whose
+/// present this is, for [`present_end`]; 0 for a present that is no frame's
+/// first (a picture of frame generation's pacer) and without the mode.
+pub(crate) fn present_start() -> u64 {
+    if TO_PRESENT.load(Relaxed) == 0 {
+        return 0;
+    }
+    let frame = TO_PRESENT.swap(0, Relaxed);
+    if frame != 0
+        && let Some(api) = api()
+    {
+        mark(api, frame, Kind::PresentStart);
+    }
     frame
 }
 
-/// The present [`present_begin`] opened has been made.
+/// The present [`present_start`] opened has been made.
 pub(crate) fn present_end(frame: u64) {
     if frame != 0
         && let Some(api) = api()

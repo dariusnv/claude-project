@@ -1646,6 +1646,11 @@ pub(crate) fn present(
     // own queue may still read.
     host.behind_presents();
     let (number, read_until) = host.fly_own(own, textures);
+    // The list that makes the frame's pictures is sent: its submission ends
+    // here, and the first picture shown from now is its present
+    // (`crate::reflex`); the last frame's picture, shown above where it
+    // still waited, was not.
+    crate::reflex::submit_end();
     p.lists[i].1 = number;
     p.written = read_until;
     READ_UNTIL.fetch_max(read_until, SeqCst);

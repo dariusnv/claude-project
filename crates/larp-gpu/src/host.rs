@@ -7835,9 +7835,11 @@ impl Host {
         let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // (Behind every call lined up for the queue, `crate::calls`.)
         crate::calls::drain();
+        let frame = crate::reflex::present_start();
         // SAFETY: the caller's swap chain, whose current buffer a list on
         // the queue has written.
         let _ = unsafe { swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING) };
+        crate::reflex::present_end(frame);
     }
 
     /// Runs [`sweep`] outside `self.submitted.lock()` before a submission starts:
@@ -10967,6 +10969,9 @@ impl Host {
                     None
                 }
             };
+            // The frame's last list is sent: its submission ends here, and
+            // the present below is its own (`crate::reflex`).
+            crate::reflex::submit_end();
             match crate::present_queue::get() {
                 // The swap chain's queue waits for the list and presents.
                 Some(own) => {
@@ -10975,7 +10980,9 @@ impl Host {
                 None => {
                     // (Behind every call lined up for the queue, `crate::calls`.)
                     crate::calls::drain();
+                    let frame = crate::reflex::present_start();
                     let _ = p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
+                    crate::reflex::present_end(frame);
                 }
             }
             let now = std::time::Instant::now();
