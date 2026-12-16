@@ -56,6 +56,12 @@ On NVIDIA this is almost always the driver's shader heap, 512 MiB by default, fi
 
 `larp.exe nv-profile` without `--mb` shows whether the setting applies to `larp.exe`. It should say 2048 MiB, not the driver's 512.
 
+larp also looks at this setting at every start. If it is missing or under 1024 MiB (after a clean driver install, or when `larp.exe` was renamed), the log has a warning and the same line shows on the screen for 15 seconds shortly after the game's first frames. larp does not change the setting itself.
+
+## Low on memory at the start
+
+If the Windows page file has a fixed size and less than 31 GiB of memory is left to give when the game starts, the log has a warning that begins with `Low on memory`, and the same line shows on the screen for 15 seconds. A session takes about that much; with less the game loads pipelines and textures more slowly and can run out of memory. Set the page file to "System managed size" in Windows (System, Advanced system settings, Performance, Advanced, Virtual memory) and restart, or close other programs. larp does not change the setting itself.
+
 ## DLSS is not used
 
 If the log has a line `dlss           not used: <reason>` at start, the game runs its own upscaler instead; without that line DLSS is in use. Common reasons:

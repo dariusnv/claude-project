@@ -335,6 +335,19 @@ fn describe(value: Option<u32>) -> String {
     }
 }
 
+/// The shader heap the driver's settings give this executable, for the
+/// check at a game's start (`crate::startcheck`): `Some(None)` if it is in
+/// no profile or its profile does not set the heap (the driver's 512 MiB).
+/// `None` if the settings cannot be read (no NVIDIA driver, a driver
+/// without these functions): there is then nothing to say. Reads only.
+pub fn heap_at_start() -> Option<Option<u32>> {
+    let drs = Drs::open().ok()?;
+    match drs.profile_of(&own_name()).ok()? {
+        Some((handle, _)) => drs.heap(handle).ok(),
+        None => Some(None),
+    }
+}
+
 pub fn status(exes: &[String]) -> Result<()> {
     let drs = Drs::open()?;
     for exe in exes {

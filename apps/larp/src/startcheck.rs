@@ -10,13 +10,22 @@
 //!   fablinoo/kelvaroq@0.3.1-test.46, `launcher/src/launcher/CommitAdvice.cs`
 //!   (GPL-3.0-or-later, the Kelvaroq contributors): its check before each
 //!   game, without its offer to change the setting.
+//! * The NVIDIA driver's shader heap for this executable
+//!   ([`shader_heap`]): `larp.exe nv-profile --mb` sets it once, and a clean
+//!   driver install or an executable under another name silently brings
+//!   back the driver's 512 MiB, which fills up and ends the game with
+//!   `0x887A0005`. From the same source, `launcher/src/launcher/NvProfile.cs`
+//!   and `launcher/docs/nvidia-profile.md`: its check before each game. It
+//!   applies the profile again when it is lost; here that stays with the
+//!   owner (it needs administrator rights, and this PC's driver settings
+//!   are theirs).
 
 /// The commit a session needs to find available at its start.
 const SESSION_BYTES: u64 = 31 << 30;
 
 /// Runs the checks and gives what they found to the log and the screen.
 pub fn run() {
-    let warnings: Vec<String> = [commit_room()].into_iter().flatten().collect();
+    let warnings: Vec<String> = [commit_room(), shader_heap()].into_iter().flatten().collect();
     for warning in &warnings {
         tracing::warn!("{warning}");
     }
@@ -36,6 +45,26 @@ fn commit_room() -> Option<String> {
             fixed >> 30,
             available >> 30,
             SESSION_BYTES >> 30
+        )
+    })
+}
+
+/// The least shader heap a session holds out with (what `nv-profile --mb
+/// 1024` sets, for cards of 8 to 10 GB).
+const HEAP_BYTES: u32 = 1 << 30;
+
+/// The warning for a shader heap the driver's settings do not raise for
+/// this executable.
+fn shader_heap() -> Option<String> {
+    let heap = crate::nvprofile::heap_at_start()?;
+    (heap.unwrap_or(0) < HEAP_BYTES).then(|| {
+        let now = match heap {
+            Some(bytes) => format!("{} MiB", bytes >> 20),
+            None => "not set, the driver's 512 MiB".to_owned(),
+        };
+        format!(
+            "NVIDIA shader heap for {}: {now}. The game may end with 0x887A0005: run 2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat as administrator.",
+            crate::nvprofile::own_name()
         )
     })
 }
