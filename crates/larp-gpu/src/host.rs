@@ -10827,6 +10827,24 @@ impl Host {
             .map(|(b, _)| b)
     }
 
+    /// [`Host::uav_buffer`] as a piece of a heap of ours that there is
+    /// (`crate::heaps::buffer_existing`): placed, with no memory made by the
+    /// kernel, and not zeroed (it holds what the buffer before it held), for
+    /// a taker that writes every byte before it is read. `None` where no
+    /// heap has the piece: no heap is made for it and nothing is committed.
+    pub(crate) fn uav_buffer_existing(&self, size: u64) -> Option<ID3D12Resource> {
+        match crate::heaps::buffer_existing(
+            &self.device,
+            crate::heaps::Kind::Card,
+            size,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ) {
+            crate::heaps::Existing::Placed(buffer) => Some(buffer),
+            crate::heaps::Existing::NoRoom | crate::heaps::Existing::Failed => None,
+        }
+    }
+
     /// [`Host::uav_buffer`] whose memory the host need not zero
     /// (`D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`: "committed resources and heaps
     /// are almost always zeroed upon creation", which the flag lets it leave

@@ -136,6 +136,11 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Of a buffer object's copy: `buffer` is a piece of a heap of ours
+    /// (`crate::heaps`), which holds what the buffer before it held, not
+    /// zeros: its first upload writes it to its end
+    /// ([`Shadow::first_upload`]).
+    unzeroed: bool,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -1848,6 +1853,7 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            unzeroed: false,
             readback: None,
             held: Default::default(),
             slab: None,
@@ -2044,9 +2050,19 @@ impl Shadow {
     /// placed with other copies (`crate::ownedslab`: up to 1 MiB with the
     /// copies of memory the GPU owns, up to 32 MiB in the larger heaps), in
     /// a range never placed before, so zeroed as a committed buffer is, and
-    /// with the same description and state (`Host::uav_buffer_from`); else,
-    /// or where there is no room, it is committed, as before.
-    fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
+    /// with the same description and state (`Host::uav_buffer_from`).
+    ///
+    /// Else, or where there is no room (the heap placed in is full and the
+    /// next is not made: not yet, or the card's budget or the bound of the
+    /// heaps kept refuses it), it was committed: a call into the kernel of 3
+    /// to 50 ms on the recording thread whose bind asked for the copy. With
+    /// `piece` it is then a piece of a heap in the card's memory that there
+    /// is (`Host::uav_buffer_existing`), placed with no such call. A piece
+    /// is not zeroed, so the copy's first upload, which goes ahead of the
+    /// first submission that can name it, writes the buffer to its end
+    /// ([`Shadow::first_upload`]): every byte of it reads as the committed
+    /// one's did. With no piece free it is committed, as before.
+    fn uploaded_copy(object: Arc<crate::bufobj::Object>, piece: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
@@ -2060,14 +2076,12 @@ impl Shadow {
         } else {
             None
         };
-        let buffer = match placed {
-            Some(buffer) => {
-                buffer
-            }
-            None => {
-                let buffer = host.uav_buffer(size)?;
-                buffer
-            }
+        let (buffer, unzeroed) = match placed {
+            Some(buffer) => (buffer, false),
+            None => match piece.then(|| host.uav_buffer_existing(size)).flatten() {
+                Some(buffer) => (buffer, true),
+                None => (host.uav_buffer(size)?, false),
+            },
         };
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2075,8 +2089,17 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.unzeroed = unzeroed;
         shadow.slab = slab;
         Some(shadow)
+    }
+
+    /// The bytes of the copy's first upload ([`first_sends`]): the title's,
+    /// and for a copy in a piece that is not zeroed (`unzeroed`) zeros from
+    /// there to the buffer's end (its size on 64 KiB), which a view may read
+    /// ([`Shadow::room`]) and a zeroed buffer holds as zeros.
+    fn first_upload(&self) -> u64 {
+        if self.unzeroed { self.len.next_multiple_of(1 << 16) } else { self.len }
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -3980,7 +4003,7 @@ fn owned_upload(shadow: &Arc<Shadow>) {
                 drop(sends);
                 let send = match parts {
                     Some(parts) => owned_parts(piece, shadow, last.bytes.as_deref().unwrap_or_default(), parts),
-                    None => owned_bytes(piece, shadow),
+                    None => owned_bytes(piece, shadow, shadow.len),
                 };
                 queue_send(OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()), send);
                 // (Made for another length: dropped unlocked.)
@@ -4017,15 +4040,16 @@ fn no_upload(shadow: &Shadow) {
 }
 
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
-/// piece of upload memory cut in that same section (`piece`, of
-/// `shadow.len` bytes at least): the bytes are read and the upload queued
-/// with the lock held throughout (a copy's first use, [`first_sends`]).
+/// piece of upload memory cut in that same section (`piece`, of the bytes
+/// of the copy's first upload at least, [`Shadow::first_upload`]): the bytes
+/// are read and the upload queued with the lock held throughout (a copy's
+/// first use, [`first_sends`]).
 fn owned_upload_held(
     sends: std::sync::MutexGuard<'static, Sends>,
     piece: crate::staging::Piece,
     shadow: &Arc<Shadow>,
 ) {
-    let send = owned_bytes(piece, shadow);
+    let send = owned_bytes(piece, shadow, shadow.first_upload());
     queue_send(sends, send);
 }
 
@@ -4037,12 +4061,14 @@ fn queue_send(mut sends: std::sync::MutexGuard<'static, Sends>, send: OwnedSend)
 }
 
 /// The bytes of title memory under the copy `shadow`, now, read into
-/// `piece` (of `shadow.len` bytes at least): the upload to queue.
-fn owned_bytes(piece: crate::staging::Piece, shadow: &Arc<Shadow>) -> OwnedSend {
-    let len = shadow.len;
+/// `piece` (of `len` bytes at least, `shadow.len` or more), and zeros from
+/// them to `len` (a copy's first upload, [`Shadow::first_upload`]): the
+/// upload to queue.
+fn owned_bytes(piece: crate::staging::Piece, shadow: &Arc<Shadow>, len: u64) -> OwnedSend {
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
-    let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    let (into, past) = unsafe { std::slice::from_raw_parts_mut(data, len as usize) }.split_at_mut(shadow.len as usize);
+    past.fill(0);
     match &shadow.uploaded {
         Some(_) => {
             if !crate::host::read_title(shadow.start as *const u8, into) {
@@ -4415,8 +4441,8 @@ fn lookup(address: u64, end: u64) -> Option<Arc<Shadow>> {
         };
         let bytes = seen.end - key.0;
         // Made with no lock held.
-        let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
+        let mut copy = match plan {
+            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object, true)?),
             Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
             Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
                 Some(fed) => fed,
@@ -4459,7 +4485,7 @@ fn lookup(address: u64, end: u64) -> Option<Arc<Shadow>> {
                 // yet): a close's upload of it, once it is found, takes it
                 // before [`OWNED_SENDS`] too.
                 let order = copy.upload_order.lock().unwrap_or_else(|e| e.into_inner());
-                match first_sends(copy.len, &mut upload) {
+                match first_sends(copy.first_upload(), &mut upload) {
                     Ok(sends) => Some((order, sends)),
                     Err(want) => {
                         // Nothing stored: the locks let go while it is made.
@@ -4468,7 +4494,17 @@ fn lookup(address: u64, end: u64) -> Option<Arc<Shadow>> {
                         drop(upload.take());
                         match want.make() {
                             Some(made) => upload = Some(made),
-                            None => no_memory = true,
+                            None => {
+                                no_memory = true;
+                                // Stored with no upload, a piece that is not
+                                // zeroed would show what it held before: a
+                                // zeroed buffer in its place, as before.
+                                if copy.unzeroed
+                                    && let Some(object) = copy.uploaded.clone()
+                                {
+                                    lost(std::mem::replace(&mut copy, Arc::new(Shadow::uploaded_copy(object, false)?)));
+                                }
+                            }
                         }
                         continue;
                     }
