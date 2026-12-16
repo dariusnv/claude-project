@@ -79,6 +79,7 @@
 //!   nothing the loop makes (`Module::hoist`). The loop then reads the
 //!   table once, not once per turn; the driver's compiler cannot do this
 //!   itself, since it cannot tell that nothing writes the table.
+//! - [`HEAP_SIGN`] and [`TABLE_BASE`]: see `opt/table.rs`.
 //!
 //! Which passes run is `emit::shader_opt()`, part of the translation and so
 //! of the shader cache's key.
@@ -86,6 +87,7 @@
 use std::hash::{Hash, Hasher};
 
 mod guarded_facts;
+mod table;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
@@ -115,8 +117,12 @@ pub const FIXED: u32 = 64;
 pub const FIRST: u32 = 32;
 /// A read of the host's own tables that a loop repeats, done once before the loop.
 pub const HOIST: u32 = 128;
+/// A heap word's top bit tested by a signed compare (`opt/table.rs`).
+pub const HEAP_SIGN: u32 = 256;
+/// Table addresses of one base in a block share its shift (`opt/table.rs`).
+pub const TABLE_BASE: u32 = 512;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | HEAP_SIGN | TABLE_BASE;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -669,6 +675,9 @@ impl Module {
             self.merge(passes);
         }
         if passes & DEAD != 0 {
+            if passes & (HEAP_SIGN | TABLE_BASE) != 0 {
+                self.table_words(passes);
+            }
             self.drop_dead();
             self.dedup_barriers();
         }
