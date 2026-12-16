@@ -423,6 +423,7 @@ fn run_line() {
     // A submission's lists reach the card when this thread has run: it is
     // on the frame's path, as the threads that land flights are.
     crate::host::frame_priority();
+    crate::host::priority::enter();
     let mut batch: Vec<Call> = Vec::with_capacity(64);
     loop {
         LINE.take(&mut batch, SPIN);

@@ -585,6 +585,7 @@ impl Spans {
 }
 
 mod copy_plan;
+pub(crate) mod priority;
 mod copy_stream;
 mod record;
 
@@ -4996,6 +4997,7 @@ fn lander() {
 /// hold). It never ends; the process ends it.
 fn late_helper() {
     frame_priority();
+    priority::enter();
     loop {
         {
             let mut line = line();
@@ -5067,6 +5069,7 @@ fn relay_worker() {
         return;
     };
     frame_priority();
+    priority::enter();
     // SAFETY: a plain event of our own.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
