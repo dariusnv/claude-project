@@ -33,6 +33,10 @@
 //! freed (the cascade shadows' shader instance, for one). Raised on the
 //! render thread at its frame's begin, the request is there at the first test.
 //!
+//! The DLSS feature outlives the context it was made for: the next
+//! context takes it where it fits ([`KEPT`]), so a reset that changes
+//! neither the sizes nor the context's flags makes no feature.
+//!
 //! NGX is called by function pointer from the driver's core library
 //! (`_nvngx.dll`), not linked: nothing of NVIDIA's is part of this program.
 //! Its parameter maps are a C++ interface, called through its table of
@@ -222,6 +226,9 @@ static MOST_TILES: AtomicU64 = AtomicU64::new(0);
 /// Told before the title has the answer. For the rest of the run.
 pub fn render_size_unknown() {
     MOST_TILES.store(u64::MAX, Relaxed);
+    // No context of the title's may come for a kept feature ([`KEPT`]).
+    let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(kept);
 }
 
 /// The most 16-pixel tiles of the title's render size at any time of this
@@ -661,7 +668,21 @@ struct Feature {
     /// Made to find the exposure itself (the context's flag, or a dispatch
     /// without an exposure texture).
     auto_exposure: bool,
+    /// The flags of the context it was made for.
+    flags: u32,
 }
+
+/// The feature of the context the title destroyed last, for the context it
+/// makes next: the title's frame reset destroys its context and makes it
+/// again whatever setting asked for the reset, and a feature made again
+/// there is NGX's creation (its pipelines, its memory released and
+/// allocated again) in the frame that makes every render target again too
+/// (with motion blur turned off in play: a 4.2 s frame, the creation about
+/// eight times as long in it as at the start). The next context's first
+/// dispatch takes it if it fits what is asked, and releases it if not,
+/// before it makes another. Not kept, and let go, once the title is left to
+/// a render size of its own ([`render_size_unknown`]): no context may come.
+static KEPT: Mutex<Option<Arc<Feature>>> = Mutex::new(None);
 
 /// Only the dispatch following a successful evaluation can reproject from
 /// this feature's history. The title's motion vectors span one frame.
@@ -764,7 +785,16 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
-    drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    let ctx = unsafe { Box::from_raw(ctx.cast::<Context>()) };
+    let feature = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let replaced = {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        // (under the lock: `render_size_unknown` stores, then empties)
+        if MOST_TILES.load(Relaxed) == u64::MAX { feature } else { std::mem::replace(&mut *kept, feature) }
+    };
+    // A release is NGX's call, under its own lock: outside this one.
+    drop(replaced);
+    drop(ctx);
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     FFX_OK
@@ -938,6 +968,7 @@ fn make_feature(
         render,
         output,
         auto_exposure,
+        flags: ctx.flags,
     })
 }
 
@@ -1050,12 +1081,23 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
             // With no exposure texture the feature finds the exposure.
             let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
-            let fits = slot.as_ref().is_some_and(|f| {
+            let fits = |f: &Feature| {
                 f.output == upscale
                     && render[0] <= f.render[0]
                     && render[1] <= f.render[1]
                     && (f.auto_exposure || !auto_exposure)
-            });
+            };
+            // A new context's first dispatch: the feature the title's last
+            // context left ([`KEPT`]), with no history for this one; one
+            // that does not fit is released before another is made.
+            if slot.is_none() {
+                let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(kept) = kept.filter(|f| f.flags == ctx.flags && fits(f)) {
+                    kept.history.next_dispatch.store(0, Relaxed);
+                    *slot = Some(kept);
+                }
+            }
+            let fits = slot.as_deref().is_some_and(fits);
             let asked = (wanted_render, upscale, auto_exposure);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
             if fits {
