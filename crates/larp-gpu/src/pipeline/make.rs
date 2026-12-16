@@ -554,34 +554,6 @@ fn keep_drawn_pipeline(key: &str) -> bool {
     !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
 }
 
-struct SystemCommit {
-    used: u64,
-    limit: u64,
-}
-
-impl SystemCommit {
-    fn sample() -> Option<Self> {
-        use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
-        let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
-        let mut info = PERFORMANCE_INFORMATION {
-            cb: size,
-            ..Default::default()
-        };
-        // SAFETY: the buffer and its size describe a writable PERFORMANCE_INFORMATION.
-        if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
-            return None;
-        }
-        Some(Self {
-            used: (info.CommitTotal as u64).saturating_mul(info.PageSize as u64),
-            limit: (info.CommitLimit as u64).saturating_mul(info.PageSize as u64),
-        })
-    }
-
-    fn headroom(&self) -> u64 {
-        self.limit.saturating_sub(self.used)
-    }
-}
-
 /// Signalled whenever a worker has made a pipeline a title thread waits
 /// for.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
@@ -1115,7 +1087,7 @@ fn world_load_admits(p: &Pending) -> bool {
         return false;
     }
     let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
-    if WORLD_LOAD_MARKED.load(Ordering::Relaxed).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+    if world_load_trims(WORLD_LOAD_MARKED.load(Ordering::Relaxed), cap) {
         lru_trim();
     }
     if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
@@ -1125,6 +1097,15 @@ fn world_load_admits(p: &Pending) -> bool {
     WORLD_LOAD_MARKED
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < cap).then_some(n + 1))
         .is_ok()
+}
+
+/// Whether [`world_load_admits`] trims the kept pipelines first: at every
+/// [`DRAWN_COMMIT_CHECK_STRIDE`]th place, and not once the cap is reached.
+/// There the count stands still, at a multiple of the stride as every cap
+/// is, and each creation of the rest of the load would trim: the title's
+/// shader-loading threads queued on the lock of the kept ones for it.
+fn world_load_trims(marked: u64, cap: u64) -> bool {
+    marked < cap && marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
 }
 
 /// When (host ms) the menu's hold ended; 0 while it has not.
@@ -1137,7 +1118,10 @@ const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 /// The menu's hold ended: sets the world load's cap for the commit headroom
 /// now and opens the world-load window ([`in_world_load`]).
 fn note_hold_ended() {
-    WORLD_LOAD_CAP.store(world_load_cap(SystemCommit::sample().map(|c| c.headroom())), Ordering::Relaxed);
+    // One `GlobalMemoryStatusEx`: the call that lists the whole system's
+    // counts (`K32GetPerformanceInfo`) takes milliseconds on a busy PC.
+    let headroom = crate::host::available_ram_and_commit().map(|(_, commit)| commit);
+    WORLD_LOAD_CAP.store(world_load_cap(headroom), Ordering::Relaxed);
     HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     crate::drivercache::trim_after_menu(|| WAITING.load(Ordering::Relaxed) != 0);
 }
@@ -1881,5 +1865,21 @@ impl Drop for Making<'_> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-
+    #[test]
+    fn a_full_world_load_trims_no_more() {
+        let cap = WORLD_LOAD_FLOOR;
+        assert!(world_load_trims(0, cap));
+        assert!(world_load_trims(DRAWN_COMMIT_CHECK_STRIDE, cap));
+        assert!(!world_load_trims(DRAWN_COMMIT_CHECK_STRIDE + 1, cap));
+        // Every cap is a multiple of the stride: at the cap the count stands still.
+        for (_, cap) in WORLD_LOAD_TIERS {
+            assert!(cap.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE));
+            assert!(!world_load_trims(cap, cap));
+        }
+        assert!(!world_load_trims(cap, cap));
+    }
+}
