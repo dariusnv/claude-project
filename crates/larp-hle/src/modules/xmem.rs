@@ -32,6 +32,9 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+mod low_hold;
+pub use low_hold::{before_device as hold_low_memory_before_device, hold as hold_low_memory};
+
 const MIB: usize = 1 << 20;
 
 /// Standard memory the title has handed to the system.
@@ -136,7 +139,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let mut place = || unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -151,9 +154,31 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    // 32-bit memory comes out of the run held for it since the start
+    // (`low_hold`): a placeholder is handed over as it is, anything else is
+    // placed where the run was once the host found no other room.
+    let low = constrained && flags & ADDRESS_32BIT != 0;
+    let mut at = std::ptr::null_mut();
+    if low
+        && kind == MEM_RESERVE | MEM_RESERVE_PLACEHOLDER
+        && protect == PAGE_NOACCESS
+        && requirements.Alignment == 0
+        && let Some(held) = low_hold::take_placeholder(size)
+    {
+        at = held as *mut c_void;
+    }
+    if at.is_null() {
+        at = place();
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
-        tracing::warn!(size, %error, "XMemVirtualAlloc: failed");
+        at = low_hold::serve(base as usize, size, low, &mut place);
+        if at.is_null() {
+            tracing::warn!(size, %error, "XMemVirtualAlloc: failed");
+            if low {
+                low_hold::refused(size);
+            }
+        }
     }
     if !at.is_null() {
         larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());

@@ -11,6 +11,10 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
 
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
+    if execute {
+        // Before the graphics driver and its caches take the low 4 GiB.
+        larp_hle::modules::xmem::hold_low_memory_before_device();
+    }
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;
@@ -75,6 +79,7 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    larp_hle::modules::xmem::hold_low_memory();
     // The package's size, which the title asks for with an installation's
     // progress, is counted now off the title's threads.
     std::thread::spawn(larp_hle::modules::xpackage::package_bytes);
