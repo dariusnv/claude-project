@@ -23,6 +23,7 @@ pub mod speech;
 pub mod storage;
 pub mod waits;
 pub mod xasync;
+pub mod xaudio2;
 pub mod xg;
 pub mod xgame;
 pub mod xgameruntime;
@@ -54,6 +55,7 @@ pub(crate) fn all() -> Vec<HleModule> {
         net::module(),
         placement::module(),
         waits::module(),
+        xaudio2::module(),
         xmem::module(),
         xsystem::module(),
     ]
