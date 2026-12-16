@@ -95,6 +95,24 @@
 // - v_rcp_f32, v_rsq_f32, v_sqrt_f32, v_log_f32, v_exp_f32, v_sin_f32, v_cos_f32 and the conversions are
 //   the host's, which may differ from the console's in the last bits and out of range; the host's sampler
 //   filters its own way.
+//
+// Loop form (from fablinoo/kelvaroq 0.3.1-test.46, the same file). The depth march repeats one step, which
+// the console unrolls, changing registers from one step to the next. Four series of five consecutive steps
+// are written once each, in a bounded [loop]: 0x353c-0x3a28 and 0x4030-0x44a4 on the first path,
+// 0x6bc4-0x70b0 and 0x76b8-0x7b2c on the second. The loop's body is the first step of the series,
+// instruction by instruction; at the end of a round a parallel copy puts into its registers the values the
+// next step reads, and after the last round a copy puts them where the kept step that follows reads them.
+// Each step does the console's floating-point operations in the same order, with the same `precise` and
+// constants; only the control and the choice of registers change. Only the threads that do the march (live
+// and the step's mask) enter a loop. The three barriers stay at the top level; the other steps (start and
+// end of each march, the three steps before each exchange) keep the flat form.
+// Why: the driver's compiler needs much memory and time for the flat form, above all on RTX 50 cards, and
+// that is paid when the driver's cache is cold. Container: 154,256 bytes where the flat form is 173,616.
+// Checked here: Kelvaroq's flat text of each series was found verbatim in this file before the change, and
+// this file compiled with [unroll] in place of [loop] has, in dxc's disassembly with value names and
+// metadata removed, the same floating-point operations, conversions and dx.op calls (samples, loads,
+// stores, barriers, wave operations; constants included) as the flat form; only phis, branches, bitcasts
+// and the logic on flags differ. What [loop] costs per frame against straight-line code was not measured.
 
 // ---------------------------------------------------------------------------------------------------
 // Bindings: the translation's interface (README "Bindings").
@@ -2920,254 +2938,71 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         ex = m18; // 03538
     }
     live = live || j_0353c; // 0353c
-    if (live) {
-        ex = m16 && !ex; scc = ex; // 0353c
-        if (ex) v28 = asuint(fmad(asfloat(v14), asfloat(v19), asfloat(v28))); // 03540
-        if (ex) v27 = asuint(mul_legacy(asfloat(v14), asfloat(v19))); // 03544
-        if (ex) v20 = asuint(fsub(1.0f, asfloat(v20))); // 03548
-        if (ex) v28 = asuint(fsub(asfloat(v28), asfloat(v29))); // 0354c
-        m2 = ex && (abs(asfloat(v28)) < asfloat(v27)); // 03550
-        if (ex) v27 = m2 ? v20 : 0x3f800000u; // 03558
-        ex = m16; // 03560
-        if (ex) v20 = asuint(fadd(asfloat(v22), asfloat(v25))); // 03564
-        if (ex) v22 = asuint(fadd(asfloat(v23), asfloat(v26))); // 03568
-        if (ex) v23 = asuint(mul_legacy(asfloat(v25), asfloat(v12))); // 0356c
-        if (ex) v25 = asuint(mul_legacy(asfloat(v26), asfloat(v12))); // 03570
-        s16 = 0x1b6u; // 03574
-        s17 = 0xc00000u; // 03578
-        s18 = 0x14000000u; // 03580
-        if (ex) v26 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v20))); // 03584
-        if (ex) v28 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v22))); // 0358c
-        s19 = 0x0u; // 03594
-        if (ex) v9 = asuint(fadd(asfloat(v9), asfloat(v18))); // 03598
-        if (ex) v18 = asuint(mul_legacy(asfloat(v18), asfloat(v12))); // 0359c
-        if (ex) v7 = asuint(mul_legacy(asfloat(v7), asfloat(v27))); // 035a0
-        if (ex) { float4 t = heap_tex(heap0).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v26), asfloat(v28)), 0.0f); v26 = asuint(t.x); } // 035a4
-        if (ex) v19 = asuint(mul_legacy(asfloat(v19), asfloat(v12))); // 035b0
-        if (ex) v27 = asuint(fmad(asfloat(v18), asfloat(v24), asfloat(v9))); // 035b4
-        m2 = ex && (0.0f > asfloat(v26)); // 035c0
-        if (ex) v29 = 0x7fffffffu & v26; // 035c8
-        m16 = m0 || m2; scc = m16; // 035d0
-        if (ex) v28 = m16 ? 0x3f800000u : 0x0u; // 035d4
-        m16 = ex; // 035dc
-        if (ex) v28 = asuint(mul_legacy(asfloat(v28), asfloat(v17))); // 035e0
-        if (ex) v28 = m2 ? v13 : v28; // 035e4
-        ex = ex && (0xffffffffu == v16); // 035ec
-        j_03638 = j_03638 || (!ex); live = !(!ex); // 035f0
-    }
-    if (live) {
-        if (ex) v26 = asuint(fadd(asfloat(s55), 1.0f)); // 035f4
-        if (ex) v30 = m2 ? v15 : v21; // 035fc
-        m18 = ex; // 03604
-        if (ex) v31 = asuint(fsub(asfloat(v26), asfloat(v29))); // 03608
-        if (ex) v32 = asuint(fsub(asfloat(v26), asfloat(v27))); // 0360c
-        if (ex) v26 = 0x3f800000u; // 03610
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 03614
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 03618
-        m2 = ex && (asfloat(v29) < asfloat(v27)); // 0361c
-        if (ex) v26 = m2 ? 0x0u : 0xbf800000u; // 03624
-        if (ex) v26 = asuint(fmad(asfloat(v28), asfloat(v26), 1.0f)); // 0362c
-        ex = m18; // 03634
-    }
-    live = live || j_03638; // 03638
-    if (live) {
-        ex = m16 && !ex; scc = ex; // 03638
-        if (ex) v27 = asuint(fmad(asfloat(v14), asfloat(v19), asfloat(v27))); // 0363c
-        if (ex) v26 = asuint(mul_legacy(asfloat(v14), asfloat(v19))); // 03640
-        if (ex) v28 = asuint(fsub(1.0f, asfloat(v28))); // 03644
-        if (ex) v27 = asuint(fsub(asfloat(v27), asfloat(v29))); // 03648
-        m2 = ex && (abs(asfloat(v27)) < asfloat(v26)); // 0364c
-        if (ex) v26 = m2 ? v28 : 0x3f800000u; // 03654
-        ex = m16; // 0365c
-        if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v23))); // 03660
-        if (ex) v22 = asuint(fadd(asfloat(v22), asfloat(v25))); // 03664
-        if (ex) v23 = asuint(mul_legacy(asfloat(v23), asfloat(v12))); // 03668
-        if (ex) v25 = asuint(mul_legacy(asfloat(v25), asfloat(v12))); // 0366c
-        s16 = 0x1b6u; // 03670
-        s17 = 0xc00000u; // 03674
-        s18 = 0x14000000u; // 0367c
-        if (ex) v27 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v20))); // 03680
-        if (ex) v28 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v22))); // 03688
-        s19 = 0x0u; // 03690
-        if (ex) v9 = asuint(fadd(asfloat(v9), asfloat(v18))); // 03694
-        if (ex) v18 = asuint(mul_legacy(asfloat(v18), asfloat(v12))); // 03698
-        if (ex) v7 = asuint(mul_legacy(asfloat(v7), asfloat(v26))); // 0369c
-        if (ex) { float4 t = heap_tex(heap0).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v27), asfloat(v28)), 0.0f); v28 = asuint(t.x); } // 036a0
-        if (ex) v19 = asuint(mul_legacy(asfloat(v19), asfloat(v12))); // 036ac
-        m2 = ex && (0.0f > asfloat(v28)); // 036b4
-        if (ex) v29 = 0x7fffffffu & v28; // 036bc
-        m16 = m0 || m2; scc = m16; // 036c4
-        if (ex) v27 = m16 ? 0x3f800000u : 0x0u; // 036c8
-        m16 = ex; // 036d0
-        if (ex) v30 = asuint(mul_legacy(asfloat(v27), asfloat(v17))); // 036d4
-        if (ex) v27 = asuint(fmad(asfloat(v18), asfloat(v24), asfloat(v9))); // 036d8
-        if (ex) v28 = m2 ? v13 : v30; // 036e0
-        ex = ex && (0xffffffffu == v16); // 036e8
-        j_03734 = j_03734 || (!ex); live = !(!ex); // 036ec
-    }
-    if (live) {
-        if (ex) v26 = asuint(fadd(asfloat(s55), 1.0f)); // 036f0
-        if (ex) v30 = m2 ? v15 : v21; // 036f8
-        m18 = ex; // 03700
-        if (ex) v31 = asuint(fsub(asfloat(v26), asfloat(v29))); // 03704
-        if (ex) v32 = asuint(fsub(asfloat(v26), asfloat(v27))); // 03708
-        if (ex) v26 = 0x3f800000u; // 0370c
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 03710
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 03714
-        m2 = ex && (asfloat(v29) < asfloat(v27)); // 03718
-        if (ex) v26 = m2 ? 0x0u : 0xbf800000u; // 03720
-        if (ex) v26 = asuint(fmad(asfloat(v28), asfloat(v26), 1.0f)); // 03728
-        ex = m18; // 03730
-    }
-    live = live || j_03734; // 03734
-    if (live) {
-        ex = m16 && !ex; scc = ex; // 03734
-        if (ex) v27 = asuint(fmad(asfloat(v14), asfloat(v19), asfloat(v27))); // 03738
-        if (ex) v26 = asuint(mul_legacy(asfloat(v14), asfloat(v19))); // 0373c
-        if (ex) v28 = asuint(fsub(1.0f, asfloat(v28))); // 03740
-        if (ex) v27 = asuint(fsub(asfloat(v27), asfloat(v29))); // 03744
-        m2 = ex && (abs(asfloat(v27)) < asfloat(v26)); // 03748
-        if (ex) v26 = m2 ? v28 : 0x3f800000u; // 03750
-        ex = m16; // 03758
-        if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v23))); // 0375c
-        if (ex) v22 = asuint(fadd(asfloat(v22), asfloat(v25))); // 03760
-        if (ex) v23 = asuint(mul_legacy(asfloat(v23), asfloat(v12))); // 03764
-        if (ex) v25 = asuint(mul_legacy(asfloat(v25), asfloat(v12))); // 03768
-        s16 = 0x1b6u; // 0376c
-        s17 = 0xc00000u; // 03770
-        s18 = 0x14000000u; // 03778
-        if (ex) v27 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v20))); // 0377c
-        if (ex) v28 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v22))); // 03784
-        s19 = 0x0u; // 0378c
-        if (ex) v9 = asuint(fadd(asfloat(v9), asfloat(v18))); // 03790
-        if (ex) v18 = asuint(mul_legacy(asfloat(v18), asfloat(v12))); // 03794
-        if (ex) v7 = asuint(mul_legacy(asfloat(v7), asfloat(v26))); // 03798
-        if (ex) { float4 t = heap_tex(heap0).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v27), asfloat(v28)), 0.0f); v28 = asuint(t.x); } // 0379c
-        if (ex) v19 = asuint(mul_legacy(asfloat(v19), asfloat(v12))); // 037a8
-        m2 = ex && (0.0f > asfloat(v28)); // 037b0
-        if (ex) v29 = 0x7fffffffu & v28; // 037b8
-        m16 = m0 || m2; scc = m16; // 037c0
-        if (ex) v27 = m16 ? 0x3f800000u : 0x0u; // 037c4
-        m16 = ex; // 037cc
-        if (ex) v30 = asuint(mul_legacy(asfloat(v27), asfloat(v17))); // 037d0
-        if (ex) v27 = asuint(fmad(asfloat(v18), asfloat(v24), asfloat(v9))); // 037d4
-        if (ex) v28 = m2 ? v13 : v30; // 037dc
-        ex = ex && (0xffffffffu == v16); // 037e4
-        j_03830 = j_03830 || (!ex); live = !(!ex); // 037e8
-    }
-    if (live) {
-        if (ex) v26 = asuint(fadd(asfloat(s55), 1.0f)); // 037ec
-        if (ex) v30 = m2 ? v15 : v21; // 037f4
-        m18 = ex; // 037fc
-        if (ex) v31 = asuint(fsub(asfloat(v26), asfloat(v29))); // 03800
-        if (ex) v32 = asuint(fsub(asfloat(v26), asfloat(v27))); // 03804
-        if (ex) v26 = 0x3f800000u; // 03808
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 0380c
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 03810
-        m2 = ex && (asfloat(v29) < asfloat(v27)); // 03814
-        if (ex) v26 = m2 ? 0x0u : 0xbf800000u; // 0381c
-        if (ex) v26 = asuint(fmad(asfloat(v28), asfloat(v26), 1.0f)); // 03824
-        ex = m18; // 0382c
-    }
-    live = live || j_03830; // 03830
-    if (live) {
-        ex = m16 && !ex; scc = ex; // 03830
-        if (ex) v27 = asuint(fmad(asfloat(v14), asfloat(v19), asfloat(v27))); // 03834
-        if (ex) v26 = asuint(mul_legacy(asfloat(v14), asfloat(v19))); // 03838
-        if (ex) v28 = asuint(fsub(1.0f, asfloat(v28))); // 0383c
-        if (ex) v27 = asuint(fsub(asfloat(v27), asfloat(v29))); // 03840
-        m2 = ex && (abs(asfloat(v27)) < asfloat(v26)); // 03844
-        if (ex) v26 = m2 ? v28 : 0x3f800000u; // 0384c
-        ex = m16; // 03854
-        if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v23))); // 03858
-        if (ex) v22 = asuint(fadd(asfloat(v22), asfloat(v25))); // 0385c
-        if (ex) v23 = asuint(mul_legacy(asfloat(v23), asfloat(v12))); // 03860
-        if (ex) v25 = asuint(mul_legacy(asfloat(v25), asfloat(v12))); // 03864
-        s16 = 0x1b6u; // 03868
-        s17 = 0xc00000u; // 0386c
-        s18 = 0x14000000u; // 03874
-        if (ex) v27 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v20))); // 03878
-        if (ex) v28 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v22))); // 03880
-        s19 = 0x0u; // 03888
-        if (ex) v9 = asuint(fadd(asfloat(v9), asfloat(v18))); // 0388c
-        if (ex) v18 = asuint(mul_legacy(asfloat(v18), asfloat(v12))); // 03890
-        if (ex) v7 = asuint(mul_legacy(asfloat(v7), asfloat(v26))); // 03894
-        if (ex) { float4 t = heap_tex(heap0).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v27), asfloat(v28)), 0.0f); v28 = asuint(t.x); } // 03898
-        if (ex) v19 = asuint(mul_legacy(asfloat(v19), asfloat(v12))); // 038a4
-        m2 = ex && (0.0f > asfloat(v28)); // 038ac
-        if (ex) v29 = 0x7fffffffu & v28; // 038b4
-        m16 = m0 || m2; scc = m16; // 038bc
-        if (ex) v27 = m16 ? 0x3f800000u : 0x0u; // 038c0
-        m16 = ex; // 038c8
-        if (ex) v30 = asuint(mul_legacy(asfloat(v27), asfloat(v17))); // 038cc
-        if (ex) v27 = asuint(fmad(asfloat(v18), asfloat(v24), asfloat(v9))); // 038d0
-        if (ex) v26 = m2 ? v13 : v30; // 038d8
-        ex = ex && (0xffffffffu == v16); // 038e0
-        j_0392c = j_0392c || (!ex); live = !(!ex); // 038e4
-    }
-    if (live) {
-        if (ex) v28 = asuint(fadd(asfloat(s55), 1.0f)); // 038e8
-        if (ex) v30 = m2 ? v15 : v21; // 038f0
-        m18 = ex; // 038f8
-        if (ex) v31 = asuint(fsub(asfloat(v28), asfloat(v29))); // 038fc
-        if (ex) v32 = asuint(fsub(asfloat(v28), asfloat(v27))); // 03900
-        if (ex) v28 = 0x3f800000u; // 03904
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 03908
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 0390c
-        m2 = ex && (asfloat(v29) < asfloat(v27)); // 03910
-        if (ex) v27 = m2 ? 0x0u : 0xbf800000u; // 03918
-        if (ex) v28 = asuint(fmad(asfloat(v26), asfloat(v27), 1.0f)); // 03920
-        ex = m18; // 03928
-    }
-    live = live || j_0392c; // 0392c
-    if (live) {
-        ex = m16 && !ex; scc = ex; // 0392c
-        if (ex) v27 = asuint(fmad(asfloat(v14), asfloat(v19), asfloat(v27))); // 03930
-        if (ex) v28 = asuint(mul_legacy(asfloat(v14), asfloat(v19))); // 03934
-        if (ex) v26 = asuint(fsub(1.0f, asfloat(v26))); // 03938
-        if (ex) v27 = asuint(fsub(asfloat(v27), asfloat(v29))); // 0393c
-        m2 = ex && (abs(asfloat(v27)) < asfloat(v28)); // 03940
-        if (ex) v28 = m2 ? v26 : 0x3f800000u; // 03948
-        ex = m16; // 03950
-        if (ex) v22 = asuint(fadd(asfloat(v22), asfloat(v25))); // 03954
-        if (ex) v25 = asuint(mul_legacy(asfloat(v25), asfloat(v12))); // 03958
-        if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v23))); // 0395c
-        if (ex) v26 = asuint(mul_legacy(asfloat(v23), asfloat(v12))); // 03960
-        s16 = 0x1b6u; // 03964
-        s17 = 0xc00000u; // 03968
-        if (ex) v27 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v22))); // 03970
-        s18 = 0x14000000u; // 03978
-        if (ex) v23 = asuint(fmad(asfloat(v26), asfloat(v24), asfloat(v20))); // 0397c
-        s19 = 0x0u; // 03984
-        if (ex) v7 = asuint(mul_legacy(asfloat(v7), asfloat(v28))); // 03988
-        if (ex) v28 = asuint(mul_legacy(asfloat(v19), asfloat(v12))); // 0398c
-        if (ex) { float4 t = heap_tex(heap0).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v23), asfloat(v27)), 0.0f); v29 = asuint(t.x); } // 03990
-        if (ex) v23 = asuint(fadd(asfloat(v9), asfloat(v18))); // 0399c
-        if (ex) v27 = asuint(mul_legacy(asfloat(v18), asfloat(v12))); // 039a0
-        if (ex) v19 = asuint(fmad(asfloat(v27), asfloat(v24), asfloat(v23))); // 039a4
-        m2 = ex && (0.0f > asfloat(v29)); // 039b0
-        if (ex) v18 = 0x7fffffffu & v29; // 039b8
-        m16 = m0 || m2; scc = m16; // 039c0
-        if (ex) v30 = m16 ? 0x3f800000u : 0x0u; // 039c4
-        m16 = ex; // 039cc
-        if (ex) v9 = asuint(mul_legacy(asfloat(v30), asfloat(v17))); // 039d0
-        if (ex) v9 = m2 ? v13 : v9; // 039d4
-        ex = ex && (0xffffffffu == v16); // 039dc
-        j_03a28 = j_03a28 || (!ex); live = !(!ex); // 039e0
-    }
-    if (live) {
-        if (ex) v29 = asuint(fadd(asfloat(s55), 1.0f)); // 039e4
-        if (ex) v30 = m2 ? v15 : v21; // 039ec
-        m18 = ex; // 039f4
-        if (ex) v31 = asuint(fsub(asfloat(v29), asfloat(v18))); // 039f8
-        if (ex) v32 = asuint(fsub(asfloat(v29), asfloat(v19))); // 039fc
-        if (ex) v29 = 0x3f800000u; // 03a00
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 03a04
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 03a08
-        m2 = ex && (asfloat(v18) < asfloat(v19)); // 03a0c
-        if (ex) v18 = m2 ? 0x0u : 0xbf800000u; // 03a14
-        if (ex) v29 = asuint(fmad(asfloat(v9), asfloat(v18), 1.0f)); // 03a1c
-        ex = m18; // 03a24
+    // ---- 0x353c-0x3a28: 5 steps of the march, one body repeated 5 times. The body
+    // is the step at 0x353c-0x3638 as the console runs it (that step's addresses); the following
+    // steps do the same operations in other registers. At the end of a round, a parallel copy
+    // puts into the registers the body reads the values the next step reads; after the last round,
+    // a copy puts them where the step at 0x3a28 reads them. Only the threads that do the march enter
+    // (m16 true); for the others, the flat form changes no value read afterwards. ----
+    bool march_a0 = live && m16;
+    if (march_a0) {
+        bool step_in = false, step_out = false;
+        [loop] for (uint step = 0u; step < 5u; ++step) {
+            live = live || step_in;
+            if (live) {
+                ex = m16 && !ex; scc = ex; // 0353c
+                if (ex) v28 = asuint(fmad(asfloat(v14), asfloat(v19), asfloat(v28))); // 03540
+                if (ex) v27 = asuint(mul_legacy(asfloat(v14), asfloat(v19))); // 03544
+                if (ex) v20 = asuint(fsub(1.0f, asfloat(v20))); // 03548
+                if (ex) v28 = asuint(fsub(asfloat(v28), asfloat(v29))); // 0354c
+                m2 = ex && (abs(asfloat(v28)) < asfloat(v27)); // 03550
+                if (ex) v27 = m2 ? v20 : 0x3f800000u; // 03558
+                ex = m16; // 03560
+                if (ex) v20 = asuint(fadd(asfloat(v22), asfloat(v25))); // 03564
+                if (ex) v22 = asuint(fadd(asfloat(v23), asfloat(v26))); // 03568
+                if (ex) v23 = asuint(mul_legacy(asfloat(v25), asfloat(v12))); // 0356c
+                if (ex) v25 = asuint(mul_legacy(asfloat(v26), asfloat(v12))); // 03570
+                s16 = 0x1b6u; // 03574
+                s17 = 0xc00000u; // 03578
+                s18 = 0x14000000u; // 03580
+                if (ex) v26 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v20))); // 03584
+                if (ex) v28 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v22))); // 0358c
+                s19 = 0x0u; // 03594
+                if (ex) v9 = asuint(fadd(asfloat(v9), asfloat(v18))); // 03598
+                if (ex) v18 = asuint(mul_legacy(asfloat(v18), asfloat(v12))); // 0359c
+                if (ex) v7 = asuint(mul_legacy(asfloat(v7), asfloat(v27))); // 035a0
+                if (ex) { float4 t = heap_tex(heap0).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v26), asfloat(v28)), 0.0f); v26 = asuint(t.x); } // 035a4
+                if (ex) v19 = asuint(mul_legacy(asfloat(v19), asfloat(v12))); // 035b0
+                if (ex) v27 = asuint(fmad(asfloat(v18), asfloat(v24), asfloat(v9))); // 035b4
+                m2 = ex && (0.0f > asfloat(v26)); // 035c0
+                if (ex) v29 = 0x7fffffffu & v26; // 035c8
+                m16 = m0 || m2; scc = m16; // 035d0
+                if (ex) v28 = m16 ? 0x3f800000u : 0x0u; // 035d4
+                m16 = ex; // 035dc
+                if (ex) v28 = asuint(mul_legacy(asfloat(v28), asfloat(v17))); // 035e0
+                if (ex) v28 = m2 ? v13 : v28; // 035e4
+                ex = ex && (0xffffffffu == v16); // 035ec
+                step_out = step_out || (!ex); live = !(!ex); // 035f0
+            }
+            if (live) {
+                if (ex) v26 = asuint(fadd(asfloat(s55), 1.0f)); // 035f4
+                if (ex) v30 = m2 ? v15 : v21; // 035fc
+                m18 = ex; // 03604
+                if (ex) v31 = asuint(fsub(asfloat(v26), asfloat(v29))); // 03608
+                if (ex) v32 = asuint(fsub(asfloat(v26), asfloat(v27))); // 0360c
+                if (ex) v26 = 0x3f800000u; // 03610
+                if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 03614
+                ex = ex && (asfloat(v32) < asfloat(v30)); // 03618
+                m2 = ex && (asfloat(v29) < asfloat(v27)); // 0361c
+                if (ex) v26 = m2 ? 0x0u : 0xbf800000u; // 03624
+                if (ex) v26 = asuint(fmad(asfloat(v28), asfloat(v26), 1.0f)); // 0362c
+                ex = m18; // 03634
+            }
+            { uint c_v20 = v20; uint c_v22 = v22; uint c_v23 = v23; uint c_v25 = v25; uint c_v26 = v26; uint c_v27 = v27; uint c_v28 = v28; v20 = c_v28; v22 = c_v20; v23 = c_v22; v25 = c_v23; v26 = c_v25; v27 = c_v26; v28 = c_v27; } // le pas suivant
+            step_in = step_out; step_out = false;
+        }
+        { uint x_v18 = v18; uint x_v19 = v19; uint x_v20 = v20; uint x_v22 = v22; uint x_v23 = v23; uint x_v25 = v25; uint x_v26 = v26; uint x_v27 = v27; uint x_v28 = v28; uint x_v29 = v29; uint x_v9 = v9; v18 = x_v29; v19 = x_v28; v20 = x_v22; v22 = x_v23; v23 = x_v9; v25 = x_v26; v26 = x_v25; v27 = x_v18; v28 = x_v19; v29 = x_v27; v9 = x_v20; } // the registers of the step at 0x3a28
+        j_03a28 = step_in;
     }
     live = live || j_03a28; // 03a28
     if (live) {
@@ -3511,249 +3346,70 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         ex = m2; // 0402c
     }
     live = live || j_04030; // 04030
-    if (live) {
-        ex = m0 && !ex; scc = ex; // 04030
-        if (ex) v19 = asuint(fmad(asfloat(v9), asfloat(v14), asfloat(v19))); // 04034
-        if (ex) v25 = asuint(mul_legacy(asfloat(v9), asfloat(v14))); // 04038
-        if (ex) v18 = asuint(fsub(1.0f, asfloat(v18))); // 0403c
-        if (ex) v19 = asuint(fsub(asfloat(v19), asfloat(v23))); // 04040
-        vcc = ex && (abs(asfloat(v19)) < asfloat(v25)); // 04044
-        if (ex) v30 = vcc ? v18 : 0x3f800000u; // 0404c
-        ex = m0; // 04050
-        if (ex) v18 = asuint(fadd(asfloat(v26), asfloat(v29))); // 04054
-        if (ex) v25 = asuint(fmul(asfloat(v12), asfloat(v29))); // 04058
-        if (ex) v19 = asuint(fadd(asfloat(v27), asfloat(v28))); // 0405c
-        if (ex) v23 = asuint(fmul(asfloat(v12), asfloat(v28))); // 04060
-        s0 = 0x1b6u; // 04064
-        s1 = 0xc00000u; // 04068
-        if (ex) v26 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v18))); // 04070
-        s2 = 0x14000000u; // 04078
-        if (ex) v27 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v19))); // 0407c
-        s3 = 0x0u; // 04084
-        if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v22))); // 04088
-        if (ex) v22 = asuint(fmul(asfloat(v12), asfloat(v22))); // 0408c
-        if (ex) v7 = asuint(mul_legacy(asfloat(v30), asfloat(v7))); // 04090
-        if (ex) { float4 t = heap_tex(heap0).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v26), asfloat(v27)), 0.0f); v26 = asuint(t.x); } // 04094
-        if (ex) v9 = asuint(fmul(asfloat(v12), asfloat(v9))); // 040a0
-        m0 = ex; // 040a4
-        if (ex) v29 = asuint(fmad(asfloat(v22), asfloat(v24), asfloat(v20))); // 040a8
-        vcc = ex && (0.0f > asfloat(v26)); // 040b4
-        if (ex) v28 = 0x7fffffffu & v26; // 040b8
-        if (ex) v27 = vcc ? 0x3f800000u : 0x0u; // 040c0
-        if (ex) v27 = asuint(mul_legacy(asfloat(v27), asfloat(v17))); // 040c8
-        if (ex) v27 = vcc ? v13 : v27; // 040cc
-        ex = ex && (0xffffffffu == v16); // 040d0
-        j_04114 = j_04114 || (!ex); live = !(!ex); // 040d4
-    }
-    if (live) {
-        if (ex) v26 = asuint(fadd(asfloat(s55), 1.0f)); // 040d8
-        if (ex) v30 = vcc ? v15 : v21; // 040e0
-        m2 = ex; // 040e4
-        if (ex) v31 = asuint(fsub(asfloat(v26), asfloat(v28))); // 040e8
-        if (ex) v32 = asuint(fsub(asfloat(v26), asfloat(v29))); // 040ec
-        if (ex) v26 = 0x3f800000u; // 040f0
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 040f4
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 040f8
-        vcc = ex && (asfloat(v28) < asfloat(v29)); // 040fc
-        if (ex) v26 = vcc ? 0x0u : 0xbf800000u; // 04100
-        if (ex) v26 = asuint(fmad(asfloat(v27), asfloat(v26), 1.0f)); // 04108
-        ex = m2; // 04110
-    }
-    live = live || j_04114; // 04114
-    if (live) {
-        ex = m0 && !ex; scc = ex; // 04114
-        if (ex) v29 = asuint(fmad(asfloat(v9), asfloat(v14), asfloat(v29))); // 04118
-        if (ex) v26 = asuint(mul_legacy(asfloat(v9), asfloat(v14))); // 0411c
-        if (ex) v27 = asuint(fsub(1.0f, asfloat(v27))); // 04120
-        if (ex) v28 = asuint(fsub(asfloat(v29), asfloat(v28))); // 04124
-        vcc = ex && (abs(asfloat(v28)) < asfloat(v26)); // 04128
-        if (ex) v26 = vcc ? v27 : 0x3f800000u; // 04130
-        ex = m0; // 04134
-        if (ex) v18 = asuint(fadd(asfloat(v18), asfloat(v25))); // 04138
-        if (ex) v19 = asuint(fadd(asfloat(v19), asfloat(v23))); // 0413c
-        if (ex) v25 = asuint(fmul(asfloat(v12), asfloat(v25))); // 04140
-        if (ex) v23 = asuint(fmul(asfloat(v12), asfloat(v23))); // 04144
-        s0 = 0x1b6u; // 04148
-        s1 = 0xc00000u; // 0414c
-        s2 = 0x14000000u; // 04154
-        if (ex) v27 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v18))); // 04158
-        if (ex) v28 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v19))); // 04160
-        s3 = 0x0u; // 04168
-        if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v22))); // 0416c
-        if (ex) v22 = asuint(fmul(asfloat(v12), asfloat(v22))); // 04170
-        if (ex) v7 = asuint(mul_legacy(asfloat(v26), asfloat(v7))); // 04174
-        if (ex) { float4 t = heap_tex(heap0).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v27), asfloat(v28)), 0.0f); v27 = asuint(t.x); } // 04178
-        if (ex) v9 = asuint(fmul(asfloat(v12), asfloat(v9))); // 04184
-        m0 = ex; // 04188
-        vcc = ex && (0.0f > asfloat(v27)); // 04190
-        if (ex) v29 = 0x7fffffffu & v27; // 04194
-        if (ex) v28 = vcc ? 0x3f800000u : 0x0u; // 0419c
-        if (ex) v30 = asuint(mul_legacy(asfloat(v28), asfloat(v17))); // 041a4
-        if (ex) v28 = asuint(fmad(asfloat(v22), asfloat(v24), asfloat(v20))); // 041a8
-        if (ex) v27 = vcc ? v13 : v30; // 041b0
-        ex = ex && (0xffffffffu == v16); // 041b4
-        j_041f8 = j_041f8 || (!ex); live = !(!ex); // 041b8
-    }
-    if (live) {
-        if (ex) v26 = asuint(fadd(asfloat(s55), 1.0f)); // 041bc
-        if (ex) v30 = vcc ? v15 : v21; // 041c4
-        m2 = ex; // 041c8
-        if (ex) v31 = asuint(fsub(asfloat(v26), asfloat(v29))); // 041cc
-        if (ex) v32 = asuint(fsub(asfloat(v26), asfloat(v28))); // 041d0
-        if (ex) v26 = 0x3f800000u; // 041d4
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 041d8
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 041dc
-        vcc = ex && (asfloat(v29) < asfloat(v28)); // 041e0
-        if (ex) v26 = vcc ? 0x0u : 0xbf800000u; // 041e4
-        if (ex) v26 = asuint(fmad(asfloat(v27), asfloat(v26), 1.0f)); // 041ec
-        ex = m2; // 041f4
-    }
-    live = live || j_041f8; // 041f8
-    if (live) {
-        ex = m0 && !ex; scc = ex; // 041f8
-        if (ex) v28 = asuint(fmad(asfloat(v9), asfloat(v14), asfloat(v28))); // 041fc
-        if (ex) v26 = asuint(mul_legacy(asfloat(v9), asfloat(v14))); // 04200
-        if (ex) v27 = asuint(fsub(1.0f, asfloat(v27))); // 04204
-        if (ex) v28 = asuint(fsub(asfloat(v28), asfloat(v29))); // 04208
-        vcc = ex && (abs(asfloat(v28)) < asfloat(v26)); // 0420c
-        if (ex) v26 = vcc ? v27 : 0x3f800000u; // 04214
-        ex = m0; // 04218
-        if (ex) v18 = asuint(fadd(asfloat(v18), asfloat(v25))); // 0421c
-        if (ex) v19 = asuint(fadd(asfloat(v19), asfloat(v23))); // 04220
-        if (ex) v25 = asuint(fmul(asfloat(v12), asfloat(v25))); // 04224
-        if (ex) v23 = asuint(fmul(asfloat(v12), asfloat(v23))); // 04228
-        s0 = 0x1b6u; // 0422c
-        s1 = 0xc00000u; // 04230
-        s2 = 0x14000000u; // 04238
-        if (ex) v27 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v18))); // 0423c
-        if (ex) v28 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v19))); // 04244
-        s3 = 0x0u; // 0424c
-        if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v22))); // 04250
-        if (ex) v22 = asuint(fmul(asfloat(v12), asfloat(v22))); // 04254
-        if (ex) v7 = asuint(mul_legacy(asfloat(v26), asfloat(v7))); // 04258
-        if (ex) { float4 t = heap_tex(heap0).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v27), asfloat(v28)), 0.0f); v27 = asuint(t.x); } // 0425c
-        if (ex) v9 = asuint(fmul(asfloat(v12), asfloat(v9))); // 04268
-        m0 = ex; // 0426c
-        if (ex) v29 = asuint(fmad(asfloat(v22), asfloat(v24), asfloat(v20))); // 04270
-        vcc = ex && (0.0f > asfloat(v27)); // 0427c
-        if (ex) v28 = vcc ? 0x3f800000u : 0x0u; // 04280
-        if (ex) v30 = asuint(mul_legacy(asfloat(v28), asfloat(v17))); // 04288
-        if (ex) v28 = 0x7fffffffu & v27; // 0428c
-        if (ex) v27 = vcc ? v13 : v30; // 04294
-        ex = ex && (0xffffffffu == v16); // 04298
-        j_042dc = j_042dc || (!ex); live = !(!ex); // 0429c
-    }
-    if (live) {
-        if (ex) v26 = asuint(fadd(asfloat(s55), 1.0f)); // 042a0
-        if (ex) v30 = vcc ? v15 : v21; // 042a8
-        m2 = ex; // 042ac
-        if (ex) v31 = asuint(fsub(asfloat(v26), asfloat(v28))); // 042b0
-        if (ex) v32 = asuint(fsub(asfloat(v26), asfloat(v29))); // 042b4
-        if (ex) v26 = 0x3f800000u; // 042b8
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 042bc
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 042c0
-        vcc = ex && (asfloat(v28) < asfloat(v29)); // 042c4
-        if (ex) v26 = vcc ? 0x0u : 0xbf800000u; // 042c8
-        if (ex) v26 = asuint(fmad(asfloat(v27), asfloat(v26), 1.0f)); // 042d0
-        ex = m2; // 042d8
-    }
-    live = live || j_042dc; // 042dc
-    if (live) {
-        ex = m0 && !ex; scc = ex; // 042dc
-        if (ex) v29 = asuint(fmad(asfloat(v9), asfloat(v14), asfloat(v29))); // 042e0
-        if (ex) v26 = asuint(mul_legacy(asfloat(v9), asfloat(v14))); // 042e4
-        if (ex) v27 = asuint(fsub(1.0f, asfloat(v27))); // 042e8
-        if (ex) v28 = asuint(fsub(asfloat(v29), asfloat(v28))); // 042ec
-        vcc = ex && (abs(asfloat(v28)) < asfloat(v26)); // 042f0
-        if (ex) v26 = vcc ? v27 : 0x3f800000u; // 042f8
-        ex = m0; // 042fc
-        if (ex) v18 = asuint(fadd(asfloat(v18), asfloat(v25))); // 04300
-        if (ex) v19 = asuint(fadd(asfloat(v19), asfloat(v23))); // 04304
-        if (ex) v25 = asuint(fmul(asfloat(v12), asfloat(v25))); // 04308
-        if (ex) v23 = asuint(fmul(asfloat(v12), asfloat(v23))); // 0430c
-        s0 = 0x1b6u; // 04310
-        s1 = 0xc00000u; // 04314
-        s2 = 0x14000000u; // 0431c
-        if (ex) v27 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v18))); // 04320
-        if (ex) v28 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v19))); // 04328
-        s3 = 0x0u; // 04330
-        if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v22))); // 04334
-        if (ex) v22 = asuint(fmul(asfloat(v12), asfloat(v22))); // 04338
-        if (ex) v7 = asuint(mul_legacy(asfloat(v26), asfloat(v7))); // 0433c
-        if (ex) { float4 t = heap_tex(heap0).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v27), asfloat(v28)), 0.0f); v27 = asuint(t.x); } // 04340
-        if (ex) v9 = asuint(fmul(asfloat(v12), asfloat(v9))); // 0434c
-        m0 = ex; // 04350
-        vcc = ex && (0.0f > asfloat(v27)); // 04358
-        if (ex) v29 = 0x7fffffffu & v27; // 0435c
-        if (ex) v28 = vcc ? 0x3f800000u : 0x0u; // 04364
-        if (ex) v30 = asuint(mul_legacy(asfloat(v28), asfloat(v17))); // 0436c
-        if (ex) v28 = asuint(fmad(asfloat(v22), asfloat(v24), asfloat(v20))); // 04370
-        if (ex) v27 = vcc ? v13 : v30; // 04378
-        ex = ex && (0xffffffffu == v16); // 0437c
-        j_043c0 = j_043c0 || (!ex); live = !(!ex); // 04380
-    }
-    if (live) {
-        if (ex) v26 = asuint(fadd(asfloat(s55), 1.0f)); // 04384
-        if (ex) v30 = vcc ? v15 : v21; // 0438c
-        m2 = ex; // 04390
-        if (ex) v31 = asuint(fsub(asfloat(v26), asfloat(v29))); // 04394
-        if (ex) v32 = asuint(fsub(asfloat(v26), asfloat(v28))); // 04398
-        if (ex) v26 = 0x3f800000u; // 0439c
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 043a0
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 043a4
-        vcc = ex && (asfloat(v29) < asfloat(v28)); // 043a8
-        if (ex) v26 = vcc ? 0x0u : 0xbf800000u; // 043ac
-        if (ex) v26 = asuint(fmad(asfloat(v27), asfloat(v26), 1.0f)); // 043b4
-        ex = m2; // 043bc
-    }
-    live = live || j_043c0; // 043c0
-    if (live) {
-        ex = m0 && !ex; scc = ex; // 043c0
-        if (ex) v28 = asuint(fmad(asfloat(v9), asfloat(v14), asfloat(v28))); // 043c4
-        if (ex) v26 = asuint(mul_legacy(asfloat(v9), asfloat(v14))); // 043c8
-        if (ex) v27 = asuint(fsub(1.0f, asfloat(v27))); // 043cc
-        if (ex) v28 = asuint(fsub(asfloat(v28), asfloat(v29))); // 043d0
-        vcc = ex && (abs(asfloat(v28)) < asfloat(v26)); // 043d4
-        if (ex) v26 = vcc ? v27 : 0x3f800000u; // 043dc
-        ex = m0; // 043e0
-        if (ex) v18 = asuint(fadd(asfloat(v18), asfloat(v25))); // 043e4
-        if (ex) v19 = asuint(fadd(asfloat(v19), asfloat(v23))); // 043e8
-        if (ex) v25 = asuint(fmul(asfloat(v12), asfloat(v25))); // 043ec
-        if (ex) v23 = asuint(fmul(asfloat(v12), asfloat(v23))); // 043f0
-        s0 = 0x1b6u; // 043f4
-        s1 = 0xc00000u; // 043f8
-        s2 = 0x14000000u; // 04400
-        if (ex) v27 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v18))); // 04404
-        if (ex) v28 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v19))); // 0440c
-        s3 = 0x0u; // 04414
-        if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v22))); // 04418
-        if (ex) v22 = asuint(fmul(asfloat(v12), asfloat(v22))); // 0441c
-        if (ex) v7 = asuint(mul_legacy(asfloat(v26), asfloat(v7))); // 04420
-        if (ex) { float4 t = heap_tex(heap0).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v27), asfloat(v28)), 0.0f); v27 = asuint(t.x); } // 04424
-        if (ex) v9 = asuint(fmul(asfloat(v12), asfloat(v9))); // 04430
-        m0 = ex; // 04434
-        if (ex) v29 = asuint(fmad(asfloat(v22), asfloat(v24), asfloat(v20))); // 04438
-        vcc = ex && (0.0f > asfloat(v27)); // 04444
-        if (ex) v28 = vcc ? 0x3f800000u : 0x0u; // 04448
-        if (ex) v30 = asuint(mul_legacy(asfloat(v28), asfloat(v17))); // 04450
-        if (ex) v28 = 0x7fffffffu & v27; // 04454
-        if (ex) v26 = vcc ? v13 : v30; // 0445c
-        ex = ex && (0xffffffffu == v16); // 04460
-        j_044a4 = j_044a4 || (!ex); live = !(!ex); // 04464
-    }
-    if (live) {
-        if (ex) v27 = asuint(fadd(asfloat(s55), 1.0f)); // 04468
-        if (ex) v30 = vcc ? v15 : v21; // 04470
-        m2 = ex; // 04474
-        if (ex) v31 = asuint(fsub(asfloat(v27), asfloat(v28))); // 04478
-        if (ex) v32 = asuint(fsub(asfloat(v27), asfloat(v29))); // 0447c
-        if (ex) v27 = 0x3f800000u; // 04480
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 04484
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 04488
-        vcc = ex && (asfloat(v28) < asfloat(v29)); // 0448c
-        if (ex) v27 = vcc ? 0x0u : 0xbf800000u; // 04490
-        if (ex) v27 = asuint(fmad(asfloat(v26), asfloat(v27), 1.0f)); // 04498
-        ex = m2; // 044a0
+    // ---- 0x4030-0x44a4: 5 steps of the march, one body repeated 5 times. The body
+    // is the step at 0x4030-0x4114 as the console runs it (that step's addresses); the following
+    // steps do the same operations in other registers. At the end of a round, a parallel copy
+    // puts into the registers the body reads the values the next step reads; after the last round,
+    // a copy puts them where the step at 0x44a4 reads them. Only the threads that do the march enter
+    // (m0 true); for the others, the flat form changes no value read afterwards. ----
+    bool march_a1 = live && m0;
+    if (march_a1) {
+        bool step_in = false, step_out = false;
+        [loop] for (uint step = 0u; step < 5u; ++step) {
+            live = live || step_in;
+            if (live) {
+                ex = m0 && !ex; scc = ex; // 04030
+                if (ex) v19 = asuint(fmad(asfloat(v9), asfloat(v14), asfloat(v19))); // 04034
+                if (ex) v25 = asuint(mul_legacy(asfloat(v9), asfloat(v14))); // 04038
+                if (ex) v18 = asuint(fsub(1.0f, asfloat(v18))); // 0403c
+                if (ex) v19 = asuint(fsub(asfloat(v19), asfloat(v23))); // 04040
+                vcc = ex && (abs(asfloat(v19)) < asfloat(v25)); // 04044
+                if (ex) v30 = vcc ? v18 : 0x3f800000u; // 0404c
+                ex = m0; // 04050
+                if (ex) v18 = asuint(fadd(asfloat(v26), asfloat(v29))); // 04054
+                if (ex) v25 = asuint(fmul(asfloat(v12), asfloat(v29))); // 04058
+                if (ex) v19 = asuint(fadd(asfloat(v27), asfloat(v28))); // 0405c
+                if (ex) v23 = asuint(fmul(asfloat(v12), asfloat(v28))); // 04060
+                s0 = 0x1b6u; // 04064
+                s1 = 0xc00000u; // 04068
+                if (ex) v26 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v18))); // 04070
+                s2 = 0x14000000u; // 04078
+                if (ex) v27 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v19))); // 0407c
+                s3 = 0x0u; // 04084
+                if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v22))); // 04088
+                if (ex) v22 = asuint(fmul(asfloat(v12), asfloat(v22))); // 0408c
+                if (ex) v7 = asuint(mul_legacy(asfloat(v30), asfloat(v7))); // 04090
+                if (ex) { float4 t = heap_tex(heap0).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v26), asfloat(v27)), 0.0f); v26 = asuint(t.x); } // 04094
+                if (ex) v9 = asuint(fmul(asfloat(v12), asfloat(v9))); // 040a0
+                m0 = ex; // 040a4
+                if (ex) v29 = asuint(fmad(asfloat(v22), asfloat(v24), asfloat(v20))); // 040a8
+                vcc = ex && (0.0f > asfloat(v26)); // 040b4
+                if (ex) v28 = 0x7fffffffu & v26; // 040b8
+                if (ex) v27 = vcc ? 0x3f800000u : 0x0u; // 040c0
+                if (ex) v27 = asuint(mul_legacy(asfloat(v27), asfloat(v17))); // 040c8
+                if (ex) v27 = vcc ? v13 : v27; // 040cc
+                ex = ex && (0xffffffffu == v16); // 040d0
+                step_out = step_out || (!ex); live = !(!ex); // 040d4
+            }
+            if (live) {
+                if (ex) v26 = asuint(fadd(asfloat(s55), 1.0f)); // 040d8
+                if (ex) v30 = vcc ? v15 : v21; // 040e0
+                m2 = ex; // 040e4
+                if (ex) v31 = asuint(fsub(asfloat(v26), asfloat(v28))); // 040e8
+                if (ex) v32 = asuint(fsub(asfloat(v26), asfloat(v29))); // 040ec
+                if (ex) v26 = 0x3f800000u; // 040f0
+                if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 040f4
+                ex = ex && (asfloat(v32) < asfloat(v30)); // 040f8
+                vcc = ex && (asfloat(v28) < asfloat(v29)); // 040fc
+                if (ex) v26 = vcc ? 0x0u : 0xbf800000u; // 04100
+                if (ex) v26 = asuint(fmad(asfloat(v27), asfloat(v26), 1.0f)); // 04108
+                ex = m2; // 04110
+            }
+            { uint c_v18 = v18; uint c_v19 = v19; uint c_v23 = v23; uint c_v25 = v25; uint c_v26 = v26; uint c_v27 = v27; uint c_v28 = v28; uint c_v29 = v29; v18 = c_v27; v19 = c_v29; v23 = c_v28; v26 = c_v18; v27 = c_v19; v28 = c_v23; v29 = c_v25; v30 = c_v26; } // le pas suivant
+            step_in = step_out; step_out = false;
+        }
+        { uint x_v18 = v18; uint x_v19 = v19; uint x_v23 = v23; uint x_v26 = v26; uint x_v27 = v27; uint x_v28 = v28; uint x_v29 = v29; uint x_v30 = v30; v18 = x_v26; v19 = x_v27; v23 = x_v28; v25 = x_v29; v26 = x_v18; v27 = x_v30; v28 = x_v23; v29 = x_v19; } // the registers of the step at 0x44a4
+        j_044a4 = step_in;
     }
     live = live || j_044a4; // 044a4
     if (live) {
@@ -5548,254 +5204,71 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         ex = m18; // 06bc0
     }
     live = live || j_06bc4; // 06bc4
-    if (live) {
-        ex = m16 && !ex; scc = ex; // 06bc4
-        if (ex) v29 = asuint(fmad(asfloat(v14), asfloat(v19), asfloat(v29))); // 06bc8
-        if (ex) v27 = asuint(mul_legacy(asfloat(v14), asfloat(v19))); // 06bcc
-        if (ex) v20 = asuint(fsub(1.0f, asfloat(v20))); // 06bd0
-        if (ex) v28 = asuint(fsub(asfloat(v29), asfloat(v28))); // 06bd4
-        m2 = ex && (abs(asfloat(v28)) < asfloat(v27)); // 06bd8
-        if (ex) v27 = m2 ? v20 : 0x3f800000u; // 06be0
-        ex = m16; // 06be8
-        if (ex) v20 = asuint(fadd(asfloat(v22), asfloat(v25))); // 06bec
-        if (ex) v22 = asuint(fadd(asfloat(v23), asfloat(v26))); // 06bf0
-        if (ex) v23 = asuint(mul_legacy(asfloat(v25), asfloat(v12))); // 06bf4
-        if (ex) v25 = asuint(mul_legacy(asfloat(v26), asfloat(v12))); // 06bf8
-        s16 = 0x1b6u; // 06bfc
-        s17 = 0xc00000u; // 06c00
-        s18 = 0x14000000u; // 06c08
-        if (ex) v26 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v20))); // 06c0c
-        if (ex) v28 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v22))); // 06c14
-        s19 = 0x0u; // 06c1c
-        if (ex) v9 = asuint(fadd(asfloat(v9), asfloat(v18))); // 06c20
-        if (ex) v18 = asuint(mul_legacy(asfloat(v18), asfloat(v12))); // 06c24
-        if (ex) v7 = asuint(mul_legacy(asfloat(v7), asfloat(v27))); // 06c28
-        if (ex) { float4 t = heap_tex(heap1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v26), asfloat(v28)), 0.0f); v26 = asuint(t.x); } // 06c2c
-        if (ex) v19 = asuint(mul_legacy(asfloat(v19), asfloat(v12))); // 06c38
-        if (ex) v27 = asuint(fmad(asfloat(v18), asfloat(v24), asfloat(v9))); // 06c3c
-        m2 = ex && (0.0f > asfloat(v26)); // 06c48
-        if (ex) v29 = 0x7fffffffu & v26; // 06c50
-        m16 = m0 || m2; scc = m16; // 06c58
-        if (ex) v28 = m16 ? 0x3f800000u : 0x0u; // 06c5c
-        m16 = ex; // 06c64
-        if (ex) v28 = asuint(mul_legacy(asfloat(v28), asfloat(v17))); // 06c68
-        if (ex) v28 = m2 ? v13 : v28; // 06c6c
-        ex = ex && (0xffffffffu == v16); // 06c74
-        j_06cc0 = j_06cc0 || (!ex); live = !(!ex); // 06c78
-    }
-    if (live) {
-        if (ex) v26 = asuint(fadd(asfloat(s51), 1.0f)); // 06c7c
-        if (ex) v30 = m2 ? v15 : v21; // 06c84
-        m18 = ex; // 06c8c
-        if (ex) v31 = asuint(fsub(asfloat(v26), asfloat(v29))); // 06c90
-        if (ex) v32 = asuint(fsub(asfloat(v26), asfloat(v27))); // 06c94
-        if (ex) v26 = 0x3f800000u; // 06c98
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 06c9c
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 06ca0
-        m2 = ex && (asfloat(v29) < asfloat(v27)); // 06ca4
-        if (ex) v26 = m2 ? 0x0u : 0xbf800000u; // 06cac
-        if (ex) v26 = asuint(fmad(asfloat(v28), asfloat(v26), 1.0f)); // 06cb4
-        ex = m18; // 06cbc
-    }
-    live = live || j_06cc0; // 06cc0
-    if (live) {
-        ex = m16 && !ex; scc = ex; // 06cc0
-        if (ex) v27 = asuint(fmad(asfloat(v14), asfloat(v19), asfloat(v27))); // 06cc4
-        if (ex) v26 = asuint(mul_legacy(asfloat(v14), asfloat(v19))); // 06cc8
-        if (ex) v28 = asuint(fsub(1.0f, asfloat(v28))); // 06ccc
-        if (ex) v27 = asuint(fsub(asfloat(v27), asfloat(v29))); // 06cd0
-        m2 = ex && (abs(asfloat(v27)) < asfloat(v26)); // 06cd4
-        if (ex) v26 = m2 ? v28 : 0x3f800000u; // 06cdc
-        ex = m16; // 06ce4
-        if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v23))); // 06ce8
-        if (ex) v22 = asuint(fadd(asfloat(v22), asfloat(v25))); // 06cec
-        if (ex) v23 = asuint(mul_legacy(asfloat(v23), asfloat(v12))); // 06cf0
-        if (ex) v25 = asuint(mul_legacy(asfloat(v25), asfloat(v12))); // 06cf4
-        s16 = 0x1b6u; // 06cf8
-        s17 = 0xc00000u; // 06cfc
-        s18 = 0x14000000u; // 06d04
-        if (ex) v27 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v20))); // 06d08
-        if (ex) v28 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v22))); // 06d10
-        s19 = 0x0u; // 06d18
-        if (ex) v9 = asuint(fadd(asfloat(v9), asfloat(v18))); // 06d1c
-        if (ex) v18 = asuint(mul_legacy(asfloat(v18), asfloat(v12))); // 06d20
-        if (ex) v7 = asuint(mul_legacy(asfloat(v7), asfloat(v26))); // 06d24
-        if (ex) { float4 t = heap_tex(heap1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v27), asfloat(v28)), 0.0f); v27 = asuint(t.x); } // 06d28
-        if (ex) v19 = asuint(mul_legacy(asfloat(v19), asfloat(v12))); // 06d34
-        m2 = ex && (0.0f > asfloat(v27)); // 06d3c
-        if (ex) v29 = 0x7fffffffu & v27; // 06d44
-        m16 = m0 || m2; scc = m16; // 06d4c
-        if (ex) v28 = m16 ? 0x3f800000u : 0x0u; // 06d50
-        m16 = ex; // 06d58
-        if (ex) v30 = asuint(mul_legacy(asfloat(v28), asfloat(v17))); // 06d5c
-        if (ex) v28 = asuint(fmad(asfloat(v18), asfloat(v24), asfloat(v9))); // 06d60
-        if (ex) v27 = m2 ? v13 : v30; // 06d68
-        ex = ex && (0xffffffffu == v16); // 06d70
-        j_06dbc = j_06dbc || (!ex); live = !(!ex); // 06d74
-    }
-    if (live) {
-        if (ex) v26 = asuint(fadd(asfloat(s51), 1.0f)); // 06d78
-        if (ex) v30 = m2 ? v15 : v21; // 06d80
-        m18 = ex; // 06d88
-        if (ex) v31 = asuint(fsub(asfloat(v26), asfloat(v29))); // 06d8c
-        if (ex) v32 = asuint(fsub(asfloat(v26), asfloat(v28))); // 06d90
-        if (ex) v26 = 0x3f800000u; // 06d94
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 06d98
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 06d9c
-        m2 = ex && (asfloat(v29) < asfloat(v28)); // 06da0
-        if (ex) v26 = m2 ? 0x0u : 0xbf800000u; // 06da8
-        if (ex) v26 = asuint(fmad(asfloat(v27), asfloat(v26), 1.0f)); // 06db0
-        ex = m18; // 06db8
-    }
-    live = live || j_06dbc; // 06dbc
-    if (live) {
-        ex = m16 && !ex; scc = ex; // 06dbc
-        if (ex) v28 = asuint(fmad(asfloat(v14), asfloat(v19), asfloat(v28))); // 06dc0
-        if (ex) v26 = asuint(mul_legacy(asfloat(v14), asfloat(v19))); // 06dc4
-        if (ex) v27 = asuint(fsub(1.0f, asfloat(v27))); // 06dc8
-        if (ex) v28 = asuint(fsub(asfloat(v28), asfloat(v29))); // 06dcc
-        m2 = ex && (abs(asfloat(v28)) < asfloat(v26)); // 06dd0
-        if (ex) v26 = m2 ? v27 : 0x3f800000u; // 06dd8
-        ex = m16; // 06de0
-        if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v23))); // 06de4
-        if (ex) v22 = asuint(fadd(asfloat(v22), asfloat(v25))); // 06de8
-        if (ex) v23 = asuint(mul_legacy(asfloat(v23), asfloat(v12))); // 06dec
-        if (ex) v25 = asuint(mul_legacy(asfloat(v25), asfloat(v12))); // 06df0
-        s16 = 0x1b6u; // 06df4
-        s17 = 0xc00000u; // 06df8
-        s18 = 0x14000000u; // 06e00
-        if (ex) v27 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v20))); // 06e04
-        if (ex) v28 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v22))); // 06e0c
-        s19 = 0x0u; // 06e14
-        if (ex) v9 = asuint(fadd(asfloat(v9), asfloat(v18))); // 06e18
-        if (ex) v18 = asuint(mul_legacy(asfloat(v18), asfloat(v12))); // 06e1c
-        if (ex) v7 = asuint(mul_legacy(asfloat(v7), asfloat(v26))); // 06e20
-        if (ex) { float4 t = heap_tex(heap1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v27), asfloat(v28)), 0.0f); v27 = asuint(t.x); } // 06e24
-        if (ex) v19 = asuint(mul_legacy(asfloat(v19), asfloat(v12))); // 06e30
-        if (ex) v29 = asuint(fmad(asfloat(v18), asfloat(v24), asfloat(v9))); // 06e34
-        m2 = ex && (0.0f > asfloat(v27)); // 06e40
-        m16 = m0 || m2; scc = m16; // 06e48
-        if (ex) v28 = m16 ? 0x3f800000u : 0x0u; // 06e4c
-        m16 = ex; // 06e54
-        if (ex) v30 = asuint(mul_legacy(asfloat(v28), asfloat(v17))); // 06e58
-        if (ex) v28 = 0x7fffffffu & v27; // 06e5c
-        if (ex) v27 = m2 ? v13 : v30; // 06e64
-        ex = ex && (0xffffffffu == v16); // 06e6c
-        j_06eb8 = j_06eb8 || (!ex); live = !(!ex); // 06e70
-    }
-    if (live) {
-        if (ex) v26 = asuint(fadd(asfloat(s51), 1.0f)); // 06e74
-        if (ex) v30 = m2 ? v15 : v21; // 06e7c
-        m18 = ex; // 06e84
-        if (ex) v31 = asuint(fsub(asfloat(v26), asfloat(v28))); // 06e88
-        if (ex) v32 = asuint(fsub(asfloat(v26), asfloat(v29))); // 06e8c
-        if (ex) v26 = 0x3f800000u; // 06e90
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 06e94
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 06e98
-        m2 = ex && (asfloat(v28) < asfloat(v29)); // 06e9c
-        if (ex) v26 = m2 ? 0x0u : 0xbf800000u; // 06ea4
-        if (ex) v26 = asuint(fmad(asfloat(v27), asfloat(v26), 1.0f)); // 06eac
-        ex = m18; // 06eb4
-    }
-    live = live || j_06eb8; // 06eb8
-    if (live) {
-        ex = m16 && !ex; scc = ex; // 06eb8
-        if (ex) v29 = asuint(fmad(asfloat(v14), asfloat(v19), asfloat(v29))); // 06ebc
-        if (ex) v26 = asuint(mul_legacy(asfloat(v14), asfloat(v19))); // 06ec0
-        if (ex) v27 = asuint(fsub(1.0f, asfloat(v27))); // 06ec4
-        if (ex) v28 = asuint(fsub(asfloat(v29), asfloat(v28))); // 06ec8
-        m2 = ex && (abs(asfloat(v28)) < asfloat(v26)); // 06ecc
-        if (ex) v26 = m2 ? v27 : 0x3f800000u; // 06ed4
-        ex = m16; // 06edc
-        if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v23))); // 06ee0
-        if (ex) v22 = asuint(fadd(asfloat(v22), asfloat(v25))); // 06ee4
-        if (ex) v23 = asuint(mul_legacy(asfloat(v23), asfloat(v12))); // 06ee8
-        if (ex) v25 = asuint(mul_legacy(asfloat(v25), asfloat(v12))); // 06eec
-        s16 = 0x1b6u; // 06ef0
-        s17 = 0xc00000u; // 06ef4
-        s18 = 0x14000000u; // 06efc
-        if (ex) v27 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v20))); // 06f00
-        if (ex) v28 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v22))); // 06f08
-        s19 = 0x0u; // 06f10
-        if (ex) v9 = asuint(fadd(asfloat(v9), asfloat(v18))); // 06f14
-        if (ex) v18 = asuint(mul_legacy(asfloat(v18), asfloat(v12))); // 06f18
-        if (ex) v7 = asuint(mul_legacy(asfloat(v7), asfloat(v26))); // 06f1c
-        if (ex) { float4 t = heap_tex(heap1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v27), asfloat(v28)), 0.0f); v28 = asuint(t.x); } // 06f20
-        if (ex) v19 = asuint(mul_legacy(asfloat(v19), asfloat(v12))); // 06f2c
-        m2 = ex && (0.0f > asfloat(v28)); // 06f34
-        if (ex) v29 = 0x7fffffffu & v28; // 06f3c
-        m16 = m0 || m2; scc = m16; // 06f44
-        if (ex) v27 = m16 ? 0x3f800000u : 0x0u; // 06f48
-        m16 = ex; // 06f50
-        if (ex) v30 = asuint(mul_legacy(asfloat(v27), asfloat(v17))); // 06f54
-        if (ex) v27 = asuint(fmad(asfloat(v18), asfloat(v24), asfloat(v9))); // 06f58
-        if (ex) v26 = m2 ? v13 : v30; // 06f60
-        ex = ex && (0xffffffffu == v16); // 06f68
-        j_06fb4 = j_06fb4 || (!ex); live = !(!ex); // 06f6c
-    }
-    if (live) {
-        if (ex) v28 = asuint(fadd(asfloat(s51), 1.0f)); // 06f70
-        if (ex) v30 = m2 ? v15 : v21; // 06f78
-        m18 = ex; // 06f80
-        if (ex) v31 = asuint(fsub(asfloat(v28), asfloat(v29))); // 06f84
-        if (ex) v32 = asuint(fsub(asfloat(v28), asfloat(v27))); // 06f88
-        if (ex) v28 = 0x3f800000u; // 06f8c
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 06f90
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 06f94
-        m2 = ex && (asfloat(v29) < asfloat(v27)); // 06f98
-        if (ex) v27 = m2 ? 0x0u : 0xbf800000u; // 06fa0
-        if (ex) v28 = asuint(fmad(asfloat(v26), asfloat(v27), 1.0f)); // 06fa8
-        ex = m18; // 06fb0
-    }
-    live = live || j_06fb4; // 06fb4
-    if (live) {
-        ex = m16 && !ex; scc = ex; // 06fb4
-        if (ex) v27 = asuint(fmad(asfloat(v14), asfloat(v19), asfloat(v27))); // 06fb8
-        if (ex) v28 = asuint(mul_legacy(asfloat(v14), asfloat(v19))); // 06fbc
-        if (ex) v26 = asuint(fsub(1.0f, asfloat(v26))); // 06fc0
-        if (ex) v27 = asuint(fsub(asfloat(v27), asfloat(v29))); // 06fc4
-        m2 = ex && (abs(asfloat(v27)) < asfloat(v28)); // 06fc8
-        if (ex) v28 = m2 ? v26 : 0x3f800000u; // 06fd0
-        ex = m16; // 06fd8
-        if (ex) v22 = asuint(fadd(asfloat(v22), asfloat(v25))); // 06fdc
-        if (ex) v25 = asuint(mul_legacy(asfloat(v25), asfloat(v12))); // 06fe0
-        if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v23))); // 06fe4
-        if (ex) v26 = asuint(mul_legacy(asfloat(v23), asfloat(v12))); // 06fe8
-        s16 = 0x1b6u; // 06fec
-        s17 = 0xc00000u; // 06ff0
-        if (ex) v27 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v22))); // 06ff8
-        s18 = 0x14000000u; // 07000
-        if (ex) v23 = asuint(fmad(asfloat(v26), asfloat(v24), asfloat(v20))); // 07004
-        s19 = 0x0u; // 0700c
-        if (ex) v7 = asuint(mul_legacy(asfloat(v7), asfloat(v28))); // 07010
-        if (ex) v28 = asuint(mul_legacy(asfloat(v19), asfloat(v12))); // 07014
-        if (ex) { float4 t = heap_tex(heap1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v23), asfloat(v27)), 0.0f); v29 = asuint(t.x); } // 07018
-        if (ex) v23 = asuint(fadd(asfloat(v9), asfloat(v18))); // 07024
-        if (ex) v27 = asuint(mul_legacy(asfloat(v18), asfloat(v12))); // 07028
-        if (ex) v19 = asuint(fmad(asfloat(v27), asfloat(v24), asfloat(v23))); // 0702c
-        m2 = ex && (0.0f > asfloat(v29)); // 07038
-        if (ex) v18 = 0x7fffffffu & v29; // 07040
-        m16 = m0 || m2; scc = m16; // 07048
-        if (ex) v30 = m16 ? 0x3f800000u : 0x0u; // 0704c
-        m16 = ex; // 07054
-        if (ex) v9 = asuint(mul_legacy(asfloat(v30), asfloat(v17))); // 07058
-        if (ex) v9 = m2 ? v13 : v9; // 0705c
-        ex = ex && (0xffffffffu == v16); // 07064
-        j_070b0 = j_070b0 || (!ex); live = !(!ex); // 07068
-    }
-    if (live) {
-        if (ex) v29 = asuint(fadd(asfloat(s51), 1.0f)); // 0706c
-        if (ex) v30 = m2 ? v15 : v21; // 07074
-        m18 = ex; // 0707c
-        if (ex) v31 = asuint(fsub(asfloat(v29), asfloat(v18))); // 07080
-        if (ex) v32 = asuint(fsub(asfloat(v29), asfloat(v19))); // 07084
-        if (ex) v29 = 0x3f800000u; // 07088
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 0708c
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 07090
-        m2 = ex && (asfloat(v18) < asfloat(v19)); // 07094
-        if (ex) v18 = m2 ? 0x0u : 0xbf800000u; // 0709c
-        if (ex) v29 = asuint(fmad(asfloat(v9), asfloat(v18), 1.0f)); // 070a4
-        ex = m18; // 070ac
+    // ---- 0x6bc4-0x70b0: 5 steps of the march, one body repeated 5 times. The body
+    // is the step at 0x6bc4-0x6cc0 as the console runs it (that step's addresses); the following
+    // steps do the same operations in other registers. At the end of a round, a parallel copy
+    // puts into the registers the body reads the values the next step reads; after the last round,
+    // a copy puts them where the step at 0x70b0 reads them. Only the threads that do the march enter
+    // (m16 true); for the others, the flat form changes no value read afterwards. ----
+    bool march_b0 = live && m16;
+    if (march_b0) {
+        bool step_in = false, step_out = false;
+        [loop] for (uint step = 0u; step < 5u; ++step) {
+            live = live || step_in;
+            if (live) {
+                ex = m16 && !ex; scc = ex; // 06bc4
+                if (ex) v29 = asuint(fmad(asfloat(v14), asfloat(v19), asfloat(v29))); // 06bc8
+                if (ex) v27 = asuint(mul_legacy(asfloat(v14), asfloat(v19))); // 06bcc
+                if (ex) v20 = asuint(fsub(1.0f, asfloat(v20))); // 06bd0
+                if (ex) v28 = asuint(fsub(asfloat(v29), asfloat(v28))); // 06bd4
+                m2 = ex && (abs(asfloat(v28)) < asfloat(v27)); // 06bd8
+                if (ex) v27 = m2 ? v20 : 0x3f800000u; // 06be0
+                ex = m16; // 06be8
+                if (ex) v20 = asuint(fadd(asfloat(v22), asfloat(v25))); // 06bec
+                if (ex) v22 = asuint(fadd(asfloat(v23), asfloat(v26))); // 06bf0
+                if (ex) v23 = asuint(mul_legacy(asfloat(v25), asfloat(v12))); // 06bf4
+                if (ex) v25 = asuint(mul_legacy(asfloat(v26), asfloat(v12))); // 06bf8
+                s16 = 0x1b6u; // 06bfc
+                s17 = 0xc00000u; // 06c00
+                s18 = 0x14000000u; // 06c08
+                if (ex) v26 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v20))); // 06c0c
+                if (ex) v28 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v22))); // 06c14
+                s19 = 0x0u; // 06c1c
+                if (ex) v9 = asuint(fadd(asfloat(v9), asfloat(v18))); // 06c20
+                if (ex) v18 = asuint(mul_legacy(asfloat(v18), asfloat(v12))); // 06c24
+                if (ex) v7 = asuint(mul_legacy(asfloat(v7), asfloat(v27))); // 06c28
+                if (ex) { float4 t = heap_tex(heap1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v26), asfloat(v28)), 0.0f); v26 = asuint(t.x); } // 06c2c
+                if (ex) v19 = asuint(mul_legacy(asfloat(v19), asfloat(v12))); // 06c38
+                if (ex) v27 = asuint(fmad(asfloat(v18), asfloat(v24), asfloat(v9))); // 06c3c
+                m2 = ex && (0.0f > asfloat(v26)); // 06c48
+                if (ex) v29 = 0x7fffffffu & v26; // 06c50
+                m16 = m0 || m2; scc = m16; // 06c58
+                if (ex) v28 = m16 ? 0x3f800000u : 0x0u; // 06c5c
+                m16 = ex; // 06c64
+                if (ex) v28 = asuint(mul_legacy(asfloat(v28), asfloat(v17))); // 06c68
+                if (ex) v28 = m2 ? v13 : v28; // 06c6c
+                ex = ex && (0xffffffffu == v16); // 06c74
+                step_out = step_out || (!ex); live = !(!ex); // 06c78
+            }
+            if (live) {
+                if (ex) v26 = asuint(fadd(asfloat(s51), 1.0f)); // 06c7c
+                if (ex) v30 = m2 ? v15 : v21; // 06c84
+                m18 = ex; // 06c8c
+                if (ex) v31 = asuint(fsub(asfloat(v26), asfloat(v29))); // 06c90
+                if (ex) v32 = asuint(fsub(asfloat(v26), asfloat(v27))); // 06c94
+                if (ex) v26 = 0x3f800000u; // 06c98
+                if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 06c9c
+                ex = ex && (asfloat(v32) < asfloat(v30)); // 06ca0
+                m2 = ex && (asfloat(v29) < asfloat(v27)); // 06ca4
+                if (ex) v26 = m2 ? 0x0u : 0xbf800000u; // 06cac
+                if (ex) v26 = asuint(fmad(asfloat(v28), asfloat(v26), 1.0f)); // 06cb4
+                ex = m18; // 06cbc
+            }
+            { uint c_v20 = v20; uint c_v22 = v22; uint c_v23 = v23; uint c_v25 = v25; uint c_v26 = v26; uint c_v27 = v27; uint c_v28 = v28; uint c_v29 = v29; v20 = c_v28; v22 = c_v20; v23 = c_v22; v25 = c_v23; v26 = c_v25; v27 = c_v26; v28 = c_v29; v29 = c_v27; } // le pas suivant
+            step_in = step_out; step_out = false;
+        }
+        { uint x_v18 = v18; uint x_v19 = v19; uint x_v20 = v20; uint x_v22 = v22; uint x_v23 = v23; uint x_v25 = v25; uint x_v26 = v26; uint x_v27 = v27; uint x_v28 = v28; uint x_v29 = v29; uint x_v9 = v9; v18 = x_v28; v19 = x_v29; v20 = x_v22; v22 = x_v23; v23 = x_v9; v25 = x_v26; v26 = x_v25; v27 = x_v18; v28 = x_v19; v29 = x_v27; v9 = x_v20; } // the registers of the step at 0x70b0
+        j_070b0 = step_in;
     }
     live = live || j_070b0; // 070b0
     if (live) {
@@ -6139,249 +5612,70 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         ex = m2; // 076b4
     }
     live = live || j_076b8; // 076b8
-    if (live) {
-        ex = m0 && !ex; scc = ex; // 076b8
-        if (ex) v18 = asuint(fmad(asfloat(v9), asfloat(v14), asfloat(v18))); // 076bc
-        if (ex) v25 = asuint(mul_legacy(asfloat(v9), asfloat(v14))); // 076c0
-        if (ex) v19 = asuint(fsub(1.0f, asfloat(v19))); // 076c4
-        if (ex) v18 = asuint(fsub(asfloat(v18), asfloat(v23))); // 076c8
-        vcc = ex && (abs(asfloat(v18)) < asfloat(v25)); // 076cc
-        if (ex) v30 = vcc ? v19 : 0x3f800000u; // 076d4
-        ex = m0; // 076d8
-        if (ex) v18 = asuint(fadd(asfloat(v26), asfloat(v29))); // 076dc
-        if (ex) v25 = asuint(fmul(asfloat(v12), asfloat(v29))); // 076e0
-        if (ex) v19 = asuint(fadd(asfloat(v27), asfloat(v28))); // 076e4
-        if (ex) v23 = asuint(fmul(asfloat(v12), asfloat(v28))); // 076e8
-        s0 = 0x1b6u; // 076ec
-        s1 = 0xc00000u; // 076f0
-        if (ex) v26 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v18))); // 076f8
-        s2 = 0x14000000u; // 07700
-        if (ex) v27 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v19))); // 07704
-        s3 = 0x0u; // 0770c
-        if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v22))); // 07710
-        if (ex) v22 = asuint(fmul(asfloat(v12), asfloat(v22))); // 07714
-        if (ex) v7 = asuint(mul_legacy(asfloat(v30), asfloat(v7))); // 07718
-        if (ex) { float4 t = heap_tex(heap1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v26), asfloat(v27)), 0.0f); v26 = asuint(t.x); } // 0771c
-        if (ex) v9 = asuint(fmul(asfloat(v12), asfloat(v9))); // 07728
-        m0 = ex; // 0772c
-        if (ex) v29 = asuint(fmad(asfloat(v22), asfloat(v24), asfloat(v20))); // 07730
-        vcc = ex && (0.0f > asfloat(v26)); // 0773c
-        if (ex) v28 = 0x7fffffffu & v26; // 07740
-        if (ex) v27 = vcc ? 0x3f800000u : 0x0u; // 07748
-        if (ex) v27 = asuint(mul_legacy(asfloat(v27), asfloat(v17))); // 07750
-        if (ex) v27 = vcc ? v13 : v27; // 07754
-        ex = ex && (0xffffffffu == v16); // 07758
-        j_0779c = j_0779c || (!ex); live = !(!ex); // 0775c
-    }
-    if (live) {
-        if (ex) v26 = asuint(fadd(asfloat(s51), 1.0f)); // 07760
-        if (ex) v30 = vcc ? v15 : v21; // 07768
-        m2 = ex; // 0776c
-        if (ex) v31 = asuint(fsub(asfloat(v26), asfloat(v28))); // 07770
-        if (ex) v32 = asuint(fsub(asfloat(v26), asfloat(v29))); // 07774
-        if (ex) v26 = 0x3f800000u; // 07778
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 0777c
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 07780
-        vcc = ex && (asfloat(v28) < asfloat(v29)); // 07784
-        if (ex) v26 = vcc ? 0x0u : 0xbf800000u; // 07788
-        if (ex) v26 = asuint(fmad(asfloat(v27), asfloat(v26), 1.0f)); // 07790
-        ex = m2; // 07798
-    }
-    live = live || j_0779c; // 0779c
-    if (live) {
-        ex = m0 && !ex; scc = ex; // 0779c
-        if (ex) v29 = asuint(fmad(asfloat(v9), asfloat(v14), asfloat(v29))); // 077a0
-        if (ex) v26 = asuint(mul_legacy(asfloat(v9), asfloat(v14))); // 077a4
-        if (ex) v27 = asuint(fsub(1.0f, asfloat(v27))); // 077a8
-        if (ex) v28 = asuint(fsub(asfloat(v29), asfloat(v28))); // 077ac
-        vcc = ex && (abs(asfloat(v28)) < asfloat(v26)); // 077b0
-        if (ex) v26 = vcc ? v27 : 0x3f800000u; // 077b8
-        ex = m0; // 077bc
-        if (ex) v18 = asuint(fadd(asfloat(v18), asfloat(v25))); // 077c0
-        if (ex) v19 = asuint(fadd(asfloat(v19), asfloat(v23))); // 077c4
-        if (ex) v25 = asuint(fmul(asfloat(v12), asfloat(v25))); // 077c8
-        if (ex) v23 = asuint(fmul(asfloat(v12), asfloat(v23))); // 077cc
-        s0 = 0x1b6u; // 077d0
-        s1 = 0xc00000u; // 077d4
-        s2 = 0x14000000u; // 077dc
-        if (ex) v27 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v18))); // 077e0
-        if (ex) v28 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v19))); // 077e8
-        s3 = 0x0u; // 077f0
-        if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v22))); // 077f4
-        if (ex) v22 = asuint(fmul(asfloat(v12), asfloat(v22))); // 077f8
-        if (ex) v7 = asuint(mul_legacy(asfloat(v26), asfloat(v7))); // 077fc
-        if (ex) { float4 t = heap_tex(heap1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v27), asfloat(v28)), 0.0f); v27 = asuint(t.x); } // 07800
-        if (ex) v9 = asuint(fmul(asfloat(v12), asfloat(v9))); // 0780c
-        m0 = ex; // 07810
-        vcc = ex && (0.0f > asfloat(v27)); // 07818
-        if (ex) v29 = 0x7fffffffu & v27; // 0781c
-        if (ex) v28 = vcc ? 0x3f800000u : 0x0u; // 07824
-        if (ex) v30 = asuint(mul_legacy(asfloat(v28), asfloat(v17))); // 0782c
-        if (ex) v28 = asuint(fmad(asfloat(v22), asfloat(v24), asfloat(v20))); // 07830
-        if (ex) v27 = vcc ? v13 : v30; // 07838
-        ex = ex && (0xffffffffu == v16); // 0783c
-        j_07880 = j_07880 || (!ex); live = !(!ex); // 07840
-    }
-    if (live) {
-        if (ex) v26 = asuint(fadd(asfloat(s51), 1.0f)); // 07844
-        if (ex) v30 = vcc ? v15 : v21; // 0784c
-        m2 = ex; // 07850
-        if (ex) v31 = asuint(fsub(asfloat(v26), asfloat(v29))); // 07854
-        if (ex) v32 = asuint(fsub(asfloat(v26), asfloat(v28))); // 07858
-        if (ex) v26 = 0x3f800000u; // 0785c
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 07860
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 07864
-        vcc = ex && (asfloat(v29) < asfloat(v28)); // 07868
-        if (ex) v26 = vcc ? 0x0u : 0xbf800000u; // 0786c
-        if (ex) v26 = asuint(fmad(asfloat(v27), asfloat(v26), 1.0f)); // 07874
-        ex = m2; // 0787c
-    }
-    live = live || j_07880; // 07880
-    if (live) {
-        ex = m0 && !ex; scc = ex; // 07880
-        if (ex) v28 = asuint(fmad(asfloat(v9), asfloat(v14), asfloat(v28))); // 07884
-        if (ex) v26 = asuint(mul_legacy(asfloat(v9), asfloat(v14))); // 07888
-        if (ex) v27 = asuint(fsub(1.0f, asfloat(v27))); // 0788c
-        if (ex) v28 = asuint(fsub(asfloat(v28), asfloat(v29))); // 07890
-        vcc = ex && (abs(asfloat(v28)) < asfloat(v26)); // 07894
-        if (ex) v26 = vcc ? v27 : 0x3f800000u; // 0789c
-        ex = m0; // 078a0
-        if (ex) v18 = asuint(fadd(asfloat(v18), asfloat(v25))); // 078a4
-        if (ex) v19 = asuint(fadd(asfloat(v19), asfloat(v23))); // 078a8
-        if (ex) v25 = asuint(fmul(asfloat(v12), asfloat(v25))); // 078ac
-        if (ex) v23 = asuint(fmul(asfloat(v12), asfloat(v23))); // 078b0
-        s0 = 0x1b6u; // 078b4
-        s1 = 0xc00000u; // 078b8
-        s2 = 0x14000000u; // 078c0
-        if (ex) v27 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v18))); // 078c4
-        if (ex) v28 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v19))); // 078cc
-        s3 = 0x0u; // 078d4
-        if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v22))); // 078d8
-        if (ex) v22 = asuint(fmul(asfloat(v12), asfloat(v22))); // 078dc
-        if (ex) v7 = asuint(mul_legacy(asfloat(v26), asfloat(v7))); // 078e0
-        if (ex) { float4 t = heap_tex(heap1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v27), asfloat(v28)), 0.0f); v28 = asuint(t.x); } // 078e4
-        if (ex) v9 = asuint(fmul(asfloat(v12), asfloat(v9))); // 078f0
-        m0 = ex; // 078f4
-        vcc = ex && (0.0f > asfloat(v28)); // 078fc
-        if (ex) v29 = 0x7fffffffu & v28; // 07900
-        if (ex) v27 = vcc ? 0x3f800000u : 0x0u; // 07908
-        if (ex) v30 = asuint(mul_legacy(asfloat(v27), asfloat(v17))); // 07910
-        if (ex) v27 = asuint(fmad(asfloat(v22), asfloat(v24), asfloat(v20))); // 07914
-        if (ex) v28 = vcc ? v13 : v30; // 0791c
-        ex = ex && (0xffffffffu == v16); // 07920
-        j_07964 = j_07964 || (!ex); live = !(!ex); // 07924
-    }
-    if (live) {
-        if (ex) v26 = asuint(fadd(asfloat(s51), 1.0f)); // 07928
-        if (ex) v30 = vcc ? v15 : v21; // 07930
-        m2 = ex; // 07934
-        if (ex) v31 = asuint(fsub(asfloat(v26), asfloat(v29))); // 07938
-        if (ex) v32 = asuint(fsub(asfloat(v26), asfloat(v27))); // 0793c
-        if (ex) v26 = 0x3f800000u; // 07940
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 07944
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 07948
-        vcc = ex && (asfloat(v29) < asfloat(v27)); // 0794c
-        if (ex) v26 = vcc ? 0x0u : 0xbf800000u; // 07950
-        if (ex) v26 = asuint(fmad(asfloat(v28), asfloat(v26), 1.0f)); // 07958
-        ex = m2; // 07960
-    }
-    live = live || j_07964; // 07964
-    if (live) {
-        ex = m0 && !ex; scc = ex; // 07964
-        if (ex) v27 = asuint(fmad(asfloat(v9), asfloat(v14), asfloat(v27))); // 07968
-        if (ex) v26 = asuint(mul_legacy(asfloat(v9), asfloat(v14))); // 0796c
-        if (ex) v28 = asuint(fsub(1.0f, asfloat(v28))); // 07970
-        if (ex) v27 = asuint(fsub(asfloat(v27), asfloat(v29))); // 07974
-        vcc = ex && (abs(asfloat(v27)) < asfloat(v26)); // 07978
-        if (ex) v26 = vcc ? v28 : 0x3f800000u; // 07980
-        ex = m0; // 07984
-        if (ex) v18 = asuint(fadd(asfloat(v18), asfloat(v25))); // 07988
-        if (ex) v19 = asuint(fadd(asfloat(v19), asfloat(v23))); // 0798c
-        if (ex) v25 = asuint(fmul(asfloat(v12), asfloat(v25))); // 07990
-        if (ex) v23 = asuint(fmul(asfloat(v12), asfloat(v23))); // 07994
-        s0 = 0x1b6u; // 07998
-        s1 = 0xc00000u; // 0799c
-        s2 = 0x14000000u; // 079a4
-        if (ex) v27 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v18))); // 079a8
-        if (ex) v28 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v19))); // 079b0
-        s3 = 0x0u; // 079b8
-        if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v22))); // 079bc
-        if (ex) v22 = asuint(fmul(asfloat(v12), asfloat(v22))); // 079c0
-        if (ex) v7 = asuint(mul_legacy(asfloat(v26), asfloat(v7))); // 079c4
-        if (ex) { float4 t = heap_tex(heap1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v27), asfloat(v28)), 0.0f); v27 = asuint(t.x); } // 079c8
-        if (ex) v9 = asuint(fmul(asfloat(v12), asfloat(v9))); // 079d4
-        m0 = ex; // 079d8
-        vcc = ex && (0.0f > asfloat(v27)); // 079e0
-        if (ex) v29 = 0x7fffffffu & v27; // 079e4
-        if (ex) v28 = vcc ? 0x3f800000u : 0x0u; // 079ec
-        if (ex) v30 = asuint(mul_legacy(asfloat(v28), asfloat(v17))); // 079f4
-        if (ex) v28 = asuint(fmad(asfloat(v22), asfloat(v24), asfloat(v20))); // 079f8
-        if (ex) v27 = vcc ? v13 : v30; // 07a00
-        ex = ex && (0xffffffffu == v16); // 07a04
-        j_07a48 = j_07a48 || (!ex); live = !(!ex); // 07a08
-    }
-    if (live) {
-        if (ex) v26 = asuint(fadd(asfloat(s51), 1.0f)); // 07a0c
-        if (ex) v30 = vcc ? v15 : v21; // 07a14
-        m2 = ex; // 07a18
-        if (ex) v31 = asuint(fsub(asfloat(v26), asfloat(v29))); // 07a1c
-        if (ex) v32 = asuint(fsub(asfloat(v26), asfloat(v28))); // 07a20
-        if (ex) v26 = 0x3f800000u; // 07a24
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 07a28
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 07a2c
-        vcc = ex && (asfloat(v29) < asfloat(v28)); // 07a30
-        if (ex) v26 = vcc ? 0x0u : 0xbf800000u; // 07a34
-        if (ex) v26 = asuint(fmad(asfloat(v27), asfloat(v26), 1.0f)); // 07a3c
-        ex = m2; // 07a44
-    }
-    live = live || j_07a48; // 07a48
-    if (live) {
-        ex = m0 && !ex; scc = ex; // 07a48
-        if (ex) v28 = asuint(fmad(asfloat(v9), asfloat(v14), asfloat(v28))); // 07a4c
-        if (ex) v26 = asuint(mul_legacy(asfloat(v9), asfloat(v14))); // 07a50
-        if (ex) v27 = asuint(fsub(1.0f, asfloat(v27))); // 07a54
-        if (ex) v28 = asuint(fsub(asfloat(v28), asfloat(v29))); // 07a58
-        vcc = ex && (abs(asfloat(v28)) < asfloat(v26)); // 07a5c
-        if (ex) v26 = vcc ? v27 : 0x3f800000u; // 07a64
-        ex = m0; // 07a68
-        if (ex) v18 = asuint(fadd(asfloat(v18), asfloat(v25))); // 07a6c
-        if (ex) v19 = asuint(fadd(asfloat(v19), asfloat(v23))); // 07a70
-        if (ex) v25 = asuint(fmul(asfloat(v12), asfloat(v25))); // 07a74
-        if (ex) v23 = asuint(fmul(asfloat(v12), asfloat(v23))); // 07a78
-        s0 = 0x1b6u; // 07a7c
-        s1 = 0xc00000u; // 07a80
-        s2 = 0x14000000u; // 07a88
-        if (ex) v27 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v18))); // 07a8c
-        if (ex) v28 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v19))); // 07a94
-        s3 = 0x0u; // 07a9c
-        if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v22))); // 07aa0
-        if (ex) v22 = asuint(fmul(asfloat(v12), asfloat(v22))); // 07aa4
-        if (ex) v7 = asuint(mul_legacy(asfloat(v26), asfloat(v7))); // 07aa8
-        if (ex) { float4 t = heap_tex(heap1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v27), asfloat(v28)), 0.0f); v27 = asuint(t.x); } // 07aac
-        if (ex) v9 = asuint(fmul(asfloat(v12), asfloat(v9))); // 07ab8
-        m0 = ex; // 07abc
-        if (ex) v29 = asuint(fmad(asfloat(v22), asfloat(v24), asfloat(v20))); // 07ac0
-        vcc = ex && (0.0f > asfloat(v27)); // 07acc
-        if (ex) v28 = vcc ? 0x3f800000u : 0x0u; // 07ad0
-        if (ex) v30 = asuint(mul_legacy(asfloat(v28), asfloat(v17))); // 07ad8
-        if (ex) v28 = 0x7fffffffu & v27; // 07adc
-        if (ex) v26 = vcc ? v13 : v30; // 07ae4
-        ex = ex && (0xffffffffu == v16); // 07ae8
-        j_07b2c = j_07b2c || (!ex); live = !(!ex); // 07aec
-    }
-    if (live) {
-        if (ex) v27 = asuint(fadd(asfloat(s51), 1.0f)); // 07af0
-        if (ex) v30 = vcc ? v15 : v21; // 07af8
-        m2 = ex; // 07afc
-        if (ex) v31 = asuint(fsub(asfloat(v27), asfloat(v28))); // 07b00
-        if (ex) v32 = asuint(fsub(asfloat(v27), asfloat(v29))); // 07b04
-        if (ex) v27 = 0x3f800000u; // 07b08
-        if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 07b0c
-        ex = ex && (asfloat(v32) < asfloat(v30)); // 07b10
-        vcc = ex && (asfloat(v28) < asfloat(v29)); // 07b14
-        if (ex) v27 = vcc ? 0x0u : 0xbf800000u; // 07b18
-        if (ex) v27 = asuint(fmad(asfloat(v26), asfloat(v27), 1.0f)); // 07b20
-        ex = m2; // 07b28
+    // ---- 0x76b8-0x7b2c: 5 steps of the march, one body repeated 5 times. The body
+    // is the step at 0x76b8-0x779c as the console runs it (that step's addresses); the following
+    // steps do the same operations in other registers. At the end of a round, a parallel copy
+    // puts into the registers the body reads the values the next step reads; after the last round,
+    // a copy puts them where the step at 0x7b2c reads them. Only the threads that do the march enter
+    // (m0 true); for the others, the flat form changes no value read afterwards. ----
+    bool march_b1 = live && m0;
+    if (march_b1) {
+        bool step_in = false, step_out = false;
+        [loop] for (uint step = 0u; step < 5u; ++step) {
+            live = live || step_in;
+            if (live) {
+                ex = m0 && !ex; scc = ex; // 076b8
+                if (ex) v18 = asuint(fmad(asfloat(v9), asfloat(v14), asfloat(v18))); // 076bc
+                if (ex) v25 = asuint(mul_legacy(asfloat(v9), asfloat(v14))); // 076c0
+                if (ex) v19 = asuint(fsub(1.0f, asfloat(v19))); // 076c4
+                if (ex) v18 = asuint(fsub(asfloat(v18), asfloat(v23))); // 076c8
+                vcc = ex && (abs(asfloat(v18)) < asfloat(v25)); // 076cc
+                if (ex) v30 = vcc ? v19 : 0x3f800000u; // 076d4
+                ex = m0; // 076d8
+                if (ex) v18 = asuint(fadd(asfloat(v26), asfloat(v29))); // 076dc
+                if (ex) v25 = asuint(fmul(asfloat(v12), asfloat(v29))); // 076e0
+                if (ex) v19 = asuint(fadd(asfloat(v27), asfloat(v28))); // 076e4
+                if (ex) v23 = asuint(fmul(asfloat(v12), asfloat(v28))); // 076e8
+                s0 = 0x1b6u; // 076ec
+                s1 = 0xc00000u; // 076f0
+                if (ex) v26 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v18))); // 076f8
+                s2 = 0x14000000u; // 07700
+                if (ex) v27 = asuint(fmad(asfloat(v23), asfloat(v24), asfloat(v19))); // 07704
+                s3 = 0x0u; // 0770c
+                if (ex) v20 = asuint(fadd(asfloat(v20), asfloat(v22))); // 07710
+                if (ex) v22 = asuint(fmul(asfloat(v12), asfloat(v22))); // 07714
+                if (ex) v7 = asuint(mul_legacy(asfloat(v30), asfloat(v7))); // 07718
+                if (ex) { float4 t = heap_tex(heap1).SampleLevel(SAMPLER_000001b6_00c00000_14000000_00000000, float2(asfloat(v26), asfloat(v27)), 0.0f); v26 = asuint(t.x); } // 0771c
+                if (ex) v9 = asuint(fmul(asfloat(v12), asfloat(v9))); // 07728
+                m0 = ex; // 0772c
+                if (ex) v29 = asuint(fmad(asfloat(v22), asfloat(v24), asfloat(v20))); // 07730
+                vcc = ex && (0.0f > asfloat(v26)); // 0773c
+                if (ex) v28 = 0x7fffffffu & v26; // 07740
+                if (ex) v27 = vcc ? 0x3f800000u : 0x0u; // 07748
+                if (ex) v27 = asuint(mul_legacy(asfloat(v27), asfloat(v17))); // 07750
+                if (ex) v27 = vcc ? v13 : v27; // 07754
+                ex = ex && (0xffffffffu == v16); // 07758
+                step_out = step_out || (!ex); live = !(!ex); // 0775c
+            }
+            if (live) {
+                if (ex) v26 = asuint(fadd(asfloat(s51), 1.0f)); // 07760
+                if (ex) v30 = vcc ? v15 : v21; // 07768
+                m2 = ex; // 0776c
+                if (ex) v31 = asuint(fsub(asfloat(v26), asfloat(v28))); // 07770
+                if (ex) v32 = asuint(fsub(asfloat(v26), asfloat(v29))); // 07774
+                if (ex) v26 = 0x3f800000u; // 07778
+                if (ex) v30 = asuint(mul_legacy(asfloat(v30), asfloat(v31))); // 0777c
+                ex = ex && (asfloat(v32) < asfloat(v30)); // 07780
+                vcc = ex && (asfloat(v28) < asfloat(v29)); // 07784
+                if (ex) v26 = vcc ? 0x0u : 0xbf800000u; // 07788
+                if (ex) v26 = asuint(fmad(asfloat(v27), asfloat(v26), 1.0f)); // 07790
+                ex = m2; // 07798
+            }
+            { uint c_v18 = v18; uint c_v19 = v19; uint c_v23 = v23; uint c_v25 = v25; uint c_v26 = v26; uint c_v27 = v27; uint c_v28 = v28; uint c_v29 = v29; v18 = c_v29; v19 = c_v27; v23 = c_v28; v26 = c_v18; v27 = c_v19; v28 = c_v23; v29 = c_v25; v30 = c_v26; } // le pas suivant
+            step_in = step_out; step_out = false;
+        }
+        { uint x_v18 = v18; uint x_v19 = v19; uint x_v23 = v23; uint x_v26 = v26; uint x_v27 = v27; uint x_v28 = v28; uint x_v29 = v29; uint x_v30 = v30; v18 = x_v26; v19 = x_v27; v23 = x_v28; v25 = x_v29; v26 = x_v19; v27 = x_v30; v28 = x_v23; v29 = x_v18; } // the registers of the step at 0x7b2c
+        j_07b2c = step_in;
     }
     live = live || j_07b2c; // 07b2c
     if (live) {
