@@ -13379,13 +13379,22 @@ impl<'a> Lower<'a> {
                     return Err("an accumulator");
                 };
                 let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
-                let acc = match self.floats.get(&acc) {
+                let mut acc = match self.floats.get(&acc) {
                     Some(&x) => x,
                     None => {
                         let x = self.i32_of(acc)?;
                         self.as_float(x)
                     }
                 };
+                // The accumulator is the third operand: bit 2 of the absolute-value and
+                // negation fields is its own, as bits 0 and 1 are the factors'.
+                if v.abs >> 2 & 1 != 0 {
+                    acc = self.unary(6, acc);
+                }
+                if v.neg >> 2 & 1 != 0 {
+                    let z = self.s.m.f32(0x8000_0000);
+                    acc = self.s.m.bin(c, Bin::Sub, z, acc);
+                }
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
@@ -14275,6 +14284,16 @@ impl<'a> Lower<'a> {
                 let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
                 if v.opsel >> 3 & 1 != 0 {
                     return Err("an accumulator in the high half");
+                }
+                // Its own absolute-value and negation bits (bit 2), on the half's sign.
+                let mut x = x;
+                if v.abs >> 2 & 1 != 0 {
+                    let m = self.s.m.i32(0xFFFF_7FFF);
+                    x = self.s.m.bin(c, Bin::And, x, m);
+                }
+                if v.neg >> 2 & 1 != 0 {
+                    let sign = self.s.m.i32(0x8000);
+                    x = self.s.m.bin(c, Bin::Xor, x, sign);
                 }
                 self.i32_to_half(x)
             } else {
