@@ -70,9 +70,9 @@ fn null_kind_buf_uav(view: &View) -> u8 {
 
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
-    /// The newest frame `draw`'s buffer-view pass ran in for this heap,
-    /// plus one (0: none yet); only moves forward.
-    pub(crate) pass_frame: std::sync::atomic::AtomicU64,
+    /// `draw`'s buffer-view passes over this heap, one a frame, and the
+    /// lists that leave the frame's to another list.
+    pub(crate) pass: std::sync::Arc<crate::heappass::HeapPass>,
     cpu: usize,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
     gpu: u64,
@@ -397,7 +397,7 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         let h = HostHeap {
             heap,
-            pass_frame: std::sync::atomic::AtomicU64::new(0),
+            pass: Default::default(),
             cpu,
             gpu,
             step,

@@ -1729,6 +1729,10 @@ pub(crate) struct HostList {
     /// for none): [`HostList::structure_traced`] of it again takes no lock.
     /// Emptied with `structures`.
     traced_lately: std::sync::atomic::AtomicU64,
+    /// What the list has to do with the buffer-view passes of the view
+    /// heaps it reads by index (`crate::heappass`): per heap, the pass it
+    /// ran, relied on or was recorded beside.
+    heap_passes: Mutex<Vec<crate::heappass::Mark>>,
 }
 
 /// The joined byte ranges (card addresses) of the bottom levels a top
@@ -1800,6 +1804,7 @@ mod touched {
     pub(super) const LATELY: u16 = 1 << 7;
     /// `structures` and `traced_lately`.
     pub(super) const STRUCTURES: u16 = 1 << 8;
+    pub(super) const HEAP_PASSES: u16 = 1 << 9;
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -5320,6 +5325,7 @@ impl Host {
             given_up: std::sync::atomic::AtomicBool::new(false),
             structures: Mutex::default(),
             traced_lately: std::sync::atomic::AtomicU64::new(0),
+            heap_passes: Mutex::default(),
             entries: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
@@ -7844,11 +7850,17 @@ impl Host {
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
+        // A list recorded while its frame's heap pass ran on another
+        // thread: the pass's end first, with no lock held.
+        crate::heappass::wait(runs);
         self.sweep(late);
         let active = enter_submit_guard();
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // Lists that left the heap pass to a list not submitted yet take
+        // its refreshes, before anything below reads what they refresh.
+        crate::heappass::ahead(runs);
         // Flights in the air ([`Host::execute_late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -8558,6 +8570,37 @@ impl HostList {
         self.touched.load(Ordering::Relaxed) & bit != 0
     }
 
+    /// The list met heap `pass`'s pass of a frame (`crate::draw`'s
+    /// `heap_buffers`): the stamps of the pass it was recorded beside
+    /// (`due`), left to another list (`relied`) or ran itself (`ran`), 0
+    /// for none.
+    pub(crate) fn heap_pass(&self, pass: &std::sync::Arc<crate::heappass::HeapPass>, due: u64, relied: u64, ran: u64) {
+        self.touch(touched::HEAP_PASSES);
+        let mut marks = self.heap_passes.lock().unwrap_or_else(|e| e.into_inner());
+        let at = marks.iter().position(|m| std::sync::Arc::ptr_eq(&m.pass, pass)).unwrap_or_else(|| {
+            marks.push(crate::heappass::Mark { pass: pass.clone(), due: 0, relied: 0, ran: 0 });
+            marks.len() - 1
+        });
+        let mark = &mut marks[at];
+        (mark.due, mark.relied, mark.ran) = (mark.due.max(due), mark.relied.max(relied), mark.ran.max(ran));
+    }
+
+    /// What [`HostList::heap_pass`] was told, per heap.
+    pub(crate) fn heap_pass_marks(&self, mut f: impl FnMut(&crate::heappass::Mark)) {
+        if !self.may_hold(touched::HEAP_PASSES) {
+            return;
+        }
+        for mark in self.heap_passes.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            f(mark);
+        }
+    }
+
+    /// Whether a submission that takes the list runs what it holds: not
+    /// one given back, submitted again with no reset, or given up.
+    pub(crate) fn fresh(&self) -> bool {
+        !self.released() && !self.repeat().again && !self.given_up()
+    }
+
     /// A command of the list reads `len` bytes of ray-tracing structures
     /// (or of the positions' pool) at card address `at`: a copy's source.
     pub(crate) fn structure_read(&self, at: u64, len: u64) {
@@ -8684,6 +8727,9 @@ impl HostList {
             s.writes.clear();
             s.under.clear();
             self.traced_lately.store(0, Ordering::Relaxed);
+        }
+        if wrote & touched::HEAP_PASSES != 0 {
+            self.heap_passes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         if wrote & touched::SCRATCH == 0 {
             return;

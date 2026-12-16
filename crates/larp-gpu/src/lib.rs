@@ -52,6 +52,7 @@ mod finals;
 mod fillclose;
 mod formatviews;
 mod halves;
+mod heappass;
 mod host;
 mod indirect;
 pub mod list;

@@ -4188,14 +4188,27 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        // Per heap (`HostHeap::pass_frame`, checked before the lock the pass
-        // holds, so the frame's other lists never wait on it): a list of an
-        // older frame that comes late does not run the pass again, and a
-        // second heap's lists still get their own pass in the frame.
+        // Per heap (`HostHeap::pass`, asked before the lock the pass holds,
+        // so the frame's other lists never wait on it while they record): a
+        // list of an older frame that comes late does not run the pass
+        // again, and a second heap's lists still get their own pass in the
+        // frame. A list that comes while the pass runs is recorded at once
+        // and its submission waits for the pass's end; one that leaves the
+        // pass to another list is submitted with the pass's refreshes if
+        // that list has not gone yet (`crate::heappass`).
         let frame = crate::frame::current();
-        if host.pass_frame.fetch_max(frame + 1, Ordering::Relaxed) > frame {
-            return Some(gpu);
-        }
+        let turn = match host.pass.enter(frame) {
+            crate::heappass::Entry::Run(turn) => turn,
+            crate::heappass::Entry::Passed => {
+                list.heap_pass(&host.pass, 0, crate::heappass::stamp_of(frame), 0);
+                return Some(gpu);
+            }
+            crate::heappass::Entry::Due(stamp) => {
+                list.heap_pass(&host.pass, stamp, stamp, 0);
+                return Some(gpu);
+            }
+        };
+        list.heap_pass(&host.pass, 0, 0, turn.stamp());
         // Per host heap: what each slot's buffer view reads, kept from pass
         // to pass ([`Picks`]; to look at all 83,000 slots takes 0.1 s at
         // best). A pass looks again at the slots something named since the
@@ -4370,6 +4383,7 @@ impl State {
         let spans = picks.published.clone();
         drop(kept);
         list.defer_heap_refreshes(&spans);
+        turn.done(&spans);
         Some(gpu)
     }
 
