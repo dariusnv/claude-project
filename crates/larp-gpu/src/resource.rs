@@ -1816,6 +1816,14 @@ pub(crate) fn host_side(this: This) -> Option<Made> {
     hosted(this, true)
 }
 
+/// [`host_side`] by reference, for uses that only look (no `Arc` traffic).
+pub(crate) fn host_side_ref<'a>(this: This) -> Option<&'a Made> {
+    if this.is_null() {
+        return None;
+    }
+    hosted_ref(this)
+}
+
 /// Whether the host wrote texture `this` by a copy or resolve
 /// ([`Hosted::host_written`]). `this` is a live resource.
 pub(crate) fn host_wrote(this: This) -> bool {

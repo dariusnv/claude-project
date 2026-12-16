@@ -679,7 +679,7 @@ impl Read {
             }
             _ => {
                 let resource = r.resource as crate::object::This;
-                let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten()
+                let Some((copy, twin)) = crate::resource::host_side_ref(resource)
                 else {
                     return;
                 };
@@ -690,15 +690,15 @@ impl Read {
                 }
                 let depth_unordered = crate::resource::depth_and_unordered(resource);
                 let host = copy.texture.as_raw();
-                let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
+                let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, copy)) {
                     Some(at) => at,
                     None => {
-                        self.copies.push(copy);
+                        self.copies.push(copy.clone());
                         self.copies.len() - 1
                     }
                 };
                 self.last = Some((r.resource, at, host, depth_unordered, twin.clone()));
-                (at, host, depth_unordered, twin)
+                (at, host, depth_unordered, twin.clone())
             }
         };
         let before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);

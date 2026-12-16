@@ -6546,9 +6546,8 @@ fn readable(
             }
         }
     }
-    // A texture view's host side, asked by the uses below that read it
-    // (`crate::descriptor::host::TextureSide`) unless it was kept.
-    let mut asked = None;
+    // A texture view's host side, kept or asked by the uses below that read
+    // it (`crate::descriptor::host::TextureSide`), borrowed either way.
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
             let this = *resource as This;
@@ -6556,8 +6555,8 @@ fn readable(
             // another format that is a view of the texture the host writes
             // there (`crate::formatviews`), its host copy, and an alias.
             let side = match kept {
-                Some(kept) => &kept.side,
-                None => &*asked.insert(crate::descriptor::host::TextureSide::of(view, placed.is_some())),
+                Some(kept) => kept.side.as_ref(),
+                None => crate::descriptor::host::TextureSideRef::of(view, placed.is_some()),
             };
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
@@ -6590,8 +6589,8 @@ fn readable(
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
             // Its host side: its host copy and a depth texture's twin.
             let side = match kept {
-                Some(kept) => &kept.side,
-                None => &*asked.insert(crate::descriptor::host::TextureSide::of(view, placed.is_some())),
+                Some(kept) => kept.side.as_ref(),
+                None => crate::descriptor::host::TextureSideRef::of(view, placed.is_some()),
             };
             if let Some(copy) = &side.copy {
                 list.uses(*resource as This, copy, UNORDERED_ACCESS);

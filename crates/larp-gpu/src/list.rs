@@ -1093,7 +1093,7 @@ fn host_barrier(
     // resource on the host, which is every resource. A texture of the
     // layer's own (an object at a loaded handle) is named as it is.
     let host = |r: This| -> Option<This> {
-        let (copy, _) = crate::resource::host_side(r)?;
+        let (copy, _) = crate::resource::host_side_ref(r)?;
         Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
     };
     match b.kind {
@@ -1103,7 +1103,7 @@ fn host_barrier(
             if b.flags & BEGIN_ONLY != 0 {
                 return None;
             }
-            if crate::resource::host_side(b.first).is_some() {
+            if crate::resource::host_side_ref(b.first).is_some() {
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
                 transitions.push(crate::barriers::Transition {
                     resource: b.first as usize,
@@ -1206,8 +1206,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// (`crate::host::HostList::uses`): nothing for a resource with no host
 /// texture.
 pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
-    if let Some((copy, _)) = crate::resource::host_side(resource) {
-        list.uses(resource, &copy, state);
+    if let Some((copy, _)) = crate::resource::host_side_ref(resource) {
+        list.uses(resource, copy, state);
     }
 }
 

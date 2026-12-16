@@ -2793,27 +2793,56 @@ pub(crate) struct TextureSide {
     pub(crate) alias: Option<usize>,
 }
 
+/// A [`TextureSide`] borrowed: the copy and twin as the texture holds them,
+/// for a use that neither stages nor keeps it (no `Arc` traffic).
+#[derive(Default, Clone, Copy)]
+pub(crate) struct TextureSideRef<'a> {
+    pub(crate) cast: bool,
+    pub(crate) copy: Option<&'a std::sync::Arc<crate::resource::HostTexture>>,
+    pub(crate) twin: Option<&'a std::sync::Arc<crate::resource::Twin>>,
+    pub(crate) alias: Option<usize>,
+}
+
+impl TextureSideRef<'_> {
+    /// [`TextureSide::of`], borrowed: the made pair stays with the texture
+    /// until the title releases it, and a use holds the texture that long
+    /// (`crate::resource::host_side_ref`).
+    pub(crate) fn of(view: &View, placed: bool) -> Self {
+        match view {
+            View::Shader(resource, _) => {
+                let this = *resource as crate::object::This;
+                TextureSideRef {
+                    cast: placed && !crate::resource::made_for_views(this),
+                    copy: crate::resource::host_side_ref(this).map(|(copy, _)| copy),
+                    twin: None,
+                    alias: crate::resource::alias_of(this).map(|source| source as usize),
+                }
+            }
+            View::Unordered(resource, ..) => match crate::resource::host_side_ref(*resource as crate::object::This) {
+                Some((copy, twin)) => TextureSideRef { copy: Some(copy), twin: twin.as_ref(), ..TextureSideRef::default() },
+                None => TextureSideRef::default(),
+            },
+            _ => TextureSideRef::default(),
+        }
+    }
+
+    /// Owned, to be kept.
+    fn owned(self) -> TextureSide {
+        TextureSide { cast: self.cast, copy: self.copy.cloned(), twin: self.twin.cloned(), alias: self.alias }
+    }
+}
+
 impl TextureSide {
     /// Of `view`, a view as [`placed_texture`] leaves it (`placed`: one it
     /// gave), found as a use finds it: the host copy is made if it is not
     /// yet. Empty for a view of neither kind.
     pub(crate) fn of(view: &View, placed: bool) -> Self {
-        match view {
-            View::Shader(resource, _) => {
-                let this = *resource as crate::object::This;
-                TextureSide {
-                    cast: placed && !crate::resource::made_for_views(this),
-                    copy: crate::resource::host_side(this).map(|(copy, _)| copy),
-                    twin: None,
-                    alias: crate::resource::alias_of(this).map(|source| source as usize),
-                }
-            }
-            View::Unordered(resource, ..) => match crate::resource::host_side(*resource as crate::object::This) {
-                Some((copy, twin)) => TextureSide { copy: Some(copy), twin, ..TextureSide::default() },
-                None => TextureSide::default(),
-            },
-            _ => TextureSide::default(),
-        }
+        TextureSideRef::of(view, placed).owned()
+    }
+
+    /// Borrowed, as [`TextureSideRef::of`] gives it.
+    pub(crate) fn as_ref(&self) -> TextureSideRef<'_> {
+        TextureSideRef { cast: self.cast, copy: self.copy.as_ref(), twin: self.twin.as_ref(), alias: self.alias }
     }
 }
 
