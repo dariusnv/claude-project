@@ -463,6 +463,9 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
         unsafe {
+            // (A call to the queue that does not go through `crate::calls`:
+            // behind every call lined up before it.)
+            crate::calls::drain();
             queue.UpdateTileMappings(
                 &group[0].resource,
                 n,

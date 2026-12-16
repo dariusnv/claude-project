@@ -237,8 +237,8 @@ fn gate_pending(queue: &ID3D12CommandQueue) {
             }
             let e = &mut p.pending[i];
             if !e.waited.contains(&key) {
-                // SAFETY: a live queue and fence.
-                if unsafe { queue.Wait(&e.fence, e.value) }.is_ok() {
+                // SAFETY: a live queue and fence; in its turn with the queue's other calls.
+                if unsafe { crate::calls::wait(queue, &e.fence, e.value, "a queue could not be made to wait for paging") }.is_ok() {
                     e.waited.push(key);
                 } else {
                     by_cpu.push((e.fence.clone(), e.value));

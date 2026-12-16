@@ -5641,7 +5641,7 @@ impl Host {
                         }
                         list.Close()?;
                         crate::residency::gate(&self.copy_queue);
-                        self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        crate::calls::lists(&self.copy_queue, &[Some(list.cast()?)]);
                         Ok(())
                     })()
                 };
@@ -5666,7 +5666,7 @@ impl Host {
                     emit_run(&list, r_idx);
                     list.Close()?;
                     crate::residency::gate(&self.copy_queue);
-                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    crate::calls::lists(&self.copy_queue, &[Some(list.cast()?)]);
                     Ok(())
                 })()
             };
@@ -5686,8 +5686,9 @@ impl Host {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
-            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
-                fail(format_args!("the copy queue's fence could not be signalled ({e})"));
+            const FAILED: &str = "the copy queue's fence could not be signalled";
+            if let Err(e) = unsafe { crate::calls::signal(&self.copy_queue, &self.copy_fence, value, FAILED) } {
+                fail(format_args!("{FAILED} ({e})"));
             }
             self.copy_sent.store(value, Ordering::Release);
         }
@@ -5715,8 +5716,9 @@ impl Host {
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
         // signal is on the copy queue.
-        if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
-            fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
+        const FAILED: &str = "a host queue could not be told to wait for the copy queue";
+        if let Err(e) = unsafe { crate::calls::wait(&self.queues[queue], &self.copy_fence, value, FAILED) } {
+            fail(format_args!("{FAILED} ({e})"));
         }
     }
 
@@ -5753,7 +5755,7 @@ impl Host {
         if count != 0 {
             // SAFETY: closed lists and our queue.
             crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
-            unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&lists[..count]) };
+            unsafe { crate::calls::lists(&self.queues[crate::queues::GRAPHICS], &lists[..count]) };
         }
         // A loaded handle's upload is on the queue ahead of anything sent
         // from here on (`crate::mips::level_image`, which reads the card's
@@ -6123,7 +6125,7 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     list.Close()?;
                     crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    crate::calls::lists(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     Ok(())
                 })()?;
                 Ok(())
@@ -6422,7 +6424,7 @@ impl Host {
         if !sent.is_empty() {
             // SAFETY: closed lists of our own and our queue.
             crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
-            unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(sent) };
+            unsafe { crate::calls::lists(&self.queues[crate::queues::GRAPHICS], sent) };
         }
         // The copies' buffers live until the flight lands.
         let held: Vec<Arc<crate::shadow::Shadow>> = copies.into_iter().flat_map(|c| [c.src, c.dst]).collect();
@@ -6656,8 +6658,8 @@ impl Host {
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
                 crate::residency::gate(&graphics);
-                graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
-                graphics.Signal(fence, sent)?;
+                crate::calls::lists(graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
+                crate::calls::signal(graphics, fence, sent, "a mip level's read back could not be signalled")?;
                 fence.SetEventOnCompletion(sent, event)?;
                 wait_card(event, "a mip level read back");
                 Ok(())
@@ -6798,8 +6800,8 @@ impl Host {
                     self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
                 );
                 crate::residency::gate(&graphics);
-                graphics.ExecuteCommandLists(&lists);
-                graphics.Signal(&fence, sent)?;
+                crate::calls::lists(graphics, &lists);
+                crate::calls::signal(graphics, &fence, sent, "the relay's fetch could not be signalled")?;
                 {
                     let mut mark = RELAY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
                     let told = mark.as_ref().map_or(0, |m| m.told);
@@ -7182,7 +7184,7 @@ impl Host {
                     }
                     list.Close()?;
                     crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    crate::calls::lists(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     wait_card(self.event, "a submission waited for at once");
@@ -7229,8 +7231,10 @@ impl Host {
         }
         // SAFETY: our queue and the other queue's fence, at a value whose
         // signal is on that queue.
-        if let Err(e) = unsafe { self.queues[queue].Wait(&self.fences[crate::queues::other(queue)], value) } {
-            fail(format_args!("a host queue could not be told to wait for the other ({e})"));
+        const FAILED: &str = "a host queue could not be told to wait for the other";
+        let other = &self.fences[crate::queues::other(queue)];
+        if let Err(e) = unsafe { crate::calls::wait(&self.queues[queue], other, value, FAILED) } {
+            fail(format_args!("{FAILED} ({e})"));
         }
         waited[queue] = value;
         true
@@ -7242,7 +7246,12 @@ impl Host {
         submitted[queue] += 1;
         let value = submitted[queue];
         // SAFETY: our queue and its fence.
-        unsafe { self.queues[queue].Signal(&self.fences[queue], value) }?;
+        unsafe {
+            crate::calls::signal(&self.queues[queue], &self.fences[queue], value, "a host queue's fence could not be signalled")
+        }?;
+        // (Where the call is lined up, `crate::calls`, the value stands
+        // here before the queue has it: its readers ask whether work is
+        // signalled that the fence has not reached, which holds from now.)
         self.signalled[queue].store(value, Ordering::Release);
         Ok(value)
     }
@@ -7260,7 +7269,7 @@ impl Host {
         if !lists.is_empty() {
             // SAFETY: closed lists and our queue.
             crate::residency::gate(&self.queues[queue]);
-            unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            unsafe { crate::calls::lists(&self.queues[queue], lists) };
         }
         self.signal(submitted, queue)
     }
@@ -7285,7 +7294,7 @@ impl Host {
         for &end in ends {
             // SAFETY: closed lists and our queue.
             crate::residency::gate(&self.queues[queue]);
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            unsafe { crate::calls::lists(&self.queues[queue], &lists[start..end]) };
             marks.push(self.signal(submitted, queue)?);
             start = end;
         }
@@ -7528,8 +7537,9 @@ impl Host {
         }
         // SAFETY: our queue and the relay's fence, at a value whose signal
         // is on the graphics queue.
-        if let Err(e) = unsafe { self.queues[crate::queues::COMPUTE].Wait(&fence, value) } {
-            fail(format_args!("the compute queue could not be told to wait for the relay's fetch ({e})"));
+        const FAILED: &str = "the compute queue could not be told to wait for the relay's fetch";
+        if let Err(e) = unsafe { crate::calls::wait(&self.queues[crate::queues::COMPUTE], &fence, value, FAILED) } {
+            fail(format_args!("{FAILED} ({e})"));
         }
     }
 
@@ -7791,6 +7801,8 @@ impl Host {
     /// graphics queue too. Not from inside a submission.
     pub(crate) fn present_in_turn(&self, swap_chain: &IDXGISwapChain3) {
         let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // (Behind every call lined up for the queue, `crate::calls`.)
+        crate::calls::drain();
         // SAFETY: the caller's swap chain, whose current buffer a list on
         // the queue has written.
         let _ = unsafe { swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING) };
@@ -7852,6 +7864,10 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // A submission sent ahead to the graphics queue lines its calls to
+        // the queues up for their thread (`crate::calls`); any other has
+        // the line drained and makes them in place, as its waits need.
+        let _calls = crate::calls::Section::enter(late && !own && queue == crate::queues::GRAPHICS);
         // Lists that left the heap pass to a list not submitted yet take
         // its refreshes, before anything below reads what they refresh.
         crate::heappass::ahead(runs);
@@ -10805,6 +10821,8 @@ impl Host {
                 }
                 None => self.execute(&[copy]),
             }
+            // (Behind every call lined up for the queue, `crate::calls`.)
+            crate::calls::drain();
             let _ = p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
             let now = std::time::Instant::now();
             if now.saturating_duration_since(p.sampled) >= std::time::Duration::from_secs(5) {
