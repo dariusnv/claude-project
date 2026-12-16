@@ -139,20 +139,21 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let mut place = || unsafe {
-        VirtualAlloc2(
+    let place = || unsafe {
+        let at = VirtualAlloc2(
             GetCurrentProcess(),
             base,
             size,
             kind,
             protect,
             if constrained {
-                &mut parameter
+                &raw const parameter as *mut _
             } else {
                 std::ptr::null_mut()
             },
             constrained.into(),
-        )
+        );
+        if at.is_null() { Err(larp_gpu::commit::last_code()) } else { Ok(at) }
     };
     // 32-bit memory comes out of the run held for it since the start
     // (`low_hold`): a placeholder is handed over as it is, anything else is
@@ -168,15 +169,20 @@ pub extern "system" fn XMemVirtualAlloc(
         at = held as *mut c_void;
     }
     if at.is_null() {
-        at = place();
-    }
-    if at.is_null() {
-        let error = std::io::Error::last_os_error();
-        at = low_hold::serve(base as usize, size, low, &mut place);
-        if at.is_null() {
-            tracing::warn!(size, %error, "XMemVirtualAlloc: failed");
-            if low {
-                low_hold::refused(size);
+        // A commit the system refuses for its limit is asked again after the
+        // layer gave memory back (`larp_gpu::commit`).
+        let placed = if kind & MEM_COMMIT != 0 { larp_gpu::commit::for_title("XMemVirtualAlloc", size as u64, place) } else { place() };
+        match placed {
+            Ok(placed) => at = placed,
+            Err(code) => {
+                let error = std::io::Error::from_raw_os_error(code);
+                at = low_hold::serve(base as usize, size, low, || place().unwrap_or(std::ptr::null_mut()));
+                if at.is_null() {
+                    tracing::warn!(size, %error, "XMemVirtualAlloc: failed");
+                    if low {
+                        low_hold::refused(size);
+                    }
+                }
             }
         }
     }

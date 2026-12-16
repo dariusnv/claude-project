@@ -46,6 +46,9 @@ pub(crate) enum Job {
     /// The card's memory as every program uses it and the PC's memory the system moved the
     /// process's to (`crate::cardmem::second`): once a second.
     CardRoom = 10,
+    /// What the layer may do without goes back to the system, after a commit the system refused
+    /// for its limit (`crate::commit::give_back`).
+    GiveBack = 11,
 }
 
 /// What a job did.
@@ -73,7 +76,7 @@ const OVERDUE_MS: u64 = 250;
 /// The jobs and what runs them, in priority order: copies first (title
 /// threads wait for them), then the storage workers' upload memory, the
 /// recording threads' heap in the card's memory and the textures', then releases and figures.
-const JOBS: [(Job, fn() -> Step); 11] = [
+const JOBS: [(Job, fn() -> Step); 12] = [
     (Job::CopiesHeap, crate::ownedslab::make_ahead),
     (Job::LargeCopiesHeap, crate::ownedslab::make_large_ahead),
     (Job::SharedCopiesHeap, crate::ownedslab::make_shared_ahead),
@@ -85,6 +88,7 @@ const JOBS: [(Job, fn() -> Step); 11] = [
     (Job::Release, crate::heaps::release_one),
     (Job::Stats, sample),
     (Job::CardRoom, crate::cardmem::second),
+    (Job::GiveBack, crate::commit::give_back),
 ];
 const N: usize = JOBS.len();
 

@@ -1743,6 +1743,20 @@ pub(crate) fn submission() {
     g.get_or_insert_with(Mips::default).store.trim();
 }
 
+/// A commit the system refused for its limit (`crate::commit::give_back`):
+/// every kept texture leaves the store, whatever room the card has. Their
+/// memory is the card's, and it carries commit. Left to the next refusal
+/// while a title thread or the texture pool holds the handles' lock.
+pub(crate) fn give_back() {
+    let frame = crate::frame::current();
+    let mut g = match MIPS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    g.get_or_insert_with(Mips::default).store.empty(frame);
+}
+
 /// The title's frame reset begins (`crate::dlss::resetting`): it makes its
 /// render targets and the upscaler's resources again, at once, more than
 /// the frame's look at the card's memory left room for with the kept
