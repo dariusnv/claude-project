@@ -181,6 +181,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::ReactiveMask => larp_gpu::dlss::ask_reactive(value != Some(0.0)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::RayReconstruction => larp_gpu::rr::ask(value != Some(0.0)),
+        Target::RayReconstructionPreset => larp_gpu::rr::ask_preset(value.unwrap_or(0.0) as u32),
         Target::CrowdDensity => larp_gpu::density::set(larp_gpu::density::Group::Crowd, value),
         Target::TrafficDensity => larp_gpu::density::set(larp_gpu::density::Group::Traffic, value),
         Target::Vignette => larp_gpu::set_vignette(value != Some(0.0)),
@@ -535,6 +536,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::ReactiveMask
             | Target::Sharpening
             | Target::RayReconstruction
+            | Target::RayReconstructionPreset
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::Vignette
@@ -580,6 +582,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::ReactiveMask
             | Target::Sharpening
             | Target::RayReconstruction
+            | Target::RayReconstructionPreset
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::Vignette

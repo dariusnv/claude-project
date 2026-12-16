@@ -733,6 +733,9 @@ struct Feature {
     /// The mode it was made for (`PerfQualityValue`, [`perf_quality`]),
     /// which picks its preset.
     quality: i32,
+    /// Ray Reconstruction's: the preset asked when it was made (`crate::rr::preset_asked`);
+    /// one made for another is made again.
+    rr_preset: u32,
     handle: usize,
     params: usize,
     history: History,
@@ -1101,6 +1104,8 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
+    // (Read once: the feature is told apart by it later.)
+    let rr_preset = if kind == Kind::Reconstruction { crate::rr::preset_asked() } else { 0 };
     let which = match kind {
         Kind::Super => {
             for (hint, preset) in [
@@ -1120,15 +1125,8 @@ fn make_feature(
             map.set_i32(c"DLSS.Denoise.Mode", rr::DENOISE_MODE_UNIFIED);
             map.set_u32(c"DLSS.Roughness.Mode", rr::ROUGHNESS_PACKED);
             map.set_u32(c"DLSS.Use.HW.Depth", rr::DEPTH_HARDWARE);
-            for hint in [
-                c"RayReconstruction.Hint.Render.Preset.DLAA",
-                c"RayReconstruction.Hint.Render.Preset.Quality",
-                c"RayReconstruction.Hint.Render.Preset.Balanced",
-                c"RayReconstruction.Hint.Render.Preset.Performance",
-                c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
-                c"RayReconstruction.Hint.Render.Preset.UltraQuality",
-            ] {
-                map.set_u32(hint, rr::PRESET);
+            for (hint, preset) in rr::preset_hints(rr_preset) {
+                map.set_u32(hint, preset);
             }
             rr::FEATURE
         }
@@ -1151,6 +1149,7 @@ fn make_feature(
     Some(Feature {
         kind,
         quality,
+        rr_preset,
         handle: handle as usize,
         params: params as usize,
         history: History::default(),
@@ -1306,6 +1305,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let fits = |f: &Feature| {
                 f.kind == kind
                     && f.quality == quality
+                    && (kind == Kind::Super || f.rr_preset == crate::rr::preset_asked())
                     && f.output == upscale
                     && render[0] <= f.render[0]
                     && render[1] <= f.render[1]

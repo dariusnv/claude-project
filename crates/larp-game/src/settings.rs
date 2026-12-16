@@ -48,6 +48,9 @@ pub enum Target {
     /// Whether DLSS Ray Reconstruction answers the title's upscaler
     /// dispatches where it can (`larp_gpu::rr::ask`): 0 not, 1 it does.
     RayReconstruction,
+    /// The preset of DLSS Ray Reconstruction's model (`larp_gpu::rr::ask_preset`): 0 the
+    /// layer's choice by mode, 4 D, 5 E, 6 F.
+    RayReconstructionPreset,
     /// The title's vignette in its composite pixel programs
     /// (`larp_shader::emit::set_vignette`): 0 skipped, 1 kept.
     Vignette,
@@ -94,6 +97,7 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Reflex | Target::FrameGeneration | Target::Sharpening => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+            Target::RayReconstructionPreset => Some("auto"),
             Target::ReactiveMask | Target::RayReconstruction | Target::Vignette | Target::DepthOfField | Target::HeatHaze | Target::AimVignette | Target::FilmGrain
             | Target::LensFlare | Target::WeatherFix | Target::RainFix | Target::SkipIntro => Some("on"),
         }
@@ -111,6 +115,7 @@ impl Target {
             | Target::ReactiveMask
             | Target::Sharpening
             | Target::RayReconstruction
+            | Target::RayReconstructionPreset
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::Vignette
@@ -207,7 +212,7 @@ impl Setting {
             // The layer's upscaler is ranked apart (`larp_hle::settings`);
             // the others are a matter of taste, of pacing, or of the work's
             // order on the card, or have no reader.
-            "upscaler" | "upscaler_mode" | "dlss_reactive_mask" | "dlss_sharpening" | "dlss_ray_reconstruction" | "reflex" | "frame_generation" | "scaling_mode" | "taa" | "motion_blur" | "motion_blur_limit"
+            "upscaler" | "upscaler_mode" | "dlss_reactive_mask" | "dlss_sharpening" | "dlss_ray_reconstruction" | "dlss_rr_preset" | "reflex" | "frame_generation" | "scaling_mode" | "taa" | "motion_blur" | "motion_blur_limit"
             | "motion_blur_scale" | "gamma" | "sync_interval" | "desired_fps" | "graphics_quality_preset"
             | "async_compute_enabled" | "damage_models_enabled" | "texture_upgrades_a_frame" | "sharpen_intensity"
             | "transfer_queues_enabled" | "texture_level_bias" | "crowd_density" | "traffic_density" | "vignette" | "depth_of_field" | "heat_haze"
@@ -388,6 +393,15 @@ pub const SETTINGS: &[Setting] = &[
         about: "While ray tracing is on, NVIDIA's Ray Reconstruction answers in DLSS's place: one model that denoises what the rays lit and upscales the picture, given the surfaces' albedo, normals and roughness from the title's G-buffer. It needs NVIDIA's model nvngx_dlssd.dll beside DLSS's; without it, with ray tracing off or where its inputs are missing, DLSS Super Resolution answers as before. Heavier on the card than Super Resolution.",
         target: Target::RayReconstruction,
         choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "dlss_rr_preset",
+        page: Page::Picture,
+        label: "Ray Reconstruction preset",
+        about: "Which of the Ray Reconstruction model's presets answers. Auto asks E at native, ultra quality, quality and balanced and F at performance and ultra performance; left to itself the model takes F at every mode. D, E and F ask that one at every mode. A change makes the feature again at the next frame.",
+        target: Target::RayReconstructionPreset,
+        choices: &[c("auto", 0.0), c("d", 4.0), c("e", 5.0), c("f", 6.0)],
         when: When::Now,
     },
     Setting {

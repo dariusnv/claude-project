@@ -57,8 +57,37 @@ pub(crate) const DENOISE_MODE_UNIFIED: i32 = 1;
 pub(crate) const ROUGHNESS_PACKED: u32 = 1;
 /// `NVSDK_NGX_DLSS_Depth_Type_HW`.
 pub(crate) const DEPTH_HARDWARE: u32 = 1;
-/// The model's own preset.
-pub(crate) const PRESET: u32 = 0;
+/// The preset asked for ([`ask_preset`]): 0 the layer's choice by mode, else NGX's number of
+/// the preset (4 D, 5 E, 6 F).
+static PRESET_ASKED: AtomicU32 = AtomicU32::new(0);
+const PRESET_E: u32 = 5;
+const PRESET_F: u32 = 6;
+
+/// Asks for a preset of the model: 4 (D), 5 (E) or 6 (F); any other number for the layer's
+/// choice by mode. The feature is made again with it at the next dispatch.
+pub fn ask_preset(preset: u32) {
+    PRESET_ASKED.store(if matches!(preset, 4..=6) { preset } else { 0 }, Relaxed);
+}
+
+/// What was asked ([`ask_preset`]): a feature made for another is made again.
+pub(crate) fn preset_asked() -> u32 {
+    PRESET_ASKED.load(Relaxed)
+}
+
+/// The preset hints a feature is made with for what was asked (`asked`). Left to itself the
+/// model takes preset F at every mode; the layer's choice is E from balanced up, which is the
+/// one made for those modes, and F at performance and ultra performance.
+pub(crate) fn preset_hints(asked: u32) -> [(&'static std::ffi::CStr, u32); 6] {
+    let (high, low) = if asked == 0 { (PRESET_E, PRESET_F) } else { (asked, asked) };
+    [
+        (c"RayReconstruction.Hint.Render.Preset.DLAA", high),
+        (c"RayReconstruction.Hint.Render.Preset.UltraQuality", high),
+        (c"RayReconstruction.Hint.Render.Preset.Quality", high),
+        (c"RayReconstruction.Hint.Render.Preset.Balanced", high),
+        (c"RayReconstruction.Hint.Render.Preset.Performance", low),
+        (c"RayReconstruction.Hint.Render.Preset.UltraPerformance", low),
+    ]
+}
 
 static ASKED: AtomicBool = AtomicBool::new(true);
 static OFFERED: AtomicBool = AtomicBool::new(false);
