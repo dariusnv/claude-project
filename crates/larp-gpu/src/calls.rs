@@ -322,6 +322,7 @@ fn issue(on: &ID3D12CommandQueue, lists: Vec<Option<ID3D12CommandList>>) {
 /// again, and their allocators not reset, before the fence signalled
 /// behind them has been reached.
 pub(crate) unsafe fn lists(on: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+    crate::reflex::submit_started();
     if let Some(Held { lists: mut all, then, .. }) = take_held(Some(on)) {
         all.extend_from_slice(lists);
         issue(on, all);
@@ -344,6 +345,7 @@ pub(crate) unsafe fn lists(on: &ID3D12CommandQueue, lists: &[Option<ID3D12Comman
 /// As [`lists`]; and what the lists write needs no call's end before the
 /// lists they go with read it.
 pub(crate) unsafe fn lists_held(on: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>], then: impl FnOnce() + 'static) {
+    crate::reflex::submit_started();
     let holding = HELD.with_borrow(|held| held.is_some());
     if !holding {
         // SAFETY: the caller's.

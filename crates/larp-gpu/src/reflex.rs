@@ -14,8 +14,10 @@
 //!   in-game tick (`larp_game::hooks::Hooks::ingame_tick`), on its update
 //!   thread: the tick runs the job graph that reads the pads, updates the
 //!   game, then waits for the render thread and builds the frame's draws.
-//! - The submission begins where the title's submit thread begins a frame
-//!   (the origin event, [`crate::frame`]) and ends where the list that
+//! - The submission begins with the first work the title's submit thread
+//!   sends to the card after it begins a frame (the origin event,
+//!   [`crate::frame`]; [`submit_started`]), behind the waits for the card
+//!   before it, which are not the application's time; and ends where the list that
 //!   makes the picture to show has been sent to the card
 //!   ([`submit_end`]); the present's markers stand around the swap chain's
 //!   `Present` alone ([`present_start`]), the first one after that. With
@@ -23,17 +25,24 @@
 //!   whichever thread shows it; the pictures the pacer shows after it carry
 //!   no markers.
 //!
-//! A frame's present takes a number of its own, carried from the render
-//! thread to the present:
+//! A frame takes its number from its tick, after the driver's sleep, and the
+//! number is carried from the update thread to the present:
 //!
-//! - The render thread begins a frame by posting its token item to the
-//!   submit thread ([`frame_posted`], `Hooks::post_frame_token`): a new
+//! - The update thread flips the frame heaps in the tick that built the
+//!   frame ([`frame_built`]): the tick's number waits there for the render
+//!   thread.
+//! - The render thread begins the frame by posting its token item to the
+//!   submit thread ([`frame_posted`], `Hooks::post_frame_token`): the
 //!   number joins a queue in the items' order.
 //! - The submit thread runs that item as the origin event and takes the
-//!   queue's oldest number; the present that follows carries it.
+//!   queue's oldest number; the submission and present that follow carry
+//!   it.
 //!
-//! A tick that builds no frame (a change of the game's state) marks a
-//! simulation whose number no present takes.
+//! A frame no tick built (the loading screen) has no number and no
+//! markers, so the numbers the driver sees rise with no gaps. A tick that
+//! builds no frame marks a simulation whose number no present takes.
+//! Where the flip is not hooked, every frame takes a number of its own at
+//! its post.
 //!
 //! The calls are NVAPI's (`nvapi64.dll`), the driver's own.
 //!
@@ -49,6 +58,7 @@
 //! is the limit, the driver's sleep cost 3 to 6 fps in the downtown
 //! benchmark on the owner's PC (44.9 to 48.4 fps on against 50.8 off).
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -257,9 +267,19 @@ fn number() -> u64 {
     LAST.fetch_add(1, Relaxed) + 1
 }
 
-/// The frame of the tick being run (only the update thread ticks), and the
-/// last one whose heaps flipped.
+/// The frame of the tick being run (only the update thread ticks).
 static TICK: AtomicU64 = AtomicU64::new(0);
+/// The last tick that flipped the frame heaps, the frame that flip built
+/// and no post has taken (0: none), and whether the flip is hooked at all.
+static FLIPPED: AtomicU64 = AtomicU64::new(0);
+static BUILT: AtomicU64 = AtomicU64::new(0);
+static FLIPS: AtomicBool = AtomicBool::new(false);
+
+/// The number of a frame no tick built: none where the flip says which
+/// frames ticks build, else a new one.
+fn own_number() -> u64 {
+    if FLIPS.load(Relaxed) { 0 } else { number() }
+}
 
 /// Frames whose token item the render thread has posted and the submit
 /// thread has not run, oldest first, and the frame the submit thread is in.
@@ -282,6 +302,17 @@ fn submitting() -> std::sync::MutexGuard<'static, Submitting> {
 /// The last frame numbered when the mode was last given to the driver
 /// ([`give`]): a frame up to it has no more markers.
 static STALE: AtomicU64 = AtomicU64::new(0);
+
+/// The frame the submit thread has begun and sent no work of yet
+/// ([`submit_started`]); 0 for none.
+static UNSTARTED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Whether this is the thread that runs the origin event: only its
+    /// work starts a submission (the layer's other threads send read backs
+    /// and fetches of their own at any time).
+    static SUBMITTER: Cell<bool> = const { Cell::new(false) };
+}
 
 /// The frame whose submission has ended and whose present has not begun
 /// ([`submit_end`], [`present_start`]); 0 for none.
@@ -314,7 +345,6 @@ static TRIPPED: AtomicBool = AtomicBool::new(false);
 /// mode off for the rest of the run.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
-    let frame = number();
     let before = std::time::Instant::now();
     // SAFETY: the host device.
     unsafe { (api.sleep)(api.device as *mut c_void) };
@@ -327,6 +357,7 @@ pub fn tick_begin() {
             SLEEP_LONG.as_millis()
         );
     }
+    let frame = number();
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
 }
@@ -341,15 +372,32 @@ pub fn tick_end() {
     }
 }
 
+/// The update thread flips the frame heaps: the tick it is in has built a
+/// frame for the render thread. Outside a tick (the title's start and end)
+/// and at a tick's second flip, nothing.
+pub fn frame_built() {
+    if !FLIPS.load(Relaxed) {
+        FLIPS.store(true, Relaxed);
+    }
+    let frame = TICK.load(Relaxed);
+    if frame == 0 || FLIPPED.swap(frame, Relaxed) == frame {
+        return;
+    }
+    BUILT.store(frame, Relaxed);
+}
+
 /// The render thread posts a frame's token item, with the token the frame's
 /// record has: 0 for a new frame, whose item the submit thread runs as the
-/// origin event. A record that has its token is shown again with no origin
-/// event; its present takes a number of its own.
+/// origin event, with the number of the tick that built it, or none
+/// ([`own_number`]). A record that has its token is shown again with no
+/// origin event; its present takes a number of its own, or none.
 pub fn frame_posted(token: u64) {
+    let built = BUILT.swap(0, Relaxed);
     if token != 0 || !ACTIVE.load(Relaxed) {
         return;
     }
-    let frame = number();
+    // (A frame without a number joins the queue too: it has an item.)
+    let frame = if built != 0 { built } else { own_number() };
     let mut submitting = submitting();
     submitting.posted.push_back(frame);
     while submitting.posted.len() > POSTED {
@@ -358,16 +406,46 @@ pub fn frame_posted(token: u64) {
 }
 
 /// The title's submit thread begins a frame at the origin event: the oldest
-/// posted one, or with none posted one of its own.
+/// posted one, or with none posted one of its own. Its submission starts
+/// with its first work ([`submit_started`]).
 pub(crate) fn submit_begin() {
-    let Some(api) = api() else { return };
+    if api().is_none() {
+        return;
+    }
+    SUBMITTER.with(|s| s.set(true));
     let frame = {
         let mut submitting = submitting();
-        let frame = submitting.posted.pop_front().unwrap_or_else(number);
+        let frame = submitting.posted.pop_front().unwrap_or_else(own_number);
         submitting.current = Some(frame);
         frame
     };
-    mark(api, frame, Kind::SubmitStart);
+    UNSTARTED.store(frame, Relaxed);
+}
+
+/// Lists are about to be sent to the card: on the submit thread, the first
+/// of a frame start its submission. Before, the start stood at the origin
+/// event, and the driver counted the waits for the card ahead of the
+/// frame's first work as the application's submitting time, which it
+/// paces by.
+pub(crate) fn submit_started() {
+    if UNSTARTED.load(Relaxed) == 0 || !SUBMITTER.with(Cell::get) {
+        return;
+    }
+    let frame = UNSTARTED.swap(0, Relaxed);
+    if frame != 0
+        && let Some(api) = api()
+    {
+        mark(api, frame, Kind::SubmitStart);
+    }
+}
+
+/// `frame`'s submission ends: a frame that sent nothing before its last
+/// list (or nothing at all) starts here.
+fn end_submission(api: &Api, frame: u64) {
+    if UNSTARTED.compare_exchange(frame, 0, Relaxed, Relaxed).is_ok() {
+        mark(api, frame, Kind::SubmitStart);
+    }
+    mark(api, frame, Kind::SubmitEnd);
 }
 
 /// The list that makes the picture the title presents has been sent to
@@ -378,8 +456,10 @@ pub(crate) fn submit_begin() {
 /// there and a present that held recording and sending.
 pub(crate) fn submit_end() {
     let Some(api) = api() else { return };
-    let frame = submitting().current.take().unwrap_or_else(number);
-    mark(api, frame, Kind::SubmitEnd);
+    let frame = submitting().current.take().unwrap_or_else(own_number);
+    if frame != 0 {
+        end_submission(api, frame);
+    }
     TO_PRESENT.store(frame, Relaxed);
 }
 
@@ -392,9 +472,10 @@ pub(crate) fn frame_presented() {
     }
     let open = submitting().current.take();
     if let Some(frame) = open
+        && frame != 0
         && let Some(api) = api()
     {
-        mark(api, frame, Kind::SubmitEnd);
+        end_submission(api, frame);
     }
 }
 
@@ -420,5 +501,28 @@ pub(crate) fn present_end(frame: u64) {
         && let Some(api) = api()
     {
         mark(api, frame, Kind::PresentEnd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_takes_the_number_of_the_tick_that_built_it_once() {
+        ACTIVE.store(true, Relaxed);
+        TICK.store(5, Relaxed);
+        frame_built();
+        frame_built();
+        frame_posted(0);
+        // The tick's second flip builds nothing: the next frame has no number.
+        frame_built();
+        frame_posted(0);
+        TICK.store(0, Relaxed);
+        frame_built();
+        frame_posted(0);
+        let posted: Vec<u64> = submitting().posted.drain(..).collect();
+        ACTIVE.store(false, Relaxed);
+        assert_eq!(posted, [5, 0, 0]);
     }
 }

@@ -176,6 +176,8 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
 extern "system" fn flipping() -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn() -> u64 = unsafe { original(FLIP) };
+    // The tick has built a frame (`larp_gpu::reflex`).
+    larp_hle::reflex::frame_built();
     if !heapfeed::on() {
         return original();
     }
