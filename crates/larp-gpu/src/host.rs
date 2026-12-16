@@ -905,21 +905,29 @@ pub(crate) fn available_ram_and_commit() -> Option<(u64, u64)> {
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
 /// shadows), scaled down
-/// when free physical RAM is low. Never returns less than 2,000 ms.
+/// when free physical RAM is low. Never returns less than 2,000 ms. On a PC
+/// of 32 GiB of RAM or less they go in half the time (5 s, 3 s; GimzzyLarp
+/// V5's memory saver, on there by default up to 32 GiB).
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
-    const NORMAL_MS: u64 = 10_000;
-    const MODERATE_MS: u64 = 5_000;
+    static SAVER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let saver = *SAVER.get_or_init(|| {
+        let mut kib = 0u64;
+        // SAFETY: one u64 is written to a local.
+        let ok = unsafe { windows_sys::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory(&mut kib) };
+        ok != 0 && kib <= 32 * 1024 * 1024
+    });
+    let (normal_ms, moderate_ms): (u64, u64) = if saver { (5_000, 3_000) } else { (10_000, 5_000) };
     const HIGH_MS: u64 = 2_000;
     let Some(avail) = avail_phys else {
-        return NORMAL_MS;
+        return normal_ms;
     };
     if avail < 2 * GIB {
         HIGH_MS
     } else if avail < 4 * GIB {
-        MODERATE_MS
+        moderate_ms
     } else {
-        NORMAL_MS
+        normal_ms
     }
 }
 

@@ -690,11 +690,12 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. On
-    // Windows it is charged to the commit limit at once, and the title asks
-    // for 6.1 GiB at a time, which a busy host may not have (errors 1450,
-    // 1455): then a reserved section, its pages committed when first mapped
-    // or written (`commit`).
+    // A pagefile-backed section of `size` bytes, reserved, its pages
+    // committed when first mapped (`commit`): only the pages the title maps
+    // are charged to the commit limit. (Committed whole, the title's 6.1 GiB
+    // at a time were charged at once, mapped or not; GimzzyLarp V5's lazy
+    // commit.) Where the host refuses a reserved section, one committed
+    // whole.
     let make = |kind| {
         // SAFETY: plain section creation.
         unsafe {
@@ -709,10 +710,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
-        handle = make(SEC_RESERVE);
+    let mut handle = make(SEC_RESERVE);
+    let whole = handle.is_null() && !pool;
+    if whole {
+        handle = make(SEC_COMMIT);
     }
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
