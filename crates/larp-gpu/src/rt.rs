@@ -2532,6 +2532,29 @@ pub(crate) fn prebuild(inputs: u64) -> Option<[u64; 3]> {
     }
 }
 
+/// The largest magnitude a position or a transform's entry is built with (1e10, as bits):
+/// past it, or NaN or infinite, a bottom level's bounds take in everything and every ray
+/// walks it, where the card does not hang in the build.
+const SOUND_MOST: u32 = 0x5015_02F9;
+
+/// A geometry's 3x4 transform as the build is given it: the title's, or all zeros (its
+/// triangles a point at the origin, which no ray hits) where an entry is NaN, infinite or
+/// past [`SOUND_MOST`]. Such a transform is memory the title has not written yet or has let
+/// go.
+fn sound_transform(bytes: [u32; 12]) -> [u32; 12] {
+    if bytes.iter().all(|&b| b & 0x7FFF_FFFF <= SOUND_MOST) {
+        return bytes;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            "host ray tracing: a geometry's transform holds a NaN, infinite or larger than 1e10 entry; its triangles \
+             are built as a point (the first of these said)"
+        );
+    });
+    [0; 12]
+}
+
 /// A geometry description (56 bytes) at `g` in host form ([`describe`], with the build's
 /// addresses), the packed index buffer to decode for it: (host address and bias, triangles,
 /// corner swap), the quantised positions to decode for it: (host address and bias of the
@@ -2562,7 +2585,7 @@ fn geometry(
     // The title's bytes now: it wrote them before the call and does not again while the
     // record is in use ([`Job::transforms`]).
     let transform_bytes = if transform != 0 {
-        Some((transform, read::<[u32; 12]>(transform)?))
+        Some((transform, sound_transform(read::<[u32; 12]>(transform)?)))
     } else {
         None
     };
@@ -3845,7 +3868,9 @@ const HEADER: u64 = 32;
 /// floats) at -16. A vertex is two dwords d0, d1 at the stride's step: a = d0 bits 31:8, b = d1
 /// bits 15:0 << 8 | d0 bits 7:0, c = d1 bits 31:16, as unsigned integers;
 /// p = (a, b, c) * scale + offset per component. The mode orders p's components as x, y, z:
-/// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
+/// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2). A position with a component that
+/// is NaN, infinite or past [`SOUND_MOST`] (a header not written yet) is written as three
+/// NaNs, which makes its triangles inactive.
 const POSITIONS: &str = r"
 cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
 ByteAddressBuffer vb : register(t0);
@@ -3861,7 +3886,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
     float3 p = q * scale + offset;
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
-    outb.Store3(12u * v, asuint(o));
+    uint3 b = asuint(o) & 0x7FFFFFFFu;
+    bool sound = b.x <= 0x501502F9u && b.y <= 0x501502F9u && b.z <= 0x501502F9u;
+    outb.Store3(12u * v, sound ? asuint(o) : uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u));
 }
 ";
 
