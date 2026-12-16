@@ -174,7 +174,8 @@ pub fn title_id() -> u32 {
     TITLE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |t| t.id)
 }
 
-/// Gives the process the console's millisecond timers. Titles pace
+/// Gives the process the console's millisecond timers, and half that
+/// where Windows gives it. Titles pace
 /// themselves with short waits (the title's audio mixer sleeps
 /// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
 /// a desktop process waits in 15.6 ms ticks unless it asks for finer ones,
@@ -203,5 +204,17 @@ pub fn use_console_timers() {
             size_of_val(&keep) as u32,
         );
         timeBeginPeriod(1);
+        // Half a millisecond where the kernel gives it (in units of 100 ns):
+        // at 1 ms a `Sleep(1)` of the title's lasts up to 2 ms, at 0.5 ms
+        // up to 1.5. Refused, the millisecond above stands.
+        let mut now = 0u32;
+        NtSetTimerResolution(5000, 1, &mut now);
     }
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    /// The kernel's timer interval for this process, finer than
+    /// `timeBeginPeriod`'s whole milliseconds.
+    fn NtSetTimerResolution(desired: u32, set: u8, current: *mut u32) -> i32;
 }
