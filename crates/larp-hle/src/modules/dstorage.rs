@@ -27,7 +27,7 @@ use std::ffi::{c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
@@ -194,11 +194,12 @@ extern "system" fn create_queue(
     let id = lanes.next_id;
     lanes.next_id += 1;
     let lane = Lane::new(desc.priority, desc.capacity);
+    let held = Arc::clone(&lane.held);
     lanes.lanes.insert(id, lane);
     drop(lanes);
     put(
         out,
-        Instance::create(Object::new(&QUEUE_VTABLE), Queue { id }),
+        Instance::create(Object::new(&QUEUE_VTABLE), Queue { id, held }),
     )
 }
 
@@ -334,9 +335,41 @@ static STATUS_VTABLE: Methods<5> = Methods([
 
 // Queues.
 
-/// A queue object: its lane in the scheduler.
+/// A queue object: its lane in the scheduler, and the commands it holds
+/// until the title submits them.
 struct Queue {
     id: u64,
+    held: Arc<Mutex<Held>>,
+}
+
+/// A queue's commands the title enqueued and has not submitted, under a
+/// lock of the queue's own (from fablinoo/kelvaroq@0.3.1-test.46,
+/// `storage/dstorage.rs` `Held`): the title enqueues a batch of up to 4,095
+/// requests one call each, and under the scheduler's lock each of them
+/// stood in line with the twelve workers. Taken after the scheduler's lock
+/// where both are held, never before it.
+struct Held {
+    commands: Vec<Command>,
+    /// The ranges of title memory the held reads write by address: the
+    /// scheduler's set has a read's from its submit on.
+    destinations: destinations::Destinations,
+    /// How many commands the queue may hold before its enqueue must look at
+    /// the lane ([`Lane::room`], as of the last look: never more than there
+    /// is, since what was submitted since only finishes).
+    room: usize,
+    closed: bool,
+}
+
+// SAFETY: as for `Lane`.
+unsafe impl Send for Held {}
+
+impl Held {
+    fn push(&mut self, command: Command) {
+        if let Command::Read(r, _) = &command {
+            self.destinations.add(r.address_destination());
+        }
+        self.commands.push(command);
+    }
 }
 
 impl Drop for Queue {
@@ -406,7 +439,7 @@ struct Lane {
     /// Bytes started, for round robin among the lanes of a class.
     clock: u64,
     /// Enqueued, not yet submitted.
-    unsubmitted: Vec<Command>,
+    held: Arc<Mutex<Held>>,
     /// Submitted, by sequence number: reads not started (with their
     /// destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
@@ -416,7 +449,6 @@ struct Lane {
     /// address ([`Request::address_destination`]).
     running: BTreeMap<u64, Option<(usize, usize)>>,
     failures: BTreeMap<u64, HRESULT>,
-    closed: bool,
 }
 
 // SAFETY: requests point into title memory and our own objects; file sources
@@ -696,11 +728,18 @@ impl Lanes {
         // status-bounded sub-batch so worker threads overlap them instead of
         // waiting on a long inflate at the tail of the batch.
         let mut early = lane.reads.len();
-        for command in lane.unsubmitted.drain(..) {
+        let commands = {
+            let mut held = lane.held.lock().unwrap_or_else(|e| e.into_inner());
+            held.room = lane.room().saturating_sub(held.commands.len());
+            held.destinations = Default::default();
+            std::mem::take(&mut held.commands)
+        };
+        for command in commands {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
                 Command::Read(request, into) => {
+                    self.destinations.add(request.address_destination());
                     let long = request.options & ZLIB != 0 && request.destination_size >= 4 << 20;
                     let tail = lane.reads.len();
                     lane.reads.push_back((seq, request, into));
@@ -725,18 +764,25 @@ impl Lane {
             class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
-            unsubmitted: Vec::new(),
+            held: Arc::new(Mutex::new(Held {
+                commands: Vec::new(),
+                destinations: Default::default(),
+                room: usize::from(capacity.max(2)) - 1,
+                closed: false,
+            })),
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
             running: BTreeMap::new(),
             failures: BTreeMap::new(),
-            closed: false,
         }
     }
 
-    /// Requests and status entries held, submitted or not.
-    fn entries(&self) -> usize {
-        self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len()
+    /// How many unsubmitted commands the queue may hold beside what is
+    /// submitted and not finished. One slot stays free, as the console's
+    /// count of empty slots says.
+    fn room(&self) -> usize {
+        let used = self.reads.len() + self.statuses.len() + self.running.len();
+        (self.capacity.max(2) - 1).saturating_sub(used)
     }
 
     /// Writes the status entries whose earlier reads have all finished.
@@ -793,10 +839,14 @@ fn close_lane(id: u64) {
     let Some(lane) = queues.get_mut(&id) else {
         return;
     };
-    lane.closed = true;
-    for command in lane.unsubmitted.drain(..) {
+    let held = {
+        let mut held = lane.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.closed = true;
+        held.destinations = Default::default();
+        std::mem::take(&mut held.commands)
+    };
+    for command in held {
         if let Command::Read(r, into) = command {
-            destinations.remove(r.address_destination());
             dropped_requests.push(r);
             if let Some(into) = into {
                 dropped.push(into);
@@ -918,6 +968,13 @@ pub fn destinations_in_flight(ranges: &[(usize, usize)], written: &mut [bool]) {
     for (w, &(at, len)) in written.iter_mut().zip(ranges) {
         *w = lanes.destinations.meets(at, len);
     }
+    // What a queue holds unsubmitted is in its own set.
+    for lane in lanes.lanes.values() {
+        let held = lane.held.lock().unwrap_or_else(|e| e.into_inner());
+        for (w, &(at, len)) in written.iter_mut().zip(ranges) {
+            *w = *w || held.destinations.meets(at, len);
+        }
+    }
 }
 
 // Request options.
@@ -997,7 +1054,9 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
 }
 
 /// Adds a command to the queue; blocks while the queue is full. A queue's
-/// requests start at the title's Submit and not before.
+/// requests start at the title's Submit and not before. The command goes to
+/// the queue's own list ([`Held`]); the scheduler's lock is taken only when
+/// that list has no room left as of the lane's last look.
 ///
 /// The title fills a batch of up to 4,095 requests into a queue of 4,159
 /// (`g_xmem_stream_batch_request_limit` 4095, set by sub_1428CB7D0; the
@@ -1022,26 +1081,42 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
 /// fit).
 fn queue(this: QueueRef, command: Command) {
     // SAFETY: a queue we created and the title still holds.
-    let id = unsafe { &*this }.state.id;
+    let Queue { id, held } = &unsafe { &*this }.state;
     let Some(scheduler) = scheduler() else {
         drop_unrun(command);
         return;
     };
-    let mut lanes = scheduler.lock();
-    loop {
-        let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-            drop(lanes);
+    // With room as of the lane's last look, the queue's own lock is all an
+    // enqueue takes.
+    {
+        let mut kept = held.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.closed {
+            drop(kept);
             drop_unrun(command);
             return; // closed: dropped (a status releases its array; mip reads land failed)
-        };
-        // One slot stays free, as the console's count of empty slots says.
-        if lane.entries() + 1 < lane.capacity.max(2) {
+        }
+        if kept.commands.len() < kept.room {
+            kept.push(command);
+            return;
+        }
+    }
+    let mut lanes = scheduler.lock();
+    while let Some(lane) = lanes.lanes.get(id) {
+        let mut kept = held.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.closed {
             break;
+        }
+        kept.room = lane.room();
+        if kept.commands.len() < kept.room {
+            kept.push(command);
+            return;
         }
         // Full with commands the title has not submitted: nothing would
         // ever make room. They go now.
-        if !lane.unsubmitted.is_empty() {
-            lanes.submit(id);
+        let submit = !kept.commands.is_empty();
+        drop(kept);
+        if submit {
+            lanes.submit(*id);
             scheduler.work.notify_all();
             continue;
         }
@@ -1050,14 +1125,8 @@ fn queue(this: QueueRef, command: Command) {
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
     }
-    let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
-    let Some(lane) = queues.get_mut(&id) else {
-        drop(lanes);
-        drop_unrun(command);
-        return;
-    };
-    if let Command::Read(r, _) = &command { destinations.add(r.address_destination()); }
-    lane.unsubmitted.push(command);
+    drop(lanes);
+    drop_unrun(command);
 }
 
 extern "system" fn submit(this: QueueRef) {
