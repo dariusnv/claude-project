@@ -212,6 +212,17 @@ pub fn use_console_timers() {
     }
 }
 
+/// Puts the process in the above-normal priority class: its threads keep
+/// the order the title gave them among themselves and run ahead of other
+/// programs' ordinary threads (a build or a browser beside the game), which
+/// otherwise take turns with the title's normal-priority ones on a busy PC.
+/// Below the high class, which the desktop compositor and input run in.
+pub fn use_game_priority() {
+    use windows_sys::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
+    // SAFETY: the process's own pseudo-handle.
+    unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) };
+}
+
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     /// The kernel's timer interval for this process, finer than
