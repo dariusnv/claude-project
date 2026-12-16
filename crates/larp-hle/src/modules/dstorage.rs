@@ -441,9 +441,9 @@ struct Lane {
     /// Enqueued, not yet submitted.
     held: Arc<Mutex<Held>>,
     /// Submitted, by sequence number: reads not started (with their
-    /// destination: [`Command::Read`]), status
+    /// destination: [`Command::Read`], and when they were submitted), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, QueuedRequest, Option<Destination>)>,
+    reads: VecDeque<(u64, QueuedRequest, Option<Destination>, std::time::Instant)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -464,6 +464,8 @@ struct Job {
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
     staging: u64,
+    /// The queues were pressed when it started ([`pressed`]).
+    pressed: bool,
 }
 
 // SAFETY: as for `Lane`.
@@ -476,6 +478,38 @@ const WORKERS: usize = 12;
 /// workers share cores with frame threads, so write-watch/guard locks are
 /// not preempted during camera turns.
 const NORMAL_WORKERS: usize = 3;
+/// Of the workers below normal, those that run a read at normal priority
+/// while the queues are pressed ([`pressed`]) and go back below normal when
+/// nothing is left to start: a burst of streaming is cleared by five
+/// workers at the frame threads' priority, and the steady state keeps three.
+const RAISED_WORKERS: usize = 2;
+/// The queues are pressed from this many reads waiting, or from a read that
+/// waited this long before it started.
+const PRESSED_WAITING: usize = 8;
+const PRESSED_AGE: std::time::Duration = std::time::Duration::from_millis(4);
+
+fn pressed(waiting: usize, age: std::time::Duration) -> bool {
+    waiting >= PRESSED_WAITING || age >= PRESSED_AGE
+}
+
+/// How a worker stands against the title's threads.
+#[derive(Clone, Copy, PartialEq)]
+enum Pace {
+    Normal,
+    Below,
+    /// Below normal, normal for a read started while the queues are pressed.
+    Raised,
+}
+
+/// Sets the calling worker's priority; false if the host refused.
+fn set_priority(normal: bool) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let priority = if normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+    // SAFETY: the pseudo-handle is valid for the current thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
+}
 
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
@@ -507,10 +541,16 @@ fn scheduler() -> Option<&'static Scheduler> {
     STARTED.call_once(|| {
         let started = (0..WORKERS)
             .filter(|&i| {
-                let normal = i < NORMAL_WORKERS;
+                let pace = if i < NORMAL_WORKERS {
+                    Pace::Normal
+                } else if i < NORMAL_WORKERS + RAISED_WORKERS {
+                    Pace::Raised
+                } else {
+                    Pace::Below
+                };
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(move || work(scheduler, normal))
+                    .spawn(move || work(scheduler, pace))
                     .is_ok()
             })
             .count();
@@ -538,24 +578,33 @@ pub fn use_cache(dir: std::path::PathBuf) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler, normal_priority: bool) {
-    if !normal_priority {
-        // SAFETY: pseudo-handle is valid for the current thread; keep excess
-        // decompression workers below title threads while the `NORMAL_WORKERS` avoid lock inversion.
-        unsafe {
-            windows_sys::Win32::System::Threading::SetThreadPriority(
-                windows_sys::Win32::System::Threading::GetCurrentThread(),
-                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-            );
-        }
+fn work(scheduler: &'static Scheduler, pace: Pace) {
+    if pace != Pace::Normal {
+        // Excess decompression workers stay below title threads while the
+        // `NORMAL_WORKERS` avoid lock inversion.
+        set_priority(false);
     }
+    // Whether this worker is at normal priority for a pressed read.
+    let mut raised = false;
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
+            if raised {
+                // Nothing left to start: back below normal before the wait,
+                // outside the lock (the call can take a while).
+                drop(lanes);
+                set_priority(false);
+                raised = false;
+                lanes = scheduler.lock();
+                continue;
+            }
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
+        if pace == Pace::Raised && job.pressed != raised && set_priority(job.pressed) {
+            raised = job.pressed;
+        }
         // A read or a landing that panics fails its request, as any failed
         // read does (the title stops at it), and the worker goes on: the
         // request's staging, its hold on a mip buffer and its place in the
@@ -625,7 +674,7 @@ impl Lanes {
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
-                let (seq, req, _) = l.reads.front()?;
+                let (seq, req, ..) = l.reads.front()?;
                 Some((key(l, *seq), id, *seq, staging_bytes(req)))
             })
             .min_by_key(|&(k, _, _, _)| k)?;
@@ -654,7 +703,7 @@ impl Lanes {
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
-                    let (seq, req, _) = l.reads.front()?;
+                    let (seq, req, ..) = l.reads.front()?;
                     fits(staging_bytes(req)).then_some((key(l, *seq), id))
                 })
                 .min_by_key(|&(k, _)| k)
@@ -668,9 +717,11 @@ impl Lanes {
             }
             bypass_id
         };
+        let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (seq, request, into) = lane.reads.pop_front()?;
+        let (seq, request, into, at) = lane.reads.pop_front()?;
+        let pressed = pressed(waiting, at.elapsed());
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -685,6 +736,7 @@ impl Lanes {
             request,
             into,
             staging,
+            pressed,
         })
     }
 
@@ -734,6 +786,7 @@ impl Lanes {
             held.destinations = Default::default();
             std::mem::take(&mut held.commands)
         };
+        let now = std::time::Instant::now();
         for command in commands {
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -742,7 +795,7 @@ impl Lanes {
                     self.destinations.add(request.address_destination());
                     let long = request.options & ZLIB != 0 && request.destination_size >= 4 << 20;
                     let tail = lane.reads.len();
-                    lane.reads.push_back((seq, request, into));
+                    lane.reads.push_back((seq, request, into, now));
                     if long {
                         lane.reads.swap(early, tail);
                         early += 1;
@@ -853,7 +906,7 @@ fn close_lane(id: u64) {
             }
         }
     }
-    for (_, r, into) in lane.reads.drain(..) {
+    for (_, r, into, _) in lane.reads.drain(..) {
         destinations.remove(r.address_destination());
         dropped_requests.push(r);
         if let Some(into) = into {
