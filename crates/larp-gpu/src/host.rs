@@ -5752,16 +5752,23 @@ impl Host {
             lists[count] = Some(list);
             count += 1;
         }
-        if count != 0 {
-            // SAFETY: closed lists and our queue.
-            crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
-            unsafe { crate::calls::lists(&self.queues[crate::queues::GRAPHICS], &lists[..count]) };
-        }
         // A loaded handle's upload is on the queue ahead of anything sent
         // from here on (`crate::mips::level_image`, which reads the card's
         // copy on its own thread once it is told so: not before the call
-        // above).
-        crate::mips::sent(&handles);
+        // that carries the lists has been asked for).
+        //
+        // In a submission to the graphics queue the lists need no call of
+        // their own: they go first in the call of the submission's lists
+        // (`crate::calls::Holding`). What they write is read by those
+        // lists as it is by a list's prelude, which shares a call with its
+        // list already: textures by their layouts, buffers of title memory
+        // under the barriers both record.
+        if count == 0 {
+            crate::mips::sent(&handles);
+        } else {
+            // SAFETY: closed lists and our queue.
+            unsafe { crate::calls::lists_held(&self.queues[crate::queues::GRAPHICS], &lists[..count], move || crate::mips::sent(&handles)) };
+        }
         let due = crate::texevents::due();
         if !due.is_empty() {
             for handle in due {
@@ -7868,6 +7875,7 @@ impl Host {
         // the queues up for their thread (`crate::calls`); any other has
         // the line drained and makes them in place, as its waits need.
         let _calls = crate::calls::Section::enter(late && !own && queue == crate::queues::GRAPHICS);
+        let _held = crate::calls::Holding::enter(queue == crate::queues::GRAPHICS);
         // Lists that left the heap pass to a list not submitted yet take
         // its refreshes, before anything below reads what they refresh.
         crate::heappass::ahead(runs);

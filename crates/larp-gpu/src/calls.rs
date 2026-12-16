@@ -19,12 +19,17 @@
 //! and ahead of every one lined after. What must see the queues as they
 //! are (a present, tile mappings) drains the line first ([`drain`]).
 //!
+//! Lists of the layer's own that a submission sends ahead of its lists (its
+//! texture uploads, the readback objects' bytes) need no call of their
+//! own: held ([`Holding`], [`lists_held`]), they go first in the
+//! submission's next call to their queue.
+//!
 //! Nothing waits for a fence wrongly by this: a fence reaches a value when
 //! the card has run the signal, wherever the call to signal it was made
 //! from, and a list, its allocator and what it names are kept until the
 //! fence behind it has been reached.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -198,7 +203,7 @@ impl Section {
             Section { open: true }
         } else {
             if !lining() {
-                drain();
+                settle();
             }
             Section { open: false }
         }
@@ -217,28 +222,146 @@ fn lining() -> bool {
     SECTIONS.get() > 0 && !RUNNER.get()
 }
 
-/// Waits until every call lined up so far has been made: before anything
-/// that reaches a queue by another way than this module.
-pub(crate) fn drain() {
+/// Waits until every call lined up so far has been made.
+fn settle() {
     if !RUNNER.get() {
         LINE.drain();
     }
 }
 
-/// `on.ExecuteCommandLists(lists)`, in its turn.
+/// Waits until every call asked for so far has been made (this thread's
+/// held lists sent first): before anything that reaches a queue by another
+/// way than this module.
+pub(crate) fn drain() {
+    flush();
+    settle();
+}
+
+/// Lists held by this thread for the next call to their queue, and what is
+/// to be done once that call has been asked for.
+struct Held {
+    on: Option<ID3D12CommandQueue>,
+    lists: Vec<Option<ID3D12CommandList>>,
+    then: Vec<Box<dyn FnOnce()>>,
+}
+
+thread_local! {
+    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+}
+
+/// While one is open on a thread, [`lists_held`] holds its lists for the
+/// thread's next call of lists to the same queue instead of making a call
+/// for them. They are sent in a call of their own before a signal on their
+/// queue (what waits for the signal's value waits for them), at a
+/// [`drain`], when lists for another queue are held, and when the holding
+/// ends. A wait put on their queue meanwhile is ahead of them, which only
+/// has them run later.
+pub(crate) struct Holding {
+    open: bool,
+}
+
+impl Holding {
+    pub(crate) fn enter(wanted: bool) -> Holding {
+        let open = wanted
+            && HELD.with_borrow_mut(|held| {
+                let free = held.is_none();
+                if free {
+                    *held = Some(Held { on: None, lists: Vec::new(), then: Vec::new() });
+                }
+                free
+            });
+        Holding { open }
+    }
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        if self.open {
+            flush();
+            HELD.with_borrow_mut(|held| *held = None);
+        }
+    }
+}
+
+/// The lists this thread holds, taken (the holding stays open); those for
+/// `on` only, if a queue is given.
+fn take_held(on: Option<&ID3D12CommandQueue>) -> Option<Held> {
+    HELD.with_borrow_mut(|held| {
+        let held = held.as_mut()?;
+        if held.lists.is_empty() || on.is_some_and(|on| held.on.as_ref() != Some(on)) {
+            return None;
+        }
+        Some(Held { on: held.on.take(), lists: std::mem::take(&mut held.lists), then: std::mem::take(&mut held.then) })
+    })
+}
+
+/// Sends the lists this thread holds, in a call of their own.
+fn flush() {
+    if let Some(Held { on: Some(on), lists, then }) = take_held(None) {
+        issue(&on, lists);
+        then.into_iter().for_each(|then| then());
+    }
+}
+
+fn issue(on: &ID3D12CommandQueue, lists: Vec<Option<ID3D12CommandList>>) {
+    if lining() {
+        LINE.put(Call::Lists { on: on.clone(), lists });
+    } else {
+        settle();
+        // SAFETY: closed lists of the queue's kind, as the callers of
+        // [`lists`] and [`lists_held`] said.
+        unsafe { on.ExecuteCommandLists(&lists) };
+    }
+}
+
+/// `on.ExecuteCommandLists(lists)`, in its turn, behind the lists this
+/// thread holds for `on` in the same call.
 ///
 /// # Safety
 /// As the call's: closed lists of the queue's kind. They are not opened
 /// again, and their allocators not reset, before the fence signalled
 /// behind them has been reached.
 pub(crate) unsafe fn lists(on: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
-    if lining() {
+    if let Some(Held { lists: mut all, then, .. }) = take_held(Some(on)) {
+        all.extend_from_slice(lists);
+        issue(on, all);
+        then.into_iter().for_each(|then| then());
+    } else if lining() {
         LINE.put(Call::Lists { on: on.clone(), lists: lists.to_vec() });
     } else {
-        drain();
+        settle();
         // SAFETY: the caller's.
         unsafe { on.ExecuteCommandLists(lists) };
     }
+}
+
+/// [`lists`], or under a [`Holding`] the lists held for the thread's next
+/// call of lists to `on`. `then` runs once the call that carries them has
+/// been asked for: from then on any thread's call to the queue is behind
+/// them.
+///
+/// # Safety
+/// As [`lists`]; and what the lists write needs no call's end before the
+/// lists they go with read it.
+pub(crate) unsafe fn lists_held(on: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>], then: impl FnOnce() + 'static) {
+    let holding = HELD.with_borrow(|held| held.is_some());
+    if !holding {
+        // SAFETY: the caller's.
+        unsafe { self::lists(on, lists) };
+        then();
+        return;
+    }
+    // (Lists for another queue: in a call of their own first.)
+    if HELD.with_borrow(|held| held.as_ref().is_some_and(|h| !h.lists.is_empty() && h.on.as_ref() != Some(on))) {
+        flush();
+    }
+    HELD.with_borrow_mut(|held| {
+        if let Some(held) = held {
+            held.on = Some(on.clone());
+            held.lists.extend_from_slice(lists);
+            held.then.push(Box::new(then));
+        }
+    });
 }
 
 /// `on.Signal(fence, value)`, in its turn. A signal that fails when it is
@@ -253,11 +376,16 @@ pub(crate) unsafe fn signal(
     value: u64,
     failed: &'static str,
 ) -> windows::core::Result<()> {
+    // (What waits for the value waits for the lists held for the queue.)
+    if let Some(Held { lists, then, .. }) = take_held(Some(on)) {
+        issue(on, lists);
+        then.into_iter().for_each(|then| then());
+    }
     if lining() {
         LINE.put(Call::Signal { on: on.clone(), fence: fence.clone(), value, failed });
         return Ok(());
     }
-    drain();
+    settle();
     // SAFETY: the caller's.
     unsafe { on.Signal(fence, value) }
 }
@@ -276,7 +404,7 @@ pub(crate) unsafe fn wait(
         LINE.put(Call::Wait { on: on.clone(), fence: fence.clone(), value, failed });
         return Ok(());
     }
-    drain();
+    settle();
     // SAFETY: the caller's.
     unsafe { on.Wait(fence, value) }
 }
