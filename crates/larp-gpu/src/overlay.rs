@@ -669,7 +669,7 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output)
             && let Some((old, _)) = drawn.take().and_then(|d| d.buffer)
         {
-            crate::host::retire(old);
+            crate::present_queue::retire(old);
         }
         drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, drawing: 0 })
     }
@@ -693,7 +693,7 @@ mod copy {
             if px(w + 2 * INSET) > width || px(h + 2 * INSET) > height {
                 // Not shown, and not tried again until it changes.
                 if let Some((old, _)) = d.buffer.take() {
-                    crate::host::retire(old);
+                    crate::present_queue::retire(old);
                 }
                 d.number = number;
                 return false;
@@ -710,7 +710,7 @@ mod copy {
             match ready.buffer {
                 Some(buffer) => {
                     if let Some((old, _)) = d.buffer.replace(buffer) {
-                        crate::host::retire(old);
+                        crate::present_queue::retire(old);
                     }
                     d.number = ready.number;
                     d.inset = ready.inset;
@@ -791,7 +791,7 @@ mod copy {
         if texture.as_ref().is_some_and(|t| (t.size, t.format) != ((f.Width, f.Height), viewed))
             && let Some(old) = texture.take()
         {
-            crate::host::retire(old.resource);
+            crate::present_queue::retire(old.resource);
         }
         let fresh = fresh || texture.is_none();
         if texture.is_none() {

@@ -95,6 +95,7 @@ pub mod texjobs;
 mod texture;
 mod titleviews;
 pub mod planes;
+mod present_queue;
 pub mod streamed;
 pub mod tablefill;
 mod watch;
