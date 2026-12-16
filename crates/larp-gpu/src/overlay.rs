@@ -330,6 +330,7 @@ fn raster(panel: &Panel, scale: f32) -> Picture {
         }
         y += rh;
     }
+    let mut across: Vec<(f32, f32, usize, usize)> = Vec::new();
     for (column, top, text, colour) in texts {
         for (col, c) in (column..u32::from(panel.columns)).zip(text.chars()) {
             if c == ' ' {
@@ -342,22 +343,32 @@ fn raster(panel: &Panel, scale: f32) -> Picture {
             let (x0, y0) = (px(left), px(top));
             let x1 = px(left + glyph[0].len() as u32).min(width);
             let y1 = px(top + GLYPH_H).min(height);
+            // What each of the picture's columns covers of the glyph's: the
+            // same for every row, so worked out once a glyph.
+            across.clear();
+            across.extend((x0..x1).map(|x| {
+                let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
+                (u0, u1, u0 as usize, glyph[0].len().min(u1.ceil() as usize))
+            }));
             for y in y0..y1 {
                 let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
-                for x in x0..x1 {
-                    let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
+                let (gy0, gy1) = (v0 as usize, glyph.len().min(v1.ceil() as usize));
+                for (x, &(u0, u1, gx0, gx1)) in (x0..x1).zip(&across) {
                     let mut cover = 0.0f32;
-                    for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
+                    for gy in gy0..gy1 {
                         let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
-                        for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
+                        for gx in gx0..gx1 {
                             if glyph[gy][gx] {
                                 cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
                             }
                         }
                     }
                     let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
-                    if cover > 0.0 {
-                        let at = (y * width + x) as usize;
+                    let at = (y * width + x) as usize;
+                    if cover >= 1.0 {
+                        // Covered wholly: the colour itself, as the blend gives.
+                        pixels[at] = colour;
+                    } else if cover > 0.0 {
                         let under = pixels[at];
                         pixels[at] = std::array::from_fn(|n| {
                             (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
