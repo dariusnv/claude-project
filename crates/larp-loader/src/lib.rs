@@ -37,14 +37,14 @@ mod windows;
 
 pub use addloop::add_loops;
 pub use after::call_after;
-pub use detour::{DetourError, call_site, call_stub, detour, jump_to, near_data, patch, replace};
+pub use detour::{DetourError, call_site, call_stub, detour, jmp_site, jump_to, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install};
 pub use hooks::watchdog_heartbeat;
 pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use threads::disable_thread_calls;
-pub use tls::title_tls_index;
+pub use tls::{title_tls_block, title_tls_index};
 pub use windows::{LoadedImage, WithTitleDlls, load, load_title_dlls};
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

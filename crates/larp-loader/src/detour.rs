@@ -279,7 +279,50 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
 /// may be called there and lives as long as the process; no thread is
 /// executing those bytes (they go in before the title runs).
 pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
-    if old[0] != 0xE8 {
+    // SAFETY: forwarded from `call_site`'s safety contract.
+    unsafe { retarget(target, old, CALL_REL32, hook) }
+}
+
+/// Makes the direct jump at `target` (the five bytes `old`: `E9` and a
+/// 32-bit displacement) jump to `hook` in place of the code it named. It is
+/// for a tail jump: the jumping function has already taken its frame down,
+/// so `hook` is entered with that function's caller's return address on
+/// the stack and with the registers the jump's destination expects. `hook`
+/// therefore has the destination's signature and returns, as the
+/// destination would, straight to that caller. As with [`call_site`] the
+/// hook is reached directly when it is within a 32-bit jump's reach, else
+/// through a relay in a page of ours near `target`. On an error the code is
+/// as it was.
+///
+/// # Safety
+/// `target` is a direct jump in mapped code whose bytes are `old`, and its
+/// destination is a function entry reached as a tail jump (the stack holds
+/// a return address into the jumping function's caller and nothing of the
+/// jumping function's own); `hook` has the destination's signature and
+/// calling convention, may run on every thread that takes the jump, and
+/// lives as long as the process; no thread is executing those bytes (they
+/// go in before the title runs).
+pub unsafe fn jmp_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
+    // SAFETY: forwarded from `jmp_site`'s safety contract.
+    unsafe { retarget(target, old, JMP_REL32, hook) }
+}
+
+/// `call rel32`.
+const CALL_REL32: u8 = 0xE8;
+/// `jmp rel32`.
+const JMP_REL32: u8 = 0xE9;
+
+/// Rewrites the five-byte direct branch `old` at `target`, whose first byte
+/// must be `opcode`, to reach `hook`; the opcode stays. Nothing is written
+/// (and no relay is taken) when `old` has another opcode or is not the code
+/// at `target`.
+///
+/// # Safety
+/// `target` is mapped code whose bytes are `old`, a whole `opcode rel32`
+/// instruction; `hook` may be reached by it and lives as long as the
+/// process; no thread is executing those bytes.
+unsafe fn retarget(target: usize, old: &[u8; 5], opcode: u8, hook: usize) -> Result<(), DetourError> {
+    if old[0] != opcode {
         return Err(DetourError::OtherCode(target));
     }
     // SAFETY: mapped code, by contract.
@@ -287,7 +330,7 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
         return Err(DetourError::OtherCode(target));
     }
     let to = reach(target, hook)?;
-    let mut new = [0xE8u8; 5];
+    let mut new = [opcode; 5];
     new[1..].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }

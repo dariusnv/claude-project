@@ -115,6 +115,10 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
     crate::drivercache::at_start(&cfg.cache_dir);
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    // The water disturbers' order against their rotation (build 1.0.2.1 only). Ahead of the other hooks: it compares
+    // the title's bytes as shipped before it places anything.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::title_patches::add_loops(&hash, image.base());
     crate::title_patches::slot_sweep(&hash, image.base());
     bvh_builder(&image, &hash)?;
