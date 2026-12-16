@@ -792,9 +792,13 @@ fn live() -> Arc<Live> {
     {
         return live.clone();
     }
-    let (at, table, offsets, buffers, leases, spans, ranges) = {
+    let pool = made().map_or(0, |r| r.copies.gpu);
+    let (at, table, offsets, buffers, leases, spans, ranges, under) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Relaxed);
+        let under = crate::host::under(m.as_ref().into_iter().flat_map(|m| m.values()).filter(|s| !s.top).flat_map(|s| {
+            [Some((s.gpu, s.size)), s.range.as_ref().map(|r| (pool + r.at, r.len))].into_iter().flatten()
+        }));
         // Build the persistent arrays directly from the map. The old
         // intermediate tuple Vec cloned every resource and Arc, then
         // cloned the Arcs again into the arrays below.
@@ -817,13 +821,13 @@ fn live() -> Arc<Live> {
             });
         let (table, offsets, buffers, leases, spans, ranges) =
             live_parts(items, count, |r: &ID3D12Resource| r.as_raw() as usize);
-        (at, table, offsets, buffers, leases, spans, ranges)
+        (at, table, offsets, buffers, leases, spans, ranges, under)
     };
     let live = Arc::new(Live {
         table,
         offsets,
         ranges: Arc::new(ranges),
-        holds: Arc::new(Holds { buffers, leases, spans }),
+        holds: Arc::new(Holds { buffers, leases, spans, under }),
     });
     *kept = Some((at, live.clone()));
     live
@@ -843,6 +847,10 @@ struct Holds {
     leases: Vec<Arc<Lease>>,
     #[allow(dead_code)]
     spans: Vec<Arc<Span>>,
+    /// Their bytes and their positions' copies' in the pool, as card address ranges: what a
+    /// trace or a build of the top level may read, for the order between the host queues
+    /// (`crate::host::HostList::structure_reach`).
+    under: crate::host::Under,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Holds {}
@@ -953,6 +961,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>) -> Option<(u64, u64
             }
             None => pool,
         };
+        list.structure_traced(s.gpu, s.size, s.range.as_ref().map(|r| (pool + r.at, r.len)), s.holds.as_ref().map(|h| &h.under));
         return Some((s.gpu, array));
     }
     // No host top level stands at the view's address (the title built none there, or its
@@ -1664,6 +1673,9 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     // Consistent snapshot of `MAP` and (if changed) `HEAP_SLOTS`, in lock order `MAP` -> `HEAP_SLOTS`.
     // Keep all list holds outside both locks so recording threads do not serialize on `HEAP_SLOTS`.
     let mut extra_keeps: Vec<(ID3D12Resource, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    // What the program may trace: the top levels the slots' views name (card address, size,
+    // instance array), noted for the order between the host queues.
+    let mut traced: Vec<(u64, u64, Option<Arc<Range>>)> = Vec::new();
     let stands = {
         let m = map_read();
         let map_epoch = MAP_EPOCH.load(Ordering::Acquire);
@@ -1683,6 +1695,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
                     titles.push(title);
                     if let Some(s) = m.get(&title).filter(|s| s.top) {
                         extra_keeps.push((s.resource.clone(), s.span.clone(), s.holds.clone()));
+                        traced.push((s.gpu, s.size, s.range.clone()));
                     }
                 }
             }
@@ -1706,11 +1719,19 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
             }
         }
     }
-    for (resource, span, holds) in extra_keeps {
+    let pool = made().map_or(0, |r| r.copies.gpu);
+    for ((resource, span, holds), (gpu, size, range)) in extra_keeps.into_iter().zip(traced) {
         list.keep(&resource);
         keep_span(list, &span);
         if let Some(holds) = &holds {
             keep_holds(list, holds);
+        }
+        list.structure_read(gpu, size);
+        if let Some(r) = &range {
+            list.structure_read(pool + r.at, r.len);
+        }
+        if let Some(holds) = &holds {
+            list.structure_reach(&holds.under);
         }
     }
     if shown == 0 {
@@ -2047,7 +2068,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             match m.get(&source) {
                 None => Err(refused(m, dest)),
                 Some(from) => {
-                    let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+                    let (from_gpu, top, holds) = ((from.gpu, from.size), from.top, from.holds.clone());
                     // A compacted structure takes updates as its source did (D3D12 keeps in it
                     // what an update needs while ALLOW_UPDATE is set, and an update's output
                     // needs its input's bytes: the title updates it in place, in the range of
@@ -2082,7 +2103,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             }
         };
         let Ok((
-            (from_gpu, top, holds, indices, flags),
+            ((from_gpu, from_size), top, holds, indices, flags),
             (updatable, compactable, compacted, updated),
             (from_resource, from_span, from_range, ranges, range),
         )) = taken
@@ -2097,6 +2118,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
         l.noted_barrier();
+        l.structure_read(from_gpu, from_size);
+        l.structure_write(gpu, size);
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
             l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
@@ -2116,6 +2139,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 l.list.Dispatch(groups, 1, 1);
             }
             l.hold(Box::new([f.clone(), r.clone()]));
+            l.structure_read(copies.gpu + f.at, f.len);
+            l.structure_write(copies.gpu + r.at, r.len);
             state.host_compute_lost();
         }
         // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
@@ -3184,6 +3209,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             let holds = instances.map(|t| t.1.clone());
             if let Some(h) = &holds {
                 keep_holds(l, h);
+                // (a top level's build reads the bottom levels its instances name)
+                l.structure_reach(&h.under);
             }
             let ranges = instances.map(|t| t.2.clone());
             if let Some(r) = &ranges {
@@ -3216,6 +3243,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                     range
                 }
             };
+            // What the build writes, for the order between the host queues: the structure and
+            // its positions' copy (a top level's instance array).
+            l.structure_write(gpu, size);
+            if let Some(r) = &range {
+                l.structure_write(ready.copies.gpu + r.at, r.len);
+            }
             // Its compacted size's qword.
             let slot = post.as_ref().filter(|_| sized_here).map(|p| {
                 slots += 1;

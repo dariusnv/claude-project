@@ -1721,6 +1721,67 @@ pub(crate) struct HostList {
     /// what it recorded is lost, and its submission leaves it out
     /// ([`HostList::given_up`]). Until it is cleared.
     given_up: std::sync::atomic::AtomicBool,
+    /// The bytes of ray-tracing structures the list's commands read and
+    /// write (`crate::rt`), for the order between the host queues
+    /// ([`Touch`]).
+    structures: Mutex<StructureAccess>,
+    /// The top level whose trace the list noted last (its card address, 0
+    /// for none): [`HostList::structure_traced`] of it again takes no lock.
+    /// Emptied with `structures`.
+    traced_lately: std::sync::atomic::AtomicU64,
+}
+
+/// The joined byte ranges (card addresses) of the bottom levels a top
+/// level's instances may name, with their positions' copies: what a trace
+/// of the top level, or a build of it, may read under it.
+pub(crate) type Under = std::sync::Arc<[(usize, usize)]>;
+
+/// [`Under`] of `bytes` (card address, length).
+pub(crate) fn under(bytes: impl IntoIterator<Item = (u64, u64)>) -> Under {
+    crate::shadow::joined(
+        bytes.into_iter().filter(|&(_, len)| len > 0).map(|(at, len)| (at as usize, at.saturating_add(len) as usize)).collect(),
+    )
+    .into()
+}
+
+/// What a list's commands do with ray-tracing structure bytes
+/// ([`HostList::structures`]): the card address ranges its builds, updates
+/// and copies write, those its traces and copies read, and the bottom
+/// levels under the top levels it traces or builds.
+///
+/// The structures lie in buffers both host queues use, and no state or
+/// layout orders them: with submissions sent ahead on two queues, a trace on
+/// one could start while a build on the other still writes the structure,
+/// unless the title's own fences happened to order them.
+#[derive(Default)]
+struct StructureAccess {
+    reads: Vec<(usize, usize)>,
+    writes: Vec<(usize, usize)>,
+    under: Vec<Under>,
+}
+
+/// [`StructureAccess`] of a submission's lists together ([`Touch`]), its
+/// ranges sorted and joined.
+#[derive(Default)]
+struct StructureBytes {
+    reads: Vec<(usize, usize)>,
+    writes: Vec<(usize, usize)>,
+    under: Vec<Under>,
+}
+
+impl StructureBytes {
+    /// Whether one of the two writes structure bytes the other reads,
+    /// writes or reaches under a top level. Two that only read meet
+    /// nothing.
+    fn meet(&self, other: &StructureBytes) -> bool {
+        self.writes_into(other) || other.writes_into(self)
+    }
+
+    fn writes_into(&self, other: &StructureBytes) -> bool {
+        self.writes.iter().any(|&(from, to)| {
+            touches(&other.reads, from, to) || touches(&other.writes, from, to) || other.under.iter().any(|u| touches(u, from, to))
+        })
+    }
 }
 
 /// The groups of a list's fields a recording may write
@@ -1737,6 +1798,8 @@ mod touched {
     pub(super) const SCRATCH: u16 = 1 << 6;
     /// `held_lately` and `kept_lately`.
     pub(super) const LATELY: u16 = 1 << 7;
+    /// `structures` and `traced_lately`.
+    pub(super) const STRUCTURES: u16 = 1 << 8;
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -3675,6 +3738,8 @@ struct Touch {
     card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
     fills: FastSet<usize>,
+    /// The ray-tracing structure bytes the lists read and write.
+    structures: StructureBytes,
     /// The value of its host queue's fence signalled last before its
     /// lists: its marks (the signals behind its groups,
     /// [`Host::send_groups`]) and its fence are above it, and no other
@@ -3725,6 +3790,21 @@ impl Touch {
             list.card_reads.each(|&(shadow, from, end)| {
                 add(&mut t.steps, shadow, from, end);
             });
+            if list.may_hold(touched::STRUCTURES) {
+                let s = list.structures.lock().unwrap_or_else(|e| e.into_inner());
+                t.structures.reads.extend_from_slice(&s.reads);
+                t.structures.writes.extend_from_slice(&s.writes);
+                for under in &s.under {
+                    if !t.structures.under.iter().any(|u| Arc::ptr_eq(u, under)) {
+                        t.structures.under.push(under.clone());
+                    }
+                }
+            }
+        }
+        for ranges in [&mut t.structures.reads, &mut t.structures.writes] {
+            if ranges.len() > 1 {
+                *ranges = crate::shadow::joined(std::mem::take(ranges));
+            }
         }
         // The layer's own: a texture taken to a copy layout and back.
         for &key in &noted.moves {
@@ -3759,7 +3839,9 @@ impl Touch {
 /// - two compares in the card's memory, whatever copies they read: the
 ///   fetch behind a compare takes its tickets on the card in the order the
 ///   lists run, and the landings count on that being the line's order
-///   ([`inflight_tickets_landed`]).
+///   ([`inflight_tickets_landed`]);
+/// - bytes of ray-tracing structures one writes and the other reads, writes
+///   or reaches under a top level ([`StructureBytes::meet`]).
 ///
 /// Copies of memory the GPU owns and buffer objects both name are not a
 /// reason: in a list the layer neither copies into them nor moves them
@@ -3791,7 +3873,10 @@ fn meet(a: &Touch, b: &Touch) -> bool {
             return true;
         }
     }
-    false
+    // Ray-tracing structure bytes one writes (a build, an update, a copy)
+    // that the other reads (a trace, a copy, a top level's build over
+    // them) or writes.
+    a.structures.meet(&b.structures)
 }
 
 /// The textures of submission `t` that the layer takes to a copy layout
@@ -5233,6 +5318,8 @@ impl Host {
             read_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; READ_LATELY],
             touched: std::sync::atomic::AtomicU16::new(0),
             given_up: std::sync::atomic::AtomicBool::new(false),
+            structures: Mutex::default(),
+            traced_lately: std::sync::atomic::AtomicU64::new(0),
             entries: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
@@ -8471,6 +8558,69 @@ impl HostList {
         self.touched.load(Ordering::Relaxed) & bit != 0
     }
 
+    /// A command of the list reads `len` bytes of ray-tracing structures
+    /// (or of the positions' pool) at card address `at`: a copy's source.
+    pub(crate) fn structure_read(&self, at: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        self.touch(touched::STRUCTURES);
+        let range = (at as usize, at.saturating_add(len) as usize);
+        let mut s = self.structures.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.reads.contains(&range) {
+            s.reads.push(range);
+        }
+    }
+
+    /// A command of the list writes `len` bytes of ray-tracing structures
+    /// (or of the positions' pool) at card address `at`: a build, an
+    /// update, a copy's destination.
+    pub(crate) fn structure_write(&self, at: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        self.touch(touched::STRUCTURES);
+        let range = (at as usize, at.saturating_add(len) as usize);
+        let mut s = self.structures.lock().unwrap_or_else(|e| e.into_inner());
+        if s.writes.last() != Some(&range) {
+            s.writes.push(range);
+        }
+    }
+
+    /// A command of the list may read the bottom levels `under` a top
+    /// level: a trace of it, or its build.
+    pub(crate) fn structure_reach(&self, under: &Under) {
+        if under.is_empty() {
+            return;
+        }
+        self.touch(touched::STRUCTURES);
+        let mut s = self.structures.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.under.iter().any(|u| std::sync::Arc::ptr_eq(u, under)) {
+            s.under.push(under.clone());
+        }
+    }
+
+    /// A program of the list traces the top level of `size` bytes at card
+    /// address `gpu`, its instance array `array` (card address, length) and
+    /// the bottom levels `under` it. A top level traced again with nothing
+    /// else traced between (every dispatch of a pass) takes no lock.
+    pub(crate) fn structure_traced(&self, gpu: u64, size: u64, array: Option<(u64, u64)>, under: Option<&Under>) {
+        // (By the top level and the set of bottom levels under it: built again
+        // over other bottom levels, it is noted again.)
+        let key = gpu ^ (under.map_or(0, |u| u.as_ptr() as u64)).rotate_left(20);
+        if self.traced_lately.load(Ordering::Relaxed) == key {
+            return;
+        }
+        self.structure_read(gpu, size);
+        if let Some((at, len)) = array {
+            self.structure_read(at, len);
+        }
+        if let Some(under) = under {
+            self.structure_reach(under);
+        }
+        self.traced_lately.store(key, Ordering::Relaxed);
+    }
+
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     fn clear(&self) {
@@ -8527,6 +8677,13 @@ impl HostList {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
             (c.1, c.2) = (0, false);
+        }
+        if wrote & touched::STRUCTURES != 0 {
+            let mut s = self.structures.lock().unwrap_or_else(|e| e.into_inner());
+            s.reads.clear();
+            s.writes.clear();
+            s.under.clear();
+            self.traced_lately.store(0, Ordering::Relaxed);
         }
         if wrote & touched::SCRATCH == 0 {
             return;
