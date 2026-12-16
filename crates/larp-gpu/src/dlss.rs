@@ -442,6 +442,60 @@ impl Map {
     }
 }
 
+/// NGX makes the textures of a feature created with `map` (the history and work textures of
+/// DLSS, of frame generation) through the layer: each a committed resource as NGX describes it,
+/// those in the card's memory at the high residency priority (`crate::residency`), the render
+/// targets' own. Made by NGX itself they stand at the normal priority, beside the streamed
+/// textures: on a full card the system could move the upscaler's history to the PC's memory,
+/// and every frame then pays for it. A refused one is left null, and NGX reports the failure
+/// as it would its own.
+pub(crate) fn own_resources(map: &Map) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_MEMORY_POOL_L1, D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES,
+    };
+    /// NGX's `PFN_NGX_D3D12_ResourceAllocCallback`.
+    extern "C" fn allocate(
+        desc: *mut D3D12_RESOURCE_DESC,
+        state: i32,
+        heap: *mut D3D12_HEAP_PROPERTIES,
+        out: *mut *mut c_void,
+    ) {
+        if out.is_null() {
+            return;
+        }
+        // SAFETY: NGX's out pointer.
+        unsafe { *out = std::ptr::null_mut() };
+        let Some(host) = crate::host::host() else { return };
+        // SAFETY: NGX's description and heap properties, alive through the call.
+        let (Some(desc), Some(heap)) = (unsafe { desc.as_ref() }, unsafe { heap.as_ref() }) else { return };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: a description and heap properties of NGX's.
+        let result = unsafe {
+            host.device.CreateCommittedResource(heap, D3D12_HEAP_FLAG_NONE, desc, D3D12_RESOURCE_STATES(state), None, &mut made)
+        };
+        let (Ok(()), Some(resource)) = (result, made) else { return };
+        let on_card = heap.Type == D3D12_HEAP_TYPE_DEFAULT
+            || (heap.Type == D3D12_HEAP_TYPE_CUSTOM && heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L1);
+        if on_card {
+            crate::residency::set_resource(&host.device, &resource, crate::residency::Priority::Critical);
+        }
+        // SAFETY: NGX's out pointer; the reference is NGX's until its release callback.
+        unsafe { *out = resource.into_raw() };
+    }
+    /// NGX's `PFN_NGX_ResourceReleaseCallback`: the reference NGX held goes once no
+    /// submission running now can still use the resource.
+    extern "C" fn release(resource: *mut c_void) {
+        if resource.is_null() {
+            return;
+        }
+        // SAFETY: the reference `allocate` gave NGX.
+        crate::host::retire(unsafe { windows::core::IUnknown::from_raw(resource) });
+    }
+    map.set_pointer(c"ResourceAllocCallback", allocate as *const c_void);
+    map.set_pointer(c"ResourceReleaseCallback", release as *const c_void);
+}
+
 /// The core's functions and what init gave.
 pub(crate) struct Ngx {
     pub(crate) capability: GetParams,
@@ -929,6 +983,7 @@ fn make_feature(
     if auto_exposure {
         flags |= DLSS_AUTO_EXPOSURE;
     }
+    own_resources(&map);
     map.set_u32(c"CreationNodeMask", 1);
     map.set_u32(c"VisibilityNodeMask", 1);
     map.set_u32(c"Width", render[0]);

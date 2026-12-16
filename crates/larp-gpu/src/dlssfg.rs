@@ -1090,6 +1090,7 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, made: Made) -> Option<NgxFeature> 
     }
     let map = Map { params };
     let picture = made.picture;
+    crate::dlss::own_resources(&map);
     map.set_u32(c"CreationNodeMask", 1);
     map.set_u32(c"VisibilityNodeMask", 1);
     map.set_u32(c"Width", picture.0);
