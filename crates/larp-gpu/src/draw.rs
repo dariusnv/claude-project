@@ -25,6 +25,8 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+mod kept;
+
 /// A root argument's constants: up to sixteen dwords in place, more in a
 /// `Vec`. A list's roots are emptied when it is reset, so a `Vec` for each
 /// was an allocation per constants argument of every list recorded.
@@ -306,6 +308,8 @@ pub(crate) struct State {
     memo: Memo,
     /// The entries its lists found, by record ([`EntryCache`]).
     entry_cache: EntryCache,
+    /// Its tables' lists, whole, by their records (`kept`).
+    kept_lists: kept::KeptLists,
     /// What the host list's vertex buffers and its index buffer were recorded
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
@@ -2662,6 +2666,7 @@ impl State {
             scratch,
             memo,
             entry_cache,
+            kept_lists,
             input_vertex,
             input_index,
             input_copies,
@@ -2736,6 +2741,7 @@ impl State {
         scratch.clear();
         memo.clear();
         entry_cache.empty();
+        kept_lists.clear();
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
@@ -2799,6 +2805,7 @@ impl State {
             scratch,
             memo,
             entry_cache,
+            kept_lists,
             input_vertex: _,
             input_index: _,
             input_copies,
@@ -2833,6 +2840,7 @@ impl State {
             + retained_map_payload_bytes(list_views)
             + retained_vec_payload_bytes(&upload_blocks.blocks)
             + retained_vec_payload_bytes(&entry_cache.slots)
+            + kept_lists.retained()
             + retained_vec_payload_bytes(&scratch.values)
             + retained_vec_payload_bytes(&scratch.addresses)
             + retained_vec_payload_bytes(&scratch.constants)
@@ -5035,7 +5043,10 @@ impl State {
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
-        if !stands {
+        'build: {
+            if stands {
+                break 'build;
+            }
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
             // fill: it stood when this fill was bound, in the same part of
@@ -5063,6 +5074,23 @@ impl State {
             let from_before = from_before
                 && count == built.count
                 && entries_shape_match(&built.entries, &built.before);
+            // A list kept whole for a fill with these very records (`kept`),
+            // of a table whose every record lies in the heap staged here:
+            // taken as it lies, its owed work done below as a standing
+            // list's.
+            let kept_key = (layout != 0 && staged_here && in_heap >= count).then(|| {
+                self.kept_lists.under((self.part, list.id(), self.live.serial(), heap_key, now.moved));
+                // SAFETY: `count` entries of the table lie in the view heap.
+                unsafe { self.kept_lists.read(table, &built.entries, layout, count) }
+            });
+            if let Some(key) = kept_key
+                && self.kept_lists.take(key, layout, count, now, built)
+            {
+                (built.part, built.list, built.live, built.heap, built.writes) =
+                    (self.part, list.id(), self.live.serial(), heap_key, writes);
+                (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+                break 'build;
+            }
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -5093,9 +5121,13 @@ impl State {
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
                 // SAFETY: an entry of the table in the view heap, 32 bytes.
-                let record = (layout != 0)
-                    .then(|| title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() }))
-                    .flatten();
+                let record = if kept_key.is_some() {
+                    Some(self.kept_lists.looked(i))
+                } else {
+                    (layout != 0)
+                        .then(|| title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() }))
+                        .flatten()
+                };
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
@@ -5171,6 +5203,12 @@ impl State {
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
             (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+            // (Not words found across a staged slot's move.)
+            if let Some(key) = kept_key
+                && crate::descriptor::stage::moved() == now.moved
+            {
+                self.kept_lists.keep(key, built);
+            }
             if !from_before {
                 return Some(());
             }
