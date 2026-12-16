@@ -622,6 +622,24 @@ fn with_rect_fallback<T>(
     }
 }
 
+thread_local! {
+    /// The code the host refused this thread's last creation with
+    /// ([`take_refusal`]).
+    static REFUSED: std::cell::Cell<Option<windows::core::HRESULT>> = const { std::cell::Cell::new(None) };
+}
+
+/// Notes that the host refused a root signature or pipeline of
+/// [`HostPipeline::new`] on this thread with `e`.
+fn refused_by_host(e: &windows::core::Error) {
+    REFUSED.set(Some(e.code()));
+}
+
+/// The code the host refused this thread's last [`HostPipeline::new`] with,
+/// taken; none where it was made, passed over or refused by us.
+pub(super) fn take_refusal() -> Option<windows::core::HRESULT> {
+    REFUSED.take()
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -848,6 +866,7 @@ impl HostPipeline {
         let mut root_blob = match serialize_root_signature(&params, &samplers, compute.is_some()) {
             Ok(blob) => blob,
             Err(e) => {
+                refused_by_host(&e);
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
@@ -859,6 +878,7 @@ impl HostPipeline {
         let make_root = || match cached_root(&host.device, &root_blob[..root_len]) {
             Ok(root) => Some(root),
             Err(e) => {
+                refused_by_host(&e);
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 None
             }
@@ -902,6 +922,7 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
+                    refused_by_host(&e);
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     return None;
                 }
@@ -952,6 +973,7 @@ impl HostPipeline {
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
+                    refused_by_host(&e);
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     return None;
                 }
@@ -1077,6 +1099,7 @@ impl HostPipeline {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             Fallback::PassedOver => return None,
             Fallback::Refused(e) => {
+                refused_by_host(&e);
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 return None;
             }

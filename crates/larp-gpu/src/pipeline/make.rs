@@ -291,9 +291,9 @@ impl Pending {
             return;
         }
         let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false).map(Arc::new),
+            None => HostPipeline::with_replacements(&self.shaders, self.graphics.as_deref(), false).map(Arc::new),
             Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                let made = HostPipeline::with_replacements(&self.shaders, base.graphics.as_deref(), true);
                 made.map(Arc::new)
             }
         };
