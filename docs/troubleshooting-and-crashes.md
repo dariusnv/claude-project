@@ -82,6 +82,10 @@ If the game could not set up the default playback device, it keeps running witho
 
 Windows can have two parts of address randomization (bottom-up and high-entropy ASLR) turned off for the whole system. The game needs them on: without them Windows places its own memory in the low 4 GiB, where part of the game's memory has to be, and a long session can run out of room there. When `larp.exe run --execute` finds either off, it starts itself again with both on and waits. Task Manager then shows two `larp.exe` processes: the one that waits, which uses almost no memory, and the game. Ending the one that waits ends the game too, and its exit code is the game's. If the log has a line that begins with `ASLR: off for this process`, the second start did not work and the game runs without them.
 
+## A long first load after `driver cache: ... set aside`
+
+The NVIDIA driver keeps what it compiled for the game in one file of `%LOCALAPPDATA%\NVIDIA\DXCache`. larp notes that file's name while the game runs. When the file is over 8 GiB on a PC with 16 GiB of memory or less, 16 GiB with up to 32 GiB, or 32 GiB beyond that, the next start renames it to `.old` and the log says `driver cache: over this PC's threshold, set aside`. The driver then makes a new file, and that one start loads longer. The `.old` file is deleted at a start 7 days later. larp touches no other file there.
+
 ## Starting over
 
 - Deleting `Larp\cache` is safe: saves are in `Larp\data`. The next start translates and compiles everything again, which takes long.

@@ -5,6 +5,7 @@
 
 mod agility;
 mod copyback;
+mod drivercache;
 mod heap_events;
 mod hooks;
 mod join_wake;

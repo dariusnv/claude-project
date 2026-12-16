@@ -107,6 +107,8 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
     // What this PC lacks for a session, said in the log and on the screen.
     crate::startcheck::run();
     larp_hle::aslr::report();
+    // The driver's shader cache file of the game, before the device maps it.
+    crate::drivercache::at_start(&cfg.cache_dir);
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     crate::title_patches::add_loops(&hash, image.base());
