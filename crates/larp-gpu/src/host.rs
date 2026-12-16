@@ -1523,8 +1523,30 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
 
 /// Places of a list's `held_lately`. (At 8, by the address's bits above 6,
 /// a list's copies fell on each other's places and most asks took the lock:
-/// `hold_copy` was 1.5% of the recording threads' time in play.)
-const HELD_LATELY: usize = 64;
+/// `hold_copy` was 1.5% of the recording threads' time in play.) Two places
+/// for each of the 64 an address falls on, the copy held last first: two
+/// copies on one place, asked for in turn, no longer take the lock at
+/// every ask ([`held_lately`], [`held_now`]).
+const HELD_LATELY: usize = 128;
+
+/// Whether `copy` is at one of its two places in a list's `held_lately`.
+#[inline(always)]
+fn held_lately(lately: &[std::sync::atomic::AtomicUsize; HELD_LATELY], copy: usize) -> bool {
+    let place = place_of_64(copy) * 2;
+    lately[place].load(Ordering::Relaxed) == copy || lately[place + 1].load(Ordering::Relaxed) == copy
+}
+
+/// `copy` is held (the list's `deferred` is locked and has it): it takes
+/// the first of its two places, and the copy that was there the second.
+#[inline]
+fn held_now(lately: &[std::sync::atomic::AtomicUsize; HELD_LATELY], copy: usize) {
+    let place = place_of_64(copy) * 2;
+    let before = lately[place].load(Ordering::Relaxed);
+    if before != 0 {
+        lately[place + 1].store(before, Ordering::Relaxed);
+    }
+    lately[place].store(copy, Ordering::Relaxed);
+}
 
 /// Places of a list's `read_lately`.
 const READ_LATELY: usize = 64;
@@ -1536,7 +1558,7 @@ const KEPT_LATELY: usize = 64;
 fn place_of_64(address: usize) -> usize {
     address.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58
 }
-const _: () = assert!(HELD_LATELY == 64 && READ_LATELY == 64 && KEPT_LATELY == 64);
+const _: () = assert!(HELD_LATELY == 2 * 64 && READ_LATELY == 64 && KEPT_LATELY == 64);
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -8996,10 +9018,9 @@ impl HostList {
                         continue;
                     }
                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
-                    let lately = &self.held_lately[place_of_64(copy)];
-                    if lately.load(Ordering::Relaxed) != copy {
+                    if !held_lately(&self.held_lately, copy) {
                         deferred.copies_held.entry(copy).or_insert_with(|| shadow.clone());
-                        lately.store(copy, Ordering::Relaxed);
+                        held_now(&self.held_lately, copy);
                     }
                 } else {
                     let addr = *address as usize;
@@ -9327,8 +9348,7 @@ impl HostList {
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        let lately = &self.held_lately[place_of_64(copy)];
-        let first = if lately.load(Ordering::Relaxed) == copy {
+        let first = if held_lately(&self.held_lately, copy) {
             false
         } else {
             let mut deferred = self.deferred();
@@ -9339,7 +9359,7 @@ impl HostList {
                 }
                 std::collections::hash_map::Entry::Occupied(_) => false,
             };
-            lately.store(copy, Ordering::Relaxed);
+            held_now(&self.held_lately, copy);
             first
         };
         first

@@ -228,12 +228,23 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
         host.execute_late(taken, order, queue, [0; 2]);
         return;
     }
-    let (written, by_copy) = {
+    // The flights' written ranges as they are now, in this thread's two
+    // lists kept from call to call (not two new ones at every call).
+    type Ranges = (Vec<(usize, usize)>, Vec<(usize, usize, usize)>);
+    thread_local! {
+        static RANGES: std::cell::RefCell<Ranges> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    let (mut written, mut by_copy) = RANGES.take();
+    {
         let line = super::line();
-        (line.written.clone(), line.by_copy.clone())
-    };
+        written.extend_from_slice(&line.written);
+        by_copy.extend_from_slice(&line.by_copy);
+    }
     let sums: Vec<Summary> =
         lists.iter().map(|&l| summary(crate::list::host_lists_of(l), Some((&written, &by_copy)))).collect();
+    written.clear();
+    by_copy.clear();
+    RANGES.set((written, by_copy));
     let bounds = plan_bounds(&sums);
     for pair in bounds.windows(2) {
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]], !dup);
