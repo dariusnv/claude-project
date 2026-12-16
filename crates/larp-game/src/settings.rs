@@ -45,6 +45,9 @@ pub enum Target {
     /// Sharpening of DLSS's picture (`larp_gpu::sharpen`): its strength,
     /// 0 none to 1.
     Sharpening,
+    /// Whether DLSS Ray Reconstruction answers the title's upscaler
+    /// dispatches where it can (`larp_gpu::rr::ask`): 0 not, 1 it does.
+    RayReconstruction,
     /// The title's vignette in its composite pixel programs
     /// (`larp_shader::emit::set_vignette`): 0 skipped, 1 kept.
     Vignette,
@@ -91,7 +94,7 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Reflex | Target::FrameGeneration | Target::Sharpening => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
-            Target::ReactiveMask | Target::Vignette | Target::DepthOfField | Target::HeatHaze | Target::AimVignette | Target::FilmGrain
+            Target::ReactiveMask | Target::RayReconstruction | Target::Vignette | Target::DepthOfField | Target::HeatHaze | Target::AimVignette | Target::FilmGrain
             | Target::LensFlare | Target::WeatherFix | Target::RainFix | Target::SkipIntro => Some("on"),
         }
     }
@@ -107,6 +110,7 @@ impl Target {
             | Target::Upscaler
             | Target::ReactiveMask
             | Target::Sharpening
+            | Target::RayReconstruction
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::Vignette
@@ -203,7 +207,7 @@ impl Setting {
             // The layer's upscaler is ranked apart (`larp_hle::settings`);
             // the others are a matter of taste, of pacing, or of the work's
             // order on the card, or have no reader.
-            "upscaler" | "upscaler_mode" | "dlss_reactive_mask" | "dlss_sharpening" | "reflex" | "frame_generation" | "scaling_mode" | "taa" | "motion_blur" | "motion_blur_limit"
+            "upscaler" | "upscaler_mode" | "dlss_reactive_mask" | "dlss_sharpening" | "dlss_ray_reconstruction" | "reflex" | "frame_generation" | "scaling_mode" | "taa" | "motion_blur" | "motion_blur_limit"
             | "motion_blur_scale" | "gamma" | "sync_interval" | "desired_fps" | "graphics_quality_preset"
             | "async_compute_enabled" | "damage_models_enabled" | "texture_upgrades_a_frame" | "sharpen_intensity"
             | "transfer_queues_enabled" | "texture_level_bias" | "crowd_density" | "traffic_density" | "vignette" | "depth_of_field" | "heat_haze"
@@ -375,6 +379,15 @@ pub const SETTINGS: &[Setting] = &[
             c("0.9", 0.9),
             c("1", 1.0),
         ],
+        when: When::Now,
+    },
+    Setting {
+        key: "dlss_ray_reconstruction",
+        page: Page::Picture,
+        label: "DLSS Ray Reconstruction",
+        about: "While ray tracing is on, NVIDIA's Ray Reconstruction answers in DLSS's place: one model that denoises what the rays lit and upscales the picture, given the surfaces' albedo, normals and roughness from the title's G-buffer. It needs NVIDIA's model nvngx_dlssd.dll beside DLSS's; without it, with ray tracing off or where its inputs are missing, DLSS Super Resolution answers as before. Heavier on the card than Super Resolution.",
+        target: Target::RayReconstruction,
+        choices: SWITCH,
         when: When::Now,
     },
     Setting {

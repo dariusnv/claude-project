@@ -119,7 +119,7 @@ pub(crate) const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 pub(crate) const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
@@ -205,9 +205,9 @@ pub(crate) struct Texture {
     pub(crate) sync: [u32; 2],
     pub(crate) access: [u32; 2],
     pub(crate) layout: [u32; 2],
-    resource: *mut core::ffi::c_void,
+    pub(crate) resource: *mut core::ffi::c_void,
     pub(crate) sub: [u32; 6],
-    flags: u32,
+    pub(crate) flags: u32,
 }
 
 /// Every subresource of a texture, as a barrier's range.

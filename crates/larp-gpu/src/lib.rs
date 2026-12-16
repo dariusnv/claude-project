@@ -68,6 +68,7 @@ mod queues;
 mod nativecolour;
 pub mod reflex;
 mod resethold;
+pub mod rr;
 pub mod regions;
 mod residency;
 pub mod resource;

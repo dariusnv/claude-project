@@ -1,0 +1,719 @@
+// Copyright (C) 2026 the Kelvaroq contributors.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! NVIDIA DLSS Ray Reconstruction in place of DLSS Super Resolution (the
+//! `dlss_ray_reconstruction` option, on unless asked otherwise).
+//!
+//! Ray Reconstruction is NGX's feature 13: one model that denoises what the
+//! title's rays lit and upscales the picture, where Super Resolution only
+//! upscales what the title's own denoisers left. It takes what Super
+//! Resolution takes and, besides, what the surface in each pixel is: its
+//! diffuse and specular albedo, its normal and roughness, and the camera's
+//! matrices. The title has these in its G-buffer, which this module finds
+//! by its shape (six targets of known formats and a depth target, noted as
+//! the title sets them: [`targets_set`]) and turns into the three guides
+//! with one compute pass on the title's list right before the evaluation
+//! ([`ready`], `rr/guides.hlsl`).
+//!
+//! It answers a dispatch only while all of this holds: the option is on,
+//! NGX offers the feature (its model `nvngx_dlssd.dll` in DLSS's model
+//! folder), the title traces rays ([`crate::rt::lately`]), its upscaler
+//! context is HDR, the card has the room, the title's camera is read and
+//! agrees with the dispatch, and the G-buffer was drawn again since the
+//! last dispatch and is in a layout shaders read at this one. A dispatch
+//! without fresh guides takes the last ones for up to [`STALE_MOST`]
+//! dispatches, then Super Resolution answers for [`PAUSE_FRAMES`] frames
+//! (`crate::dlss` keeps that feature beside this one). A guides pass that
+//! cannot be made, or a creation or evaluation NGX refuses, ends it for the
+//! run. Off, or where NGX does not offer it, the title's setting of its
+//! targets pays one length test and nothing else runs.
+//!
+//! After `presentation/upscale/rr.rs`, `rr/camera.rs`, `rr/guides.rs` and
+//! `rr/guides.hlsl` of Kelvaroq 0.3.1-test.46. Not taken: its guides made at
+//! the submission of the dispatch's list or before a shared alias pool
+//! hands the G-buffer's pages on (the guides are made at the dispatch, from
+//! the layouts the list has the targets in), its view of a guide over the
+//! picture, and its report for a menu.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::Interface;
+
+use crate::barriers::{ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS, SYNC_ALL, WHOLE};
+use crate::dlssfg::Camera;
+use crate::host::HostList;
+use crate::object::This;
+use crate::resource::HostTexture;
+
+/// `NVSDK_NGX_Feature_RayReconstruction`.
+pub(crate) const FEATURE: i32 = 13;
+/// `NVSDK_NGX_DLSS_Denoise_Mode_DLUnified`.
+pub(crate) const DENOISE_MODE_UNIFIED: i32 = 1;
+/// `NVSDK_NGX_DLSS_Roughness_Mode_Packed`: in the normals' alpha.
+pub(crate) const ROUGHNESS_PACKED: u32 = 1;
+/// `NVSDK_NGX_DLSS_Depth_Type_HW`.
+pub(crate) const DEPTH_HARDWARE: u32 = 1;
+/// The model's own preset.
+pub(crate) const PRESET: u32 = 0;
+
+static ASKED: AtomicBool = AtomicBool::new(true);
+static OFFERED: AtomicBool = AtomicBool::new(false);
+static ENDED: AtomicBool = AtomicBool::new(false);
+/// Asked for, offered and not ended: the G-buffer is looked for.
+static WATCH: AtomicBool = AtomicBool::new(false);
+
+fn watch_update() {
+    WATCH.store(ASKED.load(Relaxed) && OFFERED.load(Relaxed) && !ENDED.load(Relaxed), Relaxed);
+}
+
+/// Whether Ray Reconstruction answers where it can (the layer's
+/// `dlss_ray_reconstruction` option). Taken up by the next dispatch.
+pub fn ask(on: bool) {
+    if !ASKED.swap(on, Relaxed) && on {
+        *held(&FOLLOW) = Follow::default();
+    }
+    watch_update();
+}
+
+/// What NGX's capability parameters say of the feature
+/// (`SuperSamplingDenoising.Available`, `.NeedsUpdatedDriver`), read once
+/// as NGX is made ready.
+pub(crate) fn probed(available: Option<i32>, needs_driver: Option<i32>, model_folder: Option<&str>) {
+    let offered = available == Some(1) && needs_driver.is_none_or(|v| v == 0);
+    OFFERED.store(offered, Relaxed);
+    watch_update();
+    if offered {
+        tracing::info!("DLSS Ray Reconstruction: offered by NGX");
+    } else {
+        tracing::info!(
+            "DLSS Ray Reconstruction: not offered by NGX (SuperSamplingDenoising.Available {available:?}, NeedsUpdatedDriver \
+             {needs_driver:?}; its model nvngx_dlssd.dll is looked for in {}); DLSS Super Resolution answers",
+            model_folder.unwrap_or("no model folder")
+        );
+    }
+}
+
+/// Off for the rest of the run, `why` said once.
+fn end_for_the_run(why: std::fmt::Arguments) {
+    if !ENDED.swap(true, Relaxed) {
+        tracing::warn!("DLSS Ray Reconstruction: {why}; off for this run, DLSS Super Resolution answers");
+    }
+    watch_update();
+}
+
+fn held<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the feature and its guides take of the card's memory, about.
+const MODEL_BYTES_PER_PIXEL: u64 = 70;
+/// What the card keeps free beside it.
+const RESERVE: u64 = 512 << 20;
+
+fn footprint(render: [u32; 2], output: [u32; 2]) -> u64 {
+    let pixels = |s: [u32; 2]| u64::from(s[0]) * u64::from(s[1]);
+    pixels(render) * 8 * 3 + pixels(output) * MODEL_BYTES_PER_PIXEL
+}
+
+/// Whether the card has `bytes` and the reserve to spare (yes while its
+/// figures are unknown).
+pub(crate) fn keeps_spare(bytes: u64) -> bool {
+    crate::cardmem::figures().is_none_or(|f| f.budget.saturating_sub(f.used) >= bytes.saturating_add(RESERVE))
+}
+
+// ---------------------------------------------------------------------------
+// The title's G-buffer.
+
+/// The formats of the six targets the title draws its G-buffer into
+/// (`DXGI_FORMAT`s: R8G8B8A8_UNORM_SRGB, three R8G8B8A8_UNORM, R16G16_FLOAT,
+/// R8G8B8A8_UNORM). The first three are the albedo, the gloss and normal,
+/// and the specular reflectance.
+const GBUFFER_FORMATS: [i32; 6] = [29, 28, 28, 28, 34, 28];
+/// Frames a G-buffer seen bound stays a candidate.
+const RECENT: u64 = 3;
+const SEEN_MOST: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Candidate {
+    depth: usize,
+    size: [u32; 2],
+    frame: u64,
+    epoch: u64,
+}
+
+struct Seen {
+    candidate: Candidate,
+    /// [`BOUND`] when it was last set.
+    bound: u64,
+    targets: [usize; 3],
+    copies: [Arc<HostTexture>; 3],
+}
+
+static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+/// Raised where what was seen before no longer counts (a frame reset, a
+/// camera cut).
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+/// How often a G-buffer was set so far, and that count at the last dispatch:
+/// guides are made only of one drawn again since.
+static BOUND: AtomicU64 = AtomicU64::new(0);
+static BOUND_AT_DISPATCH: AtomicU64 = AtomicU64::new(0);
+
+/// The title set `views` and `depth` as its targets: noted if they are its
+/// G-buffer.
+pub(crate) fn targets_set(views: &[crate::descriptor::RtvRecord], depth: Option<&crate::descriptor::RtvRecord>) {
+    if views.len() != GBUFFER_FORMATS.len() || !WATCH.load(Relaxed) {
+        return;
+    }
+    let Some(depth) = depth else { return };
+    if !views.iter().zip(GBUFFER_FORMATS).all(|(v, format)| v.desc().is_some_and(|d| d.Format.0 == format)) {
+        return;
+    }
+    let targets = [views[0].resource, views[1].resource, views[2].resource];
+    let [Some(c0), Some(c1), Some(c2)] = targets.map(crate::resource::host_copy_made) else { return };
+    // SAFETY: a live host texture.
+    let desc = unsafe { c0.texture.GetDesc() };
+    let candidate = Candidate {
+        depth: depth.resource as usize,
+        size: [desc.Width as u32, desc.Height],
+        frame: crate::frame::current(),
+        epoch: EPOCH.load(Relaxed),
+    };
+    let targets = targets.map(|t| t as usize);
+    let bound = BOUND.fetch_add(1, Relaxed) + 1;
+    let mut seen = held(&SEEN);
+    if let Some(s) = seen.iter_mut().find(|s| s.targets == targets && s.candidate.depth == candidate.depth) {
+        s.candidate = candidate;
+        s.bound = bound;
+        return;
+    }
+    if seen.len() >= SEEN_MOST
+        && let Some(oldest) = seen.iter().enumerate().min_by_key(|(_, s)| s.candidate.frame).map(|(i, _)| i)
+    {
+        seen.swap_remove(oldest);
+    }
+    seen.push(Seen { candidate, bound, targets, copies: [c0, c1, c2] });
+}
+
+/// The candidate for a dispatch with depth target `depth` at `render`: the
+/// one drawn with that depth target, else the largest that holds the size.
+fn pick(candidates: &[Candidate], depth: usize, render: [u32; 2], now: u64, epoch: u64) -> Option<usize> {
+    let fits = |c: &Candidate| {
+        c.epoch == epoch && now.saturating_sub(c.frame) <= RECENT && c.size[0] >= render[0] && c.size[1] >= render[1]
+    };
+    let area = |c: &Candidate| u64::from(c.size[0]) * u64::from(c.size[1]);
+    let own = candidates.iter().enumerate().filter(|&(_, c)| fits(c) && c.depth == depth).max_by_key(|&(_, c)| c.frame);
+    own.or_else(|| candidates.iter().enumerate().filter(|&(_, c)| fits(c)).max_by_key(|&(_, c)| (area(c), c.frame)))
+        .map(|(i, _)| i)
+}
+
+/// The title's frame reset: its targets are made again.
+pub(crate) fn forget() {
+    EPOCH.fetch_add(1, Relaxed);
+    let seen = std::mem::take(&mut *held(&SEEN));
+    drop(seen);
+    *held(&LAST_MATRICES) = None;
+}
+
+/// The title's dispatch asks its upscaler's history anew (a camera cut):
+/// the guides before it are not taken again, and of the G-buffers seen only
+/// the one this frame drew for the dispatch's depth target stays.
+pub(crate) fn cut(depth: usize, render: [u32; 2]) {
+    if !WATCH.load(Relaxed) {
+        return;
+    }
+    *held(&LAST_MATRICES) = None;
+    let mut seen = held(&SEEN);
+    let frame = crate::frame::current();
+    let epoch = EPOCH.fetch_add(1, Relaxed);
+    let previous = BOUND_AT_DISPATCH.load(Relaxed);
+    seen.retain_mut(|s| {
+        let c = s.candidate;
+        let stays = depth != 0
+            && c.depth == depth
+            && c.epoch == epoch
+            && c.frame == frame
+            && s.bound > previous
+            && !render.contains(&0)
+            && c.size[0] >= render[0]
+            && c.size[1] >= render[1];
+        if stays {
+            s.candidate.epoch = epoch.wrapping_add(1);
+        }
+        stays
+    });
+}
+
+/// The G-buffer for dispatch `d`, its targets readable where `list` stands
+/// and noted as read by it.
+fn sources(list: &HostList, d: &Dispatch) -> Option<[Arc<HostTexture>; 3]> {
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+    let seen = held(&SEEN);
+    let candidates: Vec<Candidate> = seen.iter().map(|s| s.candidate).collect();
+    let s = &seen[pick(&candidates, d.depth as usize, d.render, crate::frame::current(), EPOCH.load(Relaxed))?];
+    if s.bound <= BOUND_AT_DISPATCH.load(Relaxed) {
+        return None;
+    }
+    // The layouts the title's barriers have them in here: those of the
+    // lists submitted, with this list's own on top. A target one of them
+    // left for writing is not read.
+    let readable = s.copies.iter().all(|copy| {
+        copy.rest().is_none()
+            && list.layouts_now(copy).layout_of(0).is_some_and(|layout| crate::barriers::holds(layout, ACCESS_SHADER_RESOURCE))
+    });
+    if !readable {
+        return None;
+    }
+    for (target, copy) in s.targets.iter().zip(&s.copies) {
+        list.uses(*target as This, copy, NON_PIXEL_SHADER_RESOURCE);
+    }
+    Some(s.copies.clone())
+}
+
+// ---------------------------------------------------------------------------
+// The camera.
+
+#[derive(Clone, Copy, PartialEq)]
+struct Matrices {
+    world_to_view: [[f32; 4]; 4],
+    view_to_clip: [[f32; 4]; 4],
+    right: [f32; 3],
+    up: [f32; 3],
+    forward: [f32; 3],
+}
+
+/// The matrices NGX is given and the axes the guides' pass finds each
+/// pixel's ray with, of the title's camera; none unless its axes are of
+/// length one and at right angles and its planes and field of view are
+/// those of the dispatch.
+fn matrices(camera: &Camera, planes: [f32; 2], fov: f32, inverted: bool) -> Option<Matrices> {
+    let m = camera.matrix;
+    let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
+    let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    if ![right, up, back, at].iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    let unit = |a: [f64; 3]| (dot(a, a) - 1.0).abs() < 0.02;
+    let square = |a: [f64; 3], b: [f64; 3]| dot(a, b).abs() < 0.02;
+    if !(unit(right) && unit(up) && unit(back) && square(right, up) && square(up, back) && square(back, right)) {
+        return None;
+    }
+    let (near, far) = (f64::from(camera.near.min(camera.far)), f64::from(camera.near.max(camera.far)));
+    let vertical = f64::from(camera.fov_degrees).to_radians();
+    let aspect = f64::from(camera.aspect);
+    if !(near > 0.0 && far > near && far.is_finite() && vertical > 0.01 && vertical < 3.1 && aspect > 0.1 && aspect < 10.0) {
+        return None;
+    }
+    let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
+    if !(close(near, least) && close(far, most) && close(vertical, f64::from(fov))) {
+        return None;
+    }
+    let world_to_view = [
+        [right[0], up[0], back[0], 0.0],
+        [right[1], up[1], back[1], 0.0],
+        [right[2], up[2], back[2], 0.0],
+        [-dot(at, right), -dot(at, up), -dot(at, back), 1.0],
+    ];
+    let half = (vertical / 2.0).tan();
+    let (sx, sy) = (1.0 / (half * aspect), 1.0 / half);
+    let (a, b) =
+        if inverted { (near / (far - near), near * far / (far - near)) } else { (far / (near - far), near * far / (near - far)) };
+    let view_to_clip = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
+    let single = |m: [[f64; 4]; 4]| m.map(|row| row.map(|v| v as f32));
+    let scaled = |v: [f64; 3], s: f64| v.map(|c| (c * s) as f32);
+    Some(Matrices {
+        world_to_view: single(world_to_view),
+        view_to_clip: single(view_to_clip),
+        right: scaled(right, half * aspect),
+        up: scaled(up, half),
+        forward: scaled(back, -1.0),
+    })
+}
+
+/// The matrices the last guides were made with.
+static LAST_MATRICES: Mutex<Option<Matrices>> = Mutex::new(None);
+
+// ---------------------------------------------------------------------------
+// Dispatches without fresh guides.
+
+/// Dispatches in a row the last guides stand in for fresh ones.
+const STALE_MOST: u32 = 8;
+/// Frames Super Resolution answers after that.
+const PAUSE_FRAMES: u64 = 240;
+/// Hand-overs to Super Resolution after which it keeps answering.
+const HAND_OVERS_MOST: u32 = 20;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Fresh,
+    Stale,
+    Super,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Follow {
+    missing: u32,
+    until: u64,
+    hand_overs: u32,
+}
+
+impl Follow {
+    fn step(&mut self, found: bool, running: bool, kept: bool, now: u64) -> Step {
+        if self.waits(now) {
+            return Step::Super;
+        }
+        if found {
+            self.missing = 0;
+            return Step::Fresh;
+        }
+        self.missing = self.missing.saturating_add(1);
+        if running && kept && self.missing <= STALE_MOST {
+            return Step::Stale;
+        }
+        if running {
+            self.hand_overs += 1;
+            self.until = now + PAUSE_FRAMES;
+        }
+        Step::Super
+    }
+
+    fn waits(&self, now: u64) -> bool {
+        self.hand_overs > HAND_OVERS_MOST || now < self.until
+    }
+}
+
+static FOLLOW: Mutex<Follow> = Mutex::new(Follow { missing: 0, until: 0, hand_overs: 0 });
+
+// ---------------------------------------------------------------------------
+// The guides.
+
+const SOURCE: &str = include_str!("rr/guides.hlsl");
+const CONSTANT_WORDS: u32 = 16;
+/// Views a pass: the three targets read, the three guides written.
+const VIEWS: u32 = 6;
+const RING: u32 = 64;
+const GROUP: u32 = 8;
+const SYNC_COMPUTE_SHADING: u32 = 0x80;
+const GUIDE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+/// `guides.hlsl`'s flags: target 0's view decodes sRGB itself; a pixel no
+/// geometry wrote gets neutral guides.
+const SRGB_VIEW: u32 = 1;
+const UNWRITTEN_NEUTRAL: u32 = 8;
+
+struct Pass {
+    views: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    step: u32,
+    next: AtomicU32,
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Pass {}
+// SAFETY: as above.
+unsafe impl Sync for Pass {}
+
+fn pass() -> Result<&'static Pass, String> {
+    static PASS: OnceLock<Result<Pass, String>> = OnceLock::new();
+    PASS.get_or_init(make_pass).as_ref().map_err(Clone::clone)
+}
+
+fn make_pass() -> Result<Pass, String> {
+    let host = crate::host::host().ok_or("no host device")?;
+    let device = &host.device;
+    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    let range = |kind, at| D3D12_DESCRIPTOR_RANGE {
+        RangeType: kind,
+        NumDescriptors: 3,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: at,
+    };
+    let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3)];
+    let params = [
+        crate::host::root_param_constants(0, CONSTANT_WORDS),
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: ranges.len() as u32, pDescriptorRanges: ranges.as_ptr() },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let root = crate::host::root_signature_from_params(device, &params).map_err(|e| format!("its root signature ({e})"))?;
+    let pipeline = crate::host::compute_pipeline(device, SOURCE, &root).map_err(|e| format!("its pipeline ({e})"))?;
+    // SAFETY: plain heap creation and queries.
+    unsafe {
+        let views: ID3D12DescriptorHeap = device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: RING * VIEWS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+            .map_err(|e| format!("its view heap ({e})"))?;
+        Ok(Pass {
+            cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
+            gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+            step: device.GetDescriptorHandleIncrementSize(kind),
+            views,
+            next: AtomicU32::new(0),
+            root,
+            pipeline,
+        })
+    }
+}
+
+/// The three guides (diffuse albedo, specular albedo, normals with the
+/// roughness), the size they were made at and the render size they were
+/// last written at.
+struct Guides {
+    textures: [ID3D12Resource; 3],
+    size: [u32; 2],
+    render: [u32; 2],
+}
+
+// SAFETY: host textures, which are free-threaded.
+unsafe impl Send for Guides {}
+
+static GUIDES: Mutex<Option<Guides>> = Mutex::new(None);
+
+fn textures_for(render: [u32; 2]) -> Result<[ID3D12Resource; 3], String> {
+    let mut guides = held(&GUIDES);
+    if let Some(g) = guides.as_ref()
+        && g.size[0] >= render[0]
+        && g.size[1] >= render[1]
+    {
+        return Ok(g.textures.clone());
+    }
+    let host = crate::host::host().ok_or("no host device")?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: u64::from(render[0]),
+        Height: render[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: GUIDE_FORMAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let make = || -> Result<ID3D12Resource, String> {
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: a plain committed texture of ours.
+        unsafe {
+            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, None, &mut made)
+        }
+        .map_err(|e| format!("a guide of {}x{} ({e})", render[0], render[1]))?;
+        made.ok_or_else(|| "a guide (none made)".to_owned())
+    };
+    let textures = [make()?, make()?, make()?];
+    if let Some(old) = guides.replace(Guides { textures: textures.clone(), size: render, render: [0, 0] }) {
+        crate::host::retire(old.textures);
+    }
+    Ok(textures)
+}
+
+/// The last guides, if they were written at `render`: kept by `list`.
+fn last(list: &HostList, render: [u32; 2]) -> Option<[ID3D12Resource; 3]> {
+    let guides = held(&GUIDES);
+    let g = guides.as_ref().filter(|g| g.render == render)?;
+    for t in &g.textures {
+        list.keep(t);
+    }
+    Some(g.textures.clone())
+}
+
+/// The format a view of G-buffer target `i` of host format `format` reads
+/// it in, and whether that view decodes sRGB.
+fn read_format(format: i32, srgb: bool) -> Option<(i32, bool)> {
+    const TYPELESS: i32 = 27;
+    const UNORM: i32 = 28;
+    const UNORM_SRGB: i32 = 29;
+    match format {
+        TYPELESS if srgb => Some((UNORM_SRGB, true)),
+        TYPELESS | UNORM => Some((UNORM, false)),
+        UNORM_SRGB => Some((UNORM_SRGB, true)),
+        _ => None,
+    }
+}
+
+fn guide_barrier(texture: &ID3D12Resource, to_write: bool) -> crate::barriers::Texture {
+    let rest = (SYNC_ALL, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE);
+    let write = (SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS);
+    let (from, to) = if to_write { (rest, write) } else { (write, rest) };
+    crate::barriers::Texture {
+        sync: [from.0, to.0],
+        access: [from.1, to.1],
+        layout: [from.2, to.2],
+        resource: texture.as_raw(),
+        sub: WHOLE,
+        flags: 0,
+    }
+}
+
+/// Records the guides' pass into `list`: `sources`' first `render` pixels
+/// read (in a layout shaders read), the guides written and left readable.
+/// The list's heaps, compute root signature and pipeline are the pass's
+/// after it.
+fn record(list: &HostList, sources: &[Arc<HostTexture>; 3], render: [u32; 2], m: &Matrices) -> Result<[ID3D12Resource; 3], String> {
+    let pass = pass()?;
+    let host = crate::host::host().ok_or("no host device")?;
+    let guides = textures_for(render)?;
+    let mut srgb = false;
+    let mut reads = Vec::with_capacity(3);
+    for (i, source) in sources.iter().enumerate() {
+        // SAFETY: a live host texture.
+        let format = unsafe { source.texture.GetDesc() }.Format.0;
+        let (view, decodes) = read_format(format, i == 0).ok_or_else(|| format!("target {i} of the G-buffer is of format {format}"))?;
+        srgb |= i == 0 && decodes;
+        reads.push(D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT(view),
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() } },
+        });
+    }
+    let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: GUIDE_FORMAT,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+    };
+    let f = f32::to_bits;
+    let constants: [u32; CONSTANT_WORDS as usize] = [
+        render[0],
+        render[1],
+        u32::from(srgb) * SRGB_VIEW | UNWRITTEN_NEUTRAL,
+        0,
+        f(m.right[0]),
+        f(m.right[1]),
+        f(m.right[2]),
+        f(2.0 / render[0].max(1) as f32),
+        f(m.up[0]),
+        f(m.up[1]),
+        f(m.up[2]),
+        f(2.0 / render[1].max(1) as f32),
+        f(m.forward[0]),
+        f(m.forward[1]),
+        f(m.forward[2]),
+        0,
+    ];
+    let slot = pass.next.fetch_add(1, Relaxed) % RING * VIEWS;
+    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
+    let l = &list.list;
+    // SAFETY: an open host list; live textures, views in our heap, our root
+    // signature and pipeline.
+    unsafe {
+        for (i, (source, read)) in sources.iter().zip(&reads).enumerate() {
+            host.device.CreateShaderResourceView(&source.texture, Some(read), cpu(i as u32));
+        }
+        for (i, guide) in guides.iter().enumerate() {
+            host.device.CreateUnorderedAccessView(guide, None::<&ID3D12Resource>, Some(&write), cpu(3 + i as u32));
+        }
+        crate::barriers::record_textures(l, &guides.each_ref().map(|g| guide_barrier(g, true)));
+        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetPipelineState(&pass.pipeline);
+        l.SetComputeRoot32BitConstants(0, CONSTANT_WORDS, constants.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
+        l.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
+        crate::barriers::record_textures(l, &guides.each_ref().map(|g| guide_barrier(g, false)));
+    }
+    for g in &guides {
+        list.keep(g);
+    }
+    list.keep(&pass.views);
+    if let Some(g) = held(&GUIDES).as_mut() {
+        g.render = render;
+    }
+    Ok(guides)
+}
+
+// ---------------------------------------------------------------------------
+// A dispatch.
+
+/// What a dispatch of the title's upscaler says of itself.
+pub(crate) struct Dispatch {
+    /// The title's depth target.
+    pub(crate) depth: This,
+    pub(crate) render: [u32; 2],
+    pub(crate) output: [u32; 2],
+    /// `cameraNear`, `cameraFar`, `cameraFovAngleVertical`.
+    pub(crate) planes: [f32; 2],
+    pub(crate) fov: f32,
+    pub(crate) depth_inverted: bool,
+    /// The context is HDR.
+    pub(crate) hdr: bool,
+    /// The context's feature is Ray Reconstruction's now.
+    pub(crate) running: bool,
+}
+
+/// What an evaluation of Ray Reconstruction is given besides Super
+/// Resolution's inputs: host textures in a layout shaders read, kept by
+/// the list, and the camera's world-to-view and view-to-clip matrices.
+pub(crate) struct Ready {
+    pub(crate) diffuse: *mut c_void,
+    pub(crate) specular: *mut c_void,
+    pub(crate) normals: *mut c_void,
+    pub(crate) matrices: Box<[[[f32; 4]; 4]; 2]>,
+}
+
+/// Whether Ray Reconstruction answers dispatch `d`, recorded on `list`, and
+/// with what; its guides' pass is recorded into the list then (or the last
+/// guides stand in). None: Super Resolution answers.
+pub(crate) fn ready(list: &HostList, d: &Dispatch) -> Option<Ready> {
+    if !WATCH.load(Relaxed) || !d.hdr || !crate::rt::lately() {
+        return None;
+    }
+    let now = crate::frame::current();
+    if held(&FOLLOW).waits(now) {
+        return None;
+    }
+    if !d.running && !keeps_spare(footprint(d.render, d.output)) {
+        return None;
+    }
+    let camera = crate::dlssfg::camera_now().and_then(|c| matrices(&c, d.planes, d.fov, d.depth_inverted));
+    let found = camera.and_then(|m| sources(list, d).map(|s| (m, s)));
+    BOUND_AT_DISPATCH.store(BOUND.load(Relaxed), Relaxed);
+    let kept = held(&GUIDES).as_ref().is_some_and(|g| g.render == d.render);
+    let continuing = d.running && held(&LAST_MATRICES).is_some();
+    let step = held(&FOLLOW).step(found.is_some(), continuing, kept, now);
+    let (guides, matrices) = match (step, found) {
+        (Step::Fresh, Some((matrices, sources))) => match record(list, &sources, d.render, &matrices) {
+            Ok(guides) => {
+                *held(&LAST_MATRICES) = Some(matrices);
+                (guides, matrices)
+            }
+            Err(why) => {
+                end_for_the_run(format_args!("the guides' pass could not be made: {why}"));
+                return None;
+            }
+        },
+        (Step::Stale, _) => {
+            let matrices = *held(&LAST_MATRICES);
+            last(list, d.render).zip(matrices)?
+        }
+        _ => return None,
+    };
+    let [diffuse, specular, normals] = guides.each_ref().map(Interface::as_raw);
+    Some(Ready { diffuse, specular, normals, matrices: Box::new([matrices.world_to_view, matrices.view_to_clip]) })
+}
+
+/// NGX refused an evaluation of the feature.
+pub(crate) fn evaluated(result: u32) {
+    end_for_the_run(format_args!("NGX refused an evaluation ({result:#x})"));
+}
+
+/// NGX would not make the feature.
+pub(crate) fn refused(result: u32) {
+    end_for_the_run(format_args!("NGX refused to make the feature ({result:#x})"));
+}

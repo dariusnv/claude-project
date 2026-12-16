@@ -169,6 +169,17 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
+/// The frame of the title's last build of an acceleration structure; 0: none yet.
+static LAST_BUILT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the title traces rays now: it built an acceleration structure
+/// within the last two seconds' frames (it builds its scene's every frame
+/// while any of its ray-traced effects is on).
+pub(crate) fn lately() -> bool {
+    let last = LAST_BUILT.load(Ordering::Relaxed);
+    last != 0 && crate::frame::current().saturating_sub(last) <= 120
+}
+
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
 /// `None` without the builder's hooks, or where it could not be made.
@@ -1818,6 +1829,7 @@ struct Job {
 /// where no lock of the layer is held: the arena's entries take a lock of the title's), with
 /// the scratch the title gave it ([`title_scratch`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
+    LAST_BUILT.store(crate::frame::current().max(1), Ordering::Relaxed);
     let Some(ready) = ready() else {
         crate::gates::add(&crate::gates::G2_REFUSED_BUILDS, u64::from(count));
         return;
