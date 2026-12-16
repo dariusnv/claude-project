@@ -9,7 +9,8 @@
 //! upscales what the title's own denoisers left. It takes what Super
 //! Resolution takes and, besides, what the surface in each pixel is: its
 //! diffuse and specular albedo, its normal and roughness, and the camera's
-//! matrices. The title has these in its G-buffer, which this module finds
+//! matrices, and how far each reflection's ray went (`crate::rrhit`, filled in by the same
+//! pass). The title has the first of these in its G-buffer, which this module finds
 //! by its shape (six targets of known formats and a depth target, noted as
 //! the title sets them: [`targets_set`]) and turns into the three guides
 //! with one compute pass on the title's list right before the evaluation
@@ -245,6 +246,7 @@ pub(crate) fn forget() {
     let seen = std::mem::take(&mut *held(&SEEN));
     drop(seen);
     *held(&LAST_MATRICES) = None;
+    crate::rrhit::forget();
 }
 
 /// The title's dispatch asks its upscaler's history anew (a camera cut):
@@ -422,17 +424,30 @@ static FOLLOW: Mutex<Follow> = Mutex::new(Follow { missing: 0, until: 0, hand_ov
 // The guides.
 
 const SOURCE: &str = include_str!("rr/guides.hlsl");
-const CONSTANT_WORDS: u32 = 16;
-/// Views a pass: the three targets read, the three guides written.
-const VIEWS: u32 = 6;
+const CONSTANT_WORDS: u32 = 20;
+/// Views a pass: the three targets, the hit distance's capture and the depth read, the four
+/// guides written.
+const READS: u32 = 5;
+const GUIDES_MADE: usize = 4;
+const VIEWS: u32 = READS + GUIDES_MADE as u32;
 const RING: u32 = 64;
 const GROUP: u32 = 8;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
 const GUIDE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+/// The hit distance's, in metres.
+const HIT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
+/// The format guide `i` is made and written in.
+fn guide_format(i: usize) -> DXGI_FORMAT {
+    if i == 3 { HIT_FORMAT } else { GUIDE_FORMAT }
+}
 /// `guides.hlsl`'s flags: target 0's view decodes sRGB itself; a pixel no
 /// geometry wrote gets neutral guides.
 const SRGB_VIEW: u32 = 1;
 const UNWRITTEN_NEUTRAL: u32 = 8;
+/// A capture of the hit distance is bound; the depth is 1 at the near plane; the depth is bound.
+const HIT_BOUND: u32 = 16;
+const DEPTH_INVERTED: u32 = 32;
+const DEPTH_BOUND: u32 = 64;
 
 struct Pass {
     views: ID3D12DescriptorHeap,
@@ -458,14 +473,15 @@ fn make_pass() -> Result<Pass, String> {
     let host = crate::host::host().ok_or("no host device")?;
     let device = &host.device;
     let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    let range = |kind, at| D3D12_DESCRIPTOR_RANGE {
+    let range = |kind, at, count| D3D12_DESCRIPTOR_RANGE {
         RangeType: kind,
-        NumDescriptors: 3,
+        NumDescriptors: count,
         BaseShaderRegister: 0,
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: at,
     };
-    let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3)];
+    let ranges =
+        [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, READS), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, READS, GUIDES_MADE as u32)];
     let params = [
         crate::host::root_param_constants(0, CONSTANT_WORDS),
         D3D12_ROOT_PARAMETER {
@@ -500,11 +516,11 @@ fn make_pass() -> Result<Pass, String> {
     }
 }
 
-/// The three guides (diffuse albedo, specular albedo, normals with the
-/// roughness), the size they were made at and the render size they were
-/// last written at.
+/// The four guides (diffuse albedo, specular albedo, normals with the
+/// roughness, the reflections' hit distance), the size they were made at
+/// and the render size they were last written at.
 struct Guides {
-    textures: [ID3D12Resource; 3],
+    textures: [ID3D12Resource; GUIDES_MADE],
     size: [u32; 2],
     render: [u32; 2],
 }
@@ -514,7 +530,7 @@ unsafe impl Send for Guides {}
 
 static GUIDES: Mutex<Option<Guides>> = Mutex::new(None);
 
-fn textures_for(render: [u32; 2]) -> Result<[ID3D12Resource; 3], String> {
+fn textures_for(render: [u32; 2]) -> Result<[ID3D12Resource; GUIDES_MADE], String> {
     let mut guides = held(&GUIDES);
     if let Some(g) = guides.as_ref()
         && g.size[0] >= render[0]
@@ -523,29 +539,29 @@ fn textures_for(render: [u32; 2]) -> Result<[ID3D12Resource; 3], String> {
         return Ok(g.textures.clone());
     }
     let host = crate::host::host().ok_or("no host device")?;
-    let desc = D3D12_RESOURCE_DESC {
+    let desc = |i: usize| D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Alignment: 0,
         Width: u64::from(render[0]),
         Height: render[1],
         DepthOrArraySize: 1,
         MipLevels: 1,
-        Format: GUIDE_FORMAT,
+        Format: guide_format(i),
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
         Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     };
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-    let make = || -> Result<ID3D12Resource, String> {
+    let make = |i: usize| -> Result<ID3D12Resource, String> {
         let mut made: Option<ID3D12Resource> = None;
         // SAFETY: a plain committed texture of ours.
         unsafe {
-            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, None, &mut made)
+            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc(i), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, None, &mut made)
         }
         .map_err(|e| format!("a guide of {}x{} ({e})", render[0], render[1]))?;
         made.ok_or_else(|| "a guide (none made)".to_owned())
     };
-    let textures = [make()?, make()?, make()?];
+    let textures = [make(0)?, make(1)?, make(2)?, make(3)?];
     if let Some(old) = guides.replace(Guides { textures: textures.clone(), size: render, render: [0, 0] }) {
         crate::host::retire(old.textures);
     }
@@ -553,13 +569,24 @@ fn textures_for(render: [u32; 2]) -> Result<[ID3D12Resource; 3], String> {
 }
 
 /// The last guides, if they were written at `render`: kept by `list`.
-fn last(list: &HostList, render: [u32; 2]) -> Option<[ID3D12Resource; 3]> {
+fn last(list: &HostList, render: [u32; 2]) -> Option<[ID3D12Resource; GUIDES_MADE]> {
     let guides = held(&GUIDES);
     let g = guides.as_ref().filter(|g| g.render == render)?;
     for t in &g.textures {
         list.keep(t);
     }
     Some(g.textures.clone())
+}
+
+/// The format a view reads a depth texture of `format` in.
+fn depth_read_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    Some(match format {
+        DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_FLOAT => DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_UNORM => DXGI_FORMAT_R16_UNORM,
+        _ => return None,
+    })
 }
 
 /// The format a view of G-buffer target `i` of host format `format` reads
@@ -592,9 +619,17 @@ fn guide_barrier(texture: &ID3D12Resource, to_write: bool) -> crate::barriers::T
 
 /// Records the guides' pass into `list`: `sources`' first `render` pixels
 /// read (in a layout shaders read), the guides written and left readable.
-/// The list's heaps, compute root signature and pipeline are the pass's
-/// after it.
-fn record(list: &HostList, sources: &[Arc<HostTexture>; 3], render: [u32; 2], m: &Matrices) -> Result<[ID3D12Resource; 3], String> {
+/// The hit distance guide is filled from this frame's capture of the
+/// reflections' (`crate::rrhit`), weighed by `d`'s depth where that is a
+/// texture shaders read (`crate::dlss` took it to that layout). The list's
+/// heaps, compute root signature and pipeline are the pass's after it.
+fn record(
+    list: &HostList,
+    sources: &[Arc<HostTexture>; 3],
+    d: &Dispatch,
+    m: &Matrices,
+) -> Result<[ID3D12Resource; GUIDES_MADE], String> {
+    let render = d.render;
     let pass = pass()?;
     let host = crate::host::host().ok_or("no host device")?;
     let guides = textures_for(render)?;
@@ -612,8 +647,28 @@ fn record(list: &HostList, sources: &[Arc<HostTexture>; 3], render: [u32; 2], m:
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() } },
         });
     }
-    let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: GUIDE_FORMAT,
+    let plain = |format| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() } },
+    };
+    let hit = crate::rrhit::newest(list);
+    let hit_size = hit.as_ref().map_or([0, 0], |h| h.1);
+    let depth = crate::resource::host_resource(d.depth).and_then(|texture| {
+        // SAFETY: a live texture's description.
+        let desc = unsafe { texture.GetDesc() };
+        let reads = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && desc.DepthOrArraySize == 1
+            && desc.SampleDesc.Count == 1
+            && (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == D3D12_RESOURCE_FLAG_NONE
+            && desc.Width >= u64::from(render[0])
+            && desc.Height >= render[1];
+        Some((texture, depth_read_format(desc.Format).filter(|_| reads)?))
+    });
+    let (near, far) = (d.planes[0].min(d.planes[1]), d.planes[0].max(d.planes[1]));
+    let write = |i: usize| D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: guide_format(i),
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
@@ -621,7 +676,11 @@ fn record(list: &HostList, sources: &[Arc<HostTexture>; 3], render: [u32; 2], m:
     let constants: [u32; CONSTANT_WORDS as usize] = [
         render[0],
         render[1],
-        u32::from(srgb) * SRGB_VIEW | UNWRITTEN_NEUTRAL,
+        u32::from(srgb) * SRGB_VIEW
+            | UNWRITTEN_NEUTRAL
+            | u32::from(hit.is_some()) * HIT_BOUND
+            | u32::from(d.depth_inverted) * DEPTH_INVERTED
+            | u32::from(depth.is_some()) * DEPTH_BOUND,
         0,
         f(m.right[0]),
         f(m.right[1]),
@@ -635,6 +694,10 @@ fn record(list: &HostList, sources: &[Arc<HostTexture>; 3], render: [u32; 2], m:
         f(m.forward[1]),
         f(m.forward[2]),
         0,
+        hit_size[0],
+        hit_size[1],
+        f(near),
+        f(far),
     ];
     let slot = pass.next.fetch_add(1, Relaxed) % RING * VIEWS;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
@@ -645,8 +708,15 @@ fn record(list: &HostList, sources: &[Arc<HostTexture>; 3], render: [u32; 2], m:
         for (i, (source, read)) in sources.iter().zip(&reads).enumerate() {
             host.device.CreateShaderResourceView(&source.texture, Some(read), cpu(i as u32));
         }
+        // (A view of nothing where there is none: its loads read zero, and its flag says not to.)
+        host.device.CreateShaderResourceView(hit.as_ref().map(|h| &h.0), Some(&plain(GUIDE_FORMAT)), cpu(3));
+        host.device.CreateShaderResourceView(
+            depth.map(|(texture, _)| texture),
+            Some(&plain(depth.map_or(DXGI_FORMAT_R32_FLOAT, |(_, format)| format))),
+            cpu(4),
+        );
         for (i, guide) in guides.iter().enumerate() {
-            host.device.CreateUnorderedAccessView(guide, None::<&ID3D12Resource>, Some(&write), cpu(3 + i as u32));
+            host.device.CreateUnorderedAccessView(guide, None::<&ID3D12Resource>, Some(&write(i)), cpu(READS + i as u32));
         }
         crate::barriers::record_textures(l, &guides.each_ref().map(|g| guide_barrier(g, true)));
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
@@ -693,6 +763,9 @@ pub(crate) struct Ready {
     pub(crate) diffuse: *mut c_void,
     pub(crate) specular: *mut c_void,
     pub(crate) normals: *mut c_void,
+    /// The reflections' hit distance in metres; none before the first capture of it
+    /// (`crate::rrhit`).
+    pub(crate) hit_distance: Option<*mut c_void>,
     pub(crate) matrices: Box<[[[f32; 4]; 4]; 2]>,
 }
 
@@ -717,7 +790,7 @@ pub(crate) fn ready(list: &HostList, d: &Dispatch) -> Option<Ready> {
     let continuing = d.running && held(&LAST_MATRICES).is_some();
     let step = held(&FOLLOW).step(found.is_some(), continuing, kept, now);
     let (guides, matrices) = match (step, found) {
-        (Step::Fresh, Some((matrices, sources))) => match record(list, &sources, d.render, &matrices) {
+        (Step::Fresh, Some((matrices, sources))) => match record(list, &sources, d, &matrices) {
             Ok(guides) => {
                 *held(&LAST_MATRICES) = Some(matrices);
                 (guides, matrices)
@@ -733,8 +806,31 @@ pub(crate) fn ready(list: &HostList, d: &Dispatch) -> Option<Ready> {
         }
         _ => return None,
     };
-    let [diffuse, specular, normals] = guides.each_ref().map(Interface::as_raw);
-    Some(Ready { diffuse, specular, normals, matrices: Box::new([matrices.world_to_view, matrices.view_to_clip]) })
+    let [diffuse, specular, normals, hit] = guides.each_ref().map(Interface::as_raw);
+    LAST_READY.store(now, Relaxed);
+    Some(Ready {
+        diffuse,
+        specular,
+        normals,
+        hit_distance: crate::rrhit::ever().then_some(hit),
+        matrices: Box::new([matrices.world_to_view, matrices.view_to_clip]),
+    })
+}
+
+/// The frame of the last dispatch the guides were given to.
+static LAST_READY: AtomicU64 = AtomicU64::new(0);
+
+/// The render size Ray Reconstruction answered at within the last frames: the reflections'
+/// hit distance is captured for it (`crate::rrhit`). None while it does not answer.
+pub(crate) fn answering() -> Option<[u32; 2]> {
+    if !WATCH.load(Relaxed) {
+        return None;
+    }
+    let last = LAST_READY.load(Relaxed);
+    if last == 0 || crate::frame::current().saturating_sub(last) > 4 {
+        return None;
+    }
+    held(&GUIDES).as_ref().map(|g| g.render).filter(|r| !r.contains(&0))
 }
 
 /// Evaluations NGX refused in a row after which the feature ends for the run (larpcity #189,

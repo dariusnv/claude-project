@@ -17,6 +17,12 @@
 // The specular albedo is F0 integrated over the lobe for the pixel's view angle with NVIDIA's
 // EnvBRDFApprox2 (DLSS-RR programming guide 4.2.1, Streamline 2.14.16, MIT; its fit is from Ray
 // Tracing Gems, chapter 32), at alpha = roughness^2, roughness = 1 - gloss.
+//
+// The hit distance (after GimzzyLarp V5's rrdecode.rs, which has the fill from rickestrickster/larp's
+// `DLSSD.SpecularHitDistance`, GPL-3.0): rough surfaces (roughness 0.48 and up) hold a steady 64 m, so
+// wide rays shimmer no history away; glossy ones take a 5x5 harmonic mean of the reflections' own hit
+// distance around them (hit_in, signed metres in red, at the reflections' size), neighbours at another
+// depth left out (a step of over 4 % in linear depth), faded in from 0.48 to 0.36.
 
 cbuffer Constants : register(b0)
 {
@@ -31,21 +37,82 @@ cbuffer Constants : register(b0)
     float4 up_h;
     // The camera's forward axis.
     float4 forward;
+    // The size of the hit distance's capture, and the camera's planes.
+    uint2 hit_size;
+    float near_plane;
+    float far_plane;
 };
 
 static const uint SRGB_VIEW = 1u;
 static const uint NORMALS_IN_VIEW = 2u;
 // Bit 3: a pixel whose three targets are still clear gets neutral guides.
 static const uint UNWRITTEN_NEUTRAL = 8u;
+// Bit 4: hit_in is bound. Bit 5: the depth is 1 at the near plane. Bit 6: depth_in is bound.
+static const uint HIT_BOUND = 16u;
+static const uint DEPTH_INVERTED = 32u;
+static const uint DEPTH_BOUND = 64u;
 static const float SKIN_F0 = 0.028;
+static const float HIT_FAR = 64.0;
 
 
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normal_in : register(t1);
 Texture2D<float4> specular_in : register(t2);
+Texture2D<float4> hit_in : register(t3);
+Texture2D<float> depth_in : register(t4);
 RWTexture2D<float4> diffuse_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
+RWTexture2D<float> hit_out : register(u3);
+
+// The distance from the camera of depth d; 0 for none (the far plane, a number that is none).
+float linear_depth(float d)
+{
+    float rz = (flags & DEPTH_INVERTED) != 0u ? d : 1.0 - d;
+    if (!(rz > 1e-6) || !isfinite(rz))
+        return 0.0;
+    return (near_plane * far_plane) / (near_plane + rz * (far_plane - near_plane));
+}
+
+float hit_distance(uint2 pixel, float roughness)
+{
+    if ((flags & HIT_BOUND) == 0u || roughness >= 0.48 || hit_size.x == 0u || hit_size.y == 0u)
+        return HIT_FAR;
+    int2 hit_max = int2(hit_size) - 1;
+    int2 full_max = int2(size) - 1;
+    float2 uv = (float2(pixel) + 0.5) / float2(size);
+    int2 hc = clamp(int2(floor(uv * float2(hit_size))), int2(0, 0), hit_max);
+    bool has_depth = (flags & DEPTH_BOUND) != 0u;
+    float zc = has_depth ? linear_depth(depth_in.Load(int3(pixel, 0))) : 0.0;
+    float eps = max(zc * 0.04, 0.08);
+    float inv_sum = 0.0;
+    float w_sum = 0.0;
+    [unroll] for (int dy = -2; dy <= 2; ++dy)
+    {
+        [unroll] for (int dx = -2; dx <= 2; ++dx)
+        {
+            int2 q = clamp(hc + int2(dx, dy), int2(0, 0), hit_max);
+            float raw = hit_in.Load(int3(q, 0)).x;
+            float d = abs(raw);
+            if (!isfinite(raw) || d <= 0.001)
+                continue;
+            float w = (dx == 0 && dy == 0) ? 3.0 : 1.0 / (1.0 + 0.5 * float(dx * dx + dy * dy));
+            if (zc > 0.0 && (dx != 0 || dy != 0))
+            {
+                // The pixel at the middle of texel q.
+                int2 dq = clamp(int2(((2u * uint2(q) + 1u) * size - 1u) / (2u * hit_size)), int2(0, 0), full_max);
+                float zq = linear_depth(depth_in.Load(int3(dq, 0)));
+                if (zq <= 0.0 || abs(zq - zc) > eps)
+                    continue;
+            }
+            inv_sum += w / clamp(d, 0.12, HIT_FAR);
+            w_sum += w;
+        }
+    }
+    if (inv_sum <= 0.0)
+        return HIT_FAR;
+    return lerp(HIT_FAR, clamp(w_sum / inv_sum, 0.12, HIT_FAR), saturate((0.48 - roughness) / 0.12));
+}
 
 float3 to_linear(float3 c)
 {
@@ -114,6 +181,7 @@ void main(uint3 id : SV_DispatchThreadID)
         diffuse_out[id.xy] = float4(0.5, 0.5, 0.5, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        hit_out[id.xy] = HIT_FAR;
         return;
     }
     float3 kept = 1.0 - s * s;
@@ -131,4 +199,5 @@ void main(uint3 id : SV_DispatchThreadID)
     diffuse_out[id.xy] = float4(diffuse, 1.0);
     specular_out[id.xy] = float4(env_brdf_approx2(f0, roughness * roughness, n_dot_v), 1.0);
     normals_out[id.xy] = float4(n, roughness);
+    hit_out[id.xy] = hit_distance(id.xy, roughness);
 }

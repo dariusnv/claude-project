@@ -6010,6 +6010,29 @@ impl State {
         ran
     }
 
+    /// The hit-distance texture the reflections' temporal resolve is bound (`crate::rrhit`),
+    /// and the reflections' size in its constant buffer where that is read: from the compute
+    /// root's tables, each view in the bound view heap.
+    fn resolve_hit_distance(&self) -> Option<(This, Option<[f32; 2]>)> {
+        let heap = match self.heaps[0] {
+            0 => return None,
+            h => crate::descriptor::heap(h as This),
+        };
+        let view = |(slot, dwords): (usize, u64)| {
+            let Root::Table(base) = self.roots_ref(true).get(slot)? else { return None };
+            let handle = base.checked_add(dwords * 4)?;
+            heap.index(*base)?;
+            heap.index(handle)?;
+            crate::descriptor::view(handle)
+        };
+        let crate::descriptor::View::Shader(source, _) = view(crate::rrhit::VIEW)? else { return None };
+        let said = match view(crate::rrhit::SIZE_CONSTANTS) {
+            Some(crate::descriptor::View::Constant(address, len)) => crate::rrhit::size_constants(address, len),
+            _ => None,
+        };
+        Some((source as This, said))
+    }
+
     /// [`State::execute_indirect`] with `p`, the bound pipeline's.
     fn execute_indirect_with(
         &mut self,
@@ -6124,6 +6147,15 @@ impl State {
         };
         if !ran {
             return Err("the bind or the draw's buffers failed");
+        }
+        // The reflections' temporal resolve while Ray Reconstruction answers: its hit distance
+        // is captured here, where the title still has it (`crate::rrhit`).
+        if kind == DISPATCH
+            && let Some(render) = crate::rr::answering()
+            && p.stages.first().is_some_and(|s| s.shader.hash == crate::rrhit::RESOLVE)
+            && let Some((source, said)) = self.resolve_hit_distance()
+        {
+            crate::rrhit::capture(list, source, said, render);
         }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.

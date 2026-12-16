@@ -69,6 +69,7 @@ mod nativecolour;
 pub mod reflex;
 mod resethold;
 pub mod rr;
+mod rrhit;
 pub mod regions;
 mod residency;
 pub mod resource;

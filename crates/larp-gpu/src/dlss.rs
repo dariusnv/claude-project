@@ -1513,6 +1513,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_resource(c"DLSS.Input.SpecularAlbedo", g.specular);
                 map.set_resource(c"GBuffer.Normals", g.normals);
                 map.set_resource(c"GBuffer.Roughness", std::ptr::null_mut());
+                // (Set at every evaluation: the map keeps what it was last given.)
+                map.set_resource(c"DLSSD.SpecularHitDistance", g.hit_distance.unwrap_or(std::ptr::null_mut()));
                 map.set_pointer(c"WorldToViewMatrix", g.matrices[0].as_ptr().cast());
                 map.set_pointer(c"ViewToClipMatrix", g.matrices[1].as_ptr().cast());
             }
