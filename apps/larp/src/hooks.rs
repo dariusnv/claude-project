@@ -432,6 +432,49 @@ pub fn pool_walk(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The title's pool-size lookup, and the hash of the batch contexts' pool
+/// (`larp_game::hooks::JobPool`).
+static JOB_POOL_LOOKUP: AtomicUsize = AtomicUsize::new(0);
+static JOB_POOL_HASH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// In place of the batch contexts' pool maker's call of the size lookup: the
+/// lookup, then four times its count for that pool, 4,096 at most (154 MiB of
+/// contexts, made once at boot; the title's own limits, a 17-bit index and
+/// the pool's u32 byte size, are far above).
+extern "system" fn job_pool_size(table: usize, buckets: u32, hash: u32, default: u32) -> u32 {
+    // SAFETY: the title's lookup, stored before the call was retargeted, with its own arguments.
+    let lookup: extern "system" fn(usize, u32, u32, u32) -> u32 = unsafe { std::mem::transmute(JOB_POOL_LOOKUP.load(Ordering::Acquire)) };
+    let count = lookup(table, buckets, hash, default);
+    if hash != JOB_POOL_HASH.load(Ordering::Relaxed) {
+        return count;
+    }
+    count.saturating_mul(4).min(4096).max(count)
+}
+
+/// Gives the frame task graph's pool of parallel-for batch contexts four
+/// times the count the title's config gives it, in the image at `base`, if
+/// it is a build we have it for (`larp_game::hooks::JobPool`): with every
+/// context taken, the next batch ends the game with `int3` at
+/// title+0x8F67E7, as a run whose job workers were short of CPU did in
+/// GimzzyLarp's play. Only the maker's one call of the lookup is
+/// retargeted; no other pool's size changes. From
+/// gimzzy/GimzzyLarp@d9fd3b1 (`apps/larp/src/jobpool.rs`, its
+/// `LARP_JOBPOOL_SCALE`, 4 by default there), without its sampling log.
+/// Call before the title runs.
+pub fn job_pool(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.job_pool) else {
+        return;
+    };
+    JOB_POOL_LOOKUP.store(base + p.lookup, Ordering::Release);
+    JOB_POOL_HASH.store(p.hash, Ordering::Relaxed);
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // `call_site` compares the call's bytes; the hook has the lookup's
+    // signature; no title code runs yet.
+    if let Err(e) = unsafe { larp_loader::call_site(base + p.size_lookup.rva, &p.size_lookup.bytes, job_pool_size as *const () as usize) } {
+        tracing::warn!("hook: the job pool's size at title+{:#x} not placed: {e}; it keeps the title's count", p.size_lookup.rva);
+    }
+}
+
 /// Turns the trap of the title's element pool take into its empty return, in
 /// the image at `base`, if it is a build we have it for
 /// (`larp_game::hooks::Hooks::pool_take_trap`): a full pool then gives its

@@ -283,6 +283,21 @@ pub struct Capacities {
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
 }
 
+/// The frame task graph's pool of parallel-for batch contexts. Each batch
+/// of a parallel-for takes one context (0x9660 bytes) from a free list made
+/// once at boot; when every context is taken the next batch asserts (`int3`
+/// at title+0x8F67E7). The pool's maker asks the title's pool-size lookup
+/// (`lookup(table, buckets, hash, default) -> count`, the one every pool's
+/// size comes from) for its count at `size_lookup`. From
+/// gimzzy/GimzzyLarp@d9fd3b1 (`apps/larp/src/jobpool.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct JobPool {
+    pub size_lookup: CallSite,
+    pub lookup: usize,
+    /// The pool's hash in the size config.
+    pub hash: u32,
+}
+
 /// The title's 16-bit range allocator, whose two defects are issue #395's:
 /// the slot ensure reads a slot's two sizes outside the allocator's lock and
 /// only then runs helpers that each lock around themselves, so two workers
@@ -1131,6 +1146,9 @@ pub struct Hooks {
     /// code no branch reaches. gimzzy/GimzzyLarp@d9fd3b1 `poolfull.rs`
     /// (`apps/larp` `hooks.rs` `pool_take_trap`).
     pub pool_take_trap: Option<Load>,
+    /// The frame task graph's pool of parallel-for batch contexts, scaled
+    /// at its making (`apps/larp` `hooks.rs` `job_pool`).
+    pub job_pool: Option<JobPool>,
     /// Guard against 16-bit capacity overflow in type-`0x1a` record sets
     /// (`apps/larp` `hooks.rs` `record_set_guard`).
     pub record_set_guard: Option<RecordSetGuard>,
@@ -1641,6 +1659,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         rva: 0xC3_263B,
         old: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xCC, 0x31, 0xFF],
         new: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xEB, 0xF7, 0xCC],
+    }),
+    job_pool: Some(JobPool {
+        // In the pool's maker (title+0x5ADA140): `mov r8d, 2B868553h; mov
+        // r9d, 1` then this call; the count goes on to the pool of 0x9660-byte
+        // contexts.
+        size_lookup: CallSite { rva: 0x5AD_A160, bytes: [0xE8, 0xDB, 0x4D, 0x5F, 0xFF] },
+        lookup: 0x50C_EF40,
+        hash: 0x2B86_8553,
     }),
     // Both: push rsi; sub rsp, 20h.
     pool_walk: Some(PoolWalk {
