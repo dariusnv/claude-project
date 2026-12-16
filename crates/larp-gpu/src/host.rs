@@ -4102,31 +4102,26 @@ const SWEEP_SETTLE_MS: u64 = 5000;
 static IN_AIR: std::sync::RwLock<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
     std::sync::RwLock::new((Vec::new(), Vec::new()));
 
-/// The start of the first and the end of the last of [`IN_AIR`]'s
-/// `written` (`usize::MAX` and 0 with none), stored with it under its
-/// lock: memory outside them is in none, which [`flights_write`] answers
-/// without the lock.
-static IN_AIR_MIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
-static IN_AIR_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// [`IN_AIR`] as the recording threads read it without its lock
+/// (`crate::inair`): its bounds, and its ranges while they are few. Stored
+/// with it under its lock.
+static IN_AIR_PUBLISHED: crate::inair::Published = crate::inair::Published::new();
 
 /// The line's `written` and `by_copy` are these now.
 fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
-    use std::sync::atomic::Ordering::Release;
     let mut now = IN_AIR.write().unwrap_or_else(|e| e.into_inner());
-    IN_AIR_MIN.store(written.first().map_or(usize::MAX, |r| r.0), Release);
-    IN_AIR_MAX.store(written.last().map_or(0, |r| r.1), Release);
     now.0.clear();
     now.0.extend_from_slice(written);
     now.1.clear();
     now.1.extend_from_slice(by_copy);
+    IN_AIR_PUBLISHED.publish(written, by_copy);
 }
 
 /// Whether title memory `[from, to)` lies in what flights in the air may
 /// write (with [`Host::execute_late`]).
 pub(crate) fn flights_write(from: usize, to: usize) -> bool {
-    use std::sync::atomic::Ordering::Acquire;
-    if to <= IN_AIR_MIN.load(Acquire) || from >= IN_AIR_MAX.load(Acquire) {
-        return false;
+    if let Some(answer) = IN_AIR_PUBLISHED.written_meets(from, to) {
+        return answer;
     }
     touches(&IN_AIR.read().unwrap_or_else(|e| e.into_inner()).0, from, to)
 }
@@ -4137,11 +4132,10 @@ pub(crate) fn flights_write(from: usize, to: usize) -> bool {
 /// lands in title memory only, so `copy`'s card side would not hold it).
 pub(crate) fn flights_write_only(copy: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
     let owner = copy as *const crate::shadow::Shadow as usize;
-    let now = IN_AIR.read().unwrap_or_else(|e| e.into_inner());
-    now.1
-        .iter()
-        .filter(|&&(_, a, b)| a < to && from < b)
-        .all(|&(o, _, _)| o == owner)
+    if let Some(answer) = IN_AIR_PUBLISHED.copies_only(owner, from, to) {
+        return answer;
+    }
+    crate::inair::copies_only(&IN_AIR.read().unwrap_or_else(|e| e.into_inner()).1, owner, from, to)
 }
 
 
