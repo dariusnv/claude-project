@@ -584,6 +584,7 @@ impl Spans {
     }
 }
 
+mod copy_plan;
 mod copy_stream;
 mod record;
 
@@ -5627,71 +5628,48 @@ impl Host {
                 unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
             });
         };
-        let mut first_list: Option<Small> = None;
-        if count > 1 {
-            let Some((lease, list)) = self.copy_list() else {
-                fail(format_args!("no list for the copy queue"));
-            };
-            if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
-                let global = D3D12_GLOBAL_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_COPY,
-                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
-                    AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
-                };
-                let group = D3D12_BARRIER_GROUP {
-                    Type: D3D12_BARRIER_TYPE_GLOBAL,
-                    NumBarriers: 1,
-                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
-                };
-                // SAFETY: `list` is open on this thread's copy allocator; buffers
-                // stay live until `number` finishes; global COPY_DEST->COPY_DEST
-                // enhanced barrier orders overlapping runs on a COPY queue.
-                let sent = unsafe {
-                    (|| -> windows::core::Result<()> {
-                        for r_idx in 0..count {
-                            if r_idx > 0 {
-                                list7.Barrier(&[group]);
-                            }
-                            emit_run(&list, r_idx);
+        // Copies that write the same bytes: cut into pieces that share no
+        // byte, each holding its last writer's bytes, so that one list holds
+        // them all with no order among them and no barrier between runs.
+        let pieces = (count > 1).then(|| {
+            thread_local! {
+                static PLANNER: std::cell::RefCell<copy_plan::Planner> = const { std::cell::RefCell::new(copy_plan::Planner::new()) };
+            }
+            let places: Vec<copy_plan::Place> = copies
+                .iter()
+                .map(|c| copy_plan::Place { to: c.to.as_raw() as usize, at: c.at, from: c.from.as_raw() as usize, offset: c.offset, len: c.len })
+                .collect();
+            let mut pieces = Vec::new();
+            PLANNER.with(|p| p.borrow_mut().plan(&places, &mut pieces));
+            pieces
+        });
+        let Some((lease, list)) = self.copy_list() else {
+            fail(format_args!("no list for the copy queue"));
+        };
+        // SAFETY: the list's last submission finished; live buffers (the
+        // caller keeps them until this one has). A piece lies inside its copy.
+        let sent = unsafe {
+            (|| -> windows::core::Result<()> {
+                match &pieces {
+                    Some(pieces) => {
+                        for piece in pieces {
+                            let c = &copies[piece.copy as usize];
+                            list.CopyBufferRegion(c.to, c.at + piece.skip, c.from, c.offset + piece.skip, piece.len);
                         }
-                        list.Close()?;
-                        crate::residency::gate(&self.copy_queue);
-                        crate::calls::lists(&self.copy_queue, &[Some(list.cast()?)]);
-                        Ok(())
-                    })()
-                };
-                if let Err(e) = sent {
-                    fail(format_args!("copies could not be sent on the copy queue ({e})"));
+                    }
+                    None => emit_run(&list, 0),
                 }
-                keep_copy(number, (lease, list));
-                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
-                return;
-            }
-            // Reuse the already-open base list for the first fallback run.
-            first_list = Some((lease, list));
+                list.Close()?;
+                crate::residency::gate(&self.copy_queue);
+                crate::calls::lists(&self.copy_queue, &[Some(list.cast()?)]);
+                Ok(())
+            })()
+        };
+        if let Err(e) = sent {
+            fail(format_args!("copies could not be sent on the copy queue ({e})"));
         }
-        for r_idx in 0..count {
-            let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
-                fail(format_args!("no list for the copy queue"));
-            };
-            // SAFETY: the list's last submission finished; live buffers (the
-            // caller keeps them until this one has).
-            let sent = unsafe {
-                (|| -> windows::core::Result<()> {
-                    emit_run(&list, r_idx);
-                    list.Close()?;
-                    crate::residency::gate(&self.copy_queue);
-                    crate::calls::lists(&self.copy_queue, &[Some(list.cast()?)]);
-                    Ok(())
-                })()
-            };
-            if let Err(e) = sent {
-                fail(format_args!("copies could not be sent on the copy queue ({e})"));
-            }
-            keep_copy(number, (lease, list));
-            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
-        }
+        keep_copy(number, (lease, list));
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
     }
 
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
