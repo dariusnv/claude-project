@@ -159,6 +159,7 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
     crate::hooks::screen_fx(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     larp_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize);
+    larp_hle::rtguards::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());

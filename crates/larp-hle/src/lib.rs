@@ -19,6 +19,7 @@ pub mod modules;
 mod rain;
 mod registry;
 pub mod rainrange;
+pub mod rtguards;
 pub mod runtime;
 pub mod settings;
 pub mod water_order;
