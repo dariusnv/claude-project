@@ -110,7 +110,7 @@ static const uint RECORD_BYTES = 44u;
 
 uint table_entry(uint b) { return table_lists.Load(((ud[1].y + b) >> 5u) << 2u); }
 uint view_shift(uint e) { return view_shifts.Load(min(e, 2097151u) << 2u); }
-uint shifted(uint off, uint shift) { uint a = off + shift; return (min(a < shift ? off : a, MAX_BYTE) >> 2u) << 2u; }
+uint shifted(uint off, uint shift) { return (min(max(off + shift, off), MAX_BYTE) >> 2u) << 2u; }
 
 // A constant view of the table: its view and the byte of its first row.
 uint cbv_slot(uint e) { return min((e >> 31u) != 0u ? HEAP_VIEW_SLOT : e, NULL_SLOT); }

@@ -183,7 +183,7 @@ uint heap_slot(uint b) { return min(b >> 5u, TITLE_SLOTS_END); }
 // does. capped(): one below 2^31 (a mask), which cannot wrap: bounded only. near(): one the code bounds
 // below 2^28 by its arithmetic (each use says where), which neither wraps nor passes the bound: neither.
 uint view_shift(uint slot) { return view_shifts.Load(min(slot, 2097151u) * 4u); }
-uint shifted(uint slot, uint off) { uint s = view_shift(slot); uint b = off + s; return b < s ? off : b; }
+uint shifted(uint slot, uint off) { uint s = view_shift(slot); return max(off + s, off); }
 uint at(uint slot, uint off) { return min(shifted(slot, off), MAX_BYTE); }
 uint capped(uint slot, uint off) { return min(off + view_shift(slot), MAX_BYTE); }
 uint near(uint slot, uint off) { return off + view_shift(slot); }

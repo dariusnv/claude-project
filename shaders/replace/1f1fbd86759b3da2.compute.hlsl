@@ -135,7 +135,7 @@ uint heap_slot(uint b) { return min(b >> 5u, TITLE_SLOTS_END); }
 // A view of the heap: its slot and the bytes its raw view begins before the console's.
 struct View { uint slot; uint shift; };
 View view_of(uint slot) { View v; v.slot = slot; v.shift = view_shifts.Load(min(min(slot, 2097151u) << 2u, MAX_BYTE)); return v; }
-uint shifted(View v, uint off) { uint b = off + v.shift; return b < v.shift ? off : b; }
+uint shifted(View v, uint off) { return max(off + v.shift, off); }
 uint at(View v, uint off) { return min(shifted(v, off), MAX_BYTE); }
 // An offset the listing bounds below 2^32 - 12: no wrap test.
 uint unwrapped(View v, uint off) { return min(off + v.shift, MAX_BYTE); }

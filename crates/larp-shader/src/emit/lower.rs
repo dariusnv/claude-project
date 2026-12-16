@@ -12838,11 +12838,14 @@ impl<'a> Lower<'a> {
     /// sum passes 2^32. An offset of 2^32 - 4, say (an element below index
     /// 0), lies outside the console's view and outside the host's, and must
     /// not wrap onto the bytes the host's view has before the console's.
+    /// The sum wraps to below `off` exactly where it passes 2^32 (the shift
+    /// is under 2^32), so that is the greater of the two, unsigned: one
+    /// `UMax`, not a compare and a select.
     fn shifted(&mut self, off: V, shift: V) -> V {
         let c = self.cur;
         let biased = self.s.m.bin(c, Bin::Add, off, shift);
-        let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
-        self.s.m.select(c, wrapped, off, biased)
+        let i32t = self.s.t.i32;
+        self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[biased, off])
     }
 
     /// The byte offset `base + k` (`k` below 64: bytes of one access past

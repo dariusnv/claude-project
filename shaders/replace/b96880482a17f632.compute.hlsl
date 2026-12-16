@@ -68,7 +68,7 @@ uint table_slot(uint table, uint b) { return min(table_entry(table, b), NULL_SLO
 // The view slot of the descriptor the console loads from the resource heap at byte `b` (s[6:7] + b).
 uint heap_slot(uint b) { return min(min(b >> 5u, TITLE_SLOTS_END), NULL_SLOT); }
 
-uint shifted(uint slot, uint off) { uint s = view_shifts.Load(min(slot, 2097151u) * 4u); uint b = off + s; return b < s ? off : b; }
+uint shifted(uint slot, uint off) { uint s = view_shifts.Load(min(slot, 2097151u) * 4u); return max(off + s, off); }
 uint at(uint slot, uint off) { return min(shifted(slot, off), MAX_BYTE); }
 
 ByteAddressBuffer srv(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }

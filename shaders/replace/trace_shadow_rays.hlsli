@@ -47,7 +47,7 @@ float4 table_cbv(uint e, uint row)
 // console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a
 // view from the heap, except where the sum passes 2^32, as the translation does.
 ByteAddressBuffer view_shifts : register(t253, space1);
-uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4); uint b = off + s; return b < s ? off : b; }
+uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4); return max(off + s, off); }
 // The atlas entry of a tile, in every lane of the tile: the entry lane `leader` chose (`entry` in that lane;
 // the lane that also wrote it to the tile's table). The console code hands it on through LDS, the first lane's
 // store read by all lanes of the wave. In the decompiled text that was a store to group memory in one lane and
