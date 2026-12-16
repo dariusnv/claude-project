@@ -7,7 +7,10 @@
 //! recording threads share 8 to 12). On the console that only keeps groups
 //! of threads apart; on the host those numbers name other processors, so
 //! the title's masks are not passed on and the host's scheduler spreads its
-//! threads over all the process's processors.
+//! threads over all the process's processors. The older call for the same,
+//! `SetThreadAffinityMask`, is answered likewise for whichever title image
+//! or middleware makes it (as fablinoo/kelvaroq@0.3.1-test.46 does where it
+//! places threads itself, `crates/kelvaroq-hle/src/modules/system/placement.rs`).
 //!
 //! The title also raises some of its threads above normal, as the console
 //! schedules them. On the host they share sixteen processors with the
@@ -54,6 +57,20 @@ pub extern "system" fn SetThreadGroupAffinity(
     get(thread, previous)
 }
 
+/// A title image's placement of a thread by mask: not passed on (the
+/// module's text). The call's answer is the thread's mask before it; the
+/// process's is given, which is what a thread nobody placed has. 0 (the
+/// call failed) only if the host would not say.
+pub extern "system" fn SetThreadAffinityMask(_thread: *mut c_void, _mask: usize) -> usize {
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    if get(process, &mut allowed, &mut system) == 0 {
+        return 0;
+    }
+    allowed
+}
+
 /// The priority a title thread is given for the one it asks for: its own up
 /// to normal, normal for one above it, and time critical as asked. A value
 /// that is no priority (the background modes) is passed on.
@@ -84,6 +101,10 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadPriority)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(SetThreadPriority),
+        ],
     }
 }
