@@ -385,6 +385,65 @@ struct Event {
     previous: u32,
 }
 
+/// Both stick clicks, the title's chord while aiming.
+const CLICKS: u32 = LEFT_STICK | RIGHT_STICK;
+/// The longest a released chord is still shown to the title, in the
+/// timestamps' microseconds.
+const CHORD_KEPT: u64 = 32_000;
+/// A trigger counts as pulled from here.
+const PULLED: f32 = 0.5;
+
+/// Both stick clicks pressed together while aiming, kept until the title
+/// has taken a reading that shows them: a quick press can be down and up
+/// again between two readings the title takes (it reads once a tick), and
+/// was then lost. After Kelvaroq 0.3.1-test.46
+/// (`crates/kelvaroq-hle/src/modules/input/gameinput/focus.rs`,
+/// GPL-3.0-or-later).
+#[derive(Default)]
+struct Chord {
+    /// Both clicks were down at the last poll, as the title was shown.
+    down: bool,
+    /// The left trigger was pulled at the last poll.
+    aimed: bool,
+    /// A press the title has not taken yet: the first reading that shows
+    /// it, and when it began.
+    unread: Option<(u64, u64)>,
+}
+
+impl Chord {
+    /// A poll's state of the pad in a slot whose last reading is
+    /// `sequence`: `pad` gets the clicks back while a press is unread.
+    fn poll(&mut self, pad: &mut PadState, sequence: u64, now: u64) {
+        let down = pad.buttons & CLICKS == CLICKS;
+        let aiming = pad.left_trigger >= PULLED;
+        if down && !self.down {
+            self.unread = Some((sequence + 1, now));
+        }
+        // Kept only while the aim it was pressed in goes on, and dropped by
+        // any other button or the other trigger.
+        let keep = down || (self.aimed && aiming);
+        if !keep || pad.buttons & !CLICKS != 0 || pad.right_trigger >= PULLED {
+            self.unread = None;
+        }
+        self.aimed = aiming;
+        if let Some((_, since)) = self.unread {
+            if now.saturating_sub(since) >= CHORD_KEPT {
+                self.unread = None;
+            } else if !down {
+                pad.buttons |= CLICKS;
+            }
+        }
+        self.down = pad.buttons & CLICKS == CLICKS;
+    }
+
+    /// The title took the reading `sequence`.
+    fn delivered(&mut self, sequence: u64) {
+        if self.unread.is_some_and(|(first, _)| sequence >= first) {
+            self.unread = None;
+        }
+    }
+}
+
 #[derive(Default)]
 struct Slot {
     connected: bool,
@@ -394,6 +453,8 @@ struct Slot {
 
 struct State {
     slots: [Slot; DEVICES],
+    /// Per pad slot and for the stand-in pad.
+    chords: [Chord; PADS + 1],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
@@ -447,6 +508,7 @@ impl Hub {
             rumble_thread: OnceLock::new(),
             state: Mutex::new(State {
                 slots: Default::default(),
+                chords: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
@@ -580,11 +642,17 @@ impl State {
         &mut self,
         devices: &[Device; DEVICES],
         index: usize,
-        value: Option<Value>,
+        mut value: Option<Value>,
         now: u64,
         events: &mut Vec<Event>,
     ) {
         let slot = &mut self.slots[index];
+        if let Some(chord) = self.chords.get_mut(index) {
+            match &mut value {
+                Some(Value::Pad(pad)) => chord.poll(pad, slot.sequence, now),
+                _ => *chord = Chord::default(),
+            }
+        }
         let was = slot.connected;
         slot.connected = value.is_some();
         if let Some(value) = value
@@ -661,6 +729,13 @@ fn hand(out: Out, reading: Option<&Ref>) -> HRESULT {
     }
 }
 
+/// The pad slot and sequence of a reading about to be handed to the title,
+/// for its chord ([`Chord::delivered`]).
+fn taken(hub: &Hub, reading: Option<&Ref>) -> Option<(usize, u64)> {
+    let reading = reading?;
+    Some((hub.index(reading.device).filter(|&i| i <= PADS)?, reading.sequence))
+}
+
 extern "system" fn no_interface(_: *const c_void, _iid: *const c_void, out: Out) -> HRESULT {
     fail(out, E_NOINTERFACE)
 }
@@ -680,7 +755,7 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    let state = hub.state();
+    let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -699,7 +774,12 @@ extern "system" fn current_reading(
             Some(i) => newest(i),
         }
     };
-    hand(out, found)
+    let taken = taken(hub, found);
+    let result = hand(out, found);
+    if let Some((slot, sequence)) = taken.filter(|_| result == S_OK) {
+        state.chords[slot].delivered(sequence);
+    }
+    result
 }
 
 /// The reading after (`forward`) or before `reference` on its device.
