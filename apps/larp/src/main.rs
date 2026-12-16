@@ -36,12 +36,52 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// no fixed address, only a hint from 2 TiB up that falls back to an
 /// address the OS picks when that range is taken, so its blocks normally
 /// lie above 2^40 as the system heap's do: the same exposure, not a
-/// guarantee. Freed pages are scheduled for decommit once
-/// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
+/// guarantee. Freed pages are scheduled for decommit once the purge delay
+/// has passed ([`tune_heap`]: 200 ms, not mimalloc's 1000), and that expiry
 /// is checked while the allocator runs or collects, so idle time alone
 /// does not promise the memory back.
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+// mimalloc's own functions, from the library the `mimalloc` crate links
+// (libmimalloc-sys 0.1.49, mimalloc 3.3.2).
+unsafe extern "C" {
+    fn mi_option_set(option: i32, value: std::ffi::c_long);
+    fn mi_collect(force: bool);
+}
+
+/// `mi_option_purge_delay` and `mi_option_page_commit_on_demand` in
+/// mimalloc 3.3.2's `mi_option_t`.
+const MI_OPTION_PURGE_DELAY: i32 = 15;
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
+
+/// Has mimalloc hold less commit: freed pages are given back 200 ms after
+/// they were freed, not 1000, and a page's memory is committed as it is
+/// used, not whole when the page is taken. The translation's and the
+/// streaming's bursts free a lot at once, and what the allocator keeps
+/// committed counts against the room a session needs
+/// (`crate::startcheck`). From fablinoo/kelvaroq@0.3.1-test.46,
+/// `crates/kelvaroq-gpu/src/heap.rs` (`tune_mimalloc`, on by default,
+/// GPL-3.0-or-later, the Kelvaroq contributors). It uses
+/// `mi_option_set_default`, which only takes while the option has not been
+/// read; here the allocator has run before `main` and read every option at
+/// its start, so the options are set outright. Both are read at each use.
+fn tune_heap() {
+    // SAFETY: two integer options of the allocator, by their numbers in
+    // the version built in.
+    unsafe {
+        mi_option_set(MI_OPTION_PURGE_DELAY, 200);
+        mi_option_set(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+    }
+}
+
+/// Has mimalloc give back every freed page it holds, now: what the layer
+/// asks for when Windows has no commit left for the title's memory
+/// (`larp_hle::modules::xmem::on_commit_limit`).
+fn trim_heap() {
+    // SAFETY: a collection of the allocator's own free memory.
+    unsafe { mi_collect(true) };
+}
 
 #[derive(Parser)]
 #[command(
@@ -101,6 +141,8 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    tune_heap();
+    larp_hle::modules::xmem::on_commit_limit(trim_heap);
     let cli = Cli::parse();
     // A game's process needs the host's address randomization on; where
     // the system has it off, the game runs in a process started again with

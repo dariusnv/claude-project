@@ -1084,6 +1084,20 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     true
 }
 
+/// What gives memory back to the system when a commit meets the commit
+/// limit ([`on_commit_limit`]).
+static COMMIT_LIMIT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Has `trim` run when Windows refuses a commit of the title's physical
+/// pages at the commit limit, before the commit is asked for once more:
+/// the program's allocator giving back the freed memory it holds
+/// (mimalloc's `mi_collect`; from fablinoo/kelvaroq@0.3.1-test.46,
+/// `crates/kelvaroq-gpu/src/heap.rs` `trim`, which its give-back at the
+/// limit calls).
+pub fn on_commit_limit(trim: fn()) {
+    let _ = COMMIT_LIMIT.set(trim);
+}
+
 /// Commits the section pages a view shows, `slice` and those after it (once
 /// per page, whichever view: a page committed through one view is committed
 /// in the section, for all).
@@ -1098,7 +1112,18 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
         return true;
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
-    if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+    let try_commit = || !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null();
+    let mut done = try_commit();
+    if !done
+        && std::io::Error::last_os_error().raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32)
+        && let Some(trim) = COMMIT_LIMIT.get()
+    {
+        // No commit left: the process's own allocator gives back the freed
+        // pages it holds, and the commit is asked for once more.
+        trim();
+        done = try_commit();
+    }
+    if done {
         for i in pages {
             committed[i / 64].fetch_or(1 << (i % 64), Release);
         }
