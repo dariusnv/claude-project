@@ -1712,6 +1712,27 @@ pub(crate) struct HostList {
     /// the performance panel (`crate::hud`): taken where the list is opened
     /// while the panel shows, [`crate::hud::NO_STAMP`] for none.
     stamp: std::sync::atomic::AtomicU32,
+    /// Which groups of fields the recording since the last
+    /// [`HostList::clear`] wrote ([`touched`] bits, [`HostList::touch`]): a
+    /// clear empties those alone, and a reader of a group never written
+    /// takes no lock ([`HostList::may_hold`]).
+    touched: std::sync::atomic::AtomicU16,
+}
+
+/// The groups of a list's fields a recording may write
+/// ([`HostList::touched`]).
+mod touched {
+    /// `named` and `read_lately`.
+    pub(super) const NAMED: u16 = 1 << 0;
+    pub(super) const ENTRIES: u16 = 1 << 1;
+    pub(super) const AWAY: u16 = 1 << 2;
+    /// `twins` and `twin_lately`.
+    pub(super) const TWINS: u16 = 1 << 3;
+    pub(super) const CARD_FILLS: u16 = 1 << 4;
+    pub(super) const CARD_CONSTANTS: u16 = 1 << 5;
+    pub(super) const SCRATCH: u16 = 1 << 6;
+    /// `held_lately` and `kept_lately`.
+    pub(super) const LATELY: u16 = 1 << 7;
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -3668,8 +3689,10 @@ impl Touch {
             to.entry(shadow).or_default().push((from, end));
         };
         for list in runs {
-            for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+            if list.may_hold(touched::NAMED) {
+                for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+                }
             }
             {
                 let deferred = list.deferred();
@@ -5204,6 +5227,7 @@ impl Host {
             scratch: Mutex::default(),
             named: Mutex::default(),
             read_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; READ_LATELY],
+            touched: std::sync::atomic::AtomicU16::new(0),
             entries: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
@@ -8388,45 +8412,81 @@ impl HostList {
         }
     }
 
+    /// The recording is about to write the field groups `bits`
+    /// ([`touched`]): said before every write of one, so that
+    /// [`HostList::clear`] empties it.
+    #[inline]
+    fn touch(&self, bits: u16) {
+        if self.touched.load(Ordering::Relaxed) & bits != bits {
+            self.touched.fetch_or(bits, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the recording wrote the field group `bit` since the last
+    /// clear: if not, it is empty, and is not locked to be read.
+    #[inline]
+    fn may_hold(&self, bit: u16) -> bool {
+        self.touched.load(Ordering::Relaxed) & bit != 0
+    }
+
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     fn clear(&self) {
         self.id.store(fresh_id(), Ordering::Relaxed);
+        // Only what the recording wrote is emptied: most lists recycled
+        // after their flight wrote few of these groups, and each is a lock
+        // or a row of stores on the landing thread.
+        let wrote = self.touched.swap(0, Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
             deferred.clear();
-            for lately in self.held_lately.iter().chain(&self.kept_lately) {
-                lately.store(0, Ordering::Relaxed);
+            if wrote & touched::LATELY != 0 {
+                for lately in self.held_lately.iter().chain(&self.kept_lately) {
+                    lately.store(0, Ordering::Relaxed);
+                }
             }
         }
         crate::query::reset(self);
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        for read in &self.read_lately {
-            read.store(0, Ordering::Relaxed);
+        if wrote & touched::NAMED != 0 {
+            self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            for read in &self.read_lately {
+                read.store(0, Ordering::Relaxed);
+            }
         }
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if wrote & touched::ENTRIES != 0 {
+            self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if wrote & touched::AWAY != 0 {
+            self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.has_away.store(false, Ordering::Relaxed);
         self.has_open_uses.store(false, Ordering::Relaxed);
         self.has_ends_at_write.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
         self.rt_owed.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
-        {
+        if wrote & touched::TWINS != 0 {
             let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
             twins.clear();
             self.twin_lately.store(0, Ordering::Relaxed);
         }
         self.pass_state.store(false, Ordering::Relaxed);
         self.card_reads.clear();
-        self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if wrote & touched::CARD_FILLS != 0 {
+            self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.card_declared.clear();
         self.card_closed.clear();
         self.repeat.store(0, Ordering::Relaxed);
-        if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if wrote & touched::CARD_CONSTANTS != 0
+            && let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
             (c.1, c.2) = (0, false);
+        }
+        if wrote & touched::SCRATCH == 0 {
+            return;
         }
         let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         (scratch.current, scratch.used) = (0, 0);
@@ -8465,6 +8525,7 @@ impl HostList {
         if class == TEXTURE_READ && lately.load(Ordering::Relaxed) == key {
             return false;
         }
+        self.touch(touched::NAMED);
         let (before, note) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             let n = named.entry(key).or_insert_with(|| Named::of(copy));
@@ -8545,6 +8606,7 @@ impl HostList {
         &self,
         stated: impl Iterator<Item = (&'a std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, bool)> + Clone,
     ) {
+        self.touch(touched::NAMED | touched::ENTRIES);
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             for (copy, _, _, written) in stated.clone() {
@@ -8561,6 +8623,9 @@ impl HostList {
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
     fn layouts_submitted(&self) {
+        if !self.may_hold(touched::ENTRIES) {
+            return;
+        }
         for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             copy.stated(*sub, *layout);
         }
@@ -8597,6 +8662,7 @@ impl HostList {
                 Some(at) if to == rest => drop(away.swap_remove(at)),
                 Some(at) => away[at].1 = to,
                 None => {
+                    self.touch(touched::AWAY);
                     away.push((copy.clone(), to));
                     self.has_away.store(true, Ordering::Relaxed);
                 }
@@ -8635,6 +8701,7 @@ impl HostList {
         if self.twin_lately.load(Ordering::Relaxed) == key {
             return;
         }
+        self.touch(touched::TWINS);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         twins.entry(key).or_insert_with(|| twin.clone());
         self.twin_lately.store(key, Ordering::Relaxed);
@@ -8661,6 +8728,7 @@ impl HostList {
         }
         self.holds_twin(twin);
         if !colour {
+            self.touch(touched::NAMED);
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             let n = named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth));
             n.write = true;
@@ -8832,7 +8900,7 @@ impl HostList {
                 return false;
             }
         }
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        !self.may_hold(touched::NAMED) || self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Whether nothing recorded since the list was opened does any work
@@ -8844,7 +8912,7 @@ impl HostList {
     fn skippable_after_steps(&self) -> bool {
         !self.has_barrier.load(Ordering::Relaxed)
             && !self.queries.has_work()
-            && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && (!self.may_hold(touched::NAMED) || self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty())
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -8904,6 +8972,7 @@ impl HostList {
             return None;
         }
         let room = len.next_multiple_of(256);
+        self.touch(touched::CARD_CONSTANTS);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
             let buffer = host.uav_buffer(SIZE)?;
@@ -9047,6 +9116,7 @@ impl HostList {
                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
                     if !held_lately(&self.held_lately, copy) {
                         deferred.copies_held.entry(copy).or_insert_with(|| shadow.clone());
+                        self.touch(touched::LATELY);
                         held_now(&self.held_lately, copy);
                     }
                 } else {
@@ -9248,6 +9318,7 @@ impl HostList {
             windows::core::InterfaceRef::from_raw(std::ptr::NonNull::new_unchecked(buffer.as_raw()))
         };
         let host = host()?;
+        self.touch(touched::SCRATCH);
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
@@ -9386,6 +9457,7 @@ impl HostList {
                 }
                 std::collections::hash_map::Entry::Occupied(_) => false,
             };
+            self.touch(touched::LATELY);
             held_now(&self.held_lately, copy);
             first
         };
@@ -9451,6 +9523,7 @@ impl HostList {
         {
             deferred.kept.push(object.clone());
         }
+        self.touch(touched::LATELY);
         self.kept_lately[place_of_64(raw as usize)].store(raw as usize, Ordering::Relaxed);
     }
 
@@ -9569,6 +9642,7 @@ impl HostList {
                         // what the shaders are writing alone); they go up
                         // ahead of the lists.
                         batch.add(&shadow, src, len);
+                        self.touch(touched::CARD_FILLS);
                         self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).push((chunk, at, shadow, from, len as u64));
                         continue;
                     }
