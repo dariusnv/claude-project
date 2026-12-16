@@ -291,37 +291,6 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The field registers' values from the query's getters (`committed`: the committed
-    /// hit's, else the candidate's), in [`sites::Field::slot`] order, in block `c`.
-    fn query_fields(&mut self, c: usize, rq: V, committed: bool) -> Vec<V> {
-        let i32t = self.s.t.i32;
-        // (Candidate / Committed InstanceID, InstanceContributionToHitGroupIndex,
-        // InstanceIndex, GeometryIndex, PrimitiveIndex)
-        let ops: [(u32, u32); 5] = [(202, 208), (214, 215), (201, 207), (203, 209), (204, 210)];
-        let mut out = Vec::with_capacity(ops.len());
-        for (slot, &(candidate, commit)) in ops.iter().enumerate() {
-            let op = if committed { commit } else { candidate };
-            let mut v = self.s.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, op, &[rq]);
-            if slot == 3 {
-                // (the geometry's word holds its index from bit 8)
-                let eight = self.s.m.i32(8);
-                v = self.s.m.bin(c, Bin::Shl, v, eight);
-            }
-            out.push(v);
-        }
-        out
-    }
-
-    /// The triangle's barycentrics (`committed`: the committed hit's), in block `c`.
-    fn query_barycentrics(&mut self, c: usize, rq: V, committed: bool) -> [V; 2] {
-        let f32t = self.s.t.f32;
-        let op = if committed { 194 } else { 193 };
-        let (i, j) = (self.s.m.i8(0), self.s.m.i8(1));
-        let bi = self.s.op(c, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, op, &[rq, i]);
-        let bj = self.s.op(c, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, op, &[rq, j]);
-        [bi, bj]
-    }
-
     /// The hit kind of a triangle hit: 0xFE front face, 0xFF back face.
     fn hit_kind(&mut self, c: usize, front: V) -> V {
         let (f, k) = (self.s.m.i32(0xFE), self.s.m.i32(0xFF));
@@ -343,7 +312,7 @@ impl<'a> Lower<'a> {
             .candidates
             .iter()
             .any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ))
-            .then(|| self.query_barycentrics(c, rq, false));
+            .then(|| query_barycentrics(&mut self.s, c, rq, false));
         let mut regs = Vec::new();
         let mut values = Vec::new();
         for &(reg, meaning) in body.candidates {
@@ -361,7 +330,7 @@ impl<'a> Lower<'a> {
             regs.push(Reg::V(reg));
             values.push((v, zero));
         }
-        for (reg, v) in s.candidate_fields().into_iter().zip(self.query_fields(c, rq, false)) {
+        for (reg, v) in s.candidate_fields().into_iter().zip(query_fields(&mut self.s, c, rq, false)) {
             regs.push(reg);
             values.push((v, zero));
         }
@@ -413,17 +382,26 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(d, pred::EQ, status, one);
-        let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
-        let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
-        let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
-        let fields = self.query_fields(d, rq, true);
-        // (for the samples: the geometry index itself)
-        let geometry = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+        let bary_words = 2 * usize::from(needs_bary);
+        let (after, read) = committed_reads(&mut self.s, d, hit, |s, b| {
+            let t = s.op(b, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+            let front = s.op(b, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
+            let bary = needs_bary.then(|| query_barycentrics(s, b, rq, true));
+            let fields = query_fields(s, b, rq, true);
+            // (for the samples: the geometry index itself)
+            let geometry = s.op(b, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+            let (fls, zero, no_t) = (s.m.bool(false), s.m.i32(0), s.m.f32(0));
+            let mut values = vec![(t, no_t), (front, fls), (geometry, zero)];
+            values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
+            values.extend(fields.iter().map(|&v| (v, zero)));
+            values
+        });
+        self.cur = after;
         let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
-        let mut values = vec![(hit, fls), (t, no_t), (front, fls), (geometry, zero)];
-        values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
-        values.extend(fields.iter().map(|&v| (v, zero)));
+        let mut values = vec![(hit, fls), (read[0], no_t), (read[1], fls), (read[2], zero)];
+        values.extend(read[3..3 + bary_words].iter().map(|&v| (v, no_t)));
+        values.extend(read[3 + bary_words..].iter().map(|&v| (v, zero)));
         let out = self.end_guarded(gate, &values);
         let j = self.cur;
         let (hit, t, front) = (out[0], self.as_int(out[1]), out[2]);
@@ -465,6 +443,62 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+}
+
+/// The field registers' values from the query's getters (`committed`: the committed
+/// hit's, else the candidate's), in [`sites::Field::slot`] order, in block `c`.
+fn query_fields(s: &mut Shader, c: usize, rq: V, committed: bool) -> Vec<V> {
+    let i32t = s.t.i32;
+    // (Candidate / Committed InstanceID, InstanceContributionToHitGroupIndex,
+    // InstanceIndex, GeometryIndex, PrimitiveIndex)
+    let ops: [(u32, u32); 5] = [(202, 208), (214, 215), (201, 207), (203, 209), (204, 210)];
+    let mut out = Vec::with_capacity(ops.len());
+    for (slot, &(candidate, commit)) in ops.iter().enumerate() {
+        let op = if committed { commit } else { candidate };
+        let mut v = s.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, op, &[rq]);
+        if slot == 3 {
+            // (the geometry's word holds its index from bit 8)
+            let eight = s.m.i32(8);
+            v = s.m.bin(c, Bin::Shl, v, eight);
+        }
+        out.push(v);
+    }
+    out
+}
+
+/// The triangle's barycentrics (`committed`: the committed hit's), in block `c`.
+fn query_barycentrics(s: &mut Shader, c: usize, rq: V, committed: bool) -> [V; 2] {
+    let f32t = s.t.f32;
+    let op = if committed { 194 } else { 193 };
+    let (i, j) = (s.m.i8(0), s.m.i8(1));
+    let bi = s.op(c, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, op, &[rq, i]);
+    let bj = s.op(c, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, op, &[rq, j]);
+    [bi, bj]
+}
+
+/// The committed hit's values read in a block of their own that `d` enters only on `hit`:
+/// `read` makes them there, each with the value a miss gives, and the two are joined in the
+/// block returned with them. A query that committed nothing is not asked for a hit's fields.
+fn committed_reads(
+    s: &mut Shader,
+    d: usize,
+    hit: V,
+    read: impl FnOnce(&mut Shader, usize) -> Vec<(V, V)>,
+) -> (usize, Vec<V>) {
+    let (get, join) = (s.m.new_block(), s.m.new_block());
+    s.m.terminate(d, Term::CondBr(hit, get, join));
+    let values = read(s, get);
+    s.m.terminate(get, Term::Br(join));
+    let joined = values
+        .into_iter()
+        .map(|(v, miss)| {
+            let ty = s.m.type_of(v);
+            let phi = s.m.phi(join, ty);
+            s.m.set_phi(phi, vec![(v, get), (miss, d)]);
+            phi
+        })
+        .collect();
+    (join, joined)
 }
 
 /// Emits an inline opaque-only ray query in `block`, returning `(hit, t, join)`.
@@ -531,13 +565,20 @@ fn emit_ray_query(
     // (COMMITTED_TRIANGLE_HIT)
     let hit = s.m.cmp(done, pred::EQ, status, one);
     // (CommittedRayT)
-    let t = needs_t.then(|| s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
-    s.m.terminate(done, Term::Br(join));
+    let (end, t) = if needs_t {
+        let (end, t) = committed_reads(s, done, hit, |s, b| {
+            vec![(s.op(b, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]), no_t)]
+        });
+        (end, t.first().copied())
+    } else {
+        (done, None)
+    };
+    s.m.terminate(end, Term::Br(join));
     let phi = s.m.phi(join, i1);
-    s.m.set_phi(phi, vec![(hit, done), (fls, block)]);
+    s.m.set_phi(phi, vec![(hit, end), (fls, block)]);
     let phi_t = t.map(|t| {
         let phi_t = s.m.phi(join, f32t);
-        s.m.set_phi(phi_t, vec![(t, done), (no_t, block)]);
+        s.m.set_phi(phi_t, vec![(t, end), (no_t, block)]);
         phi_t
     });
     (phi, phi_t, join)
