@@ -629,6 +629,7 @@ impl Module {
                 let mut changed = false;
                 if passes & FOLD != 0 {
                     changed |= self.factor_select_i1();
+                    changed |= self.simplify_select_trees();
                 }
                 changed |= self.merge(passes);
                 if passes & LOADS != 0 {
@@ -649,6 +650,9 @@ impl Module {
                 }
             }
             if passes & FOLD != 0 {
+                if self.fold_simple_diamonds() {
+                    self.merge_linear_blocks();
+                }
                 self.add_zero_to_legacy_muls();
             }
         }
@@ -4110,6 +4114,272 @@ impl Module {
             }
         }
         true
+    }
+
+    /// [`FOLD`], once the rounds are done: a branch whose two arms hold four
+    /// instructions at most between them, none with an effect and none that
+    /// can trap (extracts, casts, compares, selects and arithmetic but
+    /// division: no call, so no wave operation, read or barrier), one of them
+    /// an extract or the branch a test of a value below 0, and lead to one
+    /// join: the arms run in the branching block and the join's values are
+    /// selects on the branch's condition there. Both arms' values are
+    /// computed and the select takes the one the branch would have reached.
+    /// Returns whether one changed. (After Darner 2ddc5c8f, its pass 524288,
+    /// from Vodka's `fold_simple_diamonds`.)
+    fn fold_simple_diamonds(&mut self) -> bool {
+        let mut any = false;
+        for _ in 0..8 {
+            if self.blocks.len() < 3 {
+                break;
+            }
+            let reached = self.reached();
+            let mut ways_in = vec![0usize; self.blocks.len()];
+            for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+                for &to in successors(blk.term).iter() {
+                    ways_in[to] += 1;
+                }
+            }
+            let mut touched = vec![false; self.blocks.len()];
+            let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+            let mut changed = false;
+            for entry in 0..self.blocks.len() {
+                if !reached[entry] || touched[entry] {
+                    continue;
+                }
+                let Some(Term::CondBr(cond, t, f)) = self.blocks[entry].term else {
+                    continue;
+                };
+                if t == f {
+                    continue;
+                }
+                let Some(Term::Br(m)) = self.blocks[t].term else {
+                    continue;
+                };
+                let is_arm = |b: usize| {
+                    b != 0
+                        && b != entry
+                        && b != m
+                        && !touched[b]
+                        && ways_in[b] == 1
+                        && self.blocks[b].phis.is_empty()
+                        && matches!(self.blocks[b].term, Some(Term::Br(x)) if x == m)
+                };
+                if m == 0 || m == entry || touched[m] || !is_arm(t) || !is_arm(f) {
+                    continue;
+                }
+                let pure = |i: &u32| match &self.insts[*i as usize].op {
+                    Op::Extract(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) => true,
+                    Op::Bin(op, ..) => !matches!(op, Bin::SDiv | Bin::UDiv | Bin::URem),
+                    _ => false,
+                };
+                let (tb, fb) = (&self.blocks[t].body, &self.blocks[f].body);
+                if tb.len() + fb.len() > 4 || !tb.iter().all(pure) || !fb.iter().all(pure) {
+                    continue;
+                }
+                let extracts = tb.iter().chain(fb).any(|&i| matches!(self.insts[i as usize].op, Op::Extract(..)));
+                let below_zero = matches!(cond, V::Inst(ci)
+                    if matches!(self.insts[ci as usize].op, Op::Cmp(pred::SLT, _, zero) if self.int_k(zero) == Some((32, 0))));
+                if !extracts && !below_zero {
+                    continue;
+                }
+                // The join's values by the two arms; a value that is not a
+                // number takes no select.
+                let mut pairs = Vec::with_capacity(self.blocks[m].phis.len());
+                let mut joins = true;
+                for &p in &self.blocks[m].phis {
+                    let Op::Phi(inc) = &self.insts[p as usize].op else {
+                        joins = false;
+                        break;
+                    };
+                    let by = |arm: usize| inc.iter().rfind(|&&(_, from)| from == arm).map(|&(v, _)| v);
+                    let (Some(vt), Some(vf)) = (by(t), by(f)) else {
+                        joins = false;
+                        break;
+                    };
+                    let number = matches!(
+                        self.types[self.insts[p as usize].ty.0 as usize],
+                        TypeDef::Int(_) | TypeDef::Float | TypeDef::Double
+                    );
+                    if vt != vf && !number {
+                        joins = false;
+                        break;
+                    }
+                    pairs.push((p, vt, vf));
+                }
+                if !joins {
+                    continue;
+                }
+                let arm_t = std::mem::take(&mut self.blocks[t]);
+                self.blocks[entry].body.extend(arm_t.body);
+                let arm_f = std::mem::take(&mut self.blocks[f]);
+                self.blocks[entry].body.extend(arm_f.body);
+                touched[t] = true;
+                touched[f] = true;
+                let mut left = Vec::new();
+                for (p, vt, vf) in pairs {
+                    let sel = if vt == vf { vt } else { self.select(entry, cond, vt, vf) };
+                    let Op::Phi(inc) = &mut self.insts[p as usize].op else {
+                        unreachable!("a join")
+                    };
+                    inc.retain(|&(_, from)| reached[from] && from != t && from != f);
+                    if inc.is_empty() {
+                        repl[p as usize] = Some(sel);
+                    } else {
+                        inc.push((sel, entry));
+                        left.push(p);
+                    }
+                }
+                self.blocks[m].phis = left;
+                self.blocks[entry].term = Some(Term::Br(m));
+                ways_in[m] = ways_in[m].saturating_sub(1);
+                touched[entry] = true;
+                touched[m] = true;
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+            any = true;
+            if repl.iter().any(Option::is_some) {
+                repl.resize(self.insts.len(), None);
+                for blk in &mut self.blocks {
+                    blk.phis.retain(|&p| repl[p as usize].is_none());
+                    if let Some(Term::CondBr(c, t, f)) = blk.term {
+                        blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                    }
+                }
+                let (blocks, insts) = (&self.blocks, &mut self.insts);
+                for blk in blocks {
+                    for &i in blk.phis.iter().chain(&blk.body) {
+                        map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+                    }
+                }
+            }
+        }
+        any
+    }
+
+    /// [`FOLD`]: `select(c1, select(c2, a, b), b)` is `select(c1 & c2, a, b)`
+    /// and `select(c1, a, select(c2, a, b))` is `select(c1 | c2, a, b)`,
+    /// where nothing else reads the inner select; and what both sides of a
+    /// select share comes out of it, where nothing else reads one of them:
+    /// two selects on one condition with one side the same
+    /// (`select(c, select(d, k, a), select(d, k, b))` is
+    /// `select(d, k, select(c, a, b))`), and an `and` or `or` with one
+    /// operand the same (`select(c, k & a, k & b)` is `k & select(c, a, b)`).
+    /// Returns whether one changed. (After Darner 2ddc5c8f, its pass
+    /// 2097152, from Vodka's `simplify_select_trees`.)
+    fn simplify_select_trees(&mut self) -> bool {
+        let mut any = false;
+        let i1t = self.int(1);
+        for _ in 0..4 {
+            let reached = self.reached();
+            let mut uses = vec![0u32; self.insts.len()];
+            for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+                for &i in blk.phis.iter().chain(&blk.body) {
+                    for_each_operand(&self.insts[i as usize].op, |v| {
+                        if let V::Inst(u) = v {
+                            uses[u as usize] += 1;
+                        }
+                    });
+                }
+                if let Some(Term::CondBr(V::Inst(u), _, _)) = blk.term {
+                    uses[u as usize] += 1;
+                }
+            }
+            let mut changed = false;
+            for b in 0..self.blocks.len() {
+                if !reached[b] || self.blocks[b].body.is_empty() {
+                    continue;
+                }
+                let old = std::mem::take(&mut self.blocks[b].body);
+                let mut body = Vec::with_capacity(old.len());
+                for i in old {
+                    let ty = self.insts[i as usize].ty;
+                    let Op::Select(c, t, f) = self.insts[i as usize].op else {
+                        body.push(i);
+                        continue;
+                    };
+                    // One new instruction before the select (its type and
+                    // what it is), and the select's own new form: which
+                    // kind, with two of its operands.
+                    let mut rewrite: Option<(Ty, Op, u8, V, V)> = None;
+                    if let V::Inst(ti) = t
+                        && uses[ti as usize] == 1
+                        && let Op::Select(c2, a, b2) = self.insts[ti as usize].op
+                        && b2 == f
+                    {
+                        rewrite = Some((i1t, Op::Bin(Bin::And, c, c2), 0, a, f));
+                        uses[ti as usize] = 0;
+                    } else if let V::Inst(fi) = f
+                        && uses[fi as usize] == 1
+                        && let Op::Select(c2, a, b2) = self.insts[fi as usize].op
+                        && a == t
+                    {
+                        rewrite = Some((i1t, Op::Bin(Bin::Or, c, c2), 0, t, b2));
+                        uses[fi as usize] = 0;
+                    } else if let (V::Inst(ti), V::Inst(fi)) = (t, f)
+                        && ti != fi
+                        && (uses[ti as usize] == 1 || uses[fi as usize] == 1)
+                    {
+                        match (&self.insts[ti as usize].op, &self.insts[fi as usize].op) {
+                            (&Op::Select(d1, a1, b1), &Op::Select(d2, a2, b2)) if d1 == d2 && a1 == a2 => {
+                                rewrite = Some((ty, Op::Select(c, b1, b2), 1, d1, a1));
+                            }
+                            (&Op::Select(d1, a1, b1), &Op::Select(d2, a2, b2)) if d1 == d2 && b1 == b2 => {
+                                rewrite = Some((ty, Op::Select(c, a1, a2), 2, d1, b1));
+                            }
+                            (&Op::Bin(op1, a1, b1), &Op::Bin(op2, a2, b2))
+                                if op1 == op2 && matches!(op1, Bin::And | Bin::Or) && self.int_bits(ty).is_some() =>
+                            {
+                                let shared = if a1 == a2 {
+                                    Some((a1, b1, b2))
+                                } else if a1 == b2 {
+                                    Some((a1, b1, a2))
+                                } else if b1 == a2 {
+                                    Some((b1, a1, b2))
+                                } else if b1 == b2 {
+                                    Some((b1, a1, a2))
+                                } else {
+                                    None
+                                };
+                                if let Some((k, o1, o2)) = shared {
+                                    let kind = if op1 == Bin::And { 3 } else { 4 };
+                                    rewrite = Some((ty, Op::Select(c, o1, o2), kind, k, k));
+                                }
+                            }
+                            _ => {}
+                        }
+                        if rewrite.is_some() {
+                            uses[ti as usize] -= 1;
+                            uses[fi as usize] -= 1;
+                        }
+                    }
+                    if let Some((inner_ty, inner_op, kind, x, y)) = rewrite {
+                        let id = self.insts.len() as u32;
+                        self.insts.push(Inst { ty: inner_ty, op: inner_op });
+                        uses.push(1);
+                        body.push(id);
+                        let inner = V::Inst(id);
+                        self.insts[i as usize].op = match kind {
+                            0 => Op::Select(inner, x, y),
+                            1 => Op::Select(x, y, inner),
+                            2 => Op::Select(x, inner, y),
+                            3 => Op::Bin(Bin::And, x, inner),
+                            _ => Op::Bin(Bin::Or, x, inner),
+                        };
+                        changed = true;
+                    }
+                    body.push(i);
+                }
+                self.blocks[b].body = body;
+            }
+            if !changed {
+                break;
+            }
+            any = true;
+        }
+        any
     }
 
     /// [`FOLD`]: a bitcast between `i32` and `f32` of a select nothing else
