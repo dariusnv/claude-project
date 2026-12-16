@@ -11,6 +11,7 @@ mod join_wake;
 mod mips;
 mod mods;
 mod nvprofile;
+mod phases;
 mod pieces;
 mod run;
 mod subrender;

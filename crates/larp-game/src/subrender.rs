@@ -153,22 +153,48 @@ pub struct Particles {
 }
 
 /// The queue the recording threads take a frame's jobs from, a render
-/// phase each.
+/// phase each (`apps/larp` `phases.rs`). The calls beyond `take_lock` and
+/// `record`, the phase's number, the two critical phases and the starting
+/// times are fablinoo/kelvaroq@0.3.1-test.46's
+/// (`crates/kelvaroq-game/data/builds/b99f876b74d4a77f.facts`,
+/// `[subrender.phases]`).
 #[derive(Debug, Clone, Copy)]
 pub struct JobQueue {
     /// Its ring of 128 job pointers (a null one ends a run of jobs), the
-    /// index of the one taken last and the count queued, all under its lock.
+    /// index written last, the index of the one taken last and the count
+    /// queued, all under its lock.
     pub ring: usize,
+    pub write: usize,
     pub read: usize,
     pub count: usize,
+    /// In `frame_run_render_phases`: the render thread's lock of the queue
+    /// after it queued a wave of jobs, and its wake of a recording thread
+    /// for the wave (rcx: the thread's event).
+    pub wave_lock: CallSite,
+    pub wake: CallSite,
     /// In `frame_subrender_worker_main`: the call that locks the queue
     /// before a thread takes its next job, and the call that records the
-    /// job taken (rcx). A job has its phase at +0 and the phase's number
-    /// at +8; a phase has at +0 the address of the count it waits on for
-    /// what it draws to be gathered, or null (below 0: gathered), and its
-    /// function at +8.
+    /// job taken (rcx; rdx and r8 its two contexts). A job has its phase at
+    /// +0; a phase has at +0 the address of the count it waits on for what
+    /// it draws to be gathered, or null (below 0: gathered), its function
+    /// at +8 and its number at `phase_id`.
     pub take_lock: CallSite,
     pub record: CallSite,
+    /// The functions those calls name: the lock `(mutex)`, the event's set
+    /// `(event)` and the job's run `(job, context, async context)`.
+    pub queue_lock: usize,
+    pub set_event: usize,
+    pub run_job: usize,
+    pub phase_id: usize,
+    /// The lights' phase's function, and the ray tracing structures'
+    /// function and number: recorded above the thread's priority.
+    pub lighting: usize,
+    pub rt_bvh: (usize, u32),
+    /// The microseconds a phase is taken to cost until it is measured, by
+    /// function, and by function and number where one function's phases
+    /// differ.
+    pub weights: &'static [(usize, u32)],
+    pub weights_by_id: &'static [(usize, u32, u32)],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -281,10 +307,41 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     track_made: CallSite { rva: 0x48_D881, bytes: [0xE8, 0xFA, 0x2C, 0xAB, 0x05] },
     job_queue: JobQueue {
         ring: 0x9C3_BA30,
+        write: 0x9C3_BE48,
         read: 0x9C3_BE4C,
         count: 0x9C3_BE50,
+        wave_lock: CallSite { rva: 0x43C_3B41, bytes: [0xE8, 0xFA, 0x7A, 0xAD, 0x00] },
+        wake: CallSite { rva: 0x43C_407A, bytes: [0xE8, 0xB1, 0x18, 0xC4, 0xFB] },
         take_lock: CallSite { rva: 0x43C_42AC, bytes: [0xE8, 0x8F, 0x73, 0xAD, 0x00] },
         record: CallSite { rva: 0x43C_430F, bytes: [0xE8, 0x5C, 0x00, 0x00, 0x00] },
+        queue_lock: 0x4E9_B640,
+        set_event: 0x5930,
+        run_job: 0x43C_4370,
+        phase_id: 0x1C,
+        lighting: 0x15B_4AA0,
+        rt_bvh: (0x93_CD10, 78),
+        weights: &[
+            (0x15B_4AA0, 23000),
+            (0x125_8AD0, 10000),
+            (0xF0_8D20, 9500),
+            (0x93_CD10, 7900),
+            (0xDC_0120, 5900),
+            (0xFD_2D80, 5700),
+            (0x4A_DB60, 4100),
+            (0x111_C540, 3700),
+            (0x135_3D40, 3600),
+            (0xD3_AC60, 3400),
+            (0xC0_2530, 3000),
+            (0x130_4DD0, 2800),
+            (0x47_DF60, 2500),
+            (0x11C_E190, 2500),
+            (0x107_CBB0, 2400),
+            (0x115_44B0, 2200),
+            (0x122_D9C0, 2000),
+            (0xD0_1B10, 1900),
+            (0x65_7280, 1400),
+        ],
+        weights_by_id: &[(0x111_C540, 25, 9200), (0x111_C540, 24, 6200), (0x47_DF60, 84, 5500)],
     },
     async_queue: AsyncQueue {
         alloc: Site { rva: 0x247_89AC, old: &[0xB9, 0x60, 0x08, 0x00, 0x00] },

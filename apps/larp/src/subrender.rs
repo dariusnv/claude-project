@@ -47,11 +47,11 @@
 //! the lists in that order whoever recorded them when. The heaviest phase
 //! (the lights) is queued late: a thread began it when the others were
 //! nearly done and recorded alone for half the frame. Each phase's time is
-//! kept, and the two heaviest jobs queued whose phases can start are taken
-//! first ([`take_locked`]).
+//! kept, and the heavy ones that can start are taken first
+//! (`crate::phases`).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
@@ -513,7 +513,8 @@ static RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
 /// recording threads: before that call, the added threads' elements of the
 /// arrays marked so become copies of the build's last one (which no thread
 /// has had for its own yet), their wait semaphores are made, and the
-/// setters start to run for them too.
+/// setters start to run for them too. After every call, the wakes of
+/// recording threads still held for a wave's order are set.
 extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 {
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| {
@@ -540,161 +541,18 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
         live.added_elements(s.wait_semaphores, |element, _| unsafe { (element as *mut usize).write(create(0)) });
         larp_loader::replay_for(live.added);
     });
-    MOVED.store(0, Ordering::Relaxed);
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    let result = original(list, b, c, d);
+    // A wake the wave's order still held (`crate::phases`).
+    crate::phases::set_held_wakes();
+    result
 }
 
 /// The function a direct call of the title's names.
 fn called(base: usize, call: &larp_game::mips::CallSite) -> usize {
     let rel = i32::from_le_bytes([call.bytes[1], call.bytes[2], call.bytes[3], call.bytes[4]]);
     (base + call.rva + 5).wrapping_add_signed(rel as isize)
-}
-
-/// The title's functions the two calls of the job queue's named, and the
-/// queue's ring, index taken last and count.
-struct Jobs {
-    record: usize,
-    lock: usize,
-    ring: usize,
-    read: usize,
-    count: usize,
-}
-
-static JOBS: OnceLock<Jobs> = OnceLock::new();
-
-/// Per render phase, the microseconds a recording thread takes over a job
-/// of it: an average that follows the last eight or so. A phase is known
-/// by its function and its number ([`phase_key`]): several phases have one
-/// number, a 10 ms one and three of 0.03 ms among them, and one function
-/// serves several. An open table, a key's place found from its hash.
-static PHASE_COST: [(AtomicUsize, AtomicU32); 512] = [const { (AtomicUsize::new(0), AtomicU32::new(0)) }; 512];
-
-/// The key of a job's phase: the phase's function, and its number in the
-/// bits above an address.
-///
-/// # Safety
-/// `job` is a job of the title's queue: its phase at +0 (whose function is
-/// at +8) and the phase's number at +8.
-unsafe fn phase_key(job: usize) -> usize {
-    // SAFETY: by contract.
-    unsafe { ((job as *const usize).read() as *const usize).add(1).read() | (((job + 8) as *const u32).read() as usize) << 48 }
-}
-
-/// The time kept for the phase of key `key`, in the table from its first
-/// call on; none if eight places from its hash are other phases'.
-fn phase_cost(key: usize) -> Option<&'static AtomicU32> {
-    let first = key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55;
-    (0..8).find_map(|k| {
-        let (owner, cost) = &PHASE_COST[(first + k) & 511];
-        match owner.compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => Some(cost),
-            Err(other) => (other == key).then_some(cost),
-        }
-    })
-}
-
-/// A job that takes this long (microseconds) or longer is taken before the
-/// lighter ones queued ahead of it.
-const HEAVY_US: u32 = 5000;
-
-/// Jobs moved to the front since `frame_run_render_phases` was called.
-static MOVED: AtomicU32 = AtomicU32::new(0);
-
-/// In place of the call that records the job a recording thread took: the
-/// call, timed for the job's phase.
-extern "system" fn record_job(job: usize, b: usize, c: usize, d: usize) -> u64 {
-    let Some(jobs) = JOBS.get() else { return 0 };
-    // SAFETY: the function the title's call named, and the job it is given.
-    let (original, key): (extern "system" fn(usize, usize, usize, usize) -> u64, usize) = unsafe { (std::mem::transmute(jobs.record), phase_key(job)) };
-    let begun = std::time::Instant::now();
-    let result = original(job, b, c, d);
-    if let Some(cost) = phase_cost(key) {
-        let us = begun.elapsed().as_micros().min(u128::from(u32::MAX / 8)) as u32;
-        let old = cost.load(Ordering::Relaxed);
-        cost.store(if old == 0 { us } else { (old * 7 + us) / 8 }, Ordering::Relaxed);
-    }
-    result
-}
-
-/// In place of the call that locks the queue before a recording thread
-/// takes its next job: the lock, then the heaviest job queued moved to the
-/// front ([`heaviest_first`]), two a frame. The lists are sent in the
-/// order of the queue, so the light jobs that come first in it are left to
-/// the other threads and keep reaching the sender: with every heavy job
-/// first it waited for them and sent the frame's lists late (the source's
-/// measurement: four a frame no better than none).
-extern "system" fn take_locked(lock: usize, b: usize, c: usize, d: usize) -> u64 {
-    let Some(jobs) = JOBS.get() else { return 0 };
-    // SAFETY: the function the title's call named.
-    let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(jobs.lock) };
-    let result = original(lock, b, c, d);
-    // SAFETY: the title's queue, under its lock, just taken.
-    if MOVED.load(Ordering::Relaxed) < 2 && unsafe { heaviest_first(jobs.ring as *mut usize, (jobs.read as *const i32).read(), (jobs.count as *const i32).read()) } {
-        MOVED.fetch_add(1, Ordering::Relaxed);
-    }
-    result
-}
-
-/// Of the `count` jobs queued after index `read` of the 128 at `ring`, up
-/// to the first null (a run's end), the one whose phase takes longest goes
-/// first, if that is [`HEAVY_US`] or more; the others keep their order.
-/// Whether one moved. A phase still waiting for what it draws to be
-/// gathered counts as no time: the thread that took its job would wait
-/// with it; it is looked at again at the next take.
-///
-/// # Safety
-/// `ring` is the queue's ring of 128 job pointers, held under its lock; a
-/// job not null is as [`phase_key`] needs it, and its phase has at +0 the
-/// address of the count it waits on (an i32), or null.
-unsafe fn heaviest_first(ring: *mut usize, read: i32, count: i32) -> bool {
-    let slot = |j: usize| (i64::from(read) + 1 + j as i64).rem_euclid(128) as usize;
-    // SAFETY: by contract.
-    let job = |j: usize| unsafe { ring.add(slot(j)).read() };
-    let cost = |job: usize| {
-        // SAFETY: by contract; the count is the title's, read as it reads it.
-        let (key, waits) = unsafe {
-            let count = ((job as *const *const *const std::sync::atomic::AtomicI32).read()).read();
-            (phase_key(job), !count.is_null() && (*count).load(Ordering::Relaxed) >= 0)
-        };
-        if waits { 0 } else { phase_cost(key).map_or(0, |c| c.load(Ordering::Relaxed)) }
-    };
-    let (mut best, mut most) = (0, 0);
-    for j in 0..count.clamp(0, 128) as usize {
-        let at = job(j);
-        if at == 0 {
-            break;
-        }
-        let c = cost(at);
-        if c > most {
-            (best, most) = (j, c);
-        }
-    }
-    if best == 0 || most < HEAVY_US {
-        return false;
-    }
-    let heavy = job(best);
-    for j in (0..best).rev() {
-        // SAFETY: by contract.
-        unsafe { ring.add(slot(j + 1)).write(job(j)) };
-    }
-    // SAFETY: by contract.
-    unsafe { ring.add(slot(0)).write(heavy) };
-    true
-}
-
-/// Places [`record_job`] and [`take_locked`] in the image at `base`.
-fn jobs_order(s: &'static Subrender, base: usize) -> Result<(), String> {
-    let q = &s.job_queue;
-    JOBS.get_or_init(|| Jobs { record: called(base, &q.record), lock: called(base, &q.take_lock), ring: base + q.ring, read: base + q.read, count: base + q.count });
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`; a call's bytes are compared before they change, and no title
-    // code runs yet.
-    unsafe { larp_loader::call_site(base + q.record.rva, &q.record.bytes, record_job as *const () as usize) }
-        .map_err(|e| format!("the call that records a job at title+{:#x} not replaced: {e}", q.record.rva))?;
-    unsafe { larp_loader::call_site(base + q.take_lock.rva, &q.take_lock.bytes, take_locked as *const () as usize) }
-        .map_err(|e| format!("the job queue's lock call at title+{:#x} not replaced: {e}", q.take_lock.rva))
 }
 
 /// The function of `reset` as it was.
@@ -917,10 +775,14 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         }
     }
 
-    if let Err(e) = place(s, base, tls, threads) {
+    // The order of the phases needs `frame_run_render_phases` detoured, the
+    // last step but two of `place`.
+    let placed = place(s, base, tls, threads);
+    if let Err(e) = &placed {
         tracing::warn!("recording threads: {e}; the title keeps its {BUILT}");
     }
-    if let Err(e) = jobs_order(s, base) {
+    let threads = if placed.is_ok() { threads } else { BUILT };
+    if let Err(e) = crate::phases::install(&s.job_queue, base, threads, RUN_PHASES.load(Ordering::Acquire) != 0) {
         tracing::warn!("recording threads: {e}; they take their jobs in the title's order");
     }
 }
