@@ -130,8 +130,10 @@ pub fn frame_stall_break(blake3_hex: &str, base: usize) {
 /// 2 MiB pages.
 const WC_HEAP: u64 = 0xF000_0000;
 /// The alias pool's pages given to the title in place of the console's
-/// (2 GiB): the title turns the count into bytes in 32 bits.
-const ALIAS_PAGES: u32 = 0x8000;
+/// (just under 4 GiB): the title turns the count into bytes in 32 bits, and
+/// 0xFFFF pages of 64 KiB are the most that fit (fablinoo/kelvaroq@0.3.1-test.46's
+/// default, `crates/kelvaroq-game/src/alias_pool.rs`; 0x8000, 2 GiB, before).
+const ALIAS_PAGES: u32 = 0xFFFF;
 
 /// `xmem_extheap_alloc_vfn` as it was.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
