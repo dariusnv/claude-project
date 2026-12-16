@@ -870,6 +870,9 @@ struct Context {
     feature: Mutex<Option<Arc<Feature>>>,
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
+    /// The last evaluation failed (or no feature was there for it): the
+    /// next starts its history anew.
+    restart: AtomicBool,
     /// What the last feature that could not be made was asked for (render
     /// and output size, auto exposure): not tried again as long as the
     /// title asks the same.
@@ -900,6 +903,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_render: [read(desc, 0x14), read(desc, 0x18)],
         feature: Mutex::new(None),
         dispatches: AtomicU64::new(0),
+        restart: AtomicBool::new(false),
         refused: Mutex::new(None),
     };
     // SAFETY: the title's slot for the context.
@@ -1189,7 +1193,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
-    let reset = read::<u8>(desc, 0x198) != 0;
+    let reset = read::<u8>(desc, 0x198) != 0 || ctx.restart.load(Relaxed) && ctx.restart.swap(false, Relaxed);
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
@@ -1253,9 +1257,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // The context's share of a feature replaced goes outside the lock.
         drop(old);
         let Some(feature) = feature else {
-            if made_here {
-                // A failed creation may have set heaps, a root signature or
-                // a pipeline of NGX's: the title's next draw sets its own.
+            // The frame's own colour in the picture's place
+            // (`crate::nativecolour`).
+            ctx.restart.store(true, Relaxed);
+            let native = crate::nativecolour::record(list, color, out, render, upscale);
+            if native {
+                code = FFX_OK;
+            }
+            if native || made_here {
+                // The pass's state, or what a failed creation may have set
+                // of NGX's (heaps, a root signature, a pipeline): the
+                // title's next draw sets its own.
                 state.after_foreign(list);
             }
             return;
@@ -1374,6 +1386,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         } else {
             once_failed(&EVALUATE_FAILED, "evaluating", result);
+            // The frame's own colour in the picture's place
+            // (`crate::nativecolour`), and the next evaluation's history
+            // begun anew.
+            ctx.restart.store(true, Relaxed);
+            if crate::nativecolour::record(list, color, out, render, upscale) {
+                code = FFX_OK;
+                state.after_foreign(list);
+            }
         }
     });
     code

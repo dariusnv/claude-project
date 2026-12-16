@@ -65,6 +65,7 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+mod nativecolour;
 pub mod reflex;
 mod resethold;
 pub mod regions;
