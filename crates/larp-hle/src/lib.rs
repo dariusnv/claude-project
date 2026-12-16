@@ -28,6 +28,7 @@ pub use larp_gpu::renderer_resetting;
 pub use larp_gpu::cardmem;
 pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
+pub use larp_gpu::overlay;
 pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::reflex;

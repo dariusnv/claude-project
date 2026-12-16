@@ -153,6 +153,36 @@ pub fn note(text: String) {
     });
 }
 
+/// How long the start's warnings show.
+const WARNING_FOR: std::time::Duration = std::time::Duration::from_secs(15);
+/// The frame the start's warnings show from: the title's first frames are
+/// its logos' and a black screen's, some of them seconds long.
+const WARNING_FROM_FRAME: u64 = 120;
+
+/// Shows `lines`, one under the other, where a key's note shows
+/// ([`note`]), for [`WARNING_FOR`] once the title has begun
+/// [`WARNING_FROM_FRAME`] frames: what the start found wrong on this PC
+/// (`apps/larp` `startcheck`). A thread of its own waits for the frames and
+/// takes the lines away; a key's note in that time takes their place.
+pub fn warn_at_start(lines: Vec<String>) {
+    std::thread::spawn(move || {
+        while crate::frame::current() < WARNING_FROM_FRAME {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let columns = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u16;
+        let rows = lines
+            .into_iter()
+            .map(|text| Row { band: Band::Plain, spans: vec![Span { column: 0, text, tone: Tone::Heading }] })
+            .collect();
+        let number = put(Place::Note, Panel { columns, rows });
+        std::thread::sleep(WARNING_FOR);
+        let current = SLOTS[Place::Note as usize].panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(n, _)| *n);
+        if current == Some(number) {
+            take_away(Place::Note);
+        }
+    });
+}
+
 /// Shows no panel in the corner from the next present on.
 pub fn hide() {
     take_away(Place::Corner);
