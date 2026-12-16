@@ -78,6 +78,10 @@ The game has its own hang watchdog. When the game's main loop has not moved on f
 If the game could not set up the default playback device, it keeps running without sound, possibly until the playback device changes or you restart the game. Check the default playback device in Windows' sound settings (setting its spatial sound once, then back to Off, has fixed it), then restart the game.
 
 
+## Two `larp.exe` processes
+
+Windows can have two parts of address randomization (bottom-up and high-entropy ASLR) turned off for the whole system. The game needs them on: without them Windows places its own memory in the low 4 GiB, where part of the game's memory has to be, and a long session can run out of room there. When `larp.exe run --execute` finds either off, it starts itself again with both on and waits. Task Manager then shows two `larp.exe` processes: the one that waits, which uses almost no memory, and the game. Ending the one that waits ends the game too, and its exit code is the game's. If the log has a line that begins with `ASLR: off for this process`, the second start did not work and the game runs without them.
+
 ## Starting over
 
 - Deleting `Larp\cache` is safe: saves are in `Larp\data`. The next start translates and compiles everything again, which takes long.

@@ -100,6 +100,16 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    let cli = Cli::parse();
+    // A game's process needs the host's address randomization on; where
+    // the system has it off, the game runs in a process started again with
+    // it on, and this one only waits for it (`larp_hle::aslr`). Before the
+    // log starts: the process that runs the game writes it.
+    if matches!(cli.command, Command::Run { execute: true, .. })
+        && let Some(code) = larp_hle::aslr::relaunch_if_off()
+    {
+        std::process::exit(code);
+    }
     larp_core::logging::init();
     // The log's queued lines are written before `main` returns.
     struct LogGuard;
@@ -109,7 +119,6 @@ fn main() -> Result<()> {
         }
     }
     let _log = LogGuard;
-    let cli = Cli::parse();
     match cli.command {
         Command::Run {
             exe,

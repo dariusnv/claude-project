@@ -106,6 +106,7 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
     larp_hle::runtime::use_game_priority();
     // What this PC lacks for a session, said in the log and on the screen.
     crate::startcheck::run();
+    larp_hle::aslr::report();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     crate::title_patches::add_loops(&hash, image.base());
