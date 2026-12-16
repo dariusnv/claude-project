@@ -97,10 +97,13 @@
 //   is no float of the program's (0x650), which the host adds with its own denormal handling;
 // - the 4 x F32 type of each typed view and the raw view of the tile records are the translation's.
 // Departure from the console code (issue #2806): the shadow-mask atlas byte is the layer's layout,
-// round(63 sqrt(v)) << 2 | min(class, 3), where the console's is min(class, 3) << 6 | round(63 sqrt(v)), in every
-// store and read of it here; the tiled lighting reads the byte as a plain visibility (byte / 255), which the
-// console's layout breaks into blocks. The other replacements of the same atlas and its two translated writers
-// (e6ac855a4cddb16d and eb9a057a81d18c42, crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
+// round(63 v) << 2 | min(class, 3), where the console's is min(class, 3) << 6 | round(63 sqrt(v)), in every store
+// and read of it here; the tiled lighting reads the byte as a plain visibility (byte / 255) and multiplies the
+// light by it, which the console's bit order breaks into blocks and a stored root brightens (a pixel a quarter
+// visible would be lit at a half). So a store here leaves the console's sqrt out, and a read takes the stored
+// value as the visibility and its sqrt (`_<n>_stored`) where the console's code has the root. The other
+// replacements of the same atlas and its two translated writers (e6ac855a4cddb16d and eb9a057a81d18c42,
+// crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
 
 #include "view_heap_layout.hlsli"
 
@@ -215,8 +218,9 @@ void comp_main()
         uint _401 = asuint(heap_Texture2D_float4(min(tl_1_128, NULL_SLOT)).Load(int3(uint2(_328 | _83, _329 + _78), 0u)).x);
         float _406 = float((_401 >> 2u) & 255u);
         precise float _410 = 0.01587301678955554962158203125f * _406;
-        float _413 = (_406 == 0.0f) ? 0.0f : _410;
-        precise float _415 = _413 * _413;
+        float _413_stored = (_406 == 0.0f) ? 0.0f : _410;
+        float _413 = sqrt(_413_stored);
+        precise float _415 = _413_stored;
         _419 = asuint(_415);
         _420 = asuint(_413);
         _421 = asuint(float((_401 & 3u) & 255u));
@@ -417,7 +421,7 @@ void comp_main()
     uint _1055 = _926 ? (_329 + _78) : _179;
     uint _1058 = _926 ? uint(asfloat(_926 ? asuint(_944) : _929)) : _929;
     uint _1066 = _926 ? ((3u < _1058) ? 3u : _1058) : _929;
-    uint _1071 = ((_926 ? uint(asfloat(_926 ? asuint(mad(63.0f, asfloat(_926 ? asuint(sqrt(asfloat(_939))) : _930), 0.5f)) : _930)) : _930) << 2u) | _1066;
+    uint _1071 = ((_926 ? uint(asfloat(_926 ? asuint(mad(63.0f, asfloat(_926 ? _939 : _930), 0.5f)) : _930)) : _930) << 2u) | _1066;
     uint _1072 = _926 ? _1071 : _73;
     uint _1075 = _926 ? ((_78 + (_926 ? (_73 << 3u) : _483)) << 2u) : _930;
     uint _1077 = _926 ? (_328 | _83) : _483;
@@ -530,8 +534,9 @@ void comp_main()
         uint _1442 = _1439 & 3u;
         float _1444 = float((_1439 >> 2u) & 255u);
         precise float _1448 = 0.01587301678955554962158203125f * _1444;
-        float _1450 = (_1444 == 0.0f) ? 0.0f : _1448;
-        precise float _1452 = _1450 * _1450;
+        float _1450_stored = (_1444 == 0.0f) ? 0.0f : _1448;
+        float _1450 = sqrt(_1450_stored);
+        precise float _1452 = _1450_stored;
         _1456 = _1442;
         _1457 = asuint(_1450);
         _1458 = asuint(float(_1442 & 255u));
@@ -661,8 +666,9 @@ void comp_main()
         uint _1908 = _1905 & 3u;
         float _1910 = float((_1905 >> 2u) & 255u);
         precise float _1914 = 0.01587301678955554962158203125f * _1910;
-        float _1916 = (_1910 == 0.0f) ? 0.0f : _1914;
-        precise float _1918 = _1916 * _1916;
+        float _1916_stored = (_1910 == 0.0f) ? 0.0f : _1914;
+        float _1916 = sqrt(_1916_stored);
+        precise float _1918 = _1916_stored;
         _1922 = _1908;
         _1923 = asuint(_1916);
         _1924 = asuint(float(_1908 & 255u));
@@ -787,8 +793,9 @@ void comp_main()
         uint _2370 = _2367 & 3u;
         float _2372 = float((_2367 >> 2u) & 255u);
         precise float _2376 = 0.01587301678955554962158203125f * _2372;
-        float _2378 = (_2372 == 0.0f) ? 0.0f : _2376;
-        precise float _2380 = _2378 * _2378;
+        float _2378_stored = (_2372 == 0.0f) ? 0.0f : _2376;
+        float _2378 = sqrt(_2378_stored);
+        precise float _2380 = _2378_stored;
         _2384 = _2370;
         _2385 = asuint(_2378);
         _2386 = asuint(float(_2370 & 255u));
@@ -913,8 +920,9 @@ void comp_main()
         uint _2832 = _2829 & 3u;
         float _2834 = float((_2829 >> 2u) & 255u);
         precise float _2838 = 0.01587301678955554962158203125f * _2834;
-        float _2840 = (_2834 == 0.0f) ? 0.0f : _2838;
-        precise float _2842 = _2840 * _2840;
+        float _2840_stored = (_2834 == 0.0f) ? 0.0f : _2838;
+        float _2840 = sqrt(_2840_stored);
+        precise float _2842 = _2840_stored;
         _2846 = _2832;
         _2847 = asuint(_2840);
         _2848 = asuint(float(_2832 & 255u));
@@ -1039,8 +1047,9 @@ void comp_main()
         uint _3295 = _3292 & 3u;
         float _3297 = float((_3292 >> 2u) & 255u);
         precise float _3301 = 0.01587301678955554962158203125f * _3297;
-        float _3303 = (_3297 == 0.0f) ? 0.0f : _3301;
-        precise float _3305 = _3303 * _3303;
+        float _3303_stored = (_3297 == 0.0f) ? 0.0f : _3301;
+        float _3303 = sqrt(_3303_stored);
+        precise float _3305 = _3303_stored;
         _3309 = _3295;
         _3310 = asuint(_3303);
         _3311 = asuint(float(_3295 & 255u));
@@ -1167,8 +1176,9 @@ void comp_main()
         uint _3759 = _3756 & 3u;
         float _3761 = float((_3756 >> 2u) & 255u);
         precise float _3765 = 0.01587301678955554962158203125f * _3761;
-        float _3767 = (_3761 == 0.0f) ? 0.0f : _3765;
-        precise float _3769 = _3767 * _3767;
+        float _3767_stored = (_3761 == 0.0f) ? 0.0f : _3765;
+        float _3767 = sqrt(_3767_stored);
+        precise float _3769 = _3767_stored;
         _3773 = _3759;
         _3774 = asuint(_3767);
         _3775 = asuint(float(_3759 & 255u));
@@ -1291,8 +1301,9 @@ void comp_main()
         uint _4221 = _4218 & 3u;
         float _4223 = float((_4218 >> 2u) & 255u);
         precise float _4227 = 0.01587301678955554962158203125f * _4223;
-        float _4229 = (_4223 == 0.0f) ? 0.0f : _4227;
-        precise float _4231 = _4229 * _4229;
+        float _4229_stored = (_4223 == 0.0f) ? 0.0f : _4227;
+        float _4229 = sqrt(_4229_stored);
+        precise float _4231 = _4229_stored;
         _4235 = _4221;
         _4236 = asuint(_4229);
         _4237 = asuint(float(_4221 & 255u));
@@ -1413,8 +1424,9 @@ void comp_main()
         uint _4668 = _4665 & 3u;
         float _4670 = float((_4665 >> 2u) & 255u);
         precise float _4674 = 0.01587301678955554962158203125f * _4670;
-        float _4676 = (_4670 == 0.0f) ? 0.0f : _4674;
-        precise float _4677 = _4676 * _4676;
+        float _4676_stored = (_4670 == 0.0f) ? 0.0f : _4674;
+        float _4676 = sqrt(_4676_stored);
+        precise float _4677 = _4676_stored;
         _4681 = _4668;
         _4682 = asuint(float(_4668 & 255u));
         _4683 = asuint(_4677);
@@ -1561,7 +1573,7 @@ void comp_main()
     uint _5351 = _4915 ? asuint(_5349) : _4854;
     precise float _5357 = 0.5f + asfloat(_1103 ? (_4852 ? _1077 : (_1103 ? asuint((_4839 || (_4845 == 0.0f)) ? 0.0f : _4846) : _4805)) : _4805);
     uint _5371 = _1103 ? ((_926 ? false : (0.0f == asfloat(_4826))) ? 0u : (_1103 ? uint(asfloat(_1103 ? asuint(_5357) : _5351)) : _5351)) : _5351;
-    uint _5379 = ((_1103 ? uint(asfloat(_1103 ? asuint(mad(63.0f, asfloat(_1103 ? asuint(sqrt(asfloat(_5351))) : _5305), 0.5f)) : _5305)) : _5305) << 2u) | (_1103 ? ((3u < _5371) ? 3u : _5371) : _5351);
+    uint _5379 = ((_1103 ? uint(asfloat(_1103 ? asuint(mad(63.0f, asfloat(_1103 ? _5351 : _5305), 0.5f)) : _5305)) : _5305) << 2u) | (_1103 ? ((3u < _5371) ? 3u : _5371) : _5351);
     if (_1103)
     {
         heap_RWTexture2D_float4(min(tl_1_288, NULL_SLOT))[uint2(_1103 ? (_328 | _1079) : _328, _1103 ? (_1078 + _1080) : _5351)] = float4(asfloat(_1103 ? _5379 : _5305), asfloat(_1103 ? _5379 : _1080), asfloat(_1103 ? _5379 : _1079), asfloat(_1103 ? _5379 : _1078));

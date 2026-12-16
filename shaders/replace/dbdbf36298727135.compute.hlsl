@@ -49,10 +49,13 @@
 //
 // 7ae3094cbc131d25: the content hash of the patched program the starting text is the translation of.
 // Departure from the console code (issue #2806): the shadow-mask atlas byte is the layer's layout,
-// round(63 sqrt(v)) << 2 | min(class, 3), where the console's is min(class, 3) << 6 | round(63 sqrt(v)), in every
-// store and read of it here; the tiled lighting reads the byte as a plain visibility (byte / 255), which the
-// console's layout breaks into blocks. The other replacements of the same atlas and its two translated writers
-// (e6ac855a4cddb16d and eb9a057a81d18c42, crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
+// round(63 v) << 2 | min(class, 3), where the console's is min(class, 3) << 6 | round(63 sqrt(v)), in every store
+// and read of it here; the tiled lighting reads the byte as a plain visibility (byte / 255) and multiplies the
+// light by it, which the console's bit order breaks into blocks and a stored root brightens (a pixel a quarter
+// visible would be lit at a half). So a store here leaves the console's sqrt out, and a read takes the stored
+// value as the visibility and its sqrt (`_<n>_stored`) where the console's code has the root. The other
+// replacements of the same atlas and its two translated writers (e6ac855a4cddb16d and eb9a057a81d18c42,
+// crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
 
 #include "view_heap_layout.hlsli"
 
@@ -7691,8 +7694,9 @@ void comp_main()
                                 uint _31236 = asuint(heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_106 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2((((_30982 ^ 4u) + 4u) * (_31175 - (_31226 * _31196))) + (7u & _31071), (_31226 << 3u) + _31110), 0u)).x);
                                 float _31241 = float((_31236 >> 2u) & 255u);
                                 precise float _31245 = 0.01587301678955554962158203125f * _31241;
-                                float _31248 = (_31241 == 0.0f) ? 0.0f : _31245;
-                                precise float _31249 = _31248 * _31248;
+                                float _31248_stored = (_31241 == 0.0f) ? 0.0f : _31245;
+                                float _31248 = sqrt(_31248_stored);
+                                precise float _31249 = _31248_stored;
                                 _35451 = asuint((_31248 == 0.0f) ? 0.0f : _31249);
                                 _35452 = asuint(float((_31236 & 3u) & 255u));
                             }
@@ -8015,8 +8019,9 @@ void comp_main()
                                 uint _32105 = asuint(heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_106 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2((((_31858 ^ 4u) + 4u) * (_32044 - (_32095 * _32065))) + (7u & _31946), (_32095 << 3u) + _31984), 0u)).x);
                                 float _32110 = float((_32105 >> 2u) & 255u);
                                 precise float _32114 = 0.01587301678955554962158203125f * _32110;
-                                float _32116 = (_32110 == 0.0f) ? 0.0f : _32114;
-                                precise float _32117 = _32116 * _32116;
+                                float _32116_stored = (_32110 == 0.0f) ? 0.0f : _32114;
+                                float _32116 = sqrt(_32116_stored);
+                                precise float _32117 = _32116_stored;
                                 _35449 = asuint(float((_32105 & 3u) & 255u));
                                 _35450 = asuint((_32116 == 0.0f) ? 0.0f : _32117);
                             }
@@ -8452,7 +8457,7 @@ void comp_main()
                     uint _33744 = (_33708 <= WaveReadLaneFirst(_33736 ? (_33735 - _33708) : _33735)) ? (_33738 + 1u) : _33738;
                     uint _33747 = (_33744 << 3u) + _230;
                     uint _33750 = (((4u & (~(_149 << 2u))) + 4u) * (_33683 - (_33744 * _33708))) + _409;
-                    float _33751 = asfloat((uint(mad(63.0f, sqrt((_33660 == 0.0f) ? 0.0f : _33668), 0.5f)) << 2u) | ((3u < _33678) ? 3u : _33678));
+                    float _33751 = asfloat((uint(mad(63.0f, (_33660 == 0.0f) ? 0.0f : _33668, 0.5f)) << 2u) | ((3u < _33678) ? 3u : _33678));
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33665 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_33750, _33747)] = _33751.xxxx;
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33675 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_33750, _33747)] = _33751.xxxx;
                 }
@@ -8476,7 +8481,7 @@ void comp_main()
                     uint _33841 = (_33805 <= WaveReadLaneFirst(_33833 ? (_33832 - _33805) : _33832)) ? (_33835 + 1u) : _33835;
                     uint _33844 = (_33841 << 3u) + _230;
                     uint _33847 = (((4u & (~(_149 << 2u))) + 4u) * (_33683 - (_33841 * _33805))) + (1u | _409);
-                    float _33848 = asfloat((uint(mad(63.0f, sqrt((_33772 == 0.0f) ? 0.0f : _33774), 0.5f)) << 2u) | ((3u < _33779) ? 3u : _33779));
+                    float _33848 = asfloat((uint(mad(63.0f, (_33772 == 0.0f) ? 0.0f : _33774, 0.5f)) << 2u) | ((3u < _33779) ? 3u : _33779));
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33665 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_33847, _33844)] = _33848.xxxx;
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33675 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_33847, _33844)] = _33848.xxxx;
                 }
