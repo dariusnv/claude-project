@@ -4988,6 +4988,22 @@ pub(super) fn with_made<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+thread_local! {
+    /// See [`with_exact_first_lane`].
+    static EXACT_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with a first-lane read where not every lane runs refused (the block noted for
+/// [`take_needs`]) and not given the host wave's own first lane: the forms that have every
+/// lane there, or take the branches around it by the whole console wave, then give the
+/// console wave's first lane. Asked for per program (`super::by_hash`).
+pub(super) fn with_exact_first_lane<R>(f: impl FnOnce() -> R) -> R {
+    let was = EXACT_FIRST.replace(true);
+    let r = f();
+    EXACT_FIRST.set(was);
+    r
+}
+
 /// Whether [`with_made`] holds on this thread.
 pub(super) fn made_on() -> bool {
     MADE.get()
@@ -13887,6 +13903,10 @@ impl<'a> Lower<'a> {
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
                 let r = if halves && !alike {
                     if !self.all_lanes(self.cur_ir) {
+                        if EXACT_FIRST.get() {
+                            need(self.cur_ir);
+                            return Err("a first-lane read where not every lane runs");
+                        }
                         // shortcut: this takes the host wave's own first lane, exact when
                         // the value is the same in every lane of the console wave (the
                         // ray-tracing builder's scans read a sum of scalars this way, inside

@@ -302,6 +302,16 @@ pub(super) fn wave_skips() -> bool {
     wave_skips_of(HASH.get())
 }
 
+/// Programs whose first-lane reads where not every lane runs are not given the host wave's own
+/// first lane while a form of the program gives the console wave's
+/// (`lower::with_exact_first_lane`).
+const EXACT_FIRST_LANE: &[u64] = include!("by_hash/exact_first_lane.rs");
+
+/// Whether the program of hash `h` is one of [`EXACT_FIRST_LANE`].
+pub(super) fn exact_first_lane_of(h: u64) -> bool {
+    EXACT_FIRST_LANE.contains(&h)
+}
+
 /// The reads of one program that count only where a ray was written (`ray_id_reads.rs`):
 /// the code offset of its ray-ID read, the ID of a ray that missed, and the code offsets of
 /// the image loads that give zeros where the ID at their texel is that one.
@@ -736,6 +746,9 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
     }
     if wave_skips_of(h) {
         f.u64(16);
+    }
+    if exact_first_lane_of(h) {
+        f.u64(17);
     }
     f.u64(100);
     f.u64(101);

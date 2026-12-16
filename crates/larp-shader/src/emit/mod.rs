@@ -508,7 +508,15 @@ fn emit_forms(
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
     SPLIT_COUNTER_FORMS.with_borrow_mut(Vec::clear);
-    let taken = tried_forms(c, native, p, st, io, res)?;
+    // A program named in [`by_hash`]: first with its first-lane reads where not every lane
+    // runs refused, so that a form which gives them the console wave's first lane is taken;
+    // as every other program (the host wave's own first lane there) where no form does.
+    let exact = by_hash::exact_first_lane_of(by_hash::hash(c))
+        .then(|| lower::with_exact_first_lane(|| tried_forms(c, native, p, st, io, res)));
+    let taken = match exact {
+        Some(Ok(exact)) => exact,
+        _ => tried_forms(c, native, p, st, io, res)?,
+    };
     let split_counters = SPLIT_COUNTER_FORMS.with_borrow(|all| all.iter().any(|d| taken.dxil.get(4..20) == Some(&d[..])));
     if !split_counters || by_hash::rule(c).is_some() || moves_lanes(p) {
         return Ok(taken);
