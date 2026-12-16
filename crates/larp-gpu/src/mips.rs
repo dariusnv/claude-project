@@ -2566,12 +2566,16 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     };
     let read = crate::host::host()
         .zip(hosted.made())
-        .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
+        .and_then(|(host, texture)| {
+            // Packed straight from the mapping: one copy of the level less on this thread.
+            // SAFETY: the read-back buffer's bytes hold each footprint.
+            host.read_now(texture, &plan.parts, plan.total, |bytes| unsafe {
+                tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes)
+            })
+        });
     let Some(bytes) = read else {
         return None;
     };
-    // SAFETY: the read-back buffer's bytes hold each footprint.
-    let bytes = unsafe { tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
     Some(plan.image(bytes))
 }
 
@@ -2702,7 +2706,14 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
     let mut out = Vec::with_capacity(parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum());
     for (_, f) in parts {
         let pitch = f.Footprint.RowPitch as usize;
-        for row in 0..f.Footprint.Depth as usize * rows {
+        let all = f.Footprint.Depth as usize * rows;
+        if pitch == row_bytes {
+            // No padding between the rows: the piece is one run.
+            // SAFETY: the caller's.
+            out.extend_from_slice(unsafe { std::slice::from_raw_parts(base.add(f.Offset as usize), all * row_bytes) });
+            continue;
+        }
+        for row in 0..all {
             // SAFETY: the caller's.
             let from = unsafe { std::slice::from_raw_parts(base.add(f.Offset as usize + row * pitch), row_bytes) };
             out.extend_from_slice(from);

@@ -6469,15 +6469,17 @@ impl Host {
     /// from the buffer's start; `total` its bytes), on the graphics queue
     /// behind everything sent to it so far, with a list, a fence and an
     /// event of the layer's own (one such read at a time), and waits for it:
-    /// the buffer's bytes. The layer's fences and submission numbers are
+    /// what `with` makes of the buffer's bytes while they are mapped (no copy of the whole
+    /// buffer is made for it). The layer's fences and submission numbers are
     /// not touched; the card's clock hears of the list as of any of ours.
     /// For `crate::mips::level_image`, on the thread that asks.
-    pub(crate) fn read_now(
+    pub(crate) fn read_now<R>(
         &self,
         texture: &ID3D12Resource,
         parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
         total: u64,
-    ) -> Option<Vec<u8>> {
+        with: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
         struct Own {
             list: Prelude,
             fence: ID3D12Fence,
@@ -6536,15 +6538,21 @@ impl Host {
         }
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: 0, End: total as usize };
-        let written = D3D12_RANGE::default();
+        /// Unmaps with nothing written, also where `with` unwinds.
+        struct Mapped<'a>(&'a ID3D12Resource);
+        impl Drop for Mapped<'_> {
+            fn drop(&mut self) {
+                let written = D3D12_RANGE::default();
+                // SAFETY: mapped by the maker of this guard.
+                unsafe { self.0.Unmap(0, Some(&raw const written)) };
+            }
+        }
         // SAFETY: a read-back buffer of `total` bytes the card has written
-        // and finished with; mapped for reading, copied, unmapped with
-        // nothing written.
+        // and finished with; mapped for reading until the guard drops, after `with`.
         unsafe {
             buffer.Map(0, Some(&raw const read), Some(&mut data)).ok()?;
-            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), total as usize).to_vec();
-            buffer.Unmap(0, Some(&raw const written));
-            Some(bytes)
+            let _mapped = Mapped(&buffer);
+            Some(with(std::slice::from_raw_parts(data.cast::<u8>(), total as usize)))
         }
     }
 
