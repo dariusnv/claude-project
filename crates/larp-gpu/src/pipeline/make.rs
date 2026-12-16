@@ -82,8 +82,10 @@ struct LruEntry {
 
 static LRU_ENTRIES: Mutex<Vec<LruEntry>> = Mutex::new(Vec::new());
 
-/// The most graphics pipelines kept before the coldest go (the owner's
-/// machine has 32 GiB of RAM).
+/// The most graphics pipelines draws have asked for that are kept before
+/// the coldest go (the owner's machine has 32 GiB of RAM). More than the
+/// runs have drawn with so far (5,556 in `drawn-pipelines.txt`), so none
+/// goes in play: one let go is made again and waited for at its next draw.
 const LRU_MAX_GRAPHICS_PSOS: usize = 8192;
 
 fn lru_record(p: &Arc<Pending>, frame: u64) {
@@ -354,7 +356,7 @@ impl Pending {
         // A draw that asked meanwhile still wins under the queue lock in release_if_unasked.
         let keep_finished = compute
             || (made.is_some()
-                && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard));
+                && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, lru_trim));
         let kept = made.is_none() || !self.release_if_unasked(keep_finished);
         // A worker binds a graphics pipeline it keeps on its own list before
         // any draw can have it, so the driver's work at a pipeline's first
@@ -437,18 +439,13 @@ pub(crate) fn key_of_described<'a>(
     key.finalize().to_hex()[..32].to_owned()
 }
 
-/// Stop retaining additional previously-drawn graphics pipelines once Windows
-/// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
-const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
-const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
 static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
+/// Never set: nothing stores to it (the commit headroom only cut the cache
+/// of drawn pipelines, [`lru_trim`], and does not any
+/// more), so what it guards is always kept.
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
-
-fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
-    headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
-}
 
 /// Count only candidates subject to the commit guard. An ordinary draw on every
 /// stride boundary of the overall graphics counter used to suppress every
@@ -469,22 +466,29 @@ fn retain_built_graphics(
     !low.load(Ordering::Relaxed)
 }
 
-fn refresh_drawn_commit_guard() {
-    let commit_low = SystemCommit::sample().is_some_and(|commit| drawn_commit_headroom_low(commit.headroom()));
-    let ram_low = !crate::host::host_ram_ok_for(crate::ahead::available_ram());
-    let frame = crate::frame::current();
-    if commit_low || ram_low {
-        lru_evict_cold(1024, frame);
-    } else {
-        lru_evict_cold(LRU_MAX_GRAPHICS_PSOS, frame);
-    }
+/// Lets the coldest drawn pipelines go past [`LRU_MAX_GRAPHICS_PSOS`].
+///
+/// Not fewer when memory is short. This cut the kept ones to 1,024 while
+/// the Windows commit headroom was under 4 GiB or free RAM under the host's
+/// floor, at every 64th kept making and, with the headroom low, every 30 s
+/// from the progress thread. In play that headroom is low on the owner's
+/// PC (the cut first ran at 240 s and at 360 s of two sessions, on the
+/// 30 s step), and a scene draws with more than 1,024: every pipeline not
+/// drawn for 120 frames was let go, the next turn of the camera asked for
+/// it again, a worker made it again from its blob and the draw waited (285
+/// waits a minute of about 5 ms, 44,680 in a session that drew with 5,556
+/// pipelines), and each 64 of those makings ran the cut again. It freed
+/// nothing for longer than that: what a session draws is kept from the
+/// next start on anyway ([`drawn_before`]).
+fn lru_trim() {
+    lru_evict_cold(LRU_MAX_GRAPHICS_PSOS, crate::frame::current());
 }
 
 fn drawn_before(key: &str) -> bool {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     DRAWN
         .get_or_init(|| {
-            refresh_drawn_commit_guard();
+            lru_trim();
             super::created::drawn()
         })
         .contains(key)
@@ -527,7 +531,7 @@ fn forget_described() {
 
 /// Whether a quad mask variant is kept resident once made: yes, unless the
 /// Windows commit headroom fell below the drawn-pipeline floor
-/// ([`refresh_drawn_commit_guard`]), which pauses this retention as it does
+/// ([`DRAWN_COMMIT_LOW`], which nothing sets), which pauses this retention as it does
 /// the drawn pipelines'.
 fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
     kept_under_commit_guard(is_quad_variant, commit_low)
@@ -535,7 +539,7 @@ fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
 
 /// Whether a pipeline `wanted` resident is kept: not while the Windows
 /// commit headroom is below the drawn-pipeline floor
-/// ([`refresh_drawn_commit_guard`]). The one guard of the quad mask variants
+/// ([`DRAWN_COMMIT_LOW`], which nothing sets). The one guard of the quad mask variants
 /// ([`keeps_quad_variant`]).
 fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
     wanted && !commit_low
@@ -1049,7 +1053,7 @@ fn world_load_admits(p: &Pending) -> bool {
     }
     let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
     if WORLD_LOAD_MARKED.load(Ordering::Relaxed).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
-        refresh_drawn_commit_guard();
+        lru_trim();
     }
     if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
         return false;
@@ -1208,15 +1212,8 @@ fn progress() {
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
-        let mut last_commit_sample = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            if last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL {
-                last_commit_sample = Instant::now();
-                if SystemCommit::sample().is_some_and(|commit| drawn_commit_headroom_low(commit.headroom())) {
-                    refresh_drawn_commit_guard();
-                }
-            }
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
