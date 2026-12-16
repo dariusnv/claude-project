@@ -66,6 +66,17 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Across crates: every title call enters `larp-hle` and crosses into
-# `larp-gpu`, and without this nothing is inlined over that line.
+# Across crates and modules, as one code-generation unit: every title call
+# enters `larp-hle` and crosses into `larp-gpu`, and without this nothing is
+# inlined over that line. Fat rather than thin, and one unit rather than 16,
+# lets the whole layer be optimised together; the build is slower for it.
+lto = "fat"
+codegen-units = 1
+
+# Release as it was built before (thin LTO, 16 units), for a quick optimised
+# build while working: `cargo build --profile fast --locked`. Its output goes
+# to `target/fast`; what is installed and measured is the release build.
+[profile.fast]
+inherits = "release"
 lto = "thin"
+codegen-units = 16
