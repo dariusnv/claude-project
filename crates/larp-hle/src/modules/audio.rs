@@ -1076,7 +1076,7 @@ fn wake_decoder() {
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
             .spawn(move || {
-                let mut task = super::realtime::decoder();
+                let mut task = super::realtime::decoder("the XMA decoder");
                 flush_denormals();
                 let mut busy = Vec::new();
                 loop {

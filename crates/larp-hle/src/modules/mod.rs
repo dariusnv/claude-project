@@ -16,6 +16,7 @@ pub mod kernel;
 pub mod lifecycle;
 pub mod media;
 pub mod net;
+mod offload;
 pub mod placement;
 mod realtime;
 pub mod speech;

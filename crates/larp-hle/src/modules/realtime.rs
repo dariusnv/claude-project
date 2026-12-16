@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The audio threads in the host's multimedia scheduling (MMCSS), task
-//! "Pro Audio": the XMA decoder of ours ([`decoder`]) and the title's mixer,
+//! "Pro Audio": the decoding threads of ours ([`decoder`]) and the title's mixer,
 //! the thread that takes the decoder's output out of the rings
 //! ([`mixer_consume`]). A member of the task keeps its turn when every
 //! processor is busy with recording, pipelines and streaming, which a plain
@@ -306,15 +306,16 @@ impl Task {
     }
 }
 
-/// Puts the calling thread, the XMA decoder, in the task at time critical.
+/// Puts the calling thread, a decoding thread of ours named `who` (the XMA
+/// decoder, a thread of `super::offload`), in the task at time critical.
 /// The caller keeps the task and calls [`Task::retry`] on its rounds.
-pub(super) fn decoder() -> Task {
+pub(super) fn decoder(who: &'static str) -> Task {
     let protected = admission(Role::Decoder) == Admission::Protected;
     if !protected {
         // SAFETY: this thread's own priority.
         unsafe { SetThreadPriority(GetCurrentThread(), TIME_CRITICAL) };
     }
-    Task::new("the XMA decoder", Role::Decoder, protected)
+    Task::new(who, Role::Decoder, protected)
 }
 
 thread_local! {
