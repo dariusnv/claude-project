@@ -286,6 +286,13 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
     let p = crate::spill::build(&native)?;
+    // The scalar part of its skipped regions in front of their branches, for the programs
+    // `by_hash::WAVE_SKIPS` names ([`crate::wave_skip`]).
+    let p = if by_hash::wave_skips_of(by_hash::hash(&c)) {
+        crate::wave_skip::applied(p, native.stage)
+    } else {
+        p
+    };
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
     if let Some(q) = sites::substituted(&c, &native, &p) {

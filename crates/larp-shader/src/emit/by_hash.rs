@@ -287,6 +287,21 @@ pub(super) fn enter_hash(hash: u64) -> EnteredHash {
     EnteredHash(HASH.replace(hash))
 }
 
+/// Programs whose regions behind an `s_cbranch_execz` run their scalar part for the wave
+/// (`crate::wave_skip`): the scalar loads of such a region are made where any lane of the
+/// host wave goes into it, not behind each lane's own test.
+const WAVE_SKIPS: &[u64] = include!("by_hash/wave_skips.rs");
+
+/// Whether the program of hash `h` is one of [`WAVE_SKIPS`].
+pub(super) fn wave_skips_of(h: u64) -> bool {
+    WAVE_SKIPS.contains(&h)
+}
+
+/// Whether the program being emitted on this thread is one of [`WAVE_SKIPS`].
+pub(super) fn wave_skips() -> bool {
+    wave_skips_of(HASH.get())
+}
+
 /// The reads of one program that count only where a ray was written (`ray_id_reads.rs`):
 /// the code offset of its ray-ID read, the ID of a ray that missed, and the code offsets of
 /// the image loads that give zeros where the ID at their texel is that one.
@@ -718,6 +733,9 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
         for &r in reads {
             f.usize(r);
         }
+    }
+    if wave_skips_of(h) {
+        f.u64(16);
     }
     f.u64(100);
     f.u64(101);

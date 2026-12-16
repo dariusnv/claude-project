@@ -1037,6 +1037,8 @@ struct Lower<'a> {
     ways: Vec<Option<crate::ir::Way>>,
     /// Per branch of `left` asked so far: [`Gone`].
     gone: HashMap<usize, Gone>,
+    /// [`Self::wave_skip_vote`], per block closed by the branch.
+    voted: HashMap<usize, V>,
     /// The branches of `left` (by block) where the whole thread group answers together.
     ask: &'a HashSet<usize>,
     /// The branches of `left` (by block) behind which a lane leaves loops only with its
@@ -5795,6 +5797,7 @@ impl<'a> Lower<'a> {
             inner: vec![None; p.blocks.len()],
             ways: Vec::new(),
             gone: HashMap::new(),
+            voted: HashMap::new(),
             ask,
             together,
             wavewise,
@@ -8749,6 +8752,39 @@ impl<'a> Lower<'a> {
 
     /// Opens a [`Span`] at the current block unless one is open: `live` is "the wave is
     /// not gone".
+    /// For a scalar load that [`crate::wave_skip::applied`] moved in front of the
+    /// `s_cbranch_execz` that closes block `b` (instruction `i` of it, in a program
+    /// `by_hash::WAVE_SKIPS` names): whether any lane of the host wave goes into the region
+    /// behind the branch, asked once per block. `None` for every other instruction.
+    fn wave_skip_vote(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
+        let p = self.x.p;
+        let inst = &p.blocks[b].insts[i];
+        if self.s.pixel
+            || !matches!(inst.fields, Fields::Smem { .. })
+            || !super::by_hash::wave_skips()
+            || !crate::wave_skip::moved(&p.blocks[b], i)
+        {
+            return Ok(None);
+        }
+        if let Some(&vote) = self.voted.get(&b) {
+            return Ok(Some(vote));
+        }
+        let LaneExit::Branch { when, .. } = self.x.st.exits[b] else {
+            return Ok(None);
+        };
+        self.close_span();
+        let at = self.cur;
+        // `when`: the lane takes the branch, past the region.
+        let out = self.boolean(when, at)?;
+        let t = self.s.m.bool(true);
+        let mine = self.s.m.bin(at, Bin::Xor, out, t);
+        let i1t = self.s.t.i1;
+        let vote = self.s.op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[mine]);
+        self.s.flags |= flags::WAVE_OPS;
+        self.voted.insert(b, vote);
+        Ok(Some(vote))
+    }
+
     fn open_span(&mut self, live: V) {
         if self.span.is_some() {
             return;
@@ -10546,6 +10582,15 @@ impl<'a> Lower<'a> {
             self.gone(b).map_err(|why| unsupported(offset, why))?.filter(|g| !g.ended).map(|g| g.live)
         } else {
             None
+        };
+        // A scalar load `crate::wave_skip` moved in front of its region's branch: made where
+        // any lane of the host wave goes into the region.
+        let live = match self.wave_skip_vote(b, i).map_err(|why| unsupported(offset, why))? {
+            Some(vote) => Some(match live {
+                Some(l) => self.s.m.bin(self.cur, Bin::And, l, vote),
+                None => vote,
+            }),
+            None => live,
         };
         let is_ds_mem = matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"));
