@@ -576,6 +576,65 @@ const SLOT_INACTIVE: u8 = 0;
 const SLOT_ACTIVE: u8 = 1;
 const SLOT_DRAINED: u8 = 2;
 
+// Decoding ahead (after Kelvaroq 0.3.1-test.46,
+// `crates/kelvaroq-hle/src/modules/media/audio.rs` and `decode_lead.rs`,
+// GPL-3.0-or-later). A context's output ring holds a few blocks of 2.7 ms
+// each; with decoding stopped at a full ring, any time the decoder thread
+// lost to the scheduler longer than that was a dry read by the mixer, heard
+// as a crackle. So each playing voice is decoded this far past its full
+// ring, into `Voice::pcm`, and the mixer's own read command moves what is
+// ready there into the room it has just freed (`Xma::refill`), without
+// waiting for the decoder thread to wake.
+/// How far past a full ring a voice is decoded, in milliseconds.
+const LEAD_MS: u64 = 100;
+/// Frames decoded ahead per voice in one pass of the decoder at most: one
+/// a round, every voice's ring first, so no voice waits for another's lead.
+const LEAD_ROUNDS_MOST: usize = 32;
+
+/// Frames of decoding ahead for a voice at `rate`: [`LEAD_MS`], or more
+/// while the game's frames are long (`frames_for_frame_time`).
+fn lead_frames(rate: u32, for_frame_time: usize) -> usize {
+    let samples = (LEAD_MS * u64::from(rate)).div_ceil(1000) as usize;
+    samples.div_ceil(xma::FRAME_SAMPLES).max(for_frame_time)
+}
+
+/// The game's frame time over the last two seconds, looked at four times a
+/// second by the decoder thread.
+struct FrameClock {
+    samples: VecDeque<(Instant, u64)>,
+    looked: Option<Instant>,
+    frame_us: u64,
+}
+
+static FRAME_CLOCK: Mutex<FrameClock> = Mutex::new(FrameClock { samples: VecDeque::new(), looked: None, frame_us: 0 });
+
+/// Frames of decoding ahead that the game's frame time asks for: none up
+/// to 33.4 ms a frame; past it two frames' worth of sound, twelve XMA
+/// frames at most. The mixer runs with the game's frames, so long frames
+/// are long gaps between its reads and large reads after them.
+fn frames_for_frame_time() -> usize {
+    const LOOK: std::time::Duration = std::time::Duration::from_millis(250);
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+    let mut c = lock(&FRAME_CLOCK);
+    let now = Instant::now();
+    if c.looked.is_none_or(|at| now.duration_since(at) >= LOOK) {
+        c.looked = Some(now);
+        c.samples.push_back((now, larp_gpu::frame::current()));
+        while c.samples.front().is_some_and(|&(at, _)| now.duration_since(at) > WINDOW) {
+            c.samples.pop_front();
+        }
+        c.frame_us = match (c.samples.front(), c.samples.back()) {
+            (Some(&(t0, f0)), Some(&(t1, f1))) if f1 > f0 => t1.duration_since(t0).as_micros() as u64 / (f1 - f0),
+            _ => 0,
+        };
+    }
+    if c.frame_us <= 33_400 {
+        return 0;
+    }
+    let xma_frame_us = xma::FRAME_SAMPLES as u64 * 1_000_000 / 48_000;
+    ((2 * c.frame_us).div_ceil(xma_frame_us) as usize).min(12)
+}
+
 /// The mixer's read command must not wait for decoding: it only takes
 /// `ring`, held only for live context snapshots and masked word updates.
 /// All Rust accesses to shared context words use it; volatile alone does
@@ -800,7 +859,33 @@ impl Xma {
             context.set_field(1, 31, 1, 1);
         }
         drop(ring);
+        if blocks > 0 {
+            self.refill(index, context);
+        }
         wake_decoder();
+    }
+
+    /// Moves what a voice has decoded ahead into the room the mixer has
+    /// just freed in its ring, on the mixer's own thread. Only if the
+    /// decoder does not hold the voice at this moment: the mixer never
+    /// waits for decoding, and the decoder, woken next, fills what is left.
+    fn refill(&self, index: u32, context: Context) {
+        let slot = &self.slots[index as usize];
+        let Ok(mut voice) = slot.voice.try_lock() else {
+            return;
+        };
+        let Some(voice) = &mut *voice else {
+            return;
+        };
+        while voice.pcm.len() >= SAMPLES_PER_BLOCK || (voice.ended && !voice.pcm.is_empty()) {
+            let words = context.snapshot(&lock(&slot.ring));
+            if !write_block(context, &words, voice, &slot.ring) {
+                break;
+            }
+        }
+        if voice.ended && voice.pcm.is_empty() {
+            slot.state.store(SLOT_DRAINED, Ordering::Release);
+        }
     }
 
     /// Fill enabled contexts one block per round, releasing the voice's
@@ -846,8 +931,50 @@ impl Xma {
                 more
             });
         }
+        // Every ring is as full as it gets: now the lead, a frame a voice
+        // a round, a ring that got room in between filled first.
+        let for_frame_time = frames_for_frame_time();
+        busy.extend(
+            (0..self.slots.len() as u32).filter(|&i| self.slots[i as usize].state.load(Ordering::Acquire) == SLOT_ACTIVE),
+        );
+        for _ in 0..LEAD_ROUNDS_MOST {
+            if busy.is_empty() {
+                break;
+            }
+            busy.retain(|&index| {
+                let Some(context) = self.context(index) else {
+                    return false;
+                };
+                let slot = &self.slots[index as usize];
+                let mut voice = lock(&slot.voice);
+                let Some(voice) = &mut *voice else {
+                    return false;
+                };
+                let more = step(context, voice, &slot.ring) || decode_ahead(context, voice, &slot.ring, for_frame_time);
+                // Not drained while it holds samples: a disabled slot stays
+                // as `disable` left it (it holds no voice).
+                if voice.ended && voice.pcm.is_empty() {
+                    slot.state.store(SLOT_DRAINED, Ordering::Release);
+                }
+                more
+            });
+        }
+        busy.clear();
         any_enabled
     }
+}
+
+/// Decodes one frame past a full ring, if the voice has less than its lead
+/// decoded; true if it decoded and wants more.
+fn decode_ahead(context: Context, voice: &mut Voice, ring: &Mutex<()>, for_frame_time: usize) -> bool {
+    let mut decoding = DecoderContext::new(context, ring);
+    // A ring with room is `step`'s (it had nothing to put there), one
+    // without a size is not set up.
+    if decoding.field(0, 22, 5) == 0 || decoding.field(1, 31, 1) != 0 {
+        return false;
+    }
+    let want = lead_frames(decoding.rate(), for_frame_time) * xma::FRAME_SAMPLES * decoding.channels();
+    voice.pcm.len() < want && decode(&mut decoding, voice) && voice.pcm.len() < want
 }
 
 /// Decode and publish at most one output block. The mixer can advance its
@@ -865,13 +992,24 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<()>) -> bool {
             break;
         }
     }
+    write_block(context, &decoding.words, voice, ring)
+}
+
+/// Publishes one output block from `voice.pcm` if the ring, as `words`
+/// show it, has room and the voice a block (or its last samples). The
+/// caller holds the voice, which is what moves the write position.
+fn write_block(context: Context, words: &ContextWords, voice: &mut Voice, ring: &Mutex<()>) -> bool {
+    let size = words.field(0, 22, 5);
+    if size == 0 || words.field(1, 31, 1) == 0 {
+        return false;
+    }
     if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
         return false;
     }
-    // Keep our out-of-range ring-offset fix. Only the decoder moves this
-    // write position; samples are ready before the ring lock is taken.
-    let write = decoding.field(0, 27, 5) % size;
-    let Some(address) = decoding.get(7).checked_add(write * BLOCK_BYTES as u32) else {
+    // Keep our out-of-range ring-offset fix. Only the voice's holder moves
+    // this write position; samples are ready before the ring lock is taken.
+    let write = words.field(0, 27, 5) % size;
+    let Some(address) = words.get(7).checked_add(write * BLOCK_BYTES as u32) else {
         return false;
     };
     let Some(mut out) = heap_bytes(address, BLOCK_BYTES) else {
