@@ -307,6 +307,7 @@ fn sample_ram() -> bool {
     let commit = measured.map(|(_, c)| c);
     AVAIL_PHYS.store(phys.unwrap_or(u64::MAX), Relaxed);
     AVAIL_COMMIT.store(commit.unwrap_or(u64::MAX), Relaxed);
+    crate::commit::sampled(commit);
     let ok = crate::host::host_ram_ok_for(phys);
     !RAM_OK.swap(ok, Relaxed) && ok
 }

@@ -10,8 +10,15 @@
 //! textures, the empty upload heaps past the spare, the process heap's free
 //! pages) and the commit is asked again: a slow load, not a failed one.
 //!
-//! Nothing here runs before a refusal.
+//! Nothing of that runs before a refusal.
+//!
+//! **Before a refusal** (larpcity #123): the commit the system still has to give is sampled
+//! every few seconds (`crate::ahead`), and held as a level ([`level`]). Tight, under 3 GiB
+//! (left at 5): the kept mip textures are held to half of what was kept then. Critical, under
+//! 1.5 GiB (left at 2.5): none is kept, and the empty upload heaps past the spare go. At
+//! normal nothing changes. What is dropped streams back when the title asks for it.
 
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +33,62 @@ const TITLE_WAIT: Duration = Duration::from_millis(250);
 /// No give-back starts this soon after the last ended: it has nothing new
 /// to give.
 const GAP: Duration = Duration::from_millis(250);
+
+/// [`level`]'s values.
+pub(crate) const NORMAL: u8 = 0;
+pub(crate) const TIGHT: u8 = 1;
+pub(crate) const CRITICAL: u8 = 2;
+/// The commit left under which a level is entered, and at which it is left.
+const TIGHT_UNDER: u64 = 3 << 30;
+const TIGHT_LEFT: u64 = 5 << 30;
+const CRITICAL_UNDER: u64 = 3 << 29;
+const CRITICAL_LEFT: u64 = 5 << 29;
+
+static LEVEL: AtomicU8 = AtomicU8::new(NORMAL);
+
+/// How short the system's commit is by the last sample.
+pub(crate) fn level() -> u8 {
+    LEVEL.load(Relaxed)
+}
+
+/// The level after a sample of `left` bytes of commit, the level being `was`.
+fn level_after(was: u8, left: u64) -> u8 {
+    if left < CRITICAL_UNDER || (was == CRITICAL && left < CRITICAL_LEFT) {
+        CRITICAL
+    } else if left < TIGHT_UNDER || (was != NORMAL && left < TIGHT_LEFT) {
+        TIGHT
+    } else {
+        NORMAL
+    }
+}
+
+/// `crate::ahead`'s sample of the commit the system has left (none: not known, the level
+/// stands). A level that rose is acted on at once, not at the next keep.
+pub(crate) fn sampled(left: Option<u64>) {
+    let Some(left) = left else { return };
+    let was = LEVEL.load(Relaxed);
+    let now = level_after(was, left);
+    if now == was {
+        return;
+    }
+    LEVEL.store(now, Relaxed);
+    tracing::warn!(
+        left_mb = left >> 20,
+        "commit: the system has {} MB of commit left; kept mip textures: {}",
+        left >> 20,
+        match now {
+            NORMAL => "as the card's budget allows again",
+            TIGHT => "half of those kept now",
+            _ => "none",
+        }
+    );
+    if now > was {
+        crate::mips::commit_pressed();
+        if now == CRITICAL {
+            while crate::heaps::trim_one() {}
+        }
+    }
+}
 
 /// Whether the system's error `code` says its commit limit or its memory is
 /// spent (`ERROR_COMMITMENT_LIMIT`, `ERROR_NOT_ENOUGH_MEMORY`,
