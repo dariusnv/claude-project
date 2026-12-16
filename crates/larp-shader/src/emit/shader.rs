@@ -479,7 +479,9 @@ impl Shader {
         let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32, f32, f32, f32, i32]);
         let main_ty = m.func_ty(void, vec![]);
         m.ptr(main_ty);
-        let main = m.function("main", main_ty, None, true);
+        // Denormals flush to zero in every translated program, as on the console: a value the
+        // console takes as zero does not live on to feed a division or a comparison here.
+        let main = m.function("main", main_ty, Some(Attr::Ftz), true);
         let entry = m.new_block();
         Shader {
             m,

@@ -185,12 +185,25 @@ impl<'a> Lower<'a> {
         };
         bits.push(tmin_bits);
         let x: Vec<V> = bits.iter().map(|&b| self.as_float(b)).collect();
+        // A t min below the smallest normal float is zero to the console, which flushes
+        // denormals; the host's ray query takes the float as given, so it is made zero here.
+        let tmin = match site.tmin {
+            Tmin::Reg { .. } => {
+                let c = self.cur;
+                let normal = self.s.m.f32(f32::MIN_POSITIVE.to_bits());
+                let under = self.s.m.cmp(c, pred::OLT, x[7], normal);
+                let zero = self.s.m.f32(0);
+                self.s.m.select(c, under, zero, x[7])
+            }
+            Tmin::Const(f) if f.to_bits() != 0 && f < f32::MIN_POSITIVE => self.s.m.f32(0),
+            Tmin::Const(_) => x[7],
+        };
         Ok(Ray {
             handle,
             tmax: x[0],
             origin: [x[1], x[2], x[3]],
             direction: [x[4], x[5], x[6]],
-            tmin: x[7],
+            tmin,
             // (as samples keep it: origin, direction, t min, t max)
             ray: [bits[1], bits[2], bits[3], bits[4], bits[5], bits[6], bits[7], bits[0]],
         })

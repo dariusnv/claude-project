@@ -255,6 +255,10 @@ pub(crate) enum Attr {
     ReadOnly = 3,
     /// Barriers.
     NoDuplicate = 4,
+    /// The program's own function: `"fp32-denorm-mode"="ftz"`, 32-bit float operations take
+    /// and give a denormal as zero, as the console's do. Without it the mode is "any" and
+    /// the driver chooses.
+    Ftz = 5,
 }
 
 struct Func {
@@ -1576,7 +1580,7 @@ impl Module {
         w.enter(MODULE_BLOCK, 3);
         w.record(1, &[1]); // VERSION: relative value ids
 
-        // Attribute groups 1-4 and one list per group.
+        // Attribute groups 1-4 (and 5 where used) and one list per group.
         w.enter(PARAMATTR_GROUP_BLOCK, 3);
         for (id, kinds) in [
             (1, &[18u64, 20][..]),
@@ -1591,9 +1595,20 @@ impl Module {
             }
             w.record(3, &r);
         }
+        // Group 5 ([`Attr::Ftz`]), a key and value as strings (kind 4), each ended by a zero.
+        let ftz = self.funcs.iter().any(|f| f.attr == Some(Attr::Ftz));
+        if ftz {
+            r.clear();
+            r.extend([5, 0xFFFF_FFFF, 4]);
+            r.extend(b"fp32-denorm-mode".iter().map(|&b| u64::from(b)));
+            r.push(0);
+            r.extend(b"ftz".iter().map(|&b| u64::from(b)));
+            r.push(0);
+            w.record(3, &r);
+        }
         w.exit();
         w.enter(PARAMATTR_BLOCK, 3);
-        for id in 1..=4 {
+        for id in 1..=(if ftz { 5 } else { 4 }) {
             w.record(2, &[id]);
         }
         w.exit();
