@@ -42,6 +42,9 @@ pub enum Target {
     /// Whether DLSS is given the title's reactive mask
     /// (`larp_gpu::dlss::ask_reactive`): 0 not, 1 given.
     ReactiveMask,
+    /// Sharpening of DLSS's picture (`larp_gpu::sharpen`): its strength,
+    /// 0 none to 1.
+    Sharpening,
     /// The title's vignette in its composite pixel programs
     /// (`larp_shader::emit::set_vignette`): 0 skipped, 1 kept.
     Vignette,
@@ -86,7 +89,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("dlss"),
             Target::UpscalerScale => Some("performance"),
-            Target::Reflex | Target::FrameGeneration => Some("off"),
+            Target::Reflex | Target::FrameGeneration | Target::Sharpening => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::ReactiveMask | Target::Vignette | Target::DepthOfField | Target::HeatHaze | Target::AimVignette | Target::FilmGrain
             | Target::LensFlare | Target::WeatherFix | Target::RainFix | Target::SkipIntro => Some("on"),
@@ -103,6 +106,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::Upscaler
             | Target::ReactiveMask
+            | Target::Sharpening
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::Vignette
@@ -199,7 +203,7 @@ impl Setting {
             // The layer's upscaler is ranked apart (`larp_hle::settings`);
             // the others are a matter of taste, of pacing, or of the work's
             // order on the card, or have no reader.
-            "upscaler" | "upscaler_mode" | "dlss_reactive_mask" | "reflex" | "frame_generation" | "scaling_mode" | "taa" | "motion_blur" | "motion_blur_limit"
+            "upscaler" | "upscaler_mode" | "dlss_reactive_mask" | "dlss_sharpening" | "reflex" | "frame_generation" | "scaling_mode" | "taa" | "motion_blur" | "motion_blur_limit"
             | "motion_blur_scale" | "gamma" | "sync_interval" | "desired_fps" | "graphics_quality_preset"
             | "async_compute_enabled" | "damage_models_enabled" | "texture_upgrades_a_frame" | "sharpen_intensity"
             | "transfer_queues_enabled" | "texture_level_bias" | "crowd_density" | "traffic_density" | "vignette" | "depth_of_field" | "heat_haze"
@@ -350,6 +354,27 @@ pub const SETTINGS: &[Setting] = &[
         about: "DLSS is given the title's mask of fog, particles and water, where the frame's own colour is to win over the frames before, as the title's own upscaler is on the console: off leaves DLSS to blend them over time by itself.",
         target: Target::ReactiveMask,
         choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "dlss_sharpening",
+        page: Page::Picture,
+        label: "DLSS sharpening",
+        about: "DLSS's picture is sharpened after the upscale (AMD FidelityFX CAS), by this strength. DLSS has no sharpening of its own, and the title's belongs to its own anti-aliasing, which does not run under DLSS. Off costs nothing.",
+        target: Target::Sharpening,
+        choices: &[
+            c("off", 0.0),
+            c("0.1", 0.1),
+            c("0.2", 0.2),
+            c("0.3", 0.3),
+            c("0.4", 0.4),
+            c("0.5", 0.5),
+            c("0.6", 0.6),
+            c("0.7", 0.7),
+            c("0.8", 0.8),
+            c("0.9", 0.9),
+            c("1", 1.0),
+        ],
         when: When::Now,
     },
     Setting {

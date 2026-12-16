@@ -1344,6 +1344,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         list.hold(Box::new(feature));
         if succeeded(result) {
             code = FFX_OK;
+            // The picture sharpened, where the option asks it; the list's
+            // state is the pass's then.
+            if crate::sharpen::record(list, out, ctx.flags & FFX_HDR != 0) {
+                state.after_foreign(list);
+            }
             // Frame generation, while it is on, takes the frame's depth
             // and motion vectors here.
             if EXTRAS.load(Relaxed) & EXTRA_FRAMES != 0 {

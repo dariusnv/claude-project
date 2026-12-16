@@ -179,6 +179,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::ReactiveMask => larp_gpu::dlss::ask_reactive(value != Some(0.0)),
+        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::CrowdDensity => larp_gpu::density::set(larp_gpu::density::Group::Crowd, value),
         Target::TrafficDensity => larp_gpu::density::set(larp_gpu::density::Group::Traffic, value),
         Target::Vignette => larp_gpu::set_vignette(value != Some(0.0)),
@@ -531,6 +532,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::Upscaler
             | Target::ReactiveMask
+            | Target::Sharpening
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::Vignette
@@ -574,6 +576,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::Upscaler
             | Target::ReactiveMask
+            | Target::Sharpening
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::Vignette
