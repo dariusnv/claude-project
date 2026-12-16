@@ -726,6 +726,12 @@ pub struct GlobalTables {
     /// block (bit 0: written this frame), and the number of blocks.
     pub written: usize,
     pub blocks: usize,
+    /// `desc_rings_create(settings, a, b)`, three integer arguments: the
+    /// title's renderer start-up makes the descriptor rings the tables'
+    /// entries are placed in. On the console it has returned before the
+    /// first frame binds a block; here a frame's first bind may come
+    /// before it, and waits for it.
+    pub rings: Option<Function>,
 }
 
 /// What describes the title's descriptor tables to the layer
@@ -1566,6 +1572,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
         written: 0x765_1190,
         blocks: 62,
+        // Four pushes (r15, r14, r13, r12).
+        rings: Some(Function { rva: 0xCC_8170, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] }),
     }),
     descriptor_tables: Some(DescriptorTables {
         // Each begins with eight pushes and the frame's allocation; the

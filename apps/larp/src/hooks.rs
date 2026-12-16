@@ -1409,6 +1409,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     if written || outer & bit != 0 {
         return original(context, block);
     }
+    wait_for_rings();
     let lock = &GLOBAL_TABLE_LOCKS[index % GLOBAL_TABLE_LOCKS.len()];
     let held = match lock.try_lock() {
         Ok(held) => Some(held),
@@ -1442,6 +1443,54 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     result
 }
 
+/// `desc_rings_create` as it was, whether it is detoured, whether it has
+/// returned, and whether a bind gave up waiting for it.
+static RINGS_CREATE: AtomicUsize = AtomicUsize::new(0);
+static RINGS_HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RINGS_MADE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RINGS_GAVE_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How long a block's first bind waits for the descriptor rings.
+const RINGS_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// In place of `desc_rings_create(settings, a, b)`: the function, and then
+/// the rings are there for the binds that wait for them.
+extern "system" fn rings_created(settings: u64, a: u64, b: u64) -> u64 {
+    // SAFETY: the function as it was, three integer arguments.
+    let original: extern "system" fn(u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(RINGS_CREATE.load(Ordering::Acquire)) };
+    let result = original(settings, a, b);
+    RINGS_MADE.store(true, Ordering::Release);
+    result
+}
+
+/// A block's first bind in a frame rewrites its table into the descriptor
+/// rings: it waits here until the title's renderer start-up has made them,
+/// as the console's order has it. After the start-up this is one load. If
+/// the rings are not there within [`RINGS_WAIT_LIMIT`], the bind goes on as
+/// the title has it, and no later bind waits.
+fn wait_for_rings() {
+    if RINGS_MADE.load(Ordering::Acquire) || !RINGS_HOOKED.load(Ordering::Acquire) || RINGS_GAVE_UP.load(Ordering::Relaxed) {
+        return;
+    }
+    let since = std::time::Instant::now();
+    let mut pause = std::time::Duration::from_micros(50);
+    while !RINGS_MADE.load(Ordering::Acquire) {
+        let waited = since.elapsed();
+        if waited >= RINGS_WAIT_LIMIT {
+            RINGS_GAVE_UP.store(true, Ordering::Relaxed);
+            tracing::warn!(
+                "global tables: a frame's first bind went on without the descriptor rings after {} ms: they may \
+                 still be empty",
+                waited.as_millis()
+            );
+            return;
+        }
+        std::thread::sleep(pause.min(RINGS_WAIT_LIMIT - waited));
+        pause = (pause * 2).min(std::time::Duration::from_millis(2));
+    }
+}
+
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
     global_table_bound::<0>(context, block)
 }
@@ -1472,6 +1521,18 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
             Ok(()) => (),
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT} (global tables)", f.rva),
         }
+    }
+    let Some(rings) = tables.rings else {
+        return;
+    };
+    // SAFETY: as above.
+    match unsafe { larp_loader::detour(base + rings.rva, rings.entry, rings.rip_relative, rings_created as *const () as usize, &RINGS_CREATE) } {
+        Ok(()) => RINGS_HOOKED.store(true, Ordering::Release),
+        Err(e) => tracing::warn!(
+            "hook: desc_rings_create at title+{:#x} not placed: {e}; a frame's first bind may come before the \
+             descriptor rings exist (global tables)",
+            rings.rva
+        ),
     }
 }
 
