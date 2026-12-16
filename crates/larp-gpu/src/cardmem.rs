@@ -361,6 +361,10 @@ fn refresh(l: &mut Look, host: &crate::host::Host) {
         crate::ahead::want(crate::ahead::Job::CardRoom);
     }
     l.figures = match host.card_memory() {
+        // A budget of 0 is a sample the system had nothing to say in, not a card with no room:
+        // gone by, it has every kept texture dropped and every new heap refused until the next
+        // look, and all of it streams back. The figures held stand.
+        Some([0, _]) => l.figures,
         Some([budget, used]) => {
             let tight = used >= (Figures { budget, used }).target();
             let budget = l.history.observe(now, PHYSICAL.bound(budget), tight);
