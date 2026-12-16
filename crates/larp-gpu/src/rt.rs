@@ -2635,6 +2635,15 @@ fn place_transforms(l: &HostList, jobs: &mut Vec<Job>) {
 
 /// Records `jobs` on the host list of the title's list `list`: the decodes and instance
 /// passes, then the builds and the compacted sizes.
+///
+/// A call that holds both levels is recorded as two, its bottom levels first. Recorded as one,
+/// the instance pass ran before any build of the call and read the bottom levels alive before
+/// it ([`live`]): an instance naming a bottom level the same call builds found none and was
+/// masked out (the object without ray-traced shadow or reflection until the next top-level
+/// build), and the top level's build read bottom levels the call updates with no wait between,
+/// which D3D12 leaves undefined. As two calls the bottom levels are in the map when the
+/// instances are rewritten, and the top levels' builds settle the wait the bottom levels are
+/// owed ([`Owed`]: a top-level call joins no bottom-level one).
 fn record(list: usize, jobs: Vec<Job>) {
     let copies = COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
     if jobs.is_empty() {
@@ -2646,7 +2655,14 @@ fn record(list: usize, jobs: Vec<Job>) {
             for (copy, at, len) in &copies {
                 copy.refresh(l, *at, *len);
             }
-            let passes = record_jobs(ready, l, jobs);
+            let mixed = jobs.iter().any(|j| j.top) && jobs.iter().any(|j| !j.top);
+            let passes = if mixed {
+                let (tops, bottoms): (Vec<Job>, Vec<Job>) = jobs.into_iter().partition(|j| j.top);
+                // (not short-circuited: both are recorded)
+                record_jobs(ready, l, bottoms) | record_jobs(ready, l, tops)
+            } else {
+                record_jobs(ready, l, jobs)
+            };
             if passes {
                 // Our passes set the compute root signature and pipeline.
                 state.host_compute_lost();
