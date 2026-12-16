@@ -15945,16 +15945,15 @@ impl<'a> Lower<'a> {
             // error then reads the texel after the edge there and the one before it here:
             // on NVIDIA, u = n * (1 / w) reads texel n - 1 for most n when w is no power of
             // two. The title's shadow min/max mips read their 2x2 blocks so, at the blocks'
-            // corners (`CS_MinMaxGenerateMipMaps`): the host's levels 4 to 7 took blocks one
-            // texel up and left, and the sun shadow's tile classifier, reading them, called
-            // whole 16x16 tiles of lit ground shadowed. So, at a named level, the coordinates
-            // move up by half a 1/256 step of a texel of that level (D3D's least sub-texel
-            // precision): rounding to that grid, then truncating. Texel centres, and every
-            // coordinate further than that from an edge, read what they read before. Only
-            // for the programs `by_hash::ROUNDED_POINT_SAMPLES` names: every other program
-            // truncates as the host does.
-            if op == 62
-                && super::by_hash::rounded_points()
+            // corners (`CS_MinMaxGenerateMipMaps`, 52a86f2c41d1882b): the host's levels 4 to
+            // 7 took blocks one texel up and left, and the sun shadow's tile classifier,
+            // reading them, called whole 16x16 tiles of lit ground shadowed. So, at a named
+            // level or at level zero, the coordinates move up by half a 1/256 step of a texel
+            // of that level (D3D's least sub-texel precision): rounding to that grid, then
+            // truncating. Texel centres, and every coordinate further than that from an edge,
+            // read what they read before. In every program, for a sample and a depth
+            // comparison alike (as Kelvaroq does): the sampler's words decide, not the program.
+            if matches!(op, 62 | 65)
                 && !*unorm
                 && kind != 5
                 && shs.len() == 1
@@ -18044,8 +18043,10 @@ const RCP_CARRIERS: &[&str] = &[
 
 /// Whether the console's immediate sampler of words `w` (`SQ_IMG_SAMP_WORD0-3`) takes a
 /// point sample by rounding its scaled coordinate: point magnification and minification
-/// (word 2, bits 20-23) and its truncation bit (word 0, bit 27) clear.
+/// (word 2, bits 20-23), its truncation bit (word 0, bit 27) and its texel-coordinates bit
+/// (word 0, bit 15: coordinates in texels, which the nudge by a fraction of the extent
+/// does not fit) clear.
 fn point_rounds(w: &[u32]) -> bool {
-    w.len() >= 4 && w[0] >> 27 & 1 == 0 && w[2] >> 20 & 0xF == 0
+    w.len() >= 4 && w[0] >> 27 & 1 == 0 && w[0] >> 15 & 1 == 0 && w[2] >> 20 & 0xF == 0
 }
 

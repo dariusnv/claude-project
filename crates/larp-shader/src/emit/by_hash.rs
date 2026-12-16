@@ -287,18 +287,6 @@ pub(super) fn enter_hash(hash: u64) -> EnteredHash {
     EnteredHash(HASH.replace(hash))
 }
 
-/// Programs whose point samples at a named level, through an immediate sampler of the console
-/// that rounds its scaled coordinate (truncation bit clear), move each spatial coordinate up
-/// by 1/512 of a texel of that level (`lower.rs`, at the sample): each entry says which of its
-/// samples read at texel edges and what the texel before breaks. Every other program
-/// truncates as the host does: the rounding grid of the console's own part is not measured.
-const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
-
-/// Whether the program being emitted on this thread is one of [`ROUNDED_POINT_SAMPLES`].
-pub(super) fn rounded_points() -> bool {
-    ROUNDED_POINT_SAMPLES.contains(&HASH.get())
-}
-
 /// The reads of one program that count only where a ray was written (`ray_id_reads.rs`):
 /// the code offset of its ray-ID read, the ID of a ray that missed, and the code offsets of
 /// the image loads that give zeros where the ID at their texel is that one.
@@ -721,11 +709,7 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
     }
     // (tag 7)
     super::sites::feed(h, &mut f);
-    // Only when on, so that the digest of every program the list does not name stays as it
-    // was.
-    if ROUNDED_POINT_SAMPLES.contains(&h) {
-        f.u64(14);
-    }
+    // (tag 14, once the programs whose point samples round: every program's do now)
     if let Some(RayIdReads { id_read, miss, reads }) = ray_id_reads_of(h) {
         f.u64(15);
         f.usize(id_read);
