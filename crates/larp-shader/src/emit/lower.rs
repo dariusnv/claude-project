@@ -33,6 +33,9 @@ mod halves;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
+/// Reads screened by a ray's ID (`by_hash::RAY_ID_READS`), a child module likewise.
+#[path = "ray_id_reads.rs"]
+mod ray_id_reads;
 
 type Why = &'static str;
 
@@ -15751,6 +15754,8 @@ impl<'a> Lower<'a> {
         let iu = self.s.m.undef(self.s.t.i32);
         // A gather at a named level, done as four texel reads (below).
         let mut gathered: Option<[V; 4]> = None;
+        // For a read screened by its ray's ID: whether the ray of its texel hit.
+        let mut written: Option<V> = None;
         // The results to take the channels from: one, or one per sampler a branch chooses
         // between, with the number of the chosen one (`chosen_samplers`).
         let mut chosen = None;
@@ -16248,6 +16253,7 @@ impl<'a> Lower<'a> {
             } else {
                 self.s.m.i32(0)
             };
+            written = self.ray_written(inst, kind, uav, &cs[..coords])?;
             let mut args = vec![h, mip];
             args.extend(&cs);
             args.extend([iu, iu, iu]);
@@ -16315,6 +16321,14 @@ impl<'a> Lower<'a> {
                     }
                     _ => p[0],
                 })
+                .collect();
+        }
+        if let Some(ray) = written {
+            // A read screened by its ray's ID (`ray_id_reads.rs`): zeros where the ray missed.
+            let zero = self.s.m.i32(0);
+            xs = xs
+                .into_iter()
+                .map(|x| self.s.m.select(c, ray, x, zero))
                 .collect();
         }
         for (k, x) in xs.into_iter().enumerate() {

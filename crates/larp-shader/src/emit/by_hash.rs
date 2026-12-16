@@ -299,6 +299,27 @@ pub(super) fn rounded_points() -> bool {
     ROUNDED_POINT_SAMPLES.contains(&HASH.get())
 }
 
+/// The reads of one program that count only where a ray was written (`ray_id_reads.rs`):
+/// the code offset of its ray-ID read, the ID of a ray that missed, and the code offsets of
+/// the image loads that give zeros where the ID at their texel is that one.
+#[derive(Clone, Copy)]
+pub(super) struct RayIdReads {
+    pub id_read: usize,
+    pub miss: u32,
+    pub reads: &'static [usize],
+}
+
+const RAY_ID_READS: &[(u64, RayIdReads)] = include!("by_hash/ray_id_reads.rs");
+
+fn ray_id_reads_of(h: u64) -> Option<RayIdReads> {
+    RAY_ID_READS.iter().find(|e| e.0 == h).map(|e| e.1)
+}
+
+/// The [`RayIdReads`] of the program being emitted on this thread.
+pub(super) fn ray_id_reads() -> Option<RayIdReads> {
+    ray_id_reads_of(HASH.get())
+}
+
 /// What is done differently for a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rule {
@@ -704,6 +725,15 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
     // was.
     if ROUNDED_POINT_SAMPLES.contains(&h) {
         f.u64(14);
+    }
+    if let Some(RayIdReads { id_read, miss, reads }) = ray_id_reads_of(h) {
+        f.u64(15);
+        f.usize(id_read);
+        f.u32(miss);
+        f.usize(reads.len());
+        for &r in reads {
+            f.usize(r);
+        }
     }
     f.u64(100);
     f.u64(101);
