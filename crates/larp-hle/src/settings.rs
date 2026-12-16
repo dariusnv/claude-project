@@ -299,10 +299,50 @@ fn show_above(opts: &[Opt]) {
 }
 
 /// Writes the file's text, through a new file put in its place.
+///
+/// The new file's name carries our process id and is made only if no such
+/// file exists, so two writers (a second instance, a stale file of an
+/// earlier run) never share one. A virus scanner or an indexer that has
+/// the settings file open for a moment refuses the rename with access
+/// denied or a sharing or lock violation: that is tried again after 1, 2
+/// and 4 ms, where one attempt used to drop the change without a word in
+/// play. The new file is removed when the save fails.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
-    let new = path.with_extension("ini.new");
-    std::fs::write(&new, text)?;
-    std::fs::rename(&new, path)
+    use std::io::Write;
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
+    let (new, mut file) = (0u32..)
+        .find_map(|n| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(format!(".{}.{n}.new", std::process::id()));
+            let new = PathBuf::from(name);
+            match std::fs::File::create_new(&new) {
+                Ok(file) => Some(Ok((new, file))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(e) => Some(Err(e)),
+            }
+        })
+        .expect("the counter does not end")?;
+    let written = file.write_all(text.as_bytes());
+    drop(file);
+    let mut waits = [1, 2, 4].into_iter();
+    let result = written.and_then(|()| {
+        loop {
+            let Err(e) = std::fs::rename(&new, path) else {
+                return Ok(());
+            };
+            let brief = matches!(e.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION));
+            match waits.next() {
+                Some(ms) if brief => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                _ => return Err(e),
+            }
+        }
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    result
 }
 
 /// Returns the explicitly requested output resolution `(width, height)` from
