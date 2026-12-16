@@ -11821,8 +11821,10 @@ void comp_main()
             if (!(_37691 ? (!_37692) : true))
             {
                 bool _37695 = _37691 && _37692;
-                uint _37697 = WaveActiveSum(uint(_37695));
-                if (firstbitlow(WaveActiveBallot(_37695).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+                // One ballot of the bin's lanes: its count is their sum ([WaveSize(32)]: x is the whole wave).
+                uint _37695_lanes = WaveActiveBallot(_37695).x;
+                uint _37697 = countbits(_37695_lanes);
+                if (firstbitlow(_37695_lanes) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
                 {
                     uint _37709 = _37690 * 4u;
                     uint _37714 = asuint(asfloat(table_lists.Load<uint>((_37684 >> 2u) * 4 + 0)));
@@ -11866,8 +11868,10 @@ void comp_main()
             if (!(_37752 ? (!_37753) : true))
             {
                 bool _37756 = _37752 && _37753;
-                uint _37758 = WaveActiveSum(uint(_37756));
-                if (firstbitlow(WaveActiveBallot(_37756).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+                // One ballot of the bin's lanes: its count is their sum ([WaveSize(32)]: x is the whole wave).
+                uint _37756_lanes = WaveActiveBallot(_37756).x;
+                uint _37758 = countbits(_37756_lanes);
+                if (firstbitlow(_37756_lanes) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
                 {
                     uint _37770 = _37751 * 4u;
                     uint _37775 = asuint(asfloat(table_lists.Load<uint>((_37745 >> 2u) * 4 + 0)));
