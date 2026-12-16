@@ -1717,6 +1717,10 @@ pub(crate) struct HostList {
     /// clear empties those alone, and a reader of a group never written
     /// takes no lock ([`HostList::may_hold`]).
     touched: std::sync::atomic::AtomicU16,
+    /// The list did not close for want of memory ([`HostList::close`]):
+    /// what it recorded is lost, and its submission leaves it out
+    /// ([`HostList::given_up`]). Until it is cleared.
+    given_up: std::sync::atomic::AtomicBool,
 }
 
 /// The groups of a list's fields a recording may write
@@ -5228,6 +5232,7 @@ impl Host {
             named: Mutex::default(),
             read_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; READ_LATELY],
             touched: std::sync::atomic::AtomicU16::new(0),
+            given_up: std::sync::atomic::AtomicBool::new(false),
             entries: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
@@ -7951,8 +7956,12 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                // Base interface via Deref (one AddRef), avoiding COM QueryInterface.
-                lists.push(Some(ID3D12CommandList::clone(&list.list)));
+                // (A list that did not close for want of memory is left out:
+                // its draws are lost, the lists behind it run as recorded.)
+                if !list.given_up() {
+                    // Base interface via Deref (one AddRef), avoiding COM QueryInterface.
+                    lists.push(Some(ID3D12CommandList::clone(&list.list)));
+                }
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -8323,6 +8332,30 @@ impl Host {
     }
 }
 
+/// Whether a list's failed close is one the run goes on from: the driver
+/// had no memory for it (`E_OUTOFMEMORY`) and the device is still there.
+/// The list is then given up, and the layer is asked to give memory back
+/// (emptied heaps released, kept upload heaps trimmed). Any other failed
+/// close is a command the driver refused, which ends the run.
+fn close_refused(e: &windows::core::Error) -> bool {
+    static GIVEN_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // SAFETY: a call on the live device.
+    let removed = host().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err());
+    if removed || e.code() != windows::Win32::Foundation::E_OUTOFMEMORY {
+        return false;
+    }
+    crate::ahead::want_now(crate::ahead::Job::Release);
+    crate::ahead::want_now(crate::ahead::Job::Stats);
+    let n = GIVEN_UP.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::warn!(
+            "a host command list did not close for want of memory ({e}): given up ({n} so far), its draws are \
+             lost for this frame and the run goes on"
+        );
+    }
+    true
+}
+
 impl HostList {
     pub(crate) fn close(&self) {
         // Before anything the close itself records.
@@ -8343,11 +8376,20 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
-            fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
-            ));
+            if !close_refused(&e) {
+                fail(format_args!(
+                    "a host command list did not close ({e}): a command recorded into it was invalid"
+                ));
+            }
+            self.given_up.store(true, Ordering::Relaxed);
         }
         self.closed_side(LEASE_LIST);
+    }
+
+    /// Whether the list did not close for want of memory: it is not to be
+    /// run.
+    fn given_up(&self) -> bool {
+        self.given_up.load(Ordering::Relaxed)
     }
 
     /// Opens the list for recording on one of this thread's allocators,
@@ -8460,6 +8502,7 @@ impl HostList {
             self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.has_away.store(false, Ordering::Relaxed);
+        self.given_up.store(false, Ordering::Relaxed);
         self.has_open_uses.store(false, Ordering::Relaxed);
         self.has_ends_at_write.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);

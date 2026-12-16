@@ -56,6 +56,7 @@ mod host;
 mod indirect;
 pub mod list;
 pub mod object;
+pub mod oom;
 pub mod overlay;
 pub mod perf;
 mod prof;
