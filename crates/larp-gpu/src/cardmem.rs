@@ -312,6 +312,9 @@ struct Look {
     history: History,
     /// When [`second`] was last asked for.
     asked: Option<Instant>,
+    /// How many looks were taken: what a holder of figures tells a newer look by
+    /// ([`figures_with_look`]).
+    count: u64,
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look {
@@ -323,6 +326,7 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     in_flight: 0,
     history: History::new(),
     asked: None,
+    count: 0,
 });
 
 impl Look {
@@ -377,6 +381,7 @@ fn refresh(l: &mut Look, host: &crate::host::Host) {
     };
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.reset_charges();
+    l.count += 1;
     (l.frame, l.at) = (frame, Some(now));
 }
 
@@ -397,6 +402,17 @@ fn look() -> (Option<Figures>, u64) {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().0
+}
+
+/// [`figures`] with the number of the look that gave them: another number, another look. A
+/// frame that stands still (a load) is looked at again every [`HELD`].
+pub(crate) fn figures_with_look() -> (Option<Figures>, u64) {
+    let Some(host) = crate::host::host_if_initialized() else {
+        return (None, 0);
+    };
+    let mut l = lock_look();
+    refresh(&mut l, host);
+    (l.figures, l.count)
 }
 
 /// How far the card's own use is past the layer's target (0 at or under

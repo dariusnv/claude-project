@@ -1518,7 +1518,7 @@ struct Store {
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
-    looked: Option<u64>,
+    looked: Option<(u64, u64)>,
     /// The free space that look asks of the host textures' heaps, which
     /// every keep of the frame holds to; none: no budget, nothing is kept.
     asked: Option<u64>,
@@ -1664,11 +1664,16 @@ impl Store {
         if self.kept.is_empty() {
             return;
         }
-        if self.looked != Some(frame) {
-            self.looked = Some(frame);
+        // The card's look, not the frame alone: through a load the frame stands still while
+        // the card is looked at again every 50 ms, and a limit of the frame's first look (0,
+        // read before the load filled the card) kept every released texture until new heaps
+        // were refused the textures wanted.
+        let (figures, look) = crate::cardmem::figures_with_look();
+        if self.looked != Some((frame, look)) {
+            self.looked = Some((frame, look));
             let finished = crate::host::finished();
             self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-            self.asked = crate::cardmem::figures().map(|f| f.used.saturating_add(f.reserve()).saturating_sub(f.target()));
+            self.asked = figures.map(|f| f.used.saturating_add(f.reserve()).saturating_sub(f.target()));
         }
         let Some(asked) = self.asked else {
             while self.drop_oldest(frame).is_some() {}
