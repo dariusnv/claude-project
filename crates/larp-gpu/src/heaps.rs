@@ -97,6 +97,10 @@ const MOST_HELD: std::time::Duration = std::time::Duration::from_secs(300);
 /// included); one emptied beyond them is released at once.
 const CARD_EMPTY_MOST: usize = 4;
 
+/// How long the spare empty heap of the card's memory has been empty before it goes back while
+/// the card's use is past the layer's target ([`trim_idle`]); past the budget it goes at once.
+const CARD_SPARE_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -733,16 +737,37 @@ fn put_back_locked<H>(
 pub(crate) fn trim_idle() {
     let mut now = None;
     // Asked before any pool's lock is taken.
-    let card_over = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
+    let figures = crate::cardmem::figures();
+    let card_over = figures.is_some_and(|f| f.used > f.target());
+    // The spare too: its 128 MiB are the card's while nothing uses them. Past the target it
+    // goes once it has been empty [`CARD_SPARE_IDLE`], past the budget at once; it is made
+    // again ahead when the use with one more heap is under the target ([`make_card_ahead`]).
+    let spare_idle = match figures {
+        Some(f) if f.used > f.budget => Some(std::time::Duration::ZERO),
+        Some(_) if card_over => Some(CARD_SPARE_IDLE),
+        _ => None,
+    };
     for kind in 0..POOLS.len() {
         let (released, short) = {
             let Ok(mut pool) = POOLS[kind].try_lock() else { continue };
-            if pool.heaps.iter().filter(|h| h.as_ref().is_some_and(Heap::empty)).count() <= 1 {
+            let empty = pool.heaps.iter().filter(|h| h.as_ref().is_some_and(Heap::empty)).count();
+            let spare_idle = spare_idle.filter(|_| kind == Kind::Card as usize);
+            if empty == 0 || (empty == 1 && spare_idle.is_none()) {
                 continue;
             }
             let now = *now.get_or_insert_with(std::time::Instant::now);
             let hold = if kind == Kind::Card as usize && card_over { std::time::Duration::ZERO } else { PC_EMPTY_HOLD };
-            let released = take_expired_extra_empty(&mut pool, kind, now, hold);
+            let mut released = take_expired_extra_empty(&mut pool, kind, now, hold);
+            if let Some(idle) = spare_idle {
+                for slot in &mut pool.heaps {
+                    let idle_long = |h: &Heap| {
+                        h.empty() && h.empty_since.is_some_and(|since| now.saturating_duration_since(since) >= idle)
+                    };
+                    if slot.as_ref().is_some_and(idle_long) {
+                        released.extend(slot.take());
+                    }
+                }
+            }
             // Over the card's target, card memory comes back before the caller returns too
             // (vodka 8ae22b02 does not defer then either).
             let short = pool.refused() || (kind == Kind::Card as usize && card_over);
