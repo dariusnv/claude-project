@@ -26,11 +26,23 @@ impl HostList {
     /// handed to the stream has been made.
     #[inline]
     fn native(&self) -> Option<&crate::record::Stream> {
+        // What the borrower records may write a texture.
+        self.contents_may_change();
         let (entered, closed) = self.stream.enter_native();
         if let Some(Err(e)) = closed {
             self.close_failed(&e);
         }
         entered.then_some(&*self.stream)
+    }
+
+    /// A command that may write a texture is recorded: what the list knew
+    /// of textures' contents (`HostList::twin_proofs`) no longer stands.
+    #[inline]
+    fn contents_may_change(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.unchanged.load(Relaxed) {
+            self.unchanged.store(false, Relaxed);
+        }
     }
 
     /// The list, for calls made directly: every command captured before is
@@ -177,6 +189,7 @@ impl HostList {
     }
 
     pub(crate) fn dispatch(&self, x: u32, y: u32, z: u32) {
+        self.contents_may_change();
         if self.stream.capture(|_| Command::Dispatch(x, y, z)) {
             return;
         }
@@ -185,6 +198,7 @@ impl HostList {
     }
 
     pub(crate) fn dispatch_mesh(&self, x: u32, y: u32, z: u32) {
+        self.contents_may_change();
         if self.stream.capture(|_| Command::Mesh(x, y, z)) {
             return;
         }
@@ -193,6 +207,7 @@ impl HostList {
     }
 
     pub(crate) fn draw(&self, count: u32, instances: u32, first: u32, first_instance: u32) {
+        self.contents_may_change();
         if self.stream.capture(|_| Command::Draw(count, instances, first, first_instance)) {
             return;
         }
@@ -201,6 +216,7 @@ impl HostList {
     }
 
     pub(crate) fn draw_indexed(&self, count: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
+        self.contents_may_change();
         if self.stream.capture(|_| Command::DrawIndexed(count, instances, first, base, first_instance)) {
             return;
         }

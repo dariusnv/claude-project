@@ -1581,6 +1581,14 @@ pub(crate) struct HostList {
     raw7: ID3D12GraphicsCommandList7,
     /// The list's captured commands on their way to it (`crate::record`).
     stream: std::sync::Arc<crate::record::Stream>,
+    /// Nothing recorded since the list's last copy between a depth texture
+    /// and its twin can have changed a texture's contents: no draw, no
+    /// dispatch, and no borrow of the list but that copy's own
+    /// (`host::record`). While it holds, `twin_proofs` stand.
+    unchanged: std::sync::atomic::AtomicBool,
+    /// The ranges of depth textures and their twins the list's copies made
+    /// equal ([`HostList::twin_copy`]).
+    twin_proofs: Mutex<crate::twinproof::Proofs>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -5313,6 +5321,8 @@ impl Host {
         let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
         Ok(HostList {
             stream: crate::record::Stream::new(crate::record::Card(list7.clone())),
+            unchanged: std::sync::atomic::AtomicBool::new(false),
+            twin_proofs: Mutex::default(),
             raw: list,
             raw7: list7,
             deferred: Mutex::default(),
@@ -8746,6 +8756,7 @@ impl HostList {
     fn clear(&self) {
         // Nothing is issued any more that names what the list kept.
         self.settle_recording();
+        self.unchanged.store(false, Ordering::Relaxed);
         self.id.store(fresh_id(), Ordering::Relaxed);
         // Only what the recording wrote is emptied: most lists recycled
         // after their flight wrote few of these groups, and each is a lock
@@ -9056,6 +9067,32 @@ impl HostList {
         if twin.through.is_some() && sub != crate::barriers::WHOLE {
             return false;
         }
+        // What the list's earlier copies made equal and nothing recorded
+        // since can have changed is not copied again (`crate::twinproof`):
+        // all of it, or all but the part this copy adds.
+        let shape = depth.shape();
+        let (depth_raw, colour_raw) = (depth.texture.as_raw() as usize, twin.colour.texture.as_raw() as usize);
+        let made = crate::twinproof::Proof::of_copy((depth_raw, colour_raw), sub, shape, twin.plane.is_some());
+        let (mut proof, mut sub) = (made, sub);
+        {
+            let mut proofs = self.twin_proofs.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.unchanged.load(Ordering::Relaxed) {
+                proofs.clear();
+            } else if let Some(next) = made {
+                if proofs.covers(next) {
+                    return false;
+                }
+                if twin.through.is_none()
+                    && shape[2] == 1
+                    && let Some((both, past)) = proofs.extend(next)
+                {
+                    (proof, sub) = (Some(both), past);
+                }
+            }
+        }
+        if made.is_some_and(|p| p.is_whole(shape)) && proof == made {
+            sub = crate::barriers::WHOLE;
+        }
         self.holds_twin(twin);
         if !colour {
             self.touch(touched::NAMED);
@@ -9067,6 +9104,19 @@ impl HostList {
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
         record_twin_copy(&self.list(), depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
+        {
+            let mut proofs = self.twin_proofs.lock().unwrap_or_else(|e| e.into_inner());
+            // The side written holds something new: of another pair it is
+            // in, nothing is known.
+            proofs.forget(if colour { colour_raw } else { depth_raw });
+            if let Some(proof) = proof {
+                proofs.record(proof);
+            }
+            // (The copy's own borrows of the list are behind it.)
+            if !proofs.is_empty() {
+                self.unchanged.store(true, Ordering::Relaxed);
+            }
+        }
         true
     }
 
