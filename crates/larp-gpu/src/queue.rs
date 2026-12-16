@@ -63,6 +63,10 @@ enum Held {
 static WAITING: std::sync::OnceLock<std::sync::Mutex<std::sync::Arc<Vec<usize>>>> =
     std::sync::OnceLock::new();
 
+/// How many queues [`WAITING`] lists, stored with its lock held at every
+/// change, so that "does any queue hold work" is asked with no lock.
+static WAITING_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn waiting_queues() -> &'static std::sync::Mutex<std::sync::Arc<Vec<usize>>> {
     WAITING.get_or_init(|| std::sync::Mutex::new(std::sync::Arc::new(Vec::new())))
 }
@@ -245,6 +249,7 @@ fn submit_cut(this: This, lists: &[This]) {
         let mut waiting = lock(waiting_queues());
         if !waiting.contains(&(this as usize)) {
             std::sync::Arc::make_mut(&mut *waiting).push(this as usize);
+            WAITING_LEN.store(waiting.len(), Ordering::Release);
         }
     }
     // What ran may be what another queue waits for, and what was just
@@ -407,6 +412,7 @@ fn drain_held(presenting: Option<usize>) {
                 let mut waiting = lock(waiting_queues());
                 if waiting.contains(&q) {
                     std::sync::Arc::make_mut(&mut *waiting).retain(|&w| w != q);
+                    WAITING_LEN.store(waiting.len(), Ordering::Release);
                 }
             }
         }
@@ -424,7 +430,7 @@ fn drain_held(presenting: Option<usize>) {
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
 pub(crate) fn release_held(by: Releaser) {
-    if lock(waiting_queues()).is_empty() {
+    if WAITING_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
     // Only speculative queue/helper/watcher passes may return on contention;
@@ -466,7 +472,7 @@ pub(crate) fn release_held(by: Releaser) {
 ///
 /// In bench mode nothing is forced: [`wait_held_at_present`].
 fn release_held_at_present(presenting: This) {
-    if lock(waiting_queues()).is_empty() {
+    if WAITING_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
     if crate::gates::on() {
@@ -622,6 +628,7 @@ extern "system" fn release(this: This) -> u32 {
         let mut waiting = lock(waiting_queues());
         if waiting.contains(&(this as usize)) {
             std::sync::Arc::make_mut(&mut *waiting).retain(|&q| q != this as usize);
+            WAITING_LEN.store(waiting.len(), Ordering::Release);
         }
         (one, waiting)
     });
@@ -753,6 +760,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
                 let mut waiting = lock(waiting_queues());
                 if !waiting.contains(&(this as usize)) {
                     std::sync::Arc::make_mut(&mut *waiting).push(this as usize);
+                    WAITING_LEN.store(waiting.len(), Ordering::Release);
                 }
             }
             // The fence may have got there meanwhile.
