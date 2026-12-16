@@ -747,6 +747,67 @@ struct History {
     /// When the last successful evaluation was recorded
     /// (`crate::host::now_ms`).
     last_ms: AtomicU64,
+    /// The last dispatch of a run of the title's reset requests ([`Run`]).
+    run: Mutex<Option<Run>>,
+}
+
+/// A dispatch the title asked a history reset with, as the next one is held against it.
+///
+/// The title sets its upscaler's `reset` on runs of dispatches in a row. Each makes DLSS throw
+/// its history away, so for the length of the run the picture has no temporal anti-aliasing
+/// and no accumulated denoising: the raw jittered, noisy frame. The first [`RUN_WARMUP`] resets
+/// of a run are honoured; from then on DLSS keeps its history for as long as each dispatch is
+/// provably the frame after the last ([`Run::follows`]).
+#[derive(Clone, Copy)]
+struct Run {
+    frame: u64,
+    /// The colour, depth, motion vectors and output.
+    resources: [usize; 4],
+    render: [u32; 2],
+    /// The jitter's phase and the count of phases ([`jitter_phase`]).
+    phase: (i32, i32),
+    camera: crate::dlssfg::Camera,
+    /// How many dispatches of the run so far, this one counted.
+    length: u64,
+}
+
+/// The resets of a run that are honoured before the history is kept.
+const RUN_WARMUP: u64 = 3;
+
+/// Which of the jitter offsets the title is answered with ([`query`]) `jitter` is, for a
+/// render and output width: its index and the count of phases. `None`: none of them (the title
+/// jitters by something else, and nothing is known of its frames' order).
+fn jitter_phase(jitter: [f32; 2], render: u32, upscale: u32) -> Option<(i32, i32)> {
+    if render == 0 {
+        return None;
+    }
+    let count = (8.0f32 * (upscale as f32 / render as f32).powf(2.0)).round() as i32;
+    (0..count).find(|&i| jitter == [halton(i + 1, 2) - 0.5, halton(i + 1, 3) - 0.5]).map(|i| (i, count))
+}
+
+impl Run {
+    /// Whether this dispatch is the frame after `before` of one continuous view: the next
+    /// frame number, the same four resources and render size, the jitter one phase on, the
+    /// same projection, and a camera that moved, by at most 3 units and 2.5 degrees. A cut
+    /// (where the title's reset is meant) moves the camera further or changes one of the
+    /// others; a camera that did not move at all is a paused or frozen view, left to the title.
+    fn follows(&self, before: &Run) -> bool {
+        let (a, b) = (&self.camera, &before.camera);
+        if before.frame.checked_add(1) != Some(self.frame)
+            || self.resources != before.resources
+            || self.render != before.render
+            || self.phase.1 != before.phase.1
+            || self.phase.0 != (before.phase.0 + 1) % self.phase.1
+            || [a.near, a.far, a.fov_degrees, a.aspect] != [b.near, b.far, b.fov_degrees, b.aspect]
+        {
+            return false;
+        }
+        let distance_squared = |i: usize| (0..3).map(|j| (a.matrix[i][j] - b.matrix[i][j]).powi(2)).sum::<f32>();
+        let translation = distance_squared(3);
+        let rotation = (0..3).map(distance_squared).sum::<f32>() * 0.5;
+        let chord = 2.0 * 2.5_f32.to_radians().sin();
+        (translation > 0.0 || rotation > 0.0) && translation <= 9.0 && rotation <= chord * chord
+    }
 }
 
 /// How long without an evaluation makes a feature's history old: longer
@@ -755,16 +816,31 @@ struct History {
 const HISTORY_KEPT_MS: u64 = 1000;
 
 impl History {
-    /// Called under the NGX lock, together with the evaluation.
-    fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
-        title_reset
-            || self.next_dispatch.load(Relaxed) != dispatch
-            || crate::host::now_ms().saturating_sub(self.last_ms.load(Relaxed)) > HISTORY_KEPT_MS
+    /// Called under the NGX lock, together with the evaluation. `run`: what this dispatch
+    /// is for a run of the title's resets ([`Run`]), asked only where the title's reset is the
+    /// one reason for a reset; `None` where the dispatch is not one a run is kept through.
+    fn needs_reset(&self, dispatch: u64, title_reset: bool, run: impl FnOnce() -> Option<Run>) -> bool {
+        let own = self.next_dispatch.load(Relaxed) != dispatch
+            || crate::host::now_ms().saturating_sub(self.last_ms.load(Relaxed)) > HISTORY_KEPT_MS;
+        let mut last = self.run.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = if title_reset && !own { run() } else { None };
+        if let Some(now) = &mut next {
+            now.length = match &*last {
+                Some(before) if now.follows(before) => before.length.saturating_add(1),
+                _ => 1,
+            };
+        }
+        let kept = next.as_ref().is_some_and(|run| run.length > RUN_WARMUP);
+        *last = next;
+        (title_reset || own) && !kept
     }
 
     fn evaluated(&self, dispatch: u64, result: u32) {
         self.next_dispatch.store(if succeeded(result) { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
         self.last_ms.store(crate::host::now_ms(), Relaxed);
+        if !succeeded(result) {
+            *self.run.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
 }
 
@@ -1201,7 +1277,36 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let map = Map { params: feature.params as *mut Params };
         let result = {
             let _held = lock();
-            let reset = feature.history.needs_reset(dispatch, reset);
+            // A run of the title's resets is kept through only for the dispatch the title
+            // makes in play: the context's flags as it makes them there, no dispatch flag, no
+            // exposure, mask or transparency texture, a pre-exposure of 1, motion vectors in
+            // render pixels, and no frame generation (which takes the reset as the title
+            // gave it).
+            let reset = feature.history.needs_reset(dispatch, reset, || {
+                let plain = feature.flags == FFX_HDR | FFX_DEPTH_INVERTED | FFX_AUTO_EXPOSURE
+                    && read::<u32>(desc, 0x1AC) == 0
+                    && pre_exposure == 1.0
+                    && exposure.is_none()
+                    && resource(0xD8).is_null()
+                    && resource(0x108).is_null()
+                    && scale == [1.0; 2]
+                    && frame_ms > 0.0
+                    && frame_ms <= 100.0
+                    && EXTRAS.load(Relaxed) & EXTRA_FRAMES == 0;
+                let frame = crate::frame::current();
+                if !plain || frame == 0 {
+                    return None;
+                }
+                let camera = crate::dlssfg::camera_now().filter(|c| c.near.is_finite() && c.far.is_finite())?;
+                Some(Run {
+                    frame,
+                    resources: [color, depth, vectors, out].map(|r| r as usize),
+                    render,
+                    phase: jitter_phase(jitter, render[0], upscale[0])?,
+                    camera,
+                    length: 1,
+                })
+            });
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);

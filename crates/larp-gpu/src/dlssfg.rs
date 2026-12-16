@@ -170,6 +170,13 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
 }
 
+/// The title's camera for the frame the calling thread draws, where its viewport records are
+/// known: for the upscaler's own checks of a dispatch (`crate::dlss`), read only where one is
+/// made.
+pub(crate) fn camera_now() -> Option<Camera> {
+    CAMERA_SOURCE.get().and_then(|read| read())
+}
+
 /// Frame generation goes off and stays off for the run; `why` is said.
 fn give_up(why: std::fmt::Arguments) {
     if !GAVE_UP.swap(true, SeqCst) {

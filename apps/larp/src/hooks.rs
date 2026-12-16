@@ -1825,7 +1825,9 @@ static VIEWPORTS: std::sync::OnceLock<(larp_game::hooks::Viewports, usize)> = st
 /// viewport record: the one `pass_postfx_chain_q` takes its upscaler's
 /// planes and field of view from, picked as it picks it (by the thread's
 /// flags). For frame generation (`larp_gpu::dlssfg`), which checks it
-/// against the dispatch; called only while that is on.
+/// against the dispatch, and for DLSS (`larp_gpu::dlss`), which holds a
+/// dispatch the title asks a history reset with against the one before;
+/// called only while frame generation is on or at such a dispatch.
 fn camera() -> Option<larp_hle::dlssfg::Camera> {
     let (v, base) = VIEWPORTS.get()?;
     let block = title_tls_block();
