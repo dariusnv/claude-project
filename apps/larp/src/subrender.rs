@@ -135,6 +135,50 @@ fn hash_shadow_key(row: usize, thread: usize, index: usize) -> usize {
     h ^ (h >> 32) ^ (h >> 16)
 }
 
+/// One lock shard of a side table, alone on its cache lines: 128 bytes, so
+/// neither a line of its own nor the neighbour the adjacent-line prefetcher
+/// pulls in is shared with another shard's lock word, which the recording
+/// threads would otherwise pass between cores at every miss of their
+/// per-thread caches. After Kelvaroq 0.3.1-test.46
+/// (`apps/kelvaroq-engine/src/hooks/subrender/side_tables.rs`,
+/// GPL-3.0-or-later).
+#[repr(align(128))]
+struct Shard<K, V>(std::sync::RwLock<Option<std::collections::HashMap<K, V, WordHash>>>);
+
+impl<K, V> Shard<K, V> {
+    const fn new() -> Shard<K, V> {
+        Shard(std::sync::RwLock::new(None))
+    }
+}
+
+/// The side tables' hash: a rotate, an xor and a multiply a word. Their
+/// keys are addresses and small indices, and nothing outside chooses them,
+/// so the standard keyed hash's protection buys nothing here.
+#[derive(Default, Clone, Copy)]
+struct WordHasher(u64);
+
+impl std::hash::Hasher for WordHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u64(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(29) ^ word).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    }
+
+    fn write_usize(&mut self, word: usize) {
+        self.write_u64(word as u64);
+    }
+}
+
+type WordHash = std::hash::BuildHasherDefault<WordHasher>;
+
 /// The pointers a texture's state record would hold for the queue slots
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
@@ -144,9 +188,7 @@ fn hash_shadow_key(row: usize, thread: usize, index: usize) -> usize {
 /// `thread_local!` direct-mapped cache on each recording thread. Because the
 /// leaked `&'static [AtomicU64; 6]` pointers are immortal and `track_made`
 /// resets the atomics in place, cached pointers never become stale.
-type TrackMap = std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>;
-static TRACK: [std::sync::RwLock<Option<TrackMap>>; SHARDS] =
-    [const { std::sync::RwLock::new(None) }; SHARDS];
+static TRACK: [Shard<usize, &'static [std::sync::atomic::AtomicU64; 6]>; SHARDS] = [const { Shard::new() }; SHARDS];
 
 thread_local! {
     static TRACK_TLS: std::cell::UnsafeCell<Box<[(usize, Option<&'static [std::sync::atomic::AtomicU64; 6]>); TRACK_TLS_SIZE]>> =
@@ -157,7 +199,7 @@ thread_local! {
 
 #[cold]
 fn track_cell_slow(entry: usize) -> &'static [std::sync::atomic::AtomicU64; 6] {
-    let shard = &TRACK[hash_usize(entry) & (SHARDS - 1)];
+    let shard = &TRACK[hash_usize(entry) & (SHARDS - 1)].0;
     if let Some(cells) = shard
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -195,7 +237,7 @@ extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    let shard = &TRACK[hash_usize(entry) & (SHARDS - 1)];
+    let shard = &TRACK[hash_usize(entry) & (SHARDS - 1)].0;
     if let Some(cells) = shard
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -215,13 +257,11 @@ struct View([u8; 32]);
 
 /// An added thread's views of the shadow maps' depth targets, by the row,
 /// the thread and the target.
-type ShadowMap = std::collections::HashMap<(usize, usize, usize), usize>;
-static SHADOW_VIEWS: [std::sync::RwLock<Option<ShadowMap>>; SHARDS] =
-    [const { std::sync::RwLock::new(None) }; SHARDS];
+static SHADOW_VIEWS: [Shard<(usize, usize, usize), usize>; SHARDS] = [const { Shard::new() }; SHARDS];
 
 #[cold]
 fn shadow_view_slow(key: (usize, usize, usize), hash: usize) -> usize {
-    let shard = &SHADOW_VIEWS[hash & (SHARDS - 1)];
+    let shard = &SHADOW_VIEWS[hash & (SHARDS - 1)].0;
     if let Some(known) = shard
         .read()
         .unwrap_or_else(|e| e.into_inner())
