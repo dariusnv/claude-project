@@ -17,7 +17,7 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
     }
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = larp_loader::prepare(&original)?;
+    let prepared = larp_loader::prepare_owned(original)?;
     let hash = prepared.original_hash.to_hex();
 
     let title_dir = exe.parent().unwrap_or(Path::new("."));
@@ -106,7 +106,6 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
         // Its own output is 1920x1080, under an interface plane of 3840x2160.
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
     }
-    drop(original);
     larp_hle::runtime::use_console_timers();
     larp_hle::runtime::use_game_priority();
     // What this PC lacks for a session, said in the log and on the screen.
