@@ -149,6 +149,22 @@ fn next_tick(kind: u32) -> (u64, Duration) {
         Duration::from_nanos(at.saturating_sub(elapsed) as u64),
     )
 }
+/// The end of a wait for a tick that is spun, not slept: a sleep on Windows
+/// ends up to a timer interval late, which shows as uneven frame times at
+/// the cap.
+const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+
+/// Waits until `deadline`: sleeps to [`SPIN_MARGIN`] before it, then spins.
+fn wait_until(deadline: Instant) {
+    let sleep = deadline.saturating_duration_since(Instant::now()).saturating_sub(SPIN_MARGIN);
+    if !sleep.is_zero() {
+        std::thread::sleep(sleep);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -181,7 +197,7 @@ pub(crate) extern "system" fn wait(
         }
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        wait_until(Instant::now() + wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
