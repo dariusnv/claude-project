@@ -6489,6 +6489,8 @@ fn readable(
     staged: Option<&crate::descriptor::stage::Taken>,
 ) -> Option<Steady> {
     const UNORDERED_ACCESS: u32 = 0x8;
+    // (A placed texture whose last read was refused is still wanted.)
+    crate::texevents::drawn(view);
     // A view of nothing: nothing to make readable, now or later.
     if crate::descriptor::stage::of_nothing(view) {
         return Some(Steady::Any);
