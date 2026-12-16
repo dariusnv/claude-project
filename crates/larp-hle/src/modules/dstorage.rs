@@ -286,7 +286,32 @@ impl File {
             return None;
         }
         // SAFETY: a handle we just opened and nobody else owns.
-        Some(unsafe { std::fs::File::from_raw_handle(handle) })
+        let reader = unsafe { std::fs::File::from_raw_handle(handle) };
+        low_io_priority(&reader);
+        Some(reader)
+    }
+}
+
+/// Asks the host to queue a pooled reader's reads behind normal ones
+/// (`IoPriorityHintLow`): the bulk streaming reads then give way on the
+/// drive's queue to the title's own synchronous reads, which go through the
+/// file's first handle at normal priority. A host that refuses leaves the
+/// reader as it is. From gimzzy/GimzzyLarp@d9fd3b1 (its
+/// `LARP_DSTORAGE_LOW_IO_PRIO`, on by default there; no switch here).
+fn low_io_priority(reader: &std::fs::File) {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_IO_PRIORITY_HINT_INFO, FileIoPriorityHintInfo, IoPriorityHintLow, SetFileInformationByHandle};
+    // The host wants the structure on 8 bytes; its one field is 4.
+    #[repr(C, align(8))]
+    struct Aligned(FILE_IO_PRIORITY_HINT_INFO);
+    let hint = Aligned(FILE_IO_PRIORITY_HINT_INFO { PriorityHint: IoPriorityHintLow });
+    // SAFETY: an open handle of ours and a structure that lives through the call.
+    unsafe {
+        SetFileInformationByHandle(
+            reader.as_raw_handle(),
+            FileIoPriorityHintInfo,
+            (&raw const hint.0).cast(),
+            std::mem::size_of::<FILE_IO_PRIORITY_HINT_INFO>() as u32,
+        );
     }
 }
 
