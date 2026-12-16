@@ -1464,6 +1464,10 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// The title asked for it again while it was kept ([`Store::find`]): when
+    /// it is next the oldest kept and room is asked for, it goes to the back
+    /// of the order once instead of leaving ([`Store::spare_returned`]).
+    chance: bool,
 }
 
 /// `first` mip levels present in [`Store`] indexed by `(path, index)` for
@@ -1583,6 +1587,7 @@ impl Store {
         }
         if s.users == 0 {
             self.kept.remove(&s.since);
+            s.chance = true;
         }
         s.users += 1;
         Some(s.hosted.clone())
@@ -1605,7 +1610,7 @@ impl Store {
                 self.going.push_back((crate::host::started(), frame, s.bytes));
             }
         }
-        self.insert_entry(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0 });
+        self.insert_entry(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, chance: false });
         self.drop_coarser_kept(name, frame);
         true
     }
@@ -1676,8 +1681,27 @@ impl Store {
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
+            self.spare_returned();
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
+        }
+    }
+
+    /// Before a kept texture is dropped for room: while the oldest kept is
+    /// one the title came back to since it entered the store
+    /// ([`Stored::chance`]), it goes to the back of the order, once. A
+    /// texture the title returns to is the one whose drop costs a read, a
+    /// detiling and an upload again; one it never asked for twice goes
+    /// first. Each texture is moved at most once a call, so the walk ends.
+    fn spare_returned(&mut self) {
+        for _ in 0..self.kept.len() {
+            let Some((&since, &name)) = self.kept.first_key_value() else { return };
+            let Some(s) = self.by_name.get_mut(&name).filter(|s| s.chance) else { return };
+            s.chance = false;
+            self.tick += 1;
+            s.since = self.tick;
+            self.kept.remove(&since);
+            self.kept.insert(self.tick, name);
         }
     }
 
