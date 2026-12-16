@@ -25,6 +25,57 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+/// A root argument's constants: up to sixteen dwords in place, more in a
+/// `Vec`. A list's roots are emptied when it is reset, so a `Vec` for each
+/// was an allocation per constants argument of every list recorded.
+#[derive(Debug, Clone)]
+enum RootWords {
+    Few { len: u8, data: [u32; 16] },
+    Many(Vec<u32>),
+}
+
+impl RootWords {
+    const fn new() -> Self {
+        RootWords::Few { len: 0, data: [0; 16] }
+    }
+
+    /// Writes `values` from dword `offset` on; dwords before it that were
+    /// never written read 0.
+    fn write(&mut self, offset: usize, values: &[u32]) {
+        let end = offset + values.len();
+        match self {
+            RootWords::Few { len, data } if end <= data.len() => {
+                data[offset..end].copy_from_slice(values);
+                *len = (*len).max(end as u8);
+            }
+            RootWords::Few { len, data } => {
+                let mut many = Vec::with_capacity(end);
+                many.extend_from_slice(&data[..usize::from(*len)]);
+                many.resize(end, 0);
+                many[offset..end].copy_from_slice(values);
+                *self = RootWords::Many(many);
+            }
+            RootWords::Many(many) => {
+                if many.len() < end {
+                    many.resize(end, 0);
+                }
+                many[offset..end].copy_from_slice(values);
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for RootWords {
+    type Target = [u32];
+
+    fn deref(&self) -> &[u32] {
+        match self {
+            RootWords::Few { len, data } => &data[..usize::from(*len)],
+            RootWords::Many(many) => many,
+        }
+    }
+}
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -32,7 +83,7 @@ enum Root {
     None,
     /// A descriptor table's first descriptor (an address in a heap).
     Table(u64),
-    Constants(Vec<u32>),
+    Constants(RootWords),
     /// A root view's GPU address, and the size the engine's setter stored
     /// for it right before the bind (`crate::rootsize`; 0: none).
     View(u64, u64),
@@ -3066,14 +3117,10 @@ impl State {
         let s = slot as usize;
         let was_table = matches!(roots.get(s), Some(Root::Table(_)));
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
-            set(roots, slot, Root::Constants(Vec::new()));
+            set(roots, slot, Root::Constants(RootWords::new()));
         }
         if let Root::Constants(c) = &mut roots[s] {
-            let end = offset as usize + values.len();
-            if c.len() < end {
-                c.resize(end, 0);
-            }
-            c[offset as usize..end].copy_from_slice(values);
+            c.write(offset as usize, values);
         }
         if was_table {
             self.tables_epoch = self.tables_epoch.wrapping_add(1);
@@ -3496,6 +3543,12 @@ impl State {
     /// nothing. False if the index buffer has no host copy (the draw is
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
+        // A draw that reads no vertex buffer and no indices (a full-screen
+        // triangle, a mesh dispatch): what is bound stays as it is, for the
+        // next draw that does.
+        if slots == 0 && !indexed {
+            return true;
+        }
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
