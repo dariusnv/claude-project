@@ -6505,6 +6505,21 @@ fn readable(
         }
     };
     let view = placed.unwrap_or(view);
+    // A staged texture view the title placed that stands for no texture
+    // object's view: the registry's (`crate::texevents::takes`), or one
+    // whose memory holds no texture. Nothing below is for it (no host copy
+    // to note a use of, no alias, no cast), at this read or a later one:
+    // what it is found to be stands while its staged view answers, and an
+    // event that makes it another makes that view again
+    // (`crate::descriptor::host::TextureUse`). Answered as a texture read
+    // that stands, so its entry is not asked again at every bind.
+    const PLACED_BUFFER: u32 = 1;
+    if kind == ResourceType::Srv
+        && kept.is_some()
+        && matches!(view, View::Placed(false, resource, _) if resource[0] != PLACED_BUFFER)
+    {
+        return Some(Steady::Texture);
+    }
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     let fresh;
