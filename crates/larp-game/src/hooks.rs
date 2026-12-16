@@ -318,6 +318,25 @@ pub struct RangeAllocator {
     pub is_free_node_head: Load,
 }
 
+/// The two fit searches of the title's 16-bit range allocator and the pool
+/// they walk (`free_list`): each is checked to end before the title runs it
+/// (`apps/larp` `hooks.rs` `pool_walk`).
+#[derive(Debug, Clone, Copy)]
+pub struct PoolWalk {
+    /// `fit(node, size) -> node`, first from the free list's head and
+    /// first from its end node; zero for a full pool.
+    pub from_head: Function,
+    pub from_tail: Function,
+    /// Offsets in the image of the pool's node array pointer, its node
+    /// count, the free list's head and end node indices, and its count of
+    /// blocks (for the log line only).
+    pub nodes: usize,
+    pub count: usize,
+    pub head: usize,
+    pub sentinel: usize,
+    pub blocks: usize,
+}
+
 /// The title's record-set 16-bit capacity overflow guard: `reserve/grow`
 /// (`+0x4DA2E30`) computes the new capacity in 32 bits but stores it with a
 /// 16-bit move (`mov [r14+0x28], di` at `+0x4DA2EB0`), so once live records
@@ -1098,6 +1117,9 @@ pub struct Hooks {
     /// allocator's own lock, and its free-node check made to reject the -1
     /// link (issue #395, `apps/larp` `hooks.rs` `range_allocator`).
     pub range_allocator: Option<RangeAllocator>,
+    /// The range allocator's free-list walks, checked to end
+    /// (`apps/larp` `hooks.rs` `pool_walk`).
+    pub pool_walk: Option<PoolWalk>,
     /// Guard against 16-bit capacity overflow in type-`0x1a` record sets
     /// (`apps/larp` `hooks.rs` `record_set_guard`).
     pub record_set_guard: Option<RecordSetGuard>,
@@ -1603,6 +1625,24 @@ const HOOKS: &[Hooks] = &[Hooks {
             old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
             new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
         },
+    }),
+    // Both: push rsi; sub rsp, 20h.
+    pool_walk: Some(PoolWalk {
+        from_head: Function {
+            rva: 0x262_6830,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        from_tail: Function {
+            rva: 0x262_6930,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        nodes: 0x908_F020,
+        count: 0x908_F01C,
+        head: 0x908_F030,
+        sentinel: 0x908_F032,
+        blocks: 0x908_F040,
     }),
     record_set_guard: Some(RecordSetGuard {
         pusher: Function {
