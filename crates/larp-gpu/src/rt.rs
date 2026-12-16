@@ -1281,7 +1281,13 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)
 /// be had for the span (said by `crate::sparse`). `what`: the kind of call, for the line.
 /// With the block and the span, the range itself: a build is held to it again where it is
 /// recorded ([`record_jobs`]), where no lock of the title's may be taken.
-fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>, u64)> {
+///
+/// `bottom`: a bottom level's build. One larger on the host than its range is not refused: it
+/// is built in a range of a slab under its name ([`Placed::Slab`], [`Lease`]), as a prebuilt
+/// structure is. The instance pass names every bottom level by its card address ([`Live`]), so
+/// where it lies is the layer's to choose; a top level's address is its name (the heap slots
+/// and the title's views show it), so a top level too large is still refused.
+fn placed(dest: u64, need: u64, what: &'static str, bottom: bool) -> Option<Placed> {
     let refuse = || {
         let old = refused_at(dest);
         drop(old);
@@ -1289,6 +1295,7 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
     };
     match range_at(dest) {
         None | Some((_, 0, _)) => refuse(),
+        Some((_, range, _)) if need > range && bottom => Some(Placed::Slab),
         Some((_, range, _)) if need > range => {
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -1303,12 +1310,21 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
             }
             refuse()
         }
-        Some((block, range, None)) => Some((block, None, range)),
+        Some((block, range, None)) => Some(Placed::Block(block, None, range)),
         Some((block, range, Some((sparse, at)))) => match sparse.span(at, need) {
-            Some(span) => Some((block, Some(Arc::new(span)), range)),
+            Some(span) => Some(Placed::Block(block, Some(Arc::new(span)), range)),
             None => refuse(),
         },
     }
+}
+
+/// Where [`placed`] puts a build or copy of the title's.
+enum Placed {
+    /// At its destination: the block's buffer, the span of its bytes in a reserved block, the
+    /// range the title gave it.
+    Block(ID3D12Resource, Option<Arc<Span>>, u64),
+    /// A bottom level larger than its range: in a range of a slab, taken where it is recorded.
+    Slab,
 }
 
 // ---- heap slots ----
@@ -1775,7 +1791,8 @@ struct Job {
     /// The host's sizes of the structure, built in full ([`size_job`]).
     info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
     /// A build's: the [`Block`] its destination lies in ([`placed`]). `None` for a rehydrate's
-    /// (a prebuilt structure, in a [`Slab`]).
+    /// (a prebuilt structure, in a [`Slab`]) and for a bottom level larger than the range the
+    /// title gave it, built in a slab too.
     block: Option<ID3D12Resource>,
     /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
     /// taken for ([`placed`]).
@@ -1852,11 +1869,14 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
-            let Some((block, span, range)) = placed(dest, need, what) else { continue };
+            let Some(place) = placed(dest, need, what, !job.top) else { continue };
             let Some(scratch) = title_scratch(dest, scratches[i as usize], ordered) else { continue };
-            job.block = Some(block);
-            job.span = span.map(|s| (s, need));
-            job.range = range;
+            // (in a slab: no block, as a rehydrate's; the scratch is still the title's)
+            if let Placed::Block(block, span, range) = place {
+                job.block = Some(block);
+                job.span = span.map(|s| (s, need));
+                job.range = range;
+            }
             job.scratch = Some(scratch);
             jobs.push(job);
         }
@@ -1994,7 +2014,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     // At the destination, in its block, when it fits the range the title gave it.
-    let Some((block, span, _)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
+    let what = if compact.is_some() { "a compaction copy" } else { "a copy" };
+    let Some(Placed::Block(block, span, _)) = placed(dest, size, what, false) else {
         return;
     };
     crate::list::with_recording(list as crate::object::This, |l, state| {
@@ -3013,7 +3034,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             // structure, [`Lease`]): into the mapped one's range where that is one and large
             // enough (the console's rehydrate is in place too, at the same address), else into
             // a new range, and the mapped one's goes back when the new one replaces it.
-            let placed = match &job.block {
+            // A bottom level whose build here writes more than the bytes the title gave its
+            // destination is built in a range of a slab instead, under its name: an update the
+            // structure there no longer takes is a full build, larger than the compacted
+            // structure's range it stands in. Refused, as it was, it was refused again at
+            // every update the title sent (it only updates that structure from then on), and
+            // the object stayed out of ray tracing until the title built it anew.
+            let block = job.block.clone().filter(|_| {
+                let full = info.ResultDataMaxSizeInBytes;
+                let writes = if updating { mapped.as_ref().map_or(full, |s| s.2) } else { full };
+                job.top || writes <= job.span.as_ref().map_or(job.range, |s| s.1.min(job.range))
+            });
+            let in_block = block.is_some();
+            let placed = match &block {
                 Some(block) => Some((block.clone(), job.dest, None)),
                 None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
                     Some(s) => {
@@ -3071,9 +3104,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             // reserved block, the span taken at the call ([`built`]): an update the structure
             // there no longer takes is a full build here, larger than a compacted structure's
             // range, and written there it runs over the structures packed after it (the next
-            // top-level build then reads garbage: a device lost). Refused as a structure larger
-            // than its range. (A rehydrate's has no block: its range of a slab is taken for it.)
-            if job.block.is_some() {
+            // top-level build then reads garbage: a device lost). A bottom level's was taken to
+            // a slab above; a top level's, and one the map changed under since, is refused as
+            // a structure larger than its range. (A rehydrate's has no block: its range of a
+            // slab is taken for it.)
+            if in_block {
                 let full = info.ResultDataMaxSizeInBytes;
                 let writes = if updating { current.map_or(full, |s| s.size) } else { full };
                 if writes > job.span.as_ref().map_or(job.range, |s| s.1.min(job.range)) {
@@ -3103,7 +3138,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                 None => info.ResultDataMaxSizeInBytes,
             };
             l.keep(&resource);
-            let span = job.span.as_ref().map(|s| s.0.clone());
+            // (the span of its destination's bytes: only for one built there)
+            let span = job.span.as_ref().filter(|_| in_block).map(|s| s.0.clone());
             keep_span(l, &span);
             // (a prebuilt structure's range: not handed out again before this list has run,
             // should its memory be taken back first)
