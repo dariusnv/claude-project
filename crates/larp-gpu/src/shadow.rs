@@ -4139,7 +4139,17 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     // Its copy let go with the table's lock let go, once the submissions
     // running now have finished.
     if let Some(shadow) = entry.shadow {
-        crate::host::retire(shadow);
+        // A copy of the layer's own let go at a frame reset is held with
+        // the reset's targets (`crate::resethold`).
+        let shadow = if shadow.owned() && !shadow.pieces {
+            let bytes = shadow.len.next_multiple_of(1 << 16);
+            crate::resethold::hold(shadow, bytes).err()
+        } else {
+            Some(shadow)
+        };
+        if let Some(shadow) = shadow {
+            crate::host::retire(shadow);
+        }
     }
 }
 

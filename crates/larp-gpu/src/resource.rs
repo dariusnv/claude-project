@@ -2159,7 +2159,18 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some(made) = made {
-            crate::host::retire(made);
+            // A target let go at a frame reset is held through the frames
+            // after it (`crate::resethold`); a texture the title fills can
+            // be made again from its memory and is not.
+            let made = if fills(&self.desc) {
+                Some(made)
+            } else {
+                let bytes = footprint(&self.desc).map_or(0, |f| f.size);
+                crate::resethold::hold(made, bytes).err()
+            };
+            if let Some(made) = made {
+                crate::host::retire(made);
+            }
         }
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(

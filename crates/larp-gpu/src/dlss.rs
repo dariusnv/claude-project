@@ -171,6 +171,7 @@ fn taken() -> u64 {
 /// first test (module comment), and at every frame until the reset has
 /// taken it.
 pub fn render_frame_begins() {
+    crate::resethold::advance(crate::frame::current());
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
     if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
@@ -185,6 +186,8 @@ pub fn render_frame_begins() {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::mips::frame_reset();
+    // What the reset lets go is held from here ([`crate::resethold`]).
+    crate::resethold::begin();
     let asked = asked_for();
     if upscaler_of(asked) == OWN {
         render_size_unknown();
