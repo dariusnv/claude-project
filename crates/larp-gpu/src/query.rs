@@ -14,7 +14,7 @@
 //! the resolving list has run (`crate::list` `resolve_queries`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
@@ -198,8 +198,8 @@ impl OnList {
 
 #[derive(Default)]
 struct Queries {
-    /// Host query heaps and their mapped read-back buffers, kept over
-    /// resets.
+    /// Host query heaps and their mapped read-back buffers, from [`IDLE`]
+    /// and back to it at the reset.
     chunks: Vec<Chunk>,
     /// Slots taken since the reset, from the first chunk's first on.
     used: u32,
@@ -225,6 +225,28 @@ struct Chunk {
 // SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping
 // read once the list has run.
 unsafe impl Send for Chunk {}
+
+/// Chunks no list has: a list takes its chunks from here and gives them
+/// back at its reset, so whichever lists carry the title's queries share a
+/// few chunks, and none is made while a frame is recorded once these are
+/// (each is a query heap and a committed buffer of the host's).
+///
+/// None is released: there are never more than the lists had between them
+/// when each kept its own, and a chunk's mapping stays good for whatever
+/// still names an address in it.
+static IDLE: Mutex<Vec<Chunk>> = Mutex::new(Vec::new());
+/// Chunks made with the host device, before the title records anything.
+const IDLE_FIRST: usize = 8;
+
+fn idle() -> std::sync::MutexGuard<'static, Vec<Chunk>> {
+    IDLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The host device is made: the first idle chunks.
+pub(crate) fn prewarm(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
+    let made: Vec<Chunk> = (0..IDLE_FIRST).map_while(|_| chunk_on(device)).collect();
+    idle().extend(made);
+}
 
 /// A title query open on a host list.
 pub(crate) struct Open {
@@ -343,7 +365,10 @@ impl Queries {
         }
         let slot = self.used;
         if (slot / CHUNK) as usize >= self.chunks.len() {
-            match chunk() {
+            // The lock is let go before a chunk is made: the driver's
+            // calls keep no other list's reset waiting.
+            let kept = idle().pop();
+            match kept.or_else(chunk) {
                 Some(c) => self.chunks.push(c),
                 None => {
                     for q in &mut self.open {
@@ -383,8 +408,11 @@ fn finish(list: &crate::host::HostList, q: &Open) {
 
 /// A chunk of host slots: an occlusion heap and a mapped read-back buffer.
 fn chunk() -> Option<Chunk> {
+    chunk_on(&crate::host::host()?.device)
+}
+
+fn chunk_on(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Option<Chunk> {
     use windows::Win32::Graphics::Direct3D12::*;
-    let device = &crate::host::host()?.device;
     let mut heap: Option<ID3D12QueryHeap> = None;
     let mut back: Option<ID3D12Resource> = None;
     let mut data = std::ptr::null_mut();
@@ -590,6 +618,12 @@ pub(crate) fn reset(list: &crate::host::HostList) {
         Queries::spare(spare, o);
     }
     q.held.clear();
+    // The list's last submission has finished (`HostList::clear`), as
+    // before the list itself took its slots again: its chunks are any
+    // list's now.
+    if !q.chunks.is_empty() {
+        idle().append(&mut q.chunks);
+    }
     list.queries().touched.store(false, Ordering::Relaxed);
     list.queries().open.store(false, Ordering::Relaxed);
 }

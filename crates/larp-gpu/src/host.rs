@@ -1307,6 +1307,7 @@ pub(crate) fn host() -> Option<&'static Host> {
     let host = HOST
         .get_or_init(|| match create() {
             Ok(host) => {
+                crate::query::prewarm(&host.device);
                 Some(host)
             }
             Err(e) => {
