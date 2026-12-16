@@ -354,6 +354,50 @@ struct State {
     /// each, and how many.
     kept_bits: Vec<u64>,
     kept: u32,
+    /// Blocks given back whose pages go back to the system (first page, order and committed
+    /// pages): in no one's hands and not among the free ones until [`finish_late`] has
+    /// decommitted them with no lock held.
+    late: Vec<(u32, usize, u32)>,
+    /// Which arena this is, of those opened ([`open`]).
+    opened: u64,
+}
+
+/// Blocks of one arena on their way back to the system ([`State::take_late`]).
+struct Late {
+    base: usize,
+    opened: u64,
+    blocks: Vec<(u32, usize, u32)>,
+}
+
+/// The arenas opened, and the [`Late`] taken that [`finish_late`] has not ended.
+static OPENED: AtomicU64 = AtomicU64::new(0);
+static LATE_BATCHES: AtomicUsize = AtomicUsize::new(0);
+
+/// Decommits `late`'s blocks and only then gives them to the free ones. Called with neither the
+/// title's pager lock nor ours held: a decommit of a large block is a kernel call that flushes
+/// every core's address cache, and under the locks every title thread that wanted memory or
+/// gave some back waited for it (larpcity #6758).
+fn finish_late(late: Option<Late>) {
+    let Some(late) = late else { return };
+    for &(page, _, committed) in &late.blocks {
+        State::decommit_at(late.base, page, committed);
+    }
+    // (An arena opened meanwhile has free ones of its own.)
+    if let Some(st) = state().as_mut().filter(|st| st.opened == late.opened) {
+        for &(page, order, _) in &late.blocks {
+            st.buddy.give(page, order);
+        }
+    }
+    LATE_BATCHES.fetch_sub(1, Ordering::AcqRel);
+    notify_freed();
+}
+
+/// Waits, at most 50 ms, for the blocks on their way back to the system to be free ones.
+fn wait_late() {
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    while LATE_BATCHES.load(Ordering::Acquire) != 0 && std::time::Instant::now() < until {
+        std::thread::yield_now();
+    }
 }
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits;
@@ -400,6 +444,8 @@ impl State {
             resting: Vec::new(),
             kept_bits: vec![0; (pages as usize).div_ceil(64)],
             kept: 0,
+            late: Vec::new(),
+            opened: OPENED.fetch_add(1, Ordering::Relaxed) + 1,
         }
     }
 
@@ -435,28 +481,48 @@ impl State {
         if self.written(page, order) {
             self.resting.push((page, order, committed));
         } else {
-            self.let_go(page, committed);
-            self.buddy.give(page, order);
+            self.free(page, order, committed);
         }
     }
 
-    /// The `pages` committed pages from `page`, of a block or small page
-    /// going back to the free ones: left committed while [`KEEP_PAGES`]
-    /// has room, else decommitted ([`State::decommit`]).
-    fn let_go(&mut self, page: u32, pages: u32) {
-        if self.kept.saturating_add(pages) <= KEEP_PAGES {
-            for p in page..page.saturating_add(pages) {
-                let (w, b) = ((p / 64) as usize, p % 64);
-                if let Some(word) = self.kept_bits.get_mut(w)
-                    && *word & 1 << b == 0
-                {
-                    *word |= 1 << b;
-                    self.kept += 1;
-                }
-            }
-            return;
+    /// A block no one holds and no read writes: one of the free ones at once where its pages
+    /// stay committed ([`State::keep`]), else after its pages have gone back to the system
+    /// with no lock held ([`State::take_late`], [`finish_late`]).
+    fn free(&mut self, page: u32, order: usize, committed: u32) {
+        if self.keep(page, committed) {
+            self.buddy.give(page, order);
+        } else {
+            self.late.push((page, order, committed));
         }
-        self.decommit(page, pages);
+    }
+
+    /// The blocks whose pages go back to the system, for [`finish_late`] once the caller has
+    /// let both locks go.
+    fn take_late(&mut self) -> Option<Late> {
+        if self.late.is_empty() {
+            return None;
+        }
+        LATE_BATCHES.fetch_add(1, Ordering::AcqRel);
+        Some(Late { base: self.base, opened: self.opened, blocks: std::mem::take(&mut self.late) })
+    }
+
+    /// The `pages` committed pages from `page`, of a block or small page
+    /// going back to the free ones, are left committed while [`KEEP_PAGES`]
+    /// has room: whether they were.
+    fn keep(&mut self, page: u32, pages: u32) -> bool {
+        if self.kept.saturating_add(pages) > KEEP_PAGES {
+            return false;
+        }
+        for p in page..page.saturating_add(pages) {
+            let (w, b) = ((p / 64) as usize, p % 64);
+            if let Some(word) = self.kept_bits.get_mut(w)
+                && *word & 1 << b == 0
+            {
+                *word |= 1 << b;
+                self.kept += 1;
+            }
+        }
+        true
     }
 
     /// Pages from `page` handed out again: those kept committed are no more
@@ -493,8 +559,7 @@ impl State {
         let mut done = Vec::new();
         settle_resting(&mut self.resting, &mut written, |page, order, committed| done.push((page, order, committed)));
         for (page, order, committed) in done {
-            self.let_go(page, committed);
-            self.buddy.give(page, order);
+            self.free(page, order, committed);
         }
     }
 
@@ -528,10 +593,6 @@ impl State {
     /// The `pages` committed pages from `page`, of a block that goes back
     /// to the free ones, go back to the system. Where the host refuses, they
     /// stay committed, and a later hand-out's commit finds them so.
-    fn decommit(&self, page: u32, pages: u32) {
-        Self::decommit_at(self.base, page, pages);
-    }
-
     fn decommit_at(base: usize, page: u32, pages: u32) {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
@@ -767,6 +828,26 @@ fn backoff_refusal() {
 /// `physical_count` at +1, the base at +8, the chunks from +16), alive and
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
+    // SAFETY: the caller's.
+    match unsafe { alloc_map_once(map, true) } {
+        Some(done) => done,
+        None => {
+            // Free blocks were on their way back to the system with no lock held
+            // ([`finish_late`]): they are waited for, and the map asked once more.
+            wait_late();
+            // SAFETY: the caller's.
+            unsafe { alloc_map_once(map, false) }.unwrap_or(false)
+        }
+    }
+}
+
+/// [`alloc_map`]; none (only with `again`): it found no room while blocks were on their way
+/// back to the free ones, or some arrived meanwhile, and is to be asked again.
+///
+/// # Safety
+/// As [`alloc_map`].
+unsafe fn alloc_map_once(map: *mut u8, again: bool) -> Option<bool> {
+    let arrived = FREE_GEN.load(Ordering::Acquire);
     let t = Locked::take();
     // SAFETY: the map's header and chunks, by the contract.
     let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
@@ -790,11 +871,11 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         t.starve();
         drop(t);
         backoff_refusal();
-        return false;
+        return Some(false);
     }
     let mut g = state();
     let Some(st) = g.as_mut() else {
-        return false;
+        return Some(false);
     };
     let mut done = 0;
     // The resting blocks are settled at the first hand-out that takes free
@@ -827,10 +908,16 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
                 let _ = st.unblock(at, round64k(s), kind);
             }
         }
+        let late = st.take_late();
         drop(g);
         drop(t);
+        let others = FREE_GEN.load(Ordering::Acquire) != arrived || LATE_BATCHES.load(Ordering::Acquire) > usize::from(late.is_some());
+        finish_late(late);
+        if again && others {
+            return None;
+        }
         backoff_refusal();
-        return false;
+        return Some(false);
     }
     for i in 0..count {
         let s = size(i);
@@ -842,10 +929,12 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
+    let late = st.take_late();
     drop(g);
     drop(t);
+    finish_late(late);
     reset_refusal_spin();
-    true
+    Some(true)
 }
 
 /// The slots of a small chunk of `size` bytes; a chunk of no bytes takes
@@ -896,8 +985,10 @@ pub unsafe fn free_map(map: *mut u8) {
             crate::texevents::unmapped(at, bytes as usize);
         }
     }
+    let late = st.take_late();
     drop(g);
     drop(t);
+    finish_late(late);
     if virtuals + physicals > 0 || kept != 0 {
         notify_freed();
     }
