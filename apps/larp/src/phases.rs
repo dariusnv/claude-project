@@ -29,8 +29,11 @@
 //!   queued that can start, when the head still waits for what it draws to
 //!   be gathered or that phase takes [`PICK_US`] or more and longer than the
 //!   head.
-//! - The lights' phase and the ray tracing structures' are recorded one
-//!   step above the thread's priority ([`RAISED`]), put back after.
+//! - The lights' phase and the ray tracing structures' are recorded at
+//!   above normal ([`RAISED`]) by a thread below it, put back after. The
+//!   layer raises a recording thread to highest at its first list
+//!   (`larp_gpu`'s `list::recording_priority`), so this only acts on a
+//!   thread that has not reset a list yet.
 
 use std::cell::Cell;
 use std::cmp::Reverse;
