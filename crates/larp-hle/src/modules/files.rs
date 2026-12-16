@@ -264,7 +264,50 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
+/// The flags a title's open is given. An open that reads and does not write
+/// loses `FILE_FLAG_NO_BUFFERING` and gains `FILE_FLAG_SEQUENTIAL_SCAN`
+/// (unless `FILE_FLAG_RANDOM_ACCESS` is set): its reads go through the
+/// system's file cache, which reads ahead and serves a second load of the
+/// same data from memory. Any other open keeps the title's flags.
+/// DirectStorage's own opens do not come here ([`open_w_as_given`]): its
+/// workers read at random. From gimzzy/GimzzyLarp@d9fd3b1
+/// (`modules/files/opens.rs`, its `LARP_FILES_BUFFERED`, on by default
+/// there; no switch here).
+fn buffered(access: u32, flags: u32) -> u32 {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    const FILE_READ_DATA: u32 = 0x1;
+    const FILE_WRITE_DATA: u32 = 0x2;
+    const FILE_APPEND_DATA: u32 = 0x4;
+    const NO_BUFFERING: u32 = 0x2000_0000;
+    const RANDOM_ACCESS: u32 = 0x1000_0000;
+    const SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+    let reads = access & (GENERIC_READ | FILE_READ_DATA) != 0;
+    let writes = access & (GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED | FILE_WRITE_DATA | FILE_APPEND_DATA) != 0;
+    if !reads || writes {
+        return flags;
+    }
+    let flags = flags & !NO_BUFFERING;
+    if flags & RANDOM_ACCESS != 0 { flags } else { flags | SEQUENTIAL_SCAN }
+}
+
 pub extern "system" fn CreateFileW(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+) -> Handle {
+    open_w_as_given(path, access, share, security, disposition, buffered(access, flags), template)
+}
+
+/// `CreateFileW` with the flags as given: for our own opens
+/// (DirectStorage's), which are not the title's to buffer.
+pub(crate) fn open_w_as_given(
     path: *const u16,
     access: u32,
     share: u32,
@@ -294,6 +337,7 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    let flags = buffered(access, flags);
     match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -328,6 +372,22 @@ pub extern "system" fn CreateFile2(
     disposition: u32,
     params: *const c_void,
 ) -> Handle {
+    use windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS;
+    // The flags are the params' `dwFileFlags`. Changed ones go in a copy;
+    // only params of the size we know are copied (a copy of others would
+    // lose or invent bytes), and the title's are left as they were.
+    let mut own = None;
+    // SAFETY: the title's params begin with their size.
+    if !params.is_null() && unsafe { params.cast::<u32>().read_unaligned() } as usize == size_of::<CREATEFILE2_EXTENDED_PARAMETERS>() {
+        // SAFETY: the title's params, a struct of this layout and size.
+        let mut copy = unsafe { params.cast::<CREATEFILE2_EXTENDED_PARAMETERS>().read_unaligned() };
+        let given = buffered(access, copy.dwFileFlags);
+        if given != copy.dwFileFlags {
+            copy.dwFileFlags = given;
+            own = Some(copy);
+        }
+    }
+    let params = own.as_ref().map_or(params, |c| std::ptr::from_ref(c).cast());
     let p = wide(path);
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
