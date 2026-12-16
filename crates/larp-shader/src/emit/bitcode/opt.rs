@@ -73,6 +73,12 @@
 //!   stays there. Not by the view's kind alone: a program can hold a
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
+//! - [`HOIST`]: a read of the host's own tables that a loop repeats, in a
+//!   block every way out of the loop passes, moves before the loop with
+//!   the handle and the arithmetic it is made from, where those depend on
+//!   nothing the loop makes (`Module::hoist`). The loop then reads the
+//!   table once, not once per turn; the driver's compiler cannot do this
+//!   itself, since it cannot tell that nothing writes the table.
 //!
 //! Which passes run is `emit::shader_opt()`, part of the translation and so
 //! of the shader cache's key.
@@ -107,8 +113,10 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// A read of the host's own tables that a loop repeats, done once before the loop.
+pub const HOIST: u32 = 128;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -655,6 +663,10 @@ impl Module {
                 }
                 self.add_zero_to_legacy_muls();
             }
+        }
+        // After the rounds: what moved before a loop may be the value of a read above it.
+        if passes & HOIST != 0 && self.hoist() && passes & (REUSE | FIXED) != 0 {
+            self.merge(passes);
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -4715,6 +4727,161 @@ impl Module {
                 },
                 _ => return false,
             }
+        }
+    }
+
+    /// [`HOIST`]: a read of one of the host's own tables ([`Self::fixed_read`], not `every`)
+    /// in a loop, in a block every way out of the loop passes, whose operands are made
+    /// outside the loop or from instructions without an effect that can move too
+    /// ([`Self::movable`]), moves with those to the end of the one block the loop is entered
+    /// from. That block must end in a plain branch to the loop's header, so everything
+    /// moved runs exactly when the loop is entered; the read ran at least once in every run
+    /// of the loop that ends, and the tables do not change, so it gives the same value
+    /// there. Innermost loops first: a read invariant in an outer loop too moves again.
+    /// Whether anything moved. (From Kelvaroq, `emit/bitcode/opt.rs` `hoist`.)
+    fn hoist(&mut self) -> bool {
+        use std::collections::HashSet;
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let effects = self.effects();
+        let ff = self.fixed_funcs();
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        let mut block_of = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                block_of[i as usize] = b;
+            }
+        }
+        // The blocks of each loop, by header.
+        let mut loops: Vec<(usize, Vec<bool>)> = Vec::new();
+        for &h in &tree.order {
+            let latches: Vec<usize> =
+                tree.preds[h].iter().copied().filter(|&p| dominates(&tree.idom, h, p)).collect();
+            if latches.is_empty() {
+                continue;
+            }
+            let mut inside = vec![false; n];
+            inside[h] = true;
+            let mut stack = latches;
+            while let Some(x) = stack.pop() {
+                if !inside[x] {
+                    inside[x] = true;
+                    stack.extend(tree.preds[x].iter().copied());
+                }
+            }
+            loops.push((h, inside));
+        }
+        loops.sort_by_key(|(h, inside)| (inside.iter().filter(|&&x| x).count(), *h));
+        let mut moved = false;
+        for (h, inside) in &loops {
+            let h = *h;
+            // One way in, from a block that goes nowhere else.
+            let mut outside = tree.preds[h].iter().copied().filter(|&p| !inside[p]);
+            let (Some(pre), None) = (outside.next(), outside.next()) else {
+                continue;
+            };
+            if !matches!(self.blocks[pre].term, Some(Term::Br(to)) if to == h) {
+                continue;
+            }
+            // The blocks the loop is left from (a return or the like counts).
+            let exits: Vec<usize> = tree
+                .order
+                .iter()
+                .copied()
+                .filter(|&x| inside[x])
+                .filter(|&x| {
+                    let term = self.blocks[x].term;
+                    !matches!(term, Some(Term::Br(_) | Term::CondBr(..)))
+                        || successors(term).iter().any(|&s| !inside[s])
+                })
+                .collect();
+            if exits.is_empty() {
+                continue;
+            }
+            let blocks: Vec<usize> = tree.order.iter().copied().filter(|&b| inside[b]).collect();
+            let reads: Vec<u32> = blocks
+                .iter()
+                .filter(|&&b| exits.iter().all(|&x| dominates(&tree.idom, b, x)))
+                .flat_map(|&b| self.blocks[b].body.iter().copied())
+                .filter(|&i| self.class(&effects, i) == Effect::Reads && self.fixed_read(i, false, &ff))
+                .collect();
+            if reads.is_empty() {
+                continue;
+            }
+            // What the reads are made from, inside the loop.
+            let mut feeds: HashSet<u32> = HashSet::new();
+            let mut stack: Vec<u32> = reads.clone();
+            while let Some(i) = stack.pop() {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(j) = v
+                        && block_of[j as usize] != usize::MAX
+                        && inside[block_of[j as usize]]
+                        && self.movable(&effects, j)
+                        && feeds.insert(j)
+                    {
+                        stack.push(j);
+                    }
+                });
+            }
+            let reads: HashSet<u32> = reads.into_iter().collect();
+            // What has moved out, and with it what is made of it alone.
+            let mut out: HashSet<u32> = HashSet::new();
+            loop {
+                let mut again = false;
+                for &b in &blocks {
+                    let body = std::mem::take(&mut self.blocks[b].body);
+                    let mut kept = Vec::with_capacity(body.len());
+                    for i in body {
+                        let (mut invariant, mut made_from_out) = (true, false);
+                        for_each_operand(&self.insts[i as usize].op, |v| {
+                            if let V::Inst(j) = v {
+                                let at = block_of[j as usize];
+                                invariant &= at == usize::MAX || !inside[at];
+                                made_from_out |= out.contains(&j);
+                            }
+                        });
+                        let goes = invariant
+                            && (reads.contains(&i)
+                                || self.movable(&effects, i) && (feeds.contains(&i) || made_from_out));
+                        if goes {
+                            self.blocks[pre].body.push(i);
+                            block_of[i as usize] = pre;
+                            out.insert(i);
+                            again = true;
+                        } else {
+                            kept.push(i);
+                        }
+                    }
+                    self.blocks[b].body = kept;
+                }
+                if !again {
+                    break;
+                }
+                moved = true;
+            }
+        }
+        moved
+    }
+
+    /// [`Self::hoist`]: whether `i` may run where it did not (it has no effect and cannot
+    /// trap) and is of the kinds a table read is made from or made into.
+    fn movable(&self, effects: &[Effect], i: u32) -> bool {
+        match &self.insts[i as usize].op {
+            Op::Bin(op, ..) => !matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem),
+            Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
+            Op::Call(f, _) => {
+                effects[*f as usize] == Effect::Pure
+                    && matches!(
+                        self.funcs[*f as usize].name.as_str(),
+                        "dx.op.binary.i32"
+                            | "dx.op.createHandleFromHeap"
+                            | "dx.op.createHandleFromBinding"
+                            | "dx.op.annotateHandle"
+                    )
+            }
+            _ => false,
         }
     }
 
