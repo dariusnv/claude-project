@@ -26,6 +26,17 @@
 //! once; a lower one only after it has stood [`GRACE`], then [`STEP`] every
 //! [`INTERVAL`], unless the use is at the lower budget's target already.
 //!
+//! **The physical room** ([`second`]). The system's budget is what it
+//! accounts to this process, not what the card can hold beside the other
+//! programs on it (a browser, a recorder): where the budget is more than is
+//! physically free, the system moves the process's memory to the PC's and
+//! frames take far longer. NVML is the one source of the card's use by every
+//! program. While the process's use is past the card's memory less the
+//! others' less a margin, the budget is held at that target's
+//! ([`Physical::bound`]). And what the system has moved to the PC's memory
+//! since the card was last with room counts as use of the card ([`Spill`]):
+//! a card the system already spills is over, whatever its own use reads.
+//!
 //! **The classes.** A pool is of one class ([`Class`]), which says what is
 //! done with it when the use nears the target, in this order:
 //! - a cache is dropped (the kept mip textures, `crate::mips` `Store::trim`;
@@ -39,6 +50,7 @@
 //! - the rest is required and is never refused.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// The card's memory as the layer goes by it, in bytes.
@@ -46,7 +58,9 @@ use std::time::{Duration, Instant};
 pub(crate) struct Figures {
     /// The system's budget, a dip of it followed late ([`History`]).
     pub(crate) budget: u64,
-    /// The card's own memory in use, by the system's count.
+    /// The card's own memory in use, by the system's count, with what the
+    /// system moved to the PC's memory since the card was last with room
+    /// ([`Spill`]).
     pub(crate) used: u64,
 }
 
@@ -98,18 +112,18 @@ impl History {
         History { last: None, next: None, effective: 0 }
     }
 
-    /// The budget in force at `now`, the system's being `raw` and the use
-    /// `used`. A budget at or above the one in force is taken at once, and so
-    /// is a lower one the use has reached the target of: then the card is
-    /// short now, and what can be given up is. Else the lower one is taken
-    /// after [`GRACE`], [`STEP`] every [`INTERVAL`], and never below the
-    /// highest figure the system gave while it waited.
-    fn observe(&mut self, now: Instant, raw: u64, used: u64) -> u64 {
+    /// The budget in force at `now`, the budget to follow being `raw`
+    /// (the system's, bound by the physical room). A budget at or above
+    /// the one in force is taken at once, and so is a lower one while
+    /// `tight`: the use has reached the target of the system's own budget,
+    /// so the card is short now, and what can be given up is. Else the lower
+    /// one is taken after [`GRACE`], [`STEP`] every [`INTERVAL`], and never
+    /// below the highest figure given while it waited.
+    fn observe(&mut self, now: Instant, raw: u64, tight: bool) -> u64 {
         let previous = self.last.replace(now);
         if previous.is_some_and(|at| now.duration_since(at) > Duration::from_millis(1500)) {
             self.next = None;
         }
-        let tight = used >= (Figures { budget: raw, used }).target();
         if tight || raw >= self.effective {
             self.effective = raw;
             self.next = None;
@@ -123,6 +137,161 @@ impl History {
         }
         self.effective
     }
+}
+
+/// How often [`second`] is asked for.
+const SECOND: Duration = Duration::from_secs(1);
+
+/// The most left free on the card beside every program's use: that, or a
+/// fifteenth of a smaller card.
+const ROOM_MOST: u64 = 1024 << 20;
+
+/// The physical room of the card, as [`second`] last found it.
+struct Physical {
+    /// What the process's use may be: the card's memory less the other
+    /// programs' use less the margin. 0: not known (no NVML).
+    target: AtomicU64,
+    /// Whether the use is past the target, and until it is half the margin
+    /// under it again.
+    tense: AtomicBool,
+}
+
+static PHYSICAL: Physical = Physical { target: AtomicU64::new(0), tense: AtomicBool::new(false) };
+
+impl Physical {
+    /// The system's `budget`, or while the card is physically tense the
+    /// budget whose target is the physical one ([`budget_for`]), if that is
+    /// lower; never under half the system's.
+    fn bound(&self, budget: u64) -> u64 {
+        let target = self.target.load(Relaxed);
+        if target == 0 || !self.tense.load(Relaxed) {
+            return budget;
+        }
+        budget.min(budget_for(target).max(budget / 2))
+    }
+}
+
+/// The budget whose [`Figures::target`] is `target`.
+fn budget_for(target: u64) -> u64 {
+    target.saturating_add(target.div_ceil(15).max(MARGIN_LEAST))
+}
+
+/// Whether a use of `used` is past the physical `target`: once it is, until
+/// it is half the `margin` under it.
+fn tense(used: u64, target: u64, margin: u64, was: bool) -> bool {
+    if was { used.saturating_add(margin / 2) > target } else { used > target }
+}
+
+/// The card's memory in bytes by NVML, the driver's own count for every
+/// program: (total, used). `None` without `nvml.dll` (it comes with the
+/// driver, in System32) or its first card.
+fn nvml_memory() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    type Proc = unsafe extern "system" fn() -> isize;
+    type Init = unsafe extern "C" fn() -> i32;
+    type ByIndex = unsafe extern "C" fn(u32, *mut *mut std::ffi::c_void) -> i32;
+    type Memory = unsafe extern "C" fn(*mut std::ffi::c_void, *mut [u64; 3]) -> i32;
+    static NVML: std::sync::OnceLock<Option<(usize, Memory)>> = std::sync::OnceLock::new();
+    let &(device, memory) = NVML
+        .get_or_init(|| {
+            let name: Vec<u16> = "nvml.dll".encode_utf16().chain([0]).collect();
+            // SAFETY: a NUL-terminated name, System32 only; NVML's C entry points by their
+            // documented signatures (`nvmlInit_v2`, `nvmlDeviceGetHandleByIndex_v2`,
+            // `nvmlDeviceGetMemoryInfo`, whose structure is three qwords: total, free, used).
+            unsafe {
+                let module = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+                if module.is_null() {
+                    return None;
+                }
+                let init = std::mem::transmute::<Proc, Init>(GetProcAddress(module, c"nvmlInit_v2".as_ptr().cast())?);
+                let by_index = std::mem::transmute::<Proc, ByIndex>(GetProcAddress(
+                    module,
+                    c"nvmlDeviceGetHandleByIndex_v2".as_ptr().cast(),
+                )?);
+                let memory =
+                    std::mem::transmute::<Proc, Memory>(GetProcAddress(module, c"nvmlDeviceGetMemoryInfo".as_ptr().cast())?);
+                if init() != 0 {
+                    return None;
+                }
+                let mut device = std::ptr::null_mut();
+                if by_index(0, &mut device) != 0 {
+                    return None;
+                }
+                Some((device as usize, memory))
+            }
+        })
+        .as_ref()?;
+    let mut m = [0u64; 3];
+    // SAFETY: the device handle NVML gave, and its structure of three qwords.
+    (unsafe { memory(device as *mut std::ffi::c_void, &mut m) } == 0).then_some((m[0], m[2]))
+}
+
+/// The least growth of the PC's memory used for the card that counts as
+/// spilled.
+const SPILL_LEAST: u64 = 256 << 20;
+
+/// What the system moved to the PC's memory since the card was last with
+/// room ([`Spill::second`]), counted in [`Figures::used`].
+static SPILLED: AtomicU64 = AtomicU64::new(0);
+
+/// The PC's memory the process uses for the card (the system's count of the
+/// shared segment), against what it was when the card last had room.
+struct Spill {
+    base: Option<u64>,
+    /// The card's use reached the target, and has not been under it by the
+    /// reserve since.
+    held: bool,
+}
+
+impl Spill {
+    /// The growth of `shared` to count as use, the card's own use being
+    /// `used`: none while the card has room (the layer's own upload memory
+    /// is in that segment and moves with the streaming). From the use
+    /// reaching `ceiling` until it is at or under `floor`, what `shared`
+    /// grew by over its lowest since, if [`SPILL_LEAST`] or more: the card
+    /// is full, and what arrives in the PC's memory then is mostly what
+    /// the system moved off it.
+    fn second(&mut self, shared: u64, used: u64, floor: u64, ceiling: u64) -> u64 {
+        if used >= ceiling {
+            self.held = true;
+        } else if used <= floor {
+            self.held = false;
+        }
+        let base = match self.base {
+            Some(base) if self.held => base.min(shared),
+            _ => shared,
+        };
+        self.base = Some(base);
+        let moved = shared - base;
+        if moved >= SPILL_LEAST { moved } else { 0 }
+    }
+}
+
+/// `crate::ahead`'s job of once a second, off the threads that hold the
+/// layer's locks (NVML's call goes into the driver): the physical room of
+/// the card ([`Physical`]) and what the system spilled ([`Spill`]).
+pub(crate) fn second() -> crate::ahead::Step {
+    static SPILL: Mutex<Spill> = Mutex::new(Spill { base: None, held: false });
+    let Some([budget, used, _, shared]) = crate::host::host_if_initialized().and_then(|h| h.video_memory()) else {
+        return crate::ahead::Step::Done;
+    };
+    if let Some((total, nvml_used)) = nvml_memory() {
+        let margin = ROOM_MOST.min(total / 15);
+        let others = nvml_used.saturating_sub(used);
+        let target = total.saturating_sub(others).saturating_sub(margin);
+        let was = PHYSICAL.tense.load(Relaxed);
+        PHYSICAL.target.store(target, Relaxed);
+        PHYSICAL.tense.store(tense(used, target, margin, was), Relaxed);
+    }
+    let f = Figures { budget, used };
+    let spilled = SPILL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).second(
+        shared,
+        used,
+        f.target().saturating_sub(f.reserve()),
+        f.target(),
+    );
+    SPILLED.store(spilled, Relaxed);
+    crate::ahead::Step::Done
 }
 
 /// The last look at the system: the frame and the time of it, what it
@@ -141,6 +310,8 @@ struct Look {
     in_flight: u64,
     /// The budget in force against the system's.
     history: History,
+    /// When [`second`] was last asked for.
+    asked: Option<Instant>,
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look {
@@ -151,6 +322,7 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     placed_since: 0,
     in_flight: 0,
     history: History::new(),
+    asked: None,
 });
 
 impl Look {
@@ -184,8 +356,16 @@ fn refresh(l: &mut Look, host: &crate::host::Host) {
         return;
     }
     let now = Instant::now();
+    if l.asked.is_none_or(|at| now.duration_since(at) >= SECOND) {
+        l.asked = Some(now);
+        crate::ahead::want(crate::ahead::Job::CardRoom);
+    }
     l.figures = match host.card_memory() {
-        Some([budget, used]) => Some(Figures { budget: l.history.observe(now, budget, used), used }),
+        Some([budget, used]) => {
+            let tight = used >= (Figures { budget, used }).target();
+            let budget = l.history.observe(now, PHYSICAL.bound(budget), tight);
+            Some(Figures { budget, used: used.saturating_add(SPILLED.load(Relaxed)) })
+        }
         None => {
             l.history.next = None;
             None

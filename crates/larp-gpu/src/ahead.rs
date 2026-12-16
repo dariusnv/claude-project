@@ -43,6 +43,9 @@ pub(crate) enum Job {
     Release = 8,
     /// Sample the host's RAM state (and trim kept upload heaps below its floor).
     Stats = 9,
+    /// The card's memory as every program uses it and the PC's memory the system moved the
+    /// process's to (`crate::cardmem::second`): once a second.
+    CardRoom = 10,
 }
 
 /// What a job did.
@@ -70,7 +73,7 @@ const OVERDUE_MS: u64 = 250;
 /// The jobs and what runs them, in priority order: copies first (title
 /// threads wait for them), then the storage workers' upload memory, the
 /// recording threads' heap in the card's memory and the textures', then releases and figures.
-const JOBS: [(Job, fn() -> Step); 10] = [
+const JOBS: [(Job, fn() -> Step); 11] = [
     (Job::CopiesHeap, crate::ownedslab::make_ahead),
     (Job::LargeCopiesHeap, crate::ownedslab::make_large_ahead),
     (Job::SharedCopiesHeap, crate::ownedslab::make_shared_ahead),
@@ -81,6 +84,7 @@ const JOBS: [(Job, fn() -> Step); 10] = [
     (Job::TextureHeap, crate::texheap::make_ahead),
     (Job::Release, crate::heaps::release_one),
     (Job::Stats, sample),
+    (Job::CardRoom, crate::cardmem::second),
 ];
 const N: usize = JOBS.len();
 
