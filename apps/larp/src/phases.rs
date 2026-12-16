@@ -34,6 +34,10 @@
 //!   layer raises a recording thread to highest at its first list
 //!   (`larp_gpu`'s `list::recording_priority`), so this only acts on a
 //!   thread that has not reset a list yet.
+//!
+//! The lights' phase and the water's are queued in parts
+//! (`crate::phase_split`, from LarpCity): a part has a time of its own,
+//! and the job's call says which part its thread records.
 
 use std::cell::Cell;
 use std::cmp::Reverse;
@@ -104,6 +108,8 @@ static HELD_LEN: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy)]
 struct Phase {
+    /// Its record's address.
+    at: usize,
     /// Nothing it draws is still being gathered.
     ready: bool,
     function: usize,
@@ -126,7 +132,7 @@ unsafe fn phase_of(job: usize, id_at: usize) -> Option<Phase> {
         let ready = wait == 0 || AtomicI32::from_ptr(wait as *mut i32).load(Ordering::Acquire) < 0;
         let function = ((phase + PHASE_FUNCTION) as *const usize).read_unaligned();
         let id = ((phase + id_at) as *const u32).read_unaligned();
-        Some(Phase { ready, function, id })
+        Some(Phase { at: phase, ready, function, id })
     }
 }
 
@@ -185,12 +191,26 @@ impl Bound {
         }
     }
 
+    /// What a phase's time is kept under, and its starting time when it
+    /// is a part of a split phase (`crate::phase_split`).
+    fn timed_as(&self, p: &Phase, part: crate::phase_split::Part) -> (u64, Option<u32>) {
+        match crate::phase_split::estimate(part) {
+            Some((key, us)) => (duration_key(key, 0), Some(us)),
+            None => (duration_key(p.function.wrapping_sub(self.base), p.id), None),
+        }
+    }
+
     /// The time kept for a phase, or its starting time while none is.
-    fn weight(&self, rva: usize, id: u32) -> u32 {
-        let measured = duration_slot(duration_key(rva, id), false).map_or(0, |slot| DURATIONS[slot].load(Ordering::Relaxed));
+    fn weight(&self, p: &Phase, part: crate::phase_split::Part) -> u32 {
+        let (key, part_us) = self.timed_as(p, part);
+        let measured = duration_slot(key, false).map_or(0, |slot| DURATIONS[slot].load(Ordering::Relaxed));
         if measured > 0 {
             return measured;
         }
+        if let Some(us) = part_us {
+            return us;
+        }
+        let (rva, id) = (p.function.wrapping_sub(self.base), p.id);
         let q = self.table;
         if let Some(&(_, _, us)) = q.weights_by_id.iter().find(|&&(f, n, _)| f == rva && n == id) {
             return us;
@@ -204,7 +224,10 @@ impl Bound {
         // SAFETY: by contract.
         match unsafe { phase_of(job, self.table.phase_id) } {
             None => Queued { ready: true, weight: 0 },
-            Some(p) => Queued { ready: p.ready, weight: self.weight(p.function.wrapping_sub(self.base), p.id) },
+            Some(p) => {
+                let part = crate::phase_split::part_of(p.at);
+                Queued { ready: p.ready && !crate::phase_split::waits(part), weight: self.weight(&p, part) }
+            }
         }
     }
 }
@@ -413,9 +436,16 @@ extern "system" fn run_job(job: usize, context: usize, async_context: usize) -> 
     // SAFETY: this thread's own priority.
     let before = if critical { unsafe { GetThreadPriority(GetCurrentThread()) } } else { UNREAD };
     let raised = before != UNREAD && before < RAISED && unsafe { SetThreadPriority(GetCurrentThread(), RAISED) } != 0;
+    // The part of a split phase this thread records; the water's second
+    // part waits here for its first, outside the time kept.
+    let timed = phase.map(|p| b.timed_as(&p, crate::phase_split::part_of(p.at)).0);
+    let part = phase.map(|p| crate::phase_split::enter(p.at));
     let started = std::time::Instant::now();
     let result = (b.run_job)(job, context, async_context);
     let took = started.elapsed();
+    if let Some(part) = part {
+        crate::phase_split::leave(part);
+    }
     if raised {
         // SAFETY: as above; the title's last error is kept.
         unsafe {
@@ -424,8 +454,8 @@ extern "system" fn run_job(job: usize, context: usize, async_context: usize) -> 
             SetLastError(error);
         }
     }
-    if let Some(phase) = phase
-        && let Some(slot) = duration_slot(duration_key(phase.function.wrapping_sub(b.base), phase.id), true)
+    if let Some(key) = timed
+        && let Some(slot) = duration_slot(key, true)
     {
         let micros = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
         DURATIONS[slot].store(smoothed(DURATIONS[slot].load(Ordering::Relaxed), micros), Ordering::Relaxed);
@@ -552,6 +582,8 @@ pub fn install(q: &'static JobQueue, base: usize, threads: usize, order: bool) -
         unsafe { larp_loader::call_site(base + call.rva, &call.bytes, hook) }.map_err(|e| format!("{name} at title+{:#x} not replaced: {e}", call.rva))
     };
     place(callees[0].0, &q.record, run_job as *const () as usize)?;
+    // The job's call says the part a thread records: the split phases' parts may be made.
+    crate::phase_split::activate();
     if !order {
         return Err("frame_run_render_phases is not detoured: the phases are timed and raised, in the title's order".to_owned());
     }

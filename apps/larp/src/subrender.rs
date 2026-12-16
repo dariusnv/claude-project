@@ -48,7 +48,8 @@
 //! (the lights) is queued late: a thread began it when the others were
 //! nearly done and recorded alone for half the frame. Each phase's time is
 //! kept, and the heavy ones that can start are taken first
-//! (`crate::phases`).
+//! (`crate::phases`). The lights' phase is recorded in four parts and the
+//! water's in two, each a job of its own (`crate::phase_split`).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -583,7 +584,10 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
+    // The lights' and the water's phases in parts (`crate::phase_split`).
+    crate::phase_split::begin(list);
     let result = original(list, b, c, d);
+    crate::phase_split::end();
     // A wake the wave's order still held (`crate::phases`).
     crate::phases::set_held_wakes();
     result
@@ -943,6 +947,8 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     unsafe { larp_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
+    // The calls that cut the lights' and the water's phases in parts, before the function that queues them.
+    crate::phase_split::place(base, s.run_phases, &detour)?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;

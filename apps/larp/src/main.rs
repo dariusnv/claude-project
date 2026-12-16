@@ -13,6 +13,7 @@ mod mips;
 mod mods;
 mod nvprofile;
 mod startcheck;
+mod phase_split;
 mod phases;
 mod pieces;
 mod run;
