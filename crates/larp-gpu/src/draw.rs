@@ -898,6 +898,12 @@ struct Built {
     /// slot of the table.
     owed: u32,
     owing: Vec<u64>,
+    /// Which counts' moves leave an entry owed that is not owed now
+    /// ([`Counts::moves`]' bits): [`LASTS_COUNTS`] if the work of one lasts
+    /// until the list's bits are emptied, [`LASTS_OPENING`] if until a
+    /// write lock opens. Set with `owed` ([`Built::owe`]) and where owed
+    /// work is done. A move of the other counts leaves the list as it is.
+    lasts: u8,
     /// By slot of the table, its entry's place in `entries` plus one (0: the
     /// layout names none there).
     at: Vec<u16>,
@@ -939,6 +945,36 @@ struct Counts {
     buffers: u64,
     textures: u64,
     objects: u64,
+}
+
+/// In [`Built::lasts`] and [`Counts::moves`]: the list's bits of buffer
+/// views or of texture views were emptied; a write lock on a buffer object
+/// opened.
+const LASTS_COUNTS: u8 = 1;
+const LASTS_OPENING: u8 = 2;
+
+impl Counts {
+    /// Which of the counts work lasts until ([`Lasts`]) are others in
+    /// `now` than in these.
+    #[inline]
+    fn moves(&self, now: Counts) -> u8 {
+        (if (self.buffers, self.textures) != (now.buffers, now.textures) { LASTS_COUNTS } else { 0 })
+            | if self.objects != now.objects { LASTS_OPENING } else { 0 }
+    }
+}
+
+/// The bit of [`Built::lasts`] for `entry`: none if its work is owed
+/// already or lasts while the list stands.
+#[inline]
+fn lasts_bit(entry: u32) -> u8 {
+    if entry & OWED != 0 {
+        return 0;
+    }
+    match Lasts::of(entry) {
+        Lasts::Counts => LASTS_COUNTS,
+        Lasts::Opening => LASTS_OPENING,
+        Lasts::List => 0,
+    }
 }
 
 /// The entries of a table a stage reads: those it names (`TablePlan::named`,
@@ -4559,9 +4595,15 @@ impl State {
                         slot.starts.clear();
                         slot.starts.extend_from_slice(&t.starts);
                     } else {
-                        if self.table_lists_cache.len() >= 8 {
-                            self.table_lists_cache.remove(0);
-                        }
+                        // The oldest goes; its list of places is the new
+                        // entry's (no list made and freed at each one).
+                        let mut starts = if self.table_lists_cache.len() >= 8 {
+                            self.table_lists_cache.remove(0).starts
+                        } else {
+                            Vec::new()
+                        };
+                        starts.clear();
+                        starts.extend_from_slice(&t.starts);
                         self.table_lists_cache.push(TableListsCache {
                             compute,
                             pso,
@@ -4573,7 +4615,7 @@ impl State {
                             tables_epoch: self.tables_epoch,
                             counts: now_counts,
                             handle: h,
-                            starts: t.starts.clone(),
+                            starts,
                         });
                     }
                 }
@@ -4709,22 +4751,36 @@ impl State {
             // with one look at the list and nothing moved (most binds: a
             // draw's second stage reads the tables of its first, and a
             // persistent table stands from draw to draw).
-            if table_plan.half_dwords.is_empty()
-                && let Some(built) = self.built_made(compute, at)
-                && built.part == self.part
-                && built.list == list.id()
-                && built.live == self.live.serial()
-                && built.heap == heap_key
-                && built.counts == now
-                && (built.owed == 0 || !built.owes_any(&reads))
-                && reach as usize <= built.words.len()
-                && !(takes_slots && built.bytes.iter().any(|&k| slot_taken(k) && reads.has(u32::from(k))))
-                && built.writes
-                    == match described {
-                        Described::Persistent(i) => crate::tablefill::writes(i),
-                        _ => 0,
-                    }
-            {
+            //
+            // Counts that moved since the list was walked leave it standing
+            // so where no entry's work lasted until one of them
+            // ([`Built::lasts`]: a write lock any thread opens moves the
+            // objects' count, which only a list with a buffer object's copy
+            // stands under; a list of constants and held copies stands
+            // whatever is emptied): [`State::stand`] would mark no entry
+            // and take the counts, as is done here.
+            let stands = self.built_made(compute, at).and_then(|built| {
+                (built.part == self.part
+                    && built.list == list.id()
+                    && built.live == self.live.serial()
+                    && built.heap == heap_key
+                    && built.counts.moved == now.moved
+                    && (built.counts == now || built.lasts & built.counts.moves(now) == 0)
+                    && (built.owed == 0 || !built.owes_any(&reads))
+                    && reach as usize <= built.words.len()
+                    && !(takes_slots && built.bytes.iter().any(|&k| slot_taken(k) && reads.has(u32::from(k))))
+                    && built.writes
+                        == match described {
+                            Described::Persistent(i) => crate::tablefill::writes(i),
+                            _ => 0,
+                        })
+                .then_some(built.counts != now)
+            });
+            if stands == Some(true) {
+                self.built_mut(compute, at).counts = now;
+            }
+            if stands.is_some() && table_plan.half_dwords.is_empty() {
+                let built = self.built_ref(compute, at);
                 starts.push(Placed {
                     slot,
                     source: Source::Table(at),
@@ -4734,11 +4790,18 @@ impl State {
                 });
                 continue;
             }
-            let lent = self.lent.take().unwrap_or_default();
-            let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
-            self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
-            stood?;
+            // (A standing list of a table with 16-bit views goes on to its
+            // twins below, which are asked at every bind: `stand` has
+            // nothing to do for it, so it is not called and the list not
+            // moved out and back.)
+            if stands.is_none() {
+                let lent = self.lent.take().unwrap_or_default();
+                let mut built = std::mem::replace(self.built_mut(compute, at), lent);
+                let stood =
+                    self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+                self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
+                stood?;
+            }
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
             twins.clear();
@@ -5164,6 +5227,7 @@ impl State {
             worked += 1;
             if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
+                built.lasts |= lasts_bit(built.entries[i]);
                 built.owed -= 1;
                 built.owing[k as usize / 64] &= !(1 << (k % 64));
             }
@@ -6291,7 +6355,8 @@ fn entries_shape_match(a: &[u32], b: &[u32]) -> bool {
 }
 
 impl Built {
-    /// Sets `owed` and `owing` by the entries that are [`OWED`].
+    /// Sets `owed` and `owing` by the entries that are [`OWED`], and `lasts`
+    /// by the others.
     fn owe(&mut self) {
         use std::arch::x86_64::{
             _mm512_loadu_si512, _mm512_mask_test_epi32_mask, _mm512_maskz_loadu_epi32,
@@ -6305,6 +6370,7 @@ impl Built {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
+        self.lasts = self.entries.iter().fold(0, |lasts, &e| lasts | lasts_bit(e));
         let n = self.entries.len();
         let ptr = self.entries.as_ptr();
         let mut i = 0usize;
