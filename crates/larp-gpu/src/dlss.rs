@@ -730,6 +730,9 @@ enum Kind {
 
 struct Feature {
     kind: Kind,
+    /// The mode it was made for (`PerfQualityValue`, [`perf_quality`]),
+    /// which picks its preset.
+    quality: i32,
     handle: usize,
     params: usize,
     history: History,
@@ -880,7 +883,6 @@ impl Drop for Feature {
 /// A context the title made.
 struct Context {
     flags: u32,
-    max_render: [u32; 2],
     feature: Mutex<Option<Arc<Feature>>>,
     /// The feature of the other kind, while the card has the room: Super
     /// Resolution's beside Ray Reconstruction's and the other way round, so
@@ -892,9 +894,9 @@ struct Context {
     /// next starts its history anew.
     restart: AtomicBool,
     /// What the last feature that could not be made was asked for (render
-    /// and output size, auto exposure): not tried again as long as the
-    /// title asks the same.
-    refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    /// and output size, auto exposure, mode): not tried again as long as
+    /// the title asks the same.
+    refused: Mutex<Option<([u32; 2], [u32; 2], bool, i32)>>,
 }
 
 fn header_type(desc: *const u8) -> u64 {
@@ -918,7 +920,6 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
     }
     let ctx = Context {
         flags: read(desc, 0x10),
-        max_render: [read(desc, 0x14), read(desc, 0x18)],
         feature: Mutex::new(None),
         spare: Mutex::new(None),
         dispatches: AtomicU64::new(0),
@@ -1050,8 +1051,9 @@ fn perf_quality(ratio: f32) -> i32 {
     }
 }
 
-/// Makes a feature on `list` for a render size up to `render` and an output
-/// of `output`.
+/// Makes a feature on `list` for a render size up to `render`, an output of
+/// `output` and the mode `quality`.
+#[allow(clippy::too_many_arguments)]
 fn make_feature(
     ngx: &Ngx,
     ctx: &Context,
@@ -1060,6 +1062,7 @@ fn make_feature(
     output: [u32; 2],
     auto_exposure: bool,
     kind: Kind,
+    quality: i32,
 ) -> Option<Feature> {
     // (Ray Reconstruction takes the title's exposure or none.)
     let auto_exposure = auto_exposure && kind == Kind::Super;
@@ -1071,7 +1074,6 @@ fn make_feature(
         return None;
     }
     let map = Map { params };
-    let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
     let mut flags = 0;
     if ctx.flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
@@ -1148,6 +1150,7 @@ fn make_feature(
     }
     Some(Feature {
         kind,
+        quality,
         handle: handle as usize,
         params: params as usize,
         history: History::default(),
@@ -1256,6 +1259,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut code = FFX_ERROR;
     // (The names below are the host copies' from here on.)
     let title = (depth, vectors);
+    let (title_inputs, title_out) = ([color, depth, vectors, exposure], out);
     crate::list::with_state(title_list, |list, state| {
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         // A resource the title named has no host copy: nothing is recorded,
@@ -1265,9 +1269,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         let exposure = input(list, exposure);
         let raw = list.list.as_raw();
-        // (the context's largest render size held to the output: NGX
-        // refuses a feature that renders larger than it outputs)
-        let wanted_render: [u32; 2] = std::array::from_fn(|i| ctx.max_render[i].min(upscale[i]).max(render[i]));
+        // The mode of the render size at hand. Not of the context's most
+        // render size: that is the output size on this title, which made
+        // every mode's feature a DLAA one with DLAA's preset.
+        let quality = perf_quality(render[0] as f32 / upscale[0].max(1) as f32);
         // Ray Reconstruction's guides, where it answers this dispatch
         // (`crate::rr`): their pass is recorded here, ahead of the
         // evaluation.
@@ -1293,80 +1298,110 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // The context's shares of features replaced, which go outside its locks.
         let mut gone: Vec<Arc<Feature>> = Vec::new();
         let mut take = |kind: Kind| -> Option<Arc<Feature>> {
+            // NGX refuses a feature that renders larger than it outputs,
+            // and a feature takes no more than it was made for.
+            if render[0] > upscale[0] || render[1] > upscale[1] {
+                return None;
+            }
             let fits = |f: &Feature| {
                 f.kind == kind
+                    && f.quality == quality
                     && f.output == upscale
                     && render[0] <= f.render[0]
                     && render[1] <= f.render[1]
                     && (kind == Kind::Reconstruction || f.auto_exposure || !auto_exposure)
             };
-            let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-            let mut spare = ctx.spare.lock().unwrap_or_else(|e| e.into_inner());
-            // A new context's first dispatch: the feature the title's last
-            // context left ([`KEPT`]), with no history for this one; one
-            // that does not fit is released before another is made.
-            if slot.is_none()
-                && let Some(kept) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).take()
-            {
-                if kept.flags == ctx.flags && fits(&kept) {
-                    kept.history.next_dispatch.store(0, Relaxed);
-                    *slot = Some(kept);
-                } else {
-                    gone.push(kept);
+            // The context's feature if it fits (`Ok`; none for one NGX
+            // refused), else the render size to make one for: within one
+            // output size and mode each side only grows, so a render size
+            // that swings does not make the feature again at every swing.
+            let find = |gone: &mut Vec<Arc<Feature>>| -> Result<Option<Arc<Feature>>, [u32; 2]> {
+                let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+                let mut spare = ctx.spare.lock().unwrap_or_else(|e| e.into_inner());
+                // A new context's first dispatch: the feature the title's
+                // last context left ([`KEPT`]), with no history for this
+                // one; one that does not fit is released before another is
+                // made.
+                if slot.is_none()
+                    && let Some(kept) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).take()
+                {
+                    if kept.flags == ctx.flags && fits(&kept) {
+                        kept.history.next_dispatch.store(0, Relaxed);
+                        *slot = Some(kept);
+                    } else {
+                        gone.push(kept);
+                    }
                 }
-            }
-            if slot.as_deref().is_some_and(fits) {
-                return slot.clone();
-            }
-            // The other kind's turn: its feature's history is of frames
-            // before the hand-over.
-            if spare.as_deref().is_some_and(fits) {
-                std::mem::swap(&mut *slot, &mut *spare);
-                if let Some(feature) = slot.as_deref() {
-                    feature.history.next_dispatch.store(0, Relaxed);
+                if slot.as_deref().is_some_and(fits) {
+                    return Ok(slot.clone());
                 }
-                return slot.clone();
-            }
-            let asked = (wanted_render, upscale, auto_exposure);
-            let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
-            if kind == Kind::Super && *refused == Some(asked) {
-                gone.extend(slot.take());
-                return None;
-            }
-            made_here = true;
-            let made = {
-                let _held = lock();
-                make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, kind)
-            };
-            if kind == Kind::Super {
-                *refused = made.is_none().then_some(asked);
-            }
-            let Some(made) = made.map(Arc::new) else {
-                // (A refusal of Ray Reconstruction's ends it for the run,
-                // and Super Resolution's is asked next.)
-                if kind == Kind::Super {
+                // The other kind's turn: its feature's history is of frames
+                // before the hand-over.
+                if spare.as_deref().is_some_and(fits) {
+                    std::mem::swap(&mut *slot, &mut *spare);
+                    if let Some(feature) = slot.as_deref() {
+                        feature.history.next_dispatch.store(0, Relaxed);
+                    }
+                    return Ok(slot.clone());
+                }
+                let before = slot.as_deref().filter(|f| f.kind == kind && f.quality == quality && f.output == upscale);
+                let wanted: [u32; 2] = std::array::from_fn(|i| before.map_or(0, |f| f.render[i]).max(render[i]).min(upscale[i]));
+                let refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
+                if kind == Kind::Super && *refused == Some((wanted, upscale, auto_exposure, quality)) {
+                    drop(refused);
                     gone.extend(slot.take());
+                    return Ok(None);
                 }
-                return None;
+                Err(wanted)
             };
-            match slot.replace(made.clone()) {
-                Some(old) if old.kind != kind && crate::rr::keeps_spare(0) => gone.extend(spare.replace(old)),
-                Some(old) => gone.push(old),
-                None => {}
+            if let Ok(found) = find(&mut gone) {
+                return found;
             }
-            // Super Resolution's made beside Ray Reconstruction's, in the
-            // frame that makes the one anyway.
-            let spare_fits = |f: &Feature| f.kind == Kind::Super && f.output == upscale && render[0] <= f.render[0] && render[1] <= f.render[1];
-            if kind == Kind::Reconstruction && !spare.as_deref().is_some_and(spare_fits) && crate::rr::keeps_spare(super_bytes(upscale)) {
-                let beside = {
-                    let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, Kind::Super)
-                };
-                if let Some(beside) = beside {
-                    gone.extend(spare.replace(Arc::new(beside)));
+            // NGX's creation under NGX's lock alone, never under the
+            // context's: another list's dispatch of the context is not held
+            // up behind it. The order is NGX's lock, then the context's,
+            // and the context is looked at again under NGX's: of two lists
+            // that miss at once the second finds what the first made.
+            let _held = lock();
+            let wanted = match find(&mut gone) {
+                Ok(found) => return found,
+                Err(wanted) => wanted,
+            };
+            made_here = true;
+            let made = make_feature(ngx, ctx, raw, wanted, upscale, auto_exposure, kind, quality).map(Arc::new);
+            let beside = {
+                let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+                let mut spare = ctx.spare.lock().unwrap_or_else(|e| e.into_inner());
+                if kind == Kind::Super {
+                    *ctx.refused.lock().unwrap_or_else(|e| e.into_inner()) =
+                        made.is_none().then_some((wanted, upscale, auto_exposure, quality));
                 }
+                let Some(made) = &made else {
+                    // (A refusal of Ray Reconstruction's ends it for the run,
+                    // and Super Resolution's is asked next.)
+                    if kind == Kind::Super {
+                        gone.extend(slot.take());
+                    }
+                    return None;
+                };
+                match slot.replace(made.clone()) {
+                    Some(old) if old.kind != kind && crate::rr::keeps_spare(0) => gone.extend(spare.replace(old)),
+                    Some(old) => gone.push(old),
+                    None => {}
+                }
+                let spare_fits = |f: &Feature| {
+                    f.kind == Kind::Super && f.quality == quality && f.output == upscale && render[0] <= f.render[0] && render[1] <= f.render[1]
+                };
+                kind == Kind::Reconstruction && !spare.as_deref().is_some_and(spare_fits) && crate::rr::keeps_spare(super_bytes(upscale))
+            };
+            // Super Resolution's made beside Ray Reconstruction's, in the
+            // frame that makes the one anyway. The list holds it from here:
+            // its making is recorded into the list.
+            if beside && let Some(beside) = make_feature(ngx, ctx, raw, wanted, upscale, auto_exposure, Kind::Super, quality).map(Arc::new) {
+                list.hold(Box::new(beside.clone()));
+                gone.extend(ctx.spare.lock().unwrap_or_else(|e| e.into_inner()).replace(beside));
             }
-            Some(made)
+            made
         };
         let mut feature = None;
         if guides.is_some() {
@@ -1395,12 +1430,31 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
-        // The mask in a layout the evaluation reads, there and back, as
-        // FidelityFX takes its inputs from the states they are handed in:
-        // nothing for one handed in a state shaders read it in, or in the
-        // common one. Behind the returns above, so none is left half way.
+        // The mask. One that is a view placed in another texture's memory
+        // is brought up to date first, in the layouts the title left. It is
+        // left out where that copy could not be made (its old contents
+        // would mark the wrong pixels) and where it is the output itself,
+        // which is not read while it is written. Else it is taken to a
+        // layout the evaluation reads, there and back, as FidelityFX takes
+        // its inputs from the states they are handed in: nothing for one
+        // handed in a state shaders read it in or in the common one, for a
+        // placed view, or for one another input names too, which stays as
+        // that input needs it. Behind the returns above, so none is left
+        // half way.
         const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
-        let moved = (reactive_from != 0 && reactive_from & 0xc0 == 0 && crate::resource::host_side(reactive).is_some()).then(|| {
+        let placed = if reactive.is_null() {
+            None
+        } else {
+            crate::resource::alias_of(reactive).map(|source| crate::texture::alias(list, reactive, source))
+        };
+        let left_out = reactive.is_null() || placed == Some(false) || reactive == title_out;
+        let moves = !left_out
+            && placed.is_none()
+            && reactive_from != 0
+            && reactive_from & 0xc0 == 0
+            && !title_inputs.contains(&reactive)
+            && crate::resource::host_side(reactive).is_some();
+        let moved = moves.then(|| {
             crate::barriers::Transition {
                 resource: reactive as usize,
                 subresource: u32::MAX,
@@ -1411,7 +1465,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if let Some(there) = moved {
             crate::barriers::title_transitions(list, &[there]);
         }
-        let mask = input(list, reactive);
+        let mask = if left_out { None } else { input(list, reactive) };
         let map = Map { params: feature.params as *mut Params };
         let result = {
             let _held = lock();
@@ -1451,6 +1505,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
             map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask.unwrap_or(std::ptr::null_mut()));
+            // (the mask is read from its first texel, as the colour is)
+            map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0);
+            map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0);
             if let (Kind::Reconstruction, Some(g)) = (feature.kind, guides.as_ref()) {
                 map.set_resource(c"DLSS.Input.DiffuseAlbedo", g.diffuse);
                 map.set_resource(c"DLSS.Input.SpecularAlbedo", g.specular);
