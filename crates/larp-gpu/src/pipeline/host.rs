@@ -127,6 +127,23 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
     )
 }
 
+/// The slots of `targets` whose format stores floats of 16 bits or fewer (the packed
+/// 11/10-bit and shared-exponent ones too), a bit each.
+fn half_targets(targets: &D3D12_RT_FORMAT_ARRAY) -> u8 {
+    let half = |format| {
+        matches!(
+            format,
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+                | DXGI_FORMAT_R16G16_FLOAT
+                | DXGI_FORMAT_R16_FLOAT
+                | DXGI_FORMAT_R11G11B10_FLOAT
+                | DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+        )
+    };
+    let count = (targets.NumRenderTargets as usize).min(8);
+    (0..count).filter(|&n| half(targets.RTFormats[n])).fold(0, |mask, n| mask | 1 << n)
+}
+
 /// The title's blend state as the host takes it: blending off on integer
 /// render targets, and off on unused targets 1-7 when single-target
 /// independent blending uses dual-source (`SRC1`) factors on RT0. The
@@ -703,6 +720,22 @@ impl HostPipeline {
         let mesh = find("mesh");
         if quad && compute.is_some() {
             return refuse("a quad mask variant of a compute pipeline", shaders);
+        }
+        // Render targets of 16-bit floats: the pixel program's variant that exports to them
+        // as the console's hardware stores (`super::fp16_variant`), where it translates.
+        if let (Some(g), Some(ps)) = (g, find("pixel"))
+            && ps.fp16 == 0
+        {
+            let mask = half_targets(&g.targets);
+            if mask != 0 {
+                let variant = super::fp16_variant(ps, mask);
+                let made = if quad { variant.quad_translated() } else { variant.translated() };
+                if made.is_some() {
+                    let with: Vec<Arc<Shader>> =
+                        shaders.iter().map(|s| if Arc::ptr_eq(s, ps) { variant.clone() } else { s.clone() }).collect();
+                    return Self::new(&with, Some(g), quad);
+                }
+            }
         }
         // The variant's pixel stage where the pipeline has none.
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {

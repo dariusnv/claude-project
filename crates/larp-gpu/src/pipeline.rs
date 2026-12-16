@@ -67,6 +67,9 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Not 0 in a pixel program's variant for 16-bit float render targets at these slots
+    /// ([`fp16_variant`]): its translations make their exports there as the console's.
+    pub(crate) fp16: u8,
     /// The digest of the rules by hash that apply to it ([`Shader::rules`]).
     rules: OnceLock<[u8; 32]>,
     /// Whether this compute shader is one of the ray-tracing structure builder's
@@ -108,6 +111,36 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                fp16: 0,
+                rules: OnceLock::new(),
+                builder: OnceLock::new(),
+                stores_any: OnceLock::new(),
+            })
+        })
+        .clone()
+}
+
+/// The variants of pixel programs for 16-bit float targets, by program hash and slots.
+static FP16_VARIANTS: Mutex<Option<HashMap<(String, u8), Arc<Shader>>>> = Mutex::new(None);
+
+/// The variant of pixel program `ps` for a pipeline whose render targets at the slots in
+/// `mask` hold 16-bit floats: the same program (same hash, so the same rules and
+/// replacement), translated with its float exports to those targets made as the console's
+/// (`larp_shader::emit::with_fp16_exports`). Shared by every pipeline with that program
+/// and those slots. From Kelvaroq (`pipeline/host/fp16_exports.rs`).
+pub(crate) fn fp16_variant(ps: &Arc<Shader>, mask: u8) -> Arc<Shader> {
+    let mut variants = FP16_VARIANTS.lock().unwrap_or_else(|e| e.into_inner());
+    variants
+        .get_or_insert_with(HashMap::new)
+        .entry((ps.hash.clone(), mask))
+        .or_insert_with(|| {
+            Arc::new(Shader {
+                stage: ps.stage,
+                hash: ps.hash.clone(),
+                container: ps.container.clone(),
+                translated: OnceLock::new(),
+                quad: OnceLock::new(),
+                fp16: mask,
                 rules: OnceLock::new(),
                 builder: OnceLock::new(),
                 stores_any: OnceLock::new(),
@@ -281,6 +314,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        fp16: 0,
         rules: OnceLock::new(),
         builder: OnceLock::new(),
         stores_any: OnceLock::new(),
@@ -320,7 +354,8 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 }
 
 /// The translation of `s`'s container, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`).
+/// (`larp_shader::emit::translate_quad_masked`); either for the 16-bit float targets `s`
+/// is the variant of ([`fp16_variant`]).
 fn translate(s: &Shader, quad_masked: bool) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     let container = &s.container[..];
@@ -329,11 +364,7 @@ fn translate(s: &Shader, quad_masked: bool) -> Result<Translated, String> {
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container, || s.rules(&programs))?
-    } else {
-        crate::shader_cache::host_shader(container, || s.rules(&programs))?
-    };
+    let host = crate::shader_cache::host_shader(container, || s.rules(&programs), quad_masked, s.fp16)?;
     Ok(native_half(host, programs))
 }
 

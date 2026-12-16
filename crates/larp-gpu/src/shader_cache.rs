@@ -70,27 +70,41 @@ fn build() -> &'static [u8; 32] {
 
 /// The translation of a console shader container, from the cache when
 /// there is one; `rules` gives the digest of the rules by hash that apply
-/// to it (`larp_shader::emit::rules_for`).
-pub(crate) fn host_shader(container: &[u8], rules: impl FnOnce() -> [u8; 32]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| timed(c, |c| larp_shader::emit::translate(c).map_err(|e| e.to_string()));
-    translation(container, rules, "shader.dxil", translate)
-}
-
-/// The quad mask variant of a pixel program's translation
-/// (`larp_shader::emit::translate_quad_masked`), from the cache when there
-/// is one: an entry of its own, beside the program's translation.
-pub(crate) fn host_shader_quad_masked(
+/// to it (`larp_shader::emit::rules_for`). With `quad_masked`, a pixel program's quad mask
+/// variant (`larp_shader::emit::translate_quad_masked`); with `fp16` not 0, the variant
+/// for 16-bit float targets at those slots (`larp_shader::emit::with_fp16_exports`). Each
+/// variant is an entry of its own, beside the program's translation.
+pub(crate) fn host_shader(
     container: &[u8],
     rules: impl FnOnce() -> [u8; 32],
+    quad_masked: bool,
+    fp16: u8,
 ) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| timed(c, |c| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string()));
-    translation(container, rules, "shader-quad-mask.dxil", translate)
+    let translate = |c: &[u8]| {
+        timed(c, |c| {
+            larp_shader::emit::with_fp16_exports(fp16, || {
+                if quad_masked {
+                    larp_shader::emit::translate_quad_masked(c)
+                } else {
+                    larp_shader::emit::translate(c)
+                }
+            })
+            .map_err(|e| e.to_string())
+        })
+    };
+    let id = match (quad_masked, fp16) {
+        (false, 0) => "shader.dxil".to_owned(),
+        (true, 0) => "shader-quad-mask.dxil".to_owned(),
+        (false, mask) => format!("shader-fp16-{mask:02x}.dxil"),
+        (true, mask) => format!("shader-quad-mask-fp16-{mask:02x}.dxil"),
+    };
+    translation(container, rules, &id, translate)
 }
 
 fn translation(
     container: &[u8],
     rules: impl FnOnce() -> [u8; 32],
-    id: &'static str,
+    id: &str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     match CACHE.get() {
@@ -117,7 +131,7 @@ fn timed(c: &[u8], translate: impl Fn(&[u8]) -> Result<HostShader, String>) -> R
 /// translation or its quad mask variant), the build, the rules and the container.
 fn cached(
     cache: &Cache,
-    id: &'static str,
+    id: &str,
     build: &[u8; 32],
     rules: &[u8; 32],
     container: &[u8],

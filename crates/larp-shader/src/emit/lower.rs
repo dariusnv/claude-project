@@ -5110,6 +5110,24 @@ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+thread_local! {
+    /// See [`with_fp16_exports`].
+    static FP16_EXPORTS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` with pixel programs lowered for render targets of 16-bit floats (or the packed
+/// 11/10-bit and shared-exponent ones) at the target slots whose bits `mask` has: a float
+/// the program exports to such a target is first made the 16-bit float the console's
+/// hardware stores (rounded toward zero, so a finite value past 65504 stays 65504) and
+/// widened again. The host's own conversion makes those values infinities, which later
+/// passes turn into NaNs. From Kelvaroq (`with_fp16_exports`).
+pub(super) fn with_fp16_exports<R>(mask: u8, f: impl FnOnce() -> R) -> R {
+    let was = FP16_EXPORTS.replace(mask);
+    let r = f();
+    FP16_EXPORTS.set(was);
+    r
+}
+
 /// Runs `f` with console wave64 compute programs lowered as for a host of 64-lane waves and
 /// then rewritten so that every host thread carries console lanes `n` and `n + 32`
 /// ([`super::shader::Shader::pair_lanes`]): a host wave of 32 then is a whole console wave.
@@ -17277,6 +17295,8 @@ impl<'a> Lower<'a> {
             }
             let el = &mut self.s.outputs[id];
             el.usage |= 1 << col;
+            // (16: a render target, its index the target's slot)
+            let (kind, slot) = (el.kind, el.index);
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
@@ -17287,6 +17307,16 @@ impl<'a> Lower<'a> {
                     (".f32", f)
                 }
                 _ => (".i32", x),
+            };
+            // A float for a target of 16-bit floats: as the console stores it
+            // ([`with_fp16_exports`]). (An f16 export is one already.)
+            let fp16 = FP16_EXPORTS.get();
+            let x = if suffix == ".f32" && half.is_none() && !mesh && kind == 16 && slot < 8 && fp16 >> slot & 1 != 0 {
+                let h = self.f16_bits(x, true);
+                let f32t = self.s.t.f32;
+                self.s.op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h])
+            } else {
+                x
             };
             let mut args = vec![
                 self.s.m.i32(id as u32),
