@@ -41,6 +41,7 @@ pub mod density;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod drivercache;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;

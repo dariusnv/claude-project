@@ -183,6 +183,9 @@ pub(crate) struct Pending {
     /// first skipped while a worker made it ([`skips_new`]); `u64::MAX`
     /// before that.
     skipped_since: AtomicU64,
+    /// A wait for it in play ran to its limit ([`wait_for`]): later asks
+    /// wait within the frame's budget and leave its making to the workers.
+    slow: AtomicBool,
     /// Set (`SeqCst`) immediately after [`made`] is populated, paired with
     /// [`Pending::waiters`] so [`notify_done`] skips locking [`DONE`] with zero
     /// missed wakeups.
@@ -236,6 +239,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
             skipped_since: AtomicU64::new(u64::MAX),
+            slow: AtomicBool::new(false),
             done: AtomicBool::new(false),
             waiters: AtomicU32::new(0),
             base: None,
@@ -261,6 +265,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
             skipped_since: AtomicU64::new(u64::MAX),
+            slow: AtomicBool::new(false),
             done: AtomicBool::new(false),
             waiters: AtomicU32::new(0),
             base: Some(base.clone()),
@@ -622,9 +627,10 @@ const NO_DROPPED_FRAME: u64 = u64::MAX;
 /// pipeline its first draw had waited 6 ms for and dropped waited the 14 ms
 /// more of the longer budget in that same frame: 26 frames of the owner's
 /// 3.4 hours in the city stalled 9 to 21 ms that way, four of them past
-/// 33 ms.
+/// 33 ms. A lasting graphics pipeline whose wait in play ran to its limit
+/// ([`Pending::slow`]) has these budgets too.
 fn effective_wait_budget(p: &Pending, frame: u64) -> Option<Duration> {
-    if holding_input() || p.computes() || p.lasting() {
+    if holding_input() || p.computes() || (p.lasting() && !p.slow.load(Ordering::Relaxed)) {
         return None;
     }
     let dropped = p.dropped_frame.load(Ordering::Relaxed);
@@ -764,7 +770,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
         note_skipped(p);
         return None;
     }
-    match budgeted_wait(p.lasting(), p.base.is_some(), effective_wait_budget(p, frame)) {
+    // One whose wait in play ran to its limit ([`wait_for`]) is waited for
+    // within the frame's budget from then on, its quad mask variant too:
+    // only a lasting one is ever marked so, and that one's draw is not run
+    // whole with the base pipeline ([`budgeted_wait`]).
+    let slow = p.slow.load(Ordering::Relaxed);
+    match budgeted_wait(p.lasting() && !slow, p.base.is_some() && !slow, effective_wait_budget(p, frame)) {
         BudgetedWait::SkipQuadVariant => {}
         BudgetedWait::Wait(budget) => {
             wait_budgeted(p, frame, budget, asked);
@@ -837,29 +848,67 @@ static IN_WAIT: AtomicU64 = AtomicU64::new(0);
 /// here, the title's next need is a compiler of its own beside the
 /// workers. (The budgeted waits leave compute to the workers: a compile
 /// can take many seconds, and those waits can end.)
+///
+/// In play (the render phases built, not bench mode) two things differ
+/// (skuza-oss/vodka@a40d8cf8). It is made here only once the driver has its
+/// own cache mapped (`crate::drivercache`): the first pipeline the driver
+/// compiles maps it, for seconds, and a driver call on this thread cannot
+/// be given up. And the wait for a worker ends after [`PLAY_WAIT_LIMIT`]
+/// for a graphics pipeline, which is then marked [`Pending::slow`]: its draw
+/// is dropped, and later asks wait within the frame's budget
+/// ([`effective_wait_budget`]). A compute pipeline is waited for without a
+/// limit as before: a dispatch of the title's culling chain that is dropped
+/// leaves its indirect draws reading another frame's counts, and nothing
+/// here tells those dispatches from the others.
 fn wait_for(p: &Arc<Pending>) {
     let _time = crate::perf::timed(crate::perf::Work::Stall, crate::perf::Count::Stalls);
     feeder();
     IN_WAIT.fetch_add(1, Ordering::Relaxed);
-    let here = claim(p);
+    let play = PHASES_DONE.load(Ordering::Relaxed) && !holding_input() && !crate::gates::on();
+    let here = (!play || crate::drivercache::mapped()) && claim(p);
     if here {
         make_here(p);
     } else {
         // A worker took it ([`claim`] saw it taken, and [`Queue::pop`] set
         // its maker under the same lock): it runs below normal, this thread
-        // does not, so it is raised for as long as it makes it.
+        // does not, so it is raised for as long as it makes it. (One left
+        // queued above is taken by the next worker free, ahead of the
+        // queue, which raises itself: [`boost_on_pop`].)
         boost_maker(p);
+        let limit = (play && !p.computes()).then_some(PLAY_WAIT_LIMIT);
+        let started = Instant::now();
+        let mut expired = false;
         let (lock, done) = &DONE;
         if !p.is_done() {
             let _waiter = DoneWaiter::enter(p);
             let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
             while !p.is_done() {
-                held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+                let mut step = Duration::from_secs(1);
+                if let Some(limit) = limit {
+                    step = step.min(limit.saturating_sub(started.elapsed()));
+                    if step.is_zero() {
+                        expired = true;
+                        break;
+                    }
+                }
+                held = done.wait_timeout(held, step).unwrap_or_else(|e| e.into_inner()).0;
             }
         }
-            }
+        if expired && !p.slow.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                key = %p.key,
+                shaders = ?p.shaders,
+                "pipeline: not made within the longest wait in play; its draws are dropped until it is"
+            );
+        }
+    }
     IN_WAIT.fetch_sub(1, Ordering::Relaxed);
 }
+
+/// The longest a draw in play waits for a worker to make a graphics
+/// pipeline that is otherwise waited for without a limit ([`wait_for`]: a
+/// lasting one). vodka's limit for these.
+const PLAY_WAIT_LIMIT: Duration = Duration::from_secs(10);
 
 /// Starts, once, the thread that feeds the title's watchdog twice a second
 /// while pipelines are queued or being made ([`WAITING`]) or a title thread
@@ -1098,6 +1147,9 @@ fn in_world_load(hold: bool, phases_done: bool, hold_ended_ms: u64, now_ms: u64)
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
+    // The driver maps its own cache now, beside the menu, not at the first
+    // pipeline it compiles in the world.
+    crate::drivercache::start();
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
@@ -1184,6 +1236,10 @@ pub fn wait_until_all_made() {
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
+    // The world does not start while the driver still maps its own cache
+    // (started at the menu, so over by now but for a start straight into
+    // the world); 15 s at the longest, as in vodka.
+    crate::drivercache::wait(Duration::from_secs(15));
     AT_PHASES.store(false, Ordering::Relaxed);
     PHASES_DONE.store(true, Ordering::Relaxed);
 }
