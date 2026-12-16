@@ -13,6 +13,7 @@
 
 pub mod aslr;
 pub mod cheats;
+pub mod childguard;
 mod host;
 pub mod modules;
 mod rain;

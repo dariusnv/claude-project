@@ -129,6 +129,8 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
     crate::hooks::range_allocator(&hash, image.base());
     crate::hooks::pool_walk(&hash, image.base());
     crate::hooks::pool_take_trap(&hash, image.base());
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::childguard::install(&hash, image.base()) };
     crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base()).map_err(anyhow::Error::msg)?;
