@@ -5151,14 +5151,14 @@ impl State {
                     }
                     entry
                 } else {
-                    let staged = title(k).and_then(|_| crate::descriptor::staged_record(handle(k)));
-                    let (entry, bytes) = match staged.as_ref().and_then(|r| bytes_word(list, host, r, entry_kind(e))) {
+                    let read = title(k).map(|_| crate::descriptor::read_slot(handle(k)));
+                    let (entry, bytes) = match read.and_then(|s| s.staged()).and_then(|r| bytes_word(list, host, &r, entry_kind(e))) {
                         Some(word) => {
                             built.bytes.push(slot);
                             (Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }, true)
                         }
                         None => (
-                            self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), staged, entry_kind(e), reads.has(k), kept)?,
+                            self.list_entry(list, host, heap_key, staged_here, read, entry_kind(e), reads.has(k), kept)?,
                             false,
                         ),
                     };
@@ -5215,10 +5215,8 @@ impl State {
                     Own::None => None,
                     own => Some((own, *word)),
                 };
-                let staged = title(k).and_then(|_| crate::descriptor::staged_record(handle(k)));
-                let entry = self.list_entry(
-                    list, title(k), host, heap_key, staged_here, handle(k), staged, entry_kind(*e), reads.has(k), kept,
-                );
+                let read = title(k).map(|_| crate::descriptor::read_slot(handle(k)));
+                let entry = self.list_entry(list, host, heap_key, staged_here, read, entry_kind(*e), reads.has(k), kept);
                 let Some(entry) = entry else {
                     built.made = false;
                     return None;
@@ -5365,7 +5363,8 @@ impl State {
         if title.is_none() {
             return Some(Lasts::List);
         }
-        if let Some(r) = crate::descriptor::staged_record(handle)
+        let slot = crate::descriptor::read_slot(handle);
+        if let Some(r) = slot.staged()
             && let Some(q) = stage::quick(&r)
             && q.index == word
             && let Some(n) = stage::numbered(word)
@@ -5387,7 +5386,7 @@ impl State {
                 };
             }
         }
-        match crate::descriptor::view(handle) {
+        match slot.view() {
             Some(View::Constant(..)) | None => Some(Lasts::List),
             Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
         }
@@ -5529,12 +5528,10 @@ impl State {
     fn list_entry(
         &mut self,
         list: &HostList,
-        title: Option<u32>,
         host: &crate::descriptor::host::HostHeap,
         heap_key: usize,
         staged_here: bool,
-        handle: u64,
-        record: Option<crate::descriptor::Record>,
+        slot: Option<crate::descriptor::Slot>,
         kind: ResourceType,
         read: bool,
         kept: Option<(Own, u32)>,
@@ -5542,9 +5539,12 @@ impl State {
         use crate::descriptor::stage::{self, Got};
         // The word kept for the entry, if it was of this kind.
         let kept_as = |own: Own| kept.and_then(|(was, word)| (was == own).then_some(word));
-        if title.is_none() {
+        // The slot read once: its staged record and its view are of that
+        // one read (before, each read the slot again).
+        let Some(slot) = slot else {
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
-        }
+        };
+        let record = slot.staged();
         let quick = if staged_here && let Some(r) = &record { stage::quick(r) } else { None };
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
@@ -5608,7 +5608,7 @@ impl State {
                 }
                 Got::Gone => None,
             },
-            _ => crate::descriptor::view(handle),
+            _ => slot.view(),
         };
         let constants = |word: u32| Some(Entry { word, owed: false, lasts: Lasts::List, own: Own::Place });
         // A constant view's place, kept: its bytes were asked for when it was
@@ -6304,12 +6304,12 @@ fn half_twins(
         // (An entry past the heap's end has no record: the list names the null slot.)
         let view = if heap.index(handle).is_none() {
             None
-        } else if let Some(r) = crate::descriptor::staged_record(handle)
-            && let Some(taken) = crate::descriptor::stage::find(&r, None)
-        {
-            Some(taken.view().clone())
         } else {
-            crate::descriptor::view(handle)
+            let slot = crate::descriptor::read_slot(handle);
+            match slot.staged().and_then(|r| crate::descriptor::stage::find(&r, None)) {
+                Some(taken) => Some(taken.view().clone()),
+                None => slot.view(),
+            }
         };
         if let Some(twin) = crate::halves::looked(view.as_ref())
             && let Some(view) = view
