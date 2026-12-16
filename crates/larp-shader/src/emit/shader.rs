@@ -880,6 +880,37 @@ impl Shader {
         }
     }
 
+    /// A pixel program's inputs, once its reads are known: one interpolation mode per packed
+    /// row (`out_rows`). The elements the program reads decide: where they agree, an
+    /// unread element of the row takes their mode (a float one any mode, another only the
+    /// constant mode); where they differ the row is left as it is. A row nothing reads
+    /// that holds two modes becomes constant.
+    pub fn one_mode_per_row(&mut self) {
+        let rows: std::collections::BTreeSet<u32> =
+            self.inputs.iter().filter(|e| super::out_rows::packs(e.kind)).filter_map(|e| e.row).collect();
+        for r in rows {
+            let of_row = |e: &SigElement| super::out_rows::packs(e.kind) && e.row == Some(r);
+            let read: Vec<u8> = self.inputs.iter().filter(|e| of_row(e) && e.usage != 0).map(|e| e.interp).collect();
+            let mode = match read.split_first() {
+                Some((&m, rest)) if rest.iter().all(|&x| x == m) => m,
+                Some(_) => continue,
+                None => {
+                    let mut all = self.inputs.iter().filter(|e| of_row(e)).map(|e| e.interp);
+                    let first = all.next();
+                    if all.all(|x| Some(x) == first) {
+                        continue;
+                    }
+                    1
+                }
+            };
+            for e in self.inputs.iter_mut().filter(|e| of_row(e) && e.usage == 0) {
+                if (mode == 1 || e.comp == 9) && e.interp != mode {
+                    e.interp = mode;
+                }
+            }
+        }
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);

@@ -6569,6 +6569,9 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        if self.s.pixel {
+            self.s.one_mode_per_row();
+        }
         let dxil = {
             self.s.finish()
         };

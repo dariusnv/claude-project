@@ -105,6 +105,7 @@ mod container;
 mod counted;
 mod lower;
 mod made;
+mod out_rows;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -1101,6 +1102,10 @@ fn emit_program(
                 e.interp = 5;
             }
         }
+    }
+    // A vertex or mesh program's outputs: one mode per packed row (`out_rows`).
+    if !pixel {
+        out_rows::one_mode_per_row(&mut outputs);
     }
     // The console never exports a primitive id or cull flag a mesh shader
     // writes (it culls with the primitive export), so those rows are left
