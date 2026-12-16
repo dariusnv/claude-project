@@ -4401,10 +4401,17 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return false;
         }
+        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        // The host runs at most `PART` groups in a dimension, and a call with more is not a
+        // call it defines. Only x can go on in parts (the program's group base offsets x alone).
+        let part = crate::indirect::PART;
+        if y > part || z > part || (x > part && p.group.is_none()) {
+            once!(x, y, z, "dispatch: dropped, more groups in a dimension than the host runs");
+            return false;
+        }
         if !self.bind(list, p, true) {
             return false;
         }
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         match p.group.map(|(base, _)| base) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
