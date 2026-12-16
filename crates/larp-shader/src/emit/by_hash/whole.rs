@@ -314,4 +314,13 @@
     (0xc9da_71da_40af_2e28, Rule::LanePairs), // ptfx_CS_PreRenderSprite
     (0x7709_5215_a4b3_60e5, Rule::LanePairs), // ptfx_CS_PreRenderTrail
     (0xc06a_a621_12ff_ba4c, Rule::LanePairs), // ptfx_CS_lightAtlas_Trail
+    // Three programs Kelvaroq 0.3.1-test.46 runs as lane pairs (its `whole.rs` for the first
+    // two, its `tile_lds.rs` for the third), each console lane keeping its partner where the
+    // forms taken before left each 32-lane half to itself or had the halves exchange. The
+    // third stays in `IDLE_LDS_READS` for the forms tried should lane pairs ever refuse it.
+    // Kelvaroq pairs a fourth, CS_CalcRTClassificationListCounts (67353810417f6c19); lane
+    // pairs refuse it here and it translates as before, so it has no entry.
+    (0x0494_59e0_c78e_0d50, Rule::LanePairs),
+    (0x1127_6d0c_8bbe_180a, Rule::LanePairs),
+    (0xcbf9_b65f_2249_ba96, Rule::LanePairs), // CS_CullWaterPatchesUsingCalmingInfo
 ]
