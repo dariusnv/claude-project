@@ -18,6 +18,14 @@
 //! pool names (the runtime's and the driver's own) grows with it. The layer
 //! aims to keep the use at or under the target.
 //!
+//! **A dip of the budget** is followed late ([`History`]): the system lowers
+//! its figure for seconds at a time (another program takes memory and gives
+//! it back) and each dip, taken at once, had the kept mip textures dropped
+//! and heaps refused for no lasting reason, to be read, detiled and uploaded
+//! again when the title came back to them. A higher budget is taken at
+//! once; a lower one only after it has stood [`GRACE`], then [`STEP`] every
+//! [`INTERVAL`], unless the use is at the lower budget's target already.
+//!
 //! **The classes.** A pool is of one class ([`Class`]), which says what is
 //! done with it when the use nears the target, in this order:
 //! - a cache is dropped (the kept mip textures, `crate::mips` `Store::trim`;
@@ -36,7 +44,7 @@ use std::time::{Duration, Instant};
 /// The card's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Figures {
-    /// The system's budget.
+    /// The system's budget, a dip of it followed late ([`History`]).
     pub(crate) budget: u64,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
@@ -67,6 +75,56 @@ const RESERVE_MOST: u64 = 1 << 30;
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
 
+/// How long a lower budget stands before the layer follows it, and how it
+/// then follows: so many bytes each interval ([`History`]).
+const GRACE: Duration = Duration::from_secs(3);
+const STEP: u64 = 512 << 20;
+const INTERVAL: Duration = Duration::from_secs(1);
+
+/// The budget in force against the system's ([`History::observe`]).
+struct History {
+    /// The last look's time: a pause between looks (a load with no frames)
+    /// starts a lower budget's wait again.
+    last: Option<Instant>,
+    /// A lower budget being waited out: when the next step is due, and the
+    /// highest the system gave meanwhile.
+    next: Option<(Instant, u64)>,
+    /// The budget in force.
+    effective: u64,
+}
+
+impl History {
+    const fn new() -> Self {
+        History { last: None, next: None, effective: 0 }
+    }
+
+    /// The budget in force at `now`, the system's being `raw` and the use
+    /// `used`. A budget at or above the one in force is taken at once, and so
+    /// is a lower one the use has reached the target of: then the card is
+    /// short now, and what can be given up is. Else the lower one is taken
+    /// after [`GRACE`], [`STEP`] every [`INTERVAL`], and never below the
+    /// highest figure the system gave while it waited.
+    fn observe(&mut self, now: Instant, raw: u64, used: u64) -> u64 {
+        let previous = self.last.replace(now);
+        if previous.is_some_and(|at| now.duration_since(at) > Duration::from_millis(1500)) {
+            self.next = None;
+        }
+        let tight = used >= (Figures { budget: raw, used }).target();
+        if tight || raw >= self.effective {
+            self.effective = raw;
+            self.next = None;
+        } else {
+            let (due, peak) = self.next.get_or_insert((now + GRACE, raw));
+            *peak = (*peak).max(raw);
+            if now >= *due {
+                self.effective = (*peak).max(self.effective.saturating_sub(STEP));
+                self.next = (self.effective > raw).then_some((now + INTERVAL, raw));
+            }
+        }
+        self.effective
+    }
+}
+
 /// The last look at the system: the frame and the time of it, what it
 /// gave, and the bytes of the streamed textures' heaps then; and what was
 /// allowed against the budget since ([`admit`]).
@@ -81,10 +139,19 @@ struct Look {
     /// The bytes of [`Reservation`]s whose heaps are being made: kept
     /// across a look, until each is committed or given back.
     in_flight: u64,
+    /// The budget in force against the system's.
+    history: History,
 }
 
-static LOOK: Mutex<Look> =
-    Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed_since: 0, in_flight: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look {
+    frame: 0,
+    at: None,
+    figures: None,
+    heaps: 0,
+    placed_since: 0,
+    in_flight: 0,
+    history: History::new(),
+});
 
 impl Look {
     /// What a new look does to the charges: what was placed since the last is
@@ -116,10 +183,17 @@ fn refresh(l: &mut Look, host: &crate::host::Host) {
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return;
     }
-    l.figures = host.card_memory().map(|[budget, used]| Figures { budget, used });
+    let now = Instant::now();
+    l.figures = match host.card_memory() {
+        Some([budget, used]) => Some(Figures { budget: l.history.observe(now, budget, used), used }),
+        None => {
+            l.history.next = None;
+            None
+        }
+    };
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.reset_charges();
-    (l.frame, l.at) = (frame, Some(Instant::now()));
+    (l.frame, l.at) = (frame, Some(now));
 }
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
