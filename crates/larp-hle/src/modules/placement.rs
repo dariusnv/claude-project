@@ -68,10 +68,12 @@ fn given_priority(asked: i32) -> i32 {
 }
 
 /// The title's priority for a thread, held at normal at most (the module's
-/// text).
+/// text). For an audio thread in the host's "Pro Audio" task it is kept
+/// and not applied (`super::realtime::apply`).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
-    set(thread, given_priority(priority))
+    let given = given_priority(priority);
+    super::realtime::apply(thread, given, || set(thread, given))
 }
 
 pub(crate) fn module() -> HleModule {

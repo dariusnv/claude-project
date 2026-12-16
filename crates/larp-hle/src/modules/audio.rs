@@ -1060,13 +1060,14 @@ fn decode_across(context: &mut DecoderContext<'_>, voice: &mut Voice, current: u
 }
 
 /// Starts the decoding thread on the first enabled voice, and has it fill
-/// rings now: a voice just enabled or read from. The thread runs above
-/// normal: the GPU's helper and submission threads run above normal too,
-/// and on a CPU of 8 cores their ten-odd threads starved the decoder: a
+/// rings now: a voice just enabled or read from. The thread runs time
+/// critical in the host's "Pro Audio" task (`super::realtime::decoder`):
+/// the GPU's helper and submission threads run above normal, and on a CPU
+/// of 8 cores their ten-odd threads starved the decoder at normal: a
 /// voice's output ring ran dry under a submission's load and the audio
-/// lagged and stuttered (#1970). At the helpers' level it takes its turn
-/// again. If the thread does not start, the log says so and there is
-/// nothing to wake.
+/// lagged and stuttered (#1970). Above normal it took its turn among them;
+/// in the task it does not wait for one. If the thread does not start, the
+/// log says so and there is nothing to wake.
 fn wake_decoder() {
     static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
     static PARKED: AtomicBool = AtomicBool::new(false);
@@ -1075,12 +1076,11 @@ fn wake_decoder() {
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
             .spawn(move || {
-                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                // SAFETY: this thread's own priority (above normal).
-                unsafe { SetThreadPriority(GetCurrentThread(), 1) };
+                let mut task = super::realtime::decoder();
                 flush_denormals();
                 let mut busy = Vec::new();
                 loop {
+                    task.retry();
                     DIRTY.store(false, Ordering::SeqCst);
                     let any_enabled = xma().pump(&mut busy);
                     if DIRTY.load(Ordering::Acquire) {
@@ -1161,7 +1161,10 @@ fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {
                 }
             }
         }
-        ADVANCE_XMA_READ => xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0)),
+        ADVANCE_XMA_READ => {
+            super::realtime::mixer_consume();
+            xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0))
+        }
         _ => return false,
     }
     true
