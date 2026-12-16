@@ -4709,21 +4709,32 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
         note(shadow);
         shadow.clone()
     };
-    // Warm path: readers share [`LOOSE`]'s read lock concurrently.
-    {
-        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    // The window of this ask among those made: the whole one, or one cut down around a taken
+    // buffer (below), which begins inside the whole one's range, at or under the ask, and
+    // holds all of the ask. The parts cut around taken buffers do not overlap, so the last
+    // that begins at or under the ask is the only one that can hold it.
+    let made = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| -> Option<Arc<Shadow>> {
         if let Some(shadow) = map.get(&(start, len)) {
             return Some(check_existing(shadow));
         }
+        let (&(s, l), shadow) = map.range((start, 0)..=(address, u64::MAX)).next_back()?;
+        (end <= s + l).then(|| check_existing(shadow))
+    };
+    // Warm path: readers share [`LOOSE`]'s read lock concurrently.
+    if let Some(shadow) = made(&LOOSE.read().unwrap_or_else(|e| e.into_inner())) {
+        return Some(shadow);
     }
     // Cold creation: serialize makers without blocking warm readers.
     let _making = LOOSE_MAKING.lock().unwrap_or_else(|e| e.into_inner());
-    {
-        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&(start, len)) {
-            return Some(check_existing(shadow));
-        }
+    if let Some(shadow) = made(&LOOSE.read().unwrap_or_else(|e| e.into_inner())) {
+        return Some(shadow);
     }
+    // A window that would lie partly over a taken buffer (`crate::wcheap`) is cut down to the
+    // part around the ask that holds none of it (larpcity #6706): title memory there holds
+    // bytes the GPU no longer keeps in it, which a view reading past its own range would be
+    // shown, and which every refresh of the window copied and watched for nothing.
+    let (start, len) = crate::regions::clamp_outside_taken(address as usize, end as usize, start as usize, len as usize)
+        .map_or((start, len), |(s, l)| (s as u64, l as u64));
     // Memory the GPU owns: a window of its own in the card's memory, kept
     // for the run. Outside buffers there it shows bytes no buffer's copy
     // shares.
@@ -4738,10 +4749,10 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
         crate::descriptor::stage::changed(start, start + len);
         return Some(shadow);
     }
-    // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-    // its bytes there title memory's. That is wrong only for an
-    // ask that reads them: an ask inside a buffer gets the buffer's copy
-    // (`lookup`), and a view through the window reads its own range alone.
+    // Still partly over a taken buffer where the ask itself reaches into one (or no cut holds
+    // the ask): mirrored as any window, its bytes there title memory's. That is wrong only for
+    // an ask that reads them: an ask inside a buffer gets the buffer's copy (`lookup`), and a
+    // view through the window reads its own range alone.
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
     let mapped = window_mapped_for(len);
     let is_mapped = mapped.is_some();

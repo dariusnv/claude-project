@@ -695,6 +695,41 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
     OWNED.touches_taken(at, len)
 }
 
+/// The window `[start, start + len)` of title memory for an ask of `[address, end)` inside it,
+/// cut down to the largest part around the ask that holds no byte of a taken buffer, its bounds
+/// on 64 KiB (a window's copy is a buffer of whole 64 KiB): (start, bytes). None: the window
+/// meets no taken buffer, the ask itself reaches into one, or no such bounds hold the ask (the
+/// window stays as it is).
+pub(crate) fn clamp_outside_taken(address: usize, end: usize, start: usize, len: usize) -> Option<(usize, usize)> {
+    if address >= end || !OWNED.touches_taken(start, len) {
+        return None;
+    }
+    let window_end = start.checked_add(len)?;
+    let owned = OWNED.read();
+    let (mut low, mut high) = (start, window_end);
+    let mut met = false;
+    for (s, e, owner) in meeting(&owned.map, start, window_end) {
+        if owner != Owner::Taken {
+            continue;
+        }
+        met = true;
+        if e <= address {
+            low = low.max(e);
+        } else if s >= end {
+            high = high.min(s);
+        } else {
+            return None;
+        }
+    }
+    if !met {
+        return None;
+    }
+    const GRID: usize = 64 << 10;
+    let from = low.checked_next_multiple_of(GRID)?;
+    let to = high & !(GRID - 1);
+    (from <= address && to >= end).then_some((from, to - from))
+}
+
 /// Whether all of `[at, at + len)` lies in one taken buffer.
 #[inline]
 pub(crate) fn in_taken(at: usize, len: usize) -> bool {
