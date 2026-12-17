@@ -7,7 +7,7 @@
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source or than any include (`*.hlsli`,
 //! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
-//! source is copied beside the output. A file that fails, or is misnamed,
+//! source is copied beside the output where the two differ in content. A file that fails, or is misnamed,
 //! fails the build. When none fails, an output whose source is gone (and a
 //! `.dxil.part` left behind) is removed, so that no run loads it.
 //!
@@ -166,7 +166,9 @@ fn replacements() {
         if kind != "hlsl" {
             made.insert(format!("{name}.{kind}"));
             let to = out.join(format!("{name}.{kind}"));
-            if modified(&to) < from
+            // by content, not by time: a sidecar restored with an older time (a copied
+            // clone, a restored backup) must still replace a stale copy
+            if std::fs::read(path).ok() != std::fs::read(&to).ok()
                 && let Err(e) = std::fs::copy(path, &to)
             {
                 failed.push(format!("{}: {e}", to.display()));
