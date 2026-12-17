@@ -4397,9 +4397,9 @@ impl State {
         true
     }
 
-    /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
-    /// programs are one-dimensional).
-    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32, _y: u32, _z: u32) {
+    /// Runs a mesh dispatch of the title's `x`, `y` and `z` groups on the
+    /// host.
+    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         let Some(p) = self.pipeline_taken() else {
             self.queried(list, false);
             return;
@@ -4408,9 +4408,6 @@ impl State {
             self.pipeline_back(p);
             return;
         }
-        // More than 65,535 groups in a dimension is undefined on the host
-        // (D3D12's limit); cut to that.
-        let [x, y, z] = [x.min(65_535), 1, 1];
         let ready = self.prepare(list, &p, false, true);
         self.pipeline_back(p);
         if ready {

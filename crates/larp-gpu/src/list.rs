@@ -2653,8 +2653,8 @@ mod state {
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         with_draw(this, Count::Dispatches, |list, s| s.dispatch(list, x, y, z, threads));
     }
-    /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
-    /// programs take `x` groups only (`State::dispatch_mesh`).
+    /// `DispatchMesh(x, y, z)` (the PC method of List6): run with the
+    /// title's three counts (`State::dispatch_mesh`).
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         with_draw(this, Count::Draws, |list, s| s.dispatch_mesh(list, x, y, z));
     }
