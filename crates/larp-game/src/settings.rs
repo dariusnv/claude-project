@@ -88,6 +88,9 @@ pub enum Target {
     /// (`larp_gpu::density`): a scale.
     CrowdDensity,
     TrafficDensity,
+    /// The pass profiler (`larp_gpu::gpuprof`): 0 off, 1 the card's time
+    /// per pass is written beside the frame log.
+    GpuProfiler,
 }
 
 impl Target {
@@ -104,7 +107,7 @@ impl Target {
             Target::RayReconstructionPreset => Some("auto"),
             Target::TextureBias => Some("game"),
             Target::ReactiveMask | Target::RayReconstruction | Target::Vignette | Target::DepthOfField | Target::HeatHaze | Target::AimVignette | Target::FilmGrain
-            | Target::LensFlare | Target::WeatherFix | Target::RainFix | Target::SkipIntro => Some("on"),
+            | Target::LensFlare | Target::WeatherFix | Target::RainFix | Target::SkipIntro | Target::GpuProfiler => Some("on"),
         }
     }
 
@@ -132,7 +135,8 @@ impl Target {
             | Target::LensFlare
             | Target::WeatherFix
             | Target::RainFix
-            | Target::SkipIntro => false,
+            | Target::SkipIntro
+            | Target::GpuProfiler => false,
         }
     }
 }
@@ -222,7 +226,7 @@ impl Setting {
             | "motion_blur_scale" | "gamma" | "sync_interval" | "desired_fps" | "graphics_quality_preset"
             | "async_compute_enabled" | "damage_models_enabled" | "texture_upgrades_a_frame" | "sharpen_intensity"
             | "transfer_queues_enabled" | "texture_level_bias" | "crowd_density" | "traffic_density" | "vignette" | "depth_of_field" | "heat_haze"
-            | "aim_vignette" | "film_grain" | "lens_flare" | "weather_fix" | "rain_fix" | "skip_intro" => None,
+            | "aim_vignette" | "film_grain" | "lens_flare" | "weather_fix" | "rain_fix" | "skip_intro" | "gpu_profiler" => None,
             // Lower is more detail.
             "decoration_texture_shift" | "lens_flares_screen_res_div_exponent" | "small_cull_threshold" | "vrs_enabled" => {
                 Some(-v)
@@ -579,6 +583,15 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::SkipIntro,
         choices: SWITCH,
         when: When::Start("the intro movie plays once, at start"),
+    },
+    Setting {
+        key: "gpu_profiler",
+        page: Page::Picture,
+        label: "GPU pass profiler",
+        about: "Writes what each of the game's passes cost on the card, frame by frame, beside the frame log (perf-*.gpu.bin; tools/gpuprof.py reads it and compares two sessions). It costs one timestamp of the card's where a list's pass changes. Applies to the lists opened from then on.",
+        target: Target::GpuProfiler,
+        choices: SWITCH,
+        when: When::Now,
     },
     Setting {
         key: "gamma",

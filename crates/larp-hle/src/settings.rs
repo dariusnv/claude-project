@@ -199,6 +199,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::WeatherFix => crate::weather::set(value != Some(0.0)),
         Target::RainFix => crate::rain::set(value != Some(0.0)),
         Target::SkipIntro => SKIP_INTRO_OFF.store(value == Some(0.0), Ordering::Relaxed),
+        Target::GpuProfiler => larp_gpu::gpuprof::ask(value != Some(0.0)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -509,7 +510,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::LensFlare
             | Target::WeatherFix
             | Target::RainFix
-            | Target::SkipIntro => None,
+            | Target::SkipIntro
+            | Target::GpuProfiler => None,
         }
     }
 }
@@ -556,7 +558,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::LensFlare
             | Target::WeatherFix
             | Target::RainFix
-            | Target::SkipIntro => {}
+            | Target::SkipIntro
+            | Target::GpuProfiler => {}
         }
     }
 }
