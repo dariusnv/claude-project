@@ -605,7 +605,11 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
         // SAFETY: the title passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
         for group in groups {
-            if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
+            // An empty group orders nothing.
+            if group.count == 0 {
+                continue;
+            }
+            if group.records.is_null() || group.count > MOST_RECORDS {
                 read.keep(FULL);
                 continue;
             }

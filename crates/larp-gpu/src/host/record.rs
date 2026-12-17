@@ -107,14 +107,12 @@ impl HostList {
     }
 
     pub(crate) fn set_heaps(&self, heaps: &[Option<ID3D12DescriptorHeap>]) {
-        if heaps.len() <= 2 {
-            let mut raw = [0usize; 2];
-            for (to, heap) in raw.iter_mut().zip(heaps) {
-                *to = heap.as_ref().map_or(0, |h| h.as_raw() as usize);
-            }
-            if self.stream.capture(|_| Command::Heaps(raw, heaps.len() as u8)) {
-                return;
-            }
+        let mut raw = [0usize; 2];
+        for (to, heap) in raw.iter_mut().zip(heaps) {
+            *to = heap.as_ref().map_or(0, |h| h.as_raw() as usize);
+        }
+        if self.stream.capture(|_| Command::Heaps(raw, heaps.len() as u8)) {
+            return;
         }
         // SAFETY: an open list and live heaps.
         unsafe { self.list().SetDescriptorHeaps(heaps) };

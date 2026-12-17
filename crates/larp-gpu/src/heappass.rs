@@ -21,7 +21,6 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
 
 use crate::host::HostList;
 
@@ -29,8 +28,6 @@ use crate::host::HostList;
 /// views cover.
 pub(crate) type Spans = Arc<[(Arc<crate::shadow::Shadow>, u64, u64)]>;
 
-/// How long a submission waits for a pass its lists skipped.
-const WAIT_LIMIT: Duration = Duration::from_secs(2);
 /// The passes whose refreshes are kept for the lists that relied on them.
 const KEPT: usize = 8;
 
@@ -127,11 +124,9 @@ impl HeapPass {
     }
 
     /// Waits for the end of the pass of `stamp`, which a list of the
-    /// caller's was recorded beside: false if it was given up or is not
-    /// over within [`WAIT_LIMIT`].
+    /// caller's was recorded beside: false if it was given up.
     pub(crate) fn wait_passed(&self, stamp: u64) -> bool {
         let mut s = self.lock();
-        let until = Instant::now() + WAIT_LIMIT;
         loop {
             if s.passed >= stamp {
                 return true;
@@ -140,19 +135,7 @@ impl HeapPass {
             if s.claimed < stamp {
                 return false;
             }
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                static SAID: std::sync::Once = std::sync::Once::new();
-                SAID.call_once(|| {
-                    tracing::warn!(
-                        stamp,
-                        "a submission waited {} ms for the heap pass its lists skipped, and goes without it (said once)",
-                        WAIT_LIMIT.as_millis()
-                    );
-                });
-                return false;
-            }
-            s = self.moved.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner()).0;
+            s = self.moved.wait(s).unwrap_or_else(|e| e.into_inner());
         }
     }
 

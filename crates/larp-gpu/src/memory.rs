@@ -176,13 +176,11 @@ impl ReadyCache {
     }
 }
 
-/// A directory offset that fits the entry's 32 bits, or `None` where the
-/// page lies past them in its copy: sections of [`SECTION`] and 4 MiB
-/// windows keep real offsets inside, so this guards a larger copy rather
-/// than changing reachable behaviour — such a page stays unmapped (the
-/// fault path) instead of wrapping to a wrong offset in its copy.
-fn directory_offset(offset: u64) -> Option<u32> {
-    u32::try_from(offset).ok()
+/// A directory offset, the entry's 32 bits: sections of [`SECTION`] and
+/// 4 MiB windows keep real offsets inside.
+fn directory_offset(offset: u64) -> u32 {
+    debug_assert!(offset <= u64::from(u32::MAX));
+    offset as u32
 }
 
 impl Memory {
@@ -310,16 +308,12 @@ impl Memory {
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
                     if self.copy_number(at / PAGE) == 0 {
-                        // Past the directory's 32 bits the page stays
-                        // unmapped instead of wrapping to a wrong offset.
-                        if let Some(off) = directory_offset(at - first) {
-                            self.fill(
-                                at / PAGE,
-                                CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                                off,
-                            );
-                            pages.push((at / PAGE) as u32);
-                        }
+                        self.fill(
+                            at / PAGE,
+                            CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
+                            directory_offset(at - first),
+                        );
+                        pages.push((at / PAGE) as u32);
                     }
                     at += PAGE;
                 }
@@ -335,13 +329,10 @@ impl Memory {
         };
         let offset = shadow.offset_in(start).unwrap_or(0) - section.map_or(0, |s| s.0);
         if self.copy_number(page) == 0 {
-            let Some(off) = directory_offset(offset) else {
-                return false;
-            };
             self.fill(
                 page,
                 CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                off,
+                directory_offset(offset),
             );
             if let Some(Some(c)) = self.copies.get_mut(n) {
                 c.pages.push(page as u32);
