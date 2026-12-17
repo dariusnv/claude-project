@@ -62,7 +62,12 @@
 //!   between them passes such an instruction (a loop's header and a block
 //!   where ways meet that do begin a new stretch). Last, a read moves down
 //!   into the block below its own where its readers are, never into a
-//!   loop, while no write lies on a way between (`Module::sink`).
+//!   loop, while no write lies on a way between (`Module::sink`). Then a
+//!   read that gives the same value wherever it runs (a constant buffer's,
+//!   a fixed one of [`FIXED`]'s) whose fields a loop it is not in reads is
+//!   done again in the other blocks that read them, with the arithmetic
+//!   made of them alone, so the fields stop holding registers across the
+//!   loop (`Module::reload_at_readers`).
 //! - [`FIXED`]: a read of a buffer the program cannot change gives the
 //!   result of the same read in a block above it (one every path to it has
 //!   run), as a value without an effect does: in a program that stores to
@@ -688,6 +693,9 @@ impl Module {
         }
         if passes & LOADS != 0 {
             self.sink();
+            if self.reload_at_readers() {
+                self.drop_dead_insts();
+            }
         }
     }
 
@@ -5108,6 +5116,267 @@ impl Module {
         }
     }
 
+    /// The blocks of each loop, one set per header (a block a branch back to it dominates).
+    fn loops(&self, tree: &Tree) -> Vec<(usize, Vec<bool>)> {
+        let n = self.blocks.len();
+        let mut loops: Vec<(usize, Vec<bool>)> = Vec::new();
+        for &b in &tree.order {
+            for &h in successors(self.blocks[b].term).iter() {
+                if !dominates(&tree.idom, h, b) {
+                    continue;
+                }
+                let at = match loops.iter().position(|l| l.0 == h) {
+                    Some(at) => at,
+                    None => {
+                        let mut blocks = vec![false; n];
+                        blocks[h] = true;
+                        loops.push((h, blocks));
+                        loops.len() - 1
+                    }
+                };
+                let mut stack = vec![b];
+                while let Some(x) = stack.pop() {
+                    if !loops[at].1[x] {
+                        loops[at].1[x] = true;
+                        stack.extend(tree.preds[x].iter().copied());
+                    }
+                }
+            }
+        }
+        loops
+    }
+
+    /// Per function: a quad, derivative or wave operation (one that reads
+    /// other lanes' values, or depends on the lanes running it).
+    fn quad_funcs(&self) -> Vec<bool> {
+        self.funcs
+            .iter()
+            .map(|func| {
+                let name = func.name.strip_prefix("dx.op.").unwrap_or(&func.name);
+                let base = name.split('.').next().unwrap_or(name);
+                matches!(base, "sample" | "sampleBias" | "sampleCmp" | "calculateLOD" | "checkAccessFullyMapped")
+                    || ["deriv", "quad", "wave"].iter().any(|p| name.starts_with(p))
+            })
+            .collect()
+    }
+
+    /// [`LOADS`], last: a read that gives the same value wherever it runs
+    /// (a constant buffer's; a buffer's that [`Self::fixed_read`] calls
+    /// fixed: any buffer of a program that stores to none, the host's own
+    /// tables in any program) is done again in each other block that reads
+    /// its fields, before the first reader there, and those readers take
+    /// the new fields; so is arithmetic made of such fields alone (and
+    /// constants), which cannot trap (no division), done again after them.
+    /// The values then live only in their own block, and the read's handle
+    /// and address live in their place: it is done for a read whose fields
+    /// (or values made of them) a loop it is not in reads, where at least
+    /// two more of them than address operands are read in other blocks. A
+    /// value made of several reads is made again where each of them is. The
+    /// read's operands are those of the first read where the new one runs
+    /// (they dominate it). Not for a reader that is a quad, derivative or
+    /// wave operation (it reads the value of lanes that may not run its
+    /// block), a join or a branch. The driver keeps such values in
+    /// registers from the read to the last reader: FinalGather's dozen
+    /// fields of a matrix, read before its loops and read in each of them
+    /// and after, held its program at 82 registers a thread, two above the
+    /// 80 that let a core hold a sixth warp of it on each of its four parts
+    /// (registers go by eights; the range capture saw it at 20 warps a core,
+    /// waiting on registers to start one 62% of the time).
+    fn reload_at_readers(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let loops = self.loops(&tree);
+        let quad = self.quad_funcs();
+        let effects = self.effects();
+        let ff = self.fixed_funcs();
+        let every = !self.stores_to_buffers();
+        let cbuffer: Vec<bool> =
+            self.funcs.iter().map(|f| f.name.starts_with("dx.op.cbufferLoadLegacy.")).collect();
+        let math: Vec<bool> = self
+            .funcs
+            .iter()
+            .enumerate()
+            .map(|(f, func)| {
+                effects[f] == Effect::Pure
+                    && ["dx.op.unary.", "dx.op.binary.", "dx.op.tertiary."].iter().any(|p| func.name.starts_with(p))
+            })
+            .collect();
+        let mut home = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            let blk = &self.blocks[b];
+            for &i in blk.phis.iter().chain(&blk.body) {
+                home[i as usize] = b;
+            }
+        }
+        // Per value made of such reads alone: the reads.
+        let mut made_of: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                let reads = match &self.insts[i as usize].op {
+                    Op::Extract(V::Inst(c), _) => match self.insts[*c as usize].op {
+                        Op::Call(f, _)
+                            if home[*c as usize] != usize::MAX
+                                && (cbuffer[f as usize] || self.fixed_read(*c, every, &ff)) =>
+                        {
+                            Some(vec![*c])
+                        }
+                        _ => None,
+                    },
+                    op @ (Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Call(..)) => {
+                        let cheap = match op {
+                            Op::Bin(o, ..) => !matches!(o, Bin::UDiv | Bin::SDiv | Bin::URem),
+                            Op::Call(f, _) => math[*f as usize],
+                            _ => true,
+                        };
+                        let mut reads = Vec::new();
+                        let mut alone = cheap;
+                        for_each_operand(op, |v| match v {
+                            V::Inst(j) => match made_of.get(&j) {
+                                Some(r) => reads.extend_from_slice(r),
+                                None => alone = false,
+                            },
+                            V::Const(_) => {}
+                            _ => alone = false,
+                        });
+                        reads.sort_unstable();
+                        reads.dedup();
+                        (alone && !reads.is_empty()).then_some(reads)
+                    }
+                    _ => None,
+                };
+                if let Some(reads) = reads {
+                    made_of.insert(i, reads);
+                }
+            }
+        }
+        if made_of.is_empty() {
+            return false;
+        }
+        // The readers in other blocks: (block, value, reader).
+        let mut uses: Vec<(usize, u32, u32)> = Vec::new();
+        for &b in &tree.order {
+            for &u in &self.blocks[b].body {
+                if matches!(self.insts[u as usize].op, Op::Call(f, _) if quad[f as usize]) {
+                    continue;
+                }
+                for_each_operand(&self.insts[u as usize].op, |v| {
+                    if let V::Inst(e) = v
+                        && made_of.contains_key(&e)
+                        && home[e as usize] != b
+                    {
+                        uses.push((b, e, u));
+                    }
+                });
+            }
+        }
+        // Per read: whether a loop it is not in reads its values, and how many are read elsewhere.
+        let mut per_read: FxHashMap<u32, (bool, Vec<u32>)> = FxHashMap::default();
+        for &(b, e, _) in &uses {
+            let crosses = loops.iter().any(|l| l.1[b] && !l.1[home[e as usize]]);
+            for &c in &made_of[&e] {
+                let r = per_read.entry(c).or_default();
+                r.0 |= crosses;
+                if !r.1.contains(&e) {
+                    r.1.push(e);
+                }
+            }
+        }
+        let again: Vec<u32> = per_read
+            .iter()
+            .filter(|(c, (crosses, values))| {
+                let Op::Call(_, args) = &self.insts[**c as usize].op else { return false };
+                let address = args.iter().skip(2).filter(|a| matches!(a, V::Inst(_))).count();
+                *crosses && values.len() >= address + 2
+            })
+            .map(|(c, _)| *c)
+            .collect();
+        uses.retain(|(_, e, _)| made_of[e].iter().all(|c| again.contains(c)));
+        if uses.is_empty() {
+            return false;
+        }
+        uses.sort_by_key(|u| u.0);
+        for group in uses.chunk_by(|a, b| a.0 == b.0) {
+            let b = group[0].0;
+            let mut memo: FxHashMap<u32, u32> = FxHashMap::default();
+            let mut new = Vec::new();
+            for &(_, e, _) in group {
+                self.make_again(e, &made_of, &mut memo, &mut new);
+            }
+            // Each new instruction goes before the first that reads it, in the block's order: what
+            // it is made of before it (`new` holds them in that order).
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let place: FxHashMap<u32, usize> = body.iter().enumerate().map(|(p, &x)| (x, p)).collect();
+            let mut need: FxHashMap<u32, usize> = FxHashMap::default();
+            for &(_, e, u) in group {
+                let at = need.entry(memo[&e]).or_insert(usize::MAX);
+                *at = (*at).min(place[&u]);
+            }
+            for &n in new.iter().rev() {
+                let at = need[&n];
+                for_each_operand(&self.insts[n as usize].op, |v| {
+                    if let V::Inst(j) = v
+                        && new.contains(&j)
+                    {
+                        let x = need.entry(j).or_insert(usize::MAX);
+                        *x = (*x).min(at);
+                    }
+                });
+            }
+            for &(_, _, u) in group {
+                map_operands(&mut self.insts[u as usize].op, |v| match v {
+                    V::Inst(e) => V::Inst(memo.get(&e).copied().unwrap_or(e)),
+                    v => v,
+                });
+            }
+            let mut out = Vec::with_capacity(body.len() + new.len());
+            let mut by_place = new;
+            by_place.sort_by_key(|n| need[n]);
+            let mut next = by_place.iter().peekable();
+            for (p, &x) in body.iter().enumerate() {
+                while let Some(&&n) = next.peek()
+                    && need[&n] == p
+                {
+                    out.push(n);
+                    next.next();
+                }
+                out.push(x);
+            }
+            self.blocks[b].body = out;
+        }
+        true
+    }
+
+    /// [`Self::reload_at_readers`]: a new instruction for value `v`, made of reads alone, and for what it is made
+    /// of (`memo`: those made already), in `new` in their order.
+    fn make_again(&mut self, v: u32, made_of: &FxHashMap<u32, Vec<u32>>, memo: &mut FxHashMap<u32, u32>, new: &mut Vec<u32>) -> u32 {
+        if let Some(&n) = memo.get(&v) {
+            return n;
+        }
+        let mut inst = self.insts[v as usize].clone();
+        if made_of.contains_key(&v) {
+            let mut parts = Vec::new();
+            for_each_operand(&inst.op, |x| {
+                if let V::Inst(j) = x {
+                    parts.push(j);
+                }
+            });
+            for j in parts {
+                self.make_again(j, made_of, memo, new);
+            }
+            map_operands(&mut inst.op, |x| match x {
+                V::Inst(j) => V::Inst(memo[&j]),
+                x => x,
+            });
+        }
+        let n = self.insts.len() as u32;
+        self.insts.push(inst);
+        new.push(n);
+        memo.insert(v, n);
+        n
+    }
+
     /// [`LOADS`]: reads of constant buffers, stage inputs and view sizes,
     /// system values of constant arguments, and reads of buffers and images
     /// (`rawBufferLoad`, `bufferLoad`, `textureLoad`, `sampleLevel`,
@@ -5135,31 +5404,7 @@ impl Module {
         let effects = self.effects();
         let tree = self.dominator_tree();
         let n = self.blocks.len();
-        // The blocks of each loop, one set per header.
-        let mut loops: Vec<(usize, Vec<bool>)> = Vec::new();
-        for &b in &tree.order {
-            for &h in successors(self.blocks[b].term).iter() {
-                if !dominates(&tree.idom, h, b) {
-                    continue;
-                }
-                let at = match loops.iter().position(|l| l.0 == h) {
-                    Some(at) => at,
-                    None => {
-                        let mut blocks = vec![false; n];
-                        blocks[h] = true;
-                        loops.push((h, blocks));
-                        loops.len() - 1
-                    }
-                };
-                let mut stack = vec![b];
-                while let Some(x) = stack.pop() {
-                    if !loops[at].1[x] {
-                        loops[at].1[x] = true;
-                        stack.extend(tree.preds[x].iter().copied());
-                    }
-                }
-            }
-        }
+        let loops = self.loops(&tree);
         let mut depth = vec![0usize; n];
         for &b in &tree.order[1..] {
             depth[b] = depth[tree.idom[b]] + 1;
@@ -5169,12 +5414,10 @@ impl Module {
         let mut moved = vec![false; self.funcs.len()];
         let mut reads = vec![false; self.funcs.len()];
         let mut sysval = vec![false; self.funcs.len()];
-        let mut quad = vec![false; self.funcs.len()];
+        let quad = self.quad_funcs();
         for (f, func) in self.funcs.iter().enumerate() {
             let name = func.name.strip_prefix("dx.op.").unwrap_or(&func.name);
             let base = name.split('.').next().unwrap_or(name);
-            quad[f] = matches!(base, "sample" | "sampleBias" | "sampleCmp" | "calculateLOD" | "checkAccessFullyMapped")
-                || ["deriv", "quad", "wave"].iter().any(|p| name.starts_with(p));
             match effects[f] {
                 Effect::Pure if matches!(base, "cbufferLoadLegacy" | "getDimensions" | "loadInput") => {
                     moved[f] = true;
