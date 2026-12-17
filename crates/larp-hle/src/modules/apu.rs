@@ -492,7 +492,7 @@ impl Shared {
 /// (converting kinds).
 struct Stream {
     channels: usize,
-    decoder: Option<OpusDecoder>,
+    decoder: Option<Decoder>,
     converter: Option<Converter>,
 }
 
@@ -504,7 +504,7 @@ impl Stream {
         let channels = channels as usize;
         let decoder = match process {
             CONVERT_PCM => None,
-            _ => Some(OpusDecoder::new(48_000, channels).ok()?),
+            _ => Some(Decoder::new(channels)?),
         };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
         Some(Stream { channels, decoder, converter })
@@ -525,7 +525,7 @@ impl Stream {
     /// `XApuCommandOptions::Decoder` the decoder only.
     fn reset(&mut self, decoder_only: bool) {
         if let Some(d) = &mut self.decoder {
-            let _ = d.reset_state();
+            d.reset();
         }
         if let Some(c) = &mut self.converter
             && !decoder_only
@@ -846,10 +846,117 @@ fn compact(buf: &mut Vec<f32>, head: &mut usize) {
     }
 }
 
+/// A stream's Opus decoder, which looks a packet up first among those
+/// decoded before after the same packets since a reset ([`DECODED`]).
+///
+/// What a packet decodes to depends on the packet and the decoder's history
+/// alone, and the history is the packets decoded since the decoder was made
+/// or reset (`OpusDecoder::reset_state` is a new decoder, opus-pure's
+/// documentation says). The title starts a stream with every sound and
+/// plays the same sounds again and again: a flight on the heavy GPU track
+/// had it activate about 420 streams and decode 8,600 packets a second,
+/// 176 streams' worth of 48 kHz audio, a quarter of a processor in all.
+/// A packet found is copied, not decoded; the decoder decodes the packets it
+/// skipped (`behind`) only when a packet is not found and its history is
+/// needed.
+struct Decoder {
+    opus: OpusDecoder,
+    /// The node of [`DECODED`] the history stands at, while every packet
+    /// since the reset was found there or put there.
+    at: Option<u32>,
+    /// The packets found since the decoder last decoded, in order.
+    behind: Vec<Arc<[u8]>>,
+}
+
+/// Packets decoded, by the history they were decoded after: a tree whose
+/// root for a channel count is a new decoder (node `channels - 1`), and
+/// whose child of a node for a packet is the history with that packet
+/// added, with what the packet decoded to. Shared by every connection's
+/// streams; it stops growing at [`DECODED_MOST`] bytes.
+struct Decoded {
+    nodes: Vec<std::collections::HashMap<Arc<[u8]>, Child>>,
+    bytes: usize,
+}
+
+struct Child {
+    node: u32,
+    pcm: Arc<[f32]>,
+}
+
+/// The decoded samples and packets [`DECODED`] keeps, at most.
+const DECODED_MOST: usize = 256 << 20;
+/// A node's own bytes beside its samples and packet: its map, its entry in
+/// its parent's, and the two allocations' headers.
+const NODE_BYTES: usize = 128;
+
+static DECODED: std::sync::LazyLock<Mutex<Decoded>> = std::sync::LazyLock::new(|| {
+    Mutex::new(Decoded { nodes: vec![Default::default(), Default::default()], bytes: 0 })
+});
+
+impl Decoder {
+    fn new(channels: usize) -> Option<Decoder> {
+        let opus = OpusDecoder::new(48_000, channels).ok()?;
+        Some(Decoder { opus, at: Some(channels as u32 - 1), behind: Vec::new() })
+    }
+
+    fn channels(&self) -> usize {
+        self.opus.channels()
+    }
+
+    /// Back to a new decoder's history.
+    fn reset(&mut self) {
+        let _ = self.opus.reset_state();
+        self.at = Some(self.channels() as u32 - 1);
+        self.behind.clear();
+    }
+
+    /// Decodes `packet` into `pcm` (room for [`MAX_FRAMES`]); the frames it
+    /// gave, or `None` for a bad packet.
+    fn decode(&mut self, packet: &[u8], pcm: &mut [f32]) -> Option<usize> {
+        let channels = self.channels();
+        if let Some(at) = self.at {
+            let decoded = lock(&DECODED);
+            if let Some((key, child)) = decoded.nodes[at as usize].get_key_value(packet) {
+                pcm[..child.pcm.len()].copy_from_slice(&child.pcm);
+                self.behind.push(key.clone());
+                self.at = Some(child.node);
+                return Some(child.pcm.len() / channels);
+            }
+        }
+        // Not found: the decoder takes the packets it skipped (each decoded
+        // before after the same history, so as then), then this one.
+        for skipped in self.behind.drain(..) {
+            let _ = self.opus.decode(&skipped, MAX_FRAMES, pcm);
+        }
+        let Ok(frames) = self.opus.decode(packet, MAX_FRAMES, pcm) else {
+            self.at = None;
+            return None;
+        };
+        if let Some(at) = self.at {
+            let pcm = &pcm[..frames * channels];
+            let mut decoded = lock(&DECODED);
+            let Decoded { nodes, bytes } = &mut *decoded;
+            self.at = if let Some(child) = nodes[at as usize].get(packet) {
+                // Another stream put it there meanwhile.
+                Some(child.node)
+            } else if *bytes + pcm.len() * 4 + packet.len() + NODE_BYTES <= DECODED_MOST {
+                *bytes += pcm.len() * 4 + packet.len() + NODE_BYTES;
+                let node = nodes.len() as u32;
+                nodes.push(Default::default());
+                nodes[at as usize].insert(packet.into(), Child { node, pcm: pcm.into() });
+                Some(node)
+            } else {
+                None
+            };
+        }
+        Some(frames)
+    }
+}
+
 /// Decodes one Opus packet into `pcm`, returning the requested frame slice
 /// (`first_frame..`, at most `max_frames` frames), or `None` on a bad packet.
 fn decode_into_scratch<'a>(
-    decoder: &mut OpusDecoder,
+    decoder: &mut Decoder,
     packet: &[u8],
     pcm: &'a mut Vec<f32>,
     first_frame: u32,
@@ -860,7 +967,7 @@ fn decode_into_scratch<'a>(
     if pcm.len() < needed {
         pcm.resize(needed, 0.0);
     }
-    let decoded = decoder.decode(packet, MAX_FRAMES, &mut pcm[..needed]).ok()?;
+    let decoded = decoder.decode(packet, &mut pcm[..needed])?;
     let first = (first_frame as usize).min(decoded);
     let count = (decoded - first).min(max_frames);
     Some(&pcm[first * channels..(first + count) * channels])
@@ -869,7 +976,7 @@ fn decode_into_scratch<'a>(
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(
-    decoder: &mut OpusDecoder,
+    decoder: &mut Decoder,
     options: u32,
     command: &Process,
     pcm: &mut Vec<f32>,
@@ -964,3 +1071,64 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `count` packets of 20 ms at 48 kHz: a tone of `hz` with a little
+    /// noise, coded for `application`.
+    fn packets(channels: usize, hz: f32, application: opus_pure::Application, count: usize) -> Vec<Vec<u8>> {
+        let mut encoder = opus_pure::OpusEncoder::new(48_000, channels, application).unwrap();
+        let mut seed = 1u32;
+        let mut out = Vec::new();
+        for p in 0..count {
+            let pcm: Vec<f32> = (0..960 * channels)
+                .map(|i| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let t = (p * 960 + i / channels) as f32 / 48_000.0;
+                    0.4 * (t * hz * std::f32::consts::TAU).sin() + (seed >> 8) as f32 / (1u32 << 24) as f32 * 0.05
+                })
+                .collect();
+            let mut packet = vec![0u8; 1500];
+            let len = encoder.encode(&pcm, 960, &mut packet).unwrap();
+            packet.truncate(len);
+            out.push(packet);
+        }
+        out
+    }
+
+    /// What a new `OpusDecoder` gives for `packets`, in order.
+    fn plain(channels: usize, packets: &[Vec<u8>]) -> Vec<Vec<f32>> {
+        let mut d = OpusDecoder::new(48_000, channels).unwrap();
+        let mut pcm = vec![0.0; MAX_FRAMES * channels];
+        packets
+            .iter()
+            .map(|p| {
+                let frames = d.decode(p, MAX_FRAMES, &mut pcm).unwrap();
+                pcm[..frames * channels].to_vec()
+            })
+            .collect()
+    }
+
+    /// Packets found in [`DECODED`] give what decoding gives, bit for bit:
+    /// a sound played again (found throughout), one that shares the start of
+    /// another and then parts from it (the decoder catches up on the packets
+    /// it skipped), and the same after a reset.
+    #[test]
+    fn found_packets_decode_as_decoded() {
+        for (channels, application) in [(1, opus_pure::Application::Voip), (2, opus_pure::Application::Audio)] {
+            let a = packets(channels, 440.0, application, 24);
+            let b = packets(channels, 660.0, application, 24);
+            let parted: Vec<Vec<u8>> = a[..12].iter().chain(&b[12..]).cloned().collect();
+            let mut decoder = Decoder::new(channels).unwrap();
+            let mut pcm = vec![0.0; MAX_FRAMES * channels];
+            for sound in [&a, &a, &parted, &parted, &a] {
+                decoder.reset();
+                for (packet, want) in sound.iter().zip(plain(channels, sound)) {
+                    let frames = decoder.decode(packet, &mut pcm).unwrap();
+                    assert!(pcm[..frames * channels].iter().map(|s| s.to_bits()).eq(want.iter().map(|s| s.to_bits())));
+                }
+            }
+        }
+    }
+}
