@@ -765,10 +765,11 @@ impl Lanes {
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
-    /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
+    /// Submit, or because the queue fills): whether a read was among them,
+    /// the only work a submit gives the workers.
+    fn submit(&mut self, id: u64) -> bool {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return false;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -780,7 +781,7 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return false;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
@@ -796,11 +797,13 @@ impl Lanes {
             std::mem::take(&mut held.commands)
         };
         let now = std::time::Instant::now();
+        let mut read = false;
         for command in commands {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
                 Command::Read(request, into) => {
+                    read = true;
                     self.destinations.add(request.address_destination());
                     let long = request.options & ZLIB != 0 && request.destination_size >= 4 << 20;
                     let tail = lane.reads.len();
@@ -817,6 +820,7 @@ impl Lanes {
             }
         }
         lane.flush();
+        read
     }
 }
 
@@ -1178,8 +1182,9 @@ fn queue(this: QueueRef, command: Command) {
         let submit = !kept.commands.is_empty();
         drop(kept);
         if submit {
-            lanes.submit(*id);
-            scheduler.work.notify_all();
+            if lanes.submit(*id) {
+                scheduler.work.notify_all();
+            }
             continue;
         }
         lanes = scheduler
@@ -1198,11 +1203,15 @@ extern "system" fn submit(this: QueueRef) {
         return;
     };
     let mut lanes = scheduler.lock();
-    lanes.submit(id);
+    let read = lanes.submit(id);
     // The workers are woken with the lanes' lock given back: woken under
     // it, each of them met the lock still taken and slept a second time.
+    // A submit with no read wakes none: what a read's end or a credit
+    // returned makes startable has wakes of its own.
     drop(lanes);
-    scheduler.work.notify_all();
+    if read {
+        scheduler.work.notify_all();
+    }
 }
 
 /// Ends the queue whatever its reference count: what was not started never
