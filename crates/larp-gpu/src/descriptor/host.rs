@@ -16,15 +16,20 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
-/// Locks over the slots' records ([`HostHeap::made_locks`]): a slot's is
-/// its index's low eight bits, fixed for the heap's lifetime, so every reader,
-/// writer, eviction check and try-lock picks the same one. (At 64, makings
-/// of unrelated slots on two recording threads met at one lock often enough
-/// to be seen waiting: 187 waits in 14 s of play.)
-const STRIPES: usize = 256;
+/// Locks over the slots' records ([`HostHeap::made_locks`]): one per slot
+/// up to this many, a power of two, 256 at least. A slot's lock is a hash
+/// of its index, fixed for the heap's lifetime, so every reader, writer,
+/// eviction check and try-lock picks the same one. (At 64 by the index's
+/// low bits, makings of unrelated slots on two recording threads met at one
+/// lock often enough to be seen waiting: 187 waits in 14 s of play; by low
+/// bits, runs of slots a multiple of the count apart, as threads' rows of
+/// views lie, met at every slot.)
+const STRIPES_MOST: usize = 16384;
 
-fn stripe(index: u32) -> usize {
-    index as usize & (STRIPES - 1)
+/// The lock of slot `index` among `len` (a power of two): the index's
+/// Fibonacci hash, which spreads runs and regular strides alike.
+fn stripe(len: usize, index: u32) -> usize {
+    (index.wrapping_mul(0x9E37_79B1) >> (32 - len.trailing_zeros())) as usize
 }
 
 #[repr(align(64))]
@@ -406,7 +411,9 @@ impl HostHeap {
             dynamic_base,
             sampler,
             heap_view: Default::default(),
-            made_locks: (0..STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            made_locks: (0..(count as usize).next_power_of_two().clamp(256, STRIPES_MOST))
+                .map(|_| MadeStripe(Mutex::new(())))
+                .collect(),
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -728,7 +735,7 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
-        let _stripe = self.made_locks[stripe(index)]
+        let _stripe = self.made_locks[stripe(self.made_locks.len(), index)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -776,7 +783,7 @@ impl HostHeap {
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
-        let lock = &self.made_locks[stripe(index)].0;
+        let lock = &self.made_locks[stripe(self.made_locks.len(), index)].0;
         let _made = match lock.try_lock() {
             Ok(made) => made,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1274,7 +1281,7 @@ impl HostHeap {
         if index >= self.count {
             return None;
         }
-        let stripe = &self.made_locks[stripe(index)].0;
+        let stripe = &self.made_locks[stripe(self.made_locks.len(), index)].0;
         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = super::read_record::<3>(handle);
@@ -3449,3 +3456,23 @@ fn slots_of(word: usize, mut bits: u64, slots: &mut Vec<u32>) {
     }
 }
 
+
+#[cfg(test)]
+mod stripe_tests {
+    use super::stripe;
+
+    #[test]
+    fn stripes_spread_runs_and_strides() {
+        for len in [256usize, 4096, 16384] {
+            for stride in [1u32, 64, 256, 4096] {
+                let mut seen = std::collections::HashSet::new();
+                for k in 0..256u32 {
+                    let at = stripe(len, k.wrapping_mul(stride));
+                    assert!(at < len);
+                    seen.insert(at);
+                }
+                assert!(seen.len() >= 128, "len {len} stride {stride}: {}", seen.len());
+            }
+        }
+    }
+}
