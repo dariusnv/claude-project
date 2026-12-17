@@ -4424,6 +4424,12 @@ impl Seen {
     }
 }
 
+thread_local! {
+    /// Set when [`lookup`] makes a copy on this thread (`crate::bufahead`
+    /// counts the copies it makes, not those it finds).
+    pub(crate) static MADE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// [`found`] by the table of title buffers.
 ///
 /// The table's lock protects the table; the host's calls that make a copy
@@ -4519,6 +4525,7 @@ fn lookup(address: u64, end: u64) -> Option<Arc<Shadow>> {
             },
             Plan::Mirrored => Arc::new(mirrored(key.0, bytes)?),
         };
+        MADE.set(true);
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
         let mut no_memory = false;

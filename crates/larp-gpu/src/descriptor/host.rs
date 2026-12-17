@@ -1412,6 +1412,10 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            // A buffer view made at its first draw: its copy made ahead.
+            if later && view.is_buffer() && let Some((address, len)) = ahead_range(&view) {
+                crate::bufahead::written(address, len);
+            }
             // Order write-combined `t255` (`strides`) updates against descriptor
             // heap and `t253` (`shifts`) updates with a hardware WC store fence
             // (`wc_store_fence`): unpublishing clears `t255` and flushes WC
@@ -1569,6 +1573,24 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
 /// (address, bytes): the whole buffer the view is of, which is what
 /// [`make`] finds the host copy by. [`buffer_range`] is the part of it the
 /// view reads.
+/// The title memory a buffer view's copy is made for
+/// (`crate::bufahead`): a constant view's bytes, a resource view's
+/// buffer's with no host resource of its own, a placed buffer view's.
+fn ahead_range(view: &View) -> Option<(u64, u64)> {
+    match view {
+        &View::Constant(address, size) => Some((address, u64::from(size))),
+        View::Shader(r, Some(_)) | View::Unordered(r, _, Some(_)) => {
+            let r = *r as crate::object::This;
+            if crate::resource::host_resource(r).is_some() {
+                return None;
+            }
+            crate::resource::buffer_bytes(r).map(|(data, len)| (data as u64, len))
+        }
+        View::Placed(_, resource, _) if resource[0] == 1 => buffer_extent(view),
+        _ => None,
+    }
+}
+
 pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
     extent_of(view, || buffer_range(view))
 }
