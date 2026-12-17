@@ -757,14 +757,6 @@ struct Presenting {
     /// Lists of ours, each with the submission it last flew as (it is used
     /// again once that one has finished).
     lists: Vec<(HostList, u64)>,
-    /// Lists of ours sent to the swap chain's own queue
-    /// (`crate::present_queue`), each with that queue's fence value behind
-    /// it (it is used again once the card has reached it).
-    shows: Vec<(HostList, u64)>,
-    /// The graphics fence's value behind the list that last wrote
-    /// `pictures`: a list on the swap chain's own queue that reads them
-    /// waits for it.
-    written: u64,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<NgxFeature>>,
     /// What a feature that could not be made was asked for: not asked again.
@@ -874,8 +866,6 @@ impl Presenting {
             refresh: refresh_of(swap_chain),
             most,
             lists: Vec::new(),
-            shows: Vec::new(),
-            written: 0,
             pictures: None,
             feature: None,
             refused: None,
@@ -923,24 +913,9 @@ impl Presenting {
         Some(self.lists.len() - 1)
     }
 
-    /// [`Self::list`] for the swap chain's own queue: a list whose last run
-    /// there has finished, or a new one; its place in `shows`.
-    fn show_list(&mut self, host: &Host, queue: &crate::present_queue::PresentQueue) -> Option<usize> {
-        let finished = queue.completed();
-        if let Some(i) = self.shows.iter().position(|(_, sent)| *sent <= finished) {
-            return Some(i);
-        }
-        let list = host.new_list().ok()?;
-        list.close();
-        self.shows.push((list, 0));
-        Some(self.shows.len() - 1)
-    }
-
     /// Shows one of our pictures: copied into the swap chain's buffer on a
     /// list of ours, with the layer's panels over it, then presented. The
-    /// graphics fence's value behind the list, if it was sent; with the
-    /// swap chain on a queue of its own (`crate::present_queue`) the list
-    /// runs there, and the value is the one behind what wrote the picture.
+    /// graphics fence's value behind the list, if it was sent.
     fn show(&mut self, host: &Host, shown: Shown) -> Option<u64> {
         let pictures = self.pictures.clone()?;
         let source = match shown {
@@ -951,12 +926,8 @@ impl Presenting {
         // SAFETY: our swap chain.
         let back = unsafe { swap_chain.GetBuffer::<ID3D12Resource>(swap_chain.GetCurrentBackBufferIndex()) }.ok()?;
         let ([width, height], format) = self.window;
-        let queue = crate::present_queue::get();
-        let i = match queue {
-            Some(queue) => self.show_list(host, queue)?,
-            None => self.list(host)?,
-        };
-        let own = if queue.is_some() { &self.shows[i].0 } else { &self.lists[i].0 };
+        let i = self.list(host)?;
+        let own = &self.lists[i].0;
         own.reset();
         let list = own.own();
         let mut state = D3D12_RESOURCE_STATE_PRESENT;
@@ -988,13 +959,6 @@ impl Presenting {
         // Until the list is reset, which is after it has run.
         own.hold(Box::new(pictures.clone()));
         own.close();
-        if let Some(queue) = queue {
-            // Behind what wrote the picture, and behind nothing the title
-            // sent after: the picture reaches the window at its time.
-            let written = self.written;
-            self.shows[i].1 = queue.present(Some((host.graphics_fence(), written)), Some(own.own()), &swap_chain);
-            return Some(written);
-        }
         let (number, fence) = host.fly_own(own, std::iter::empty());
         self.lists[i].1 = number;
         host.present_in_turn(&swap_chain);
@@ -1077,22 +1041,6 @@ impl Presenting {
                 let now = Instant::now();
                 let done = host.graphics_done();
                 let most = anchor_wait_cap(self.interval, self.each);
-                if crate::present_queue::get().is_some() {
-                    // On the swap chain's own queue a picture goes to the
-                    // window when it is sent and made, not a lag later:
-                    // what waits keeps its steps from when the first was
-                    // made, and is not sent before (the title's next
-                    // present lets it go, [`Self::catch_up`]).
-                    if done < a.made {
-                        self.anchor = Some(a);
-                        return Next::Made(a.made, now + most.max(Duration::from_millis(1)));
-                    }
-                    let shift = now.saturating_duration_since(a.since);
-                    for (at, _) in &mut self.waiting {
-                        *at += shift;
-                    }
-                    continue;
-                }
                 // Seen just now: the card may have run it a while ago.
                 let mut seen_now = false;
                 if a.title_done.is_none() && done >= a.title {
@@ -1390,7 +1338,6 @@ fn stop(mut old: Presenting) {
     drop(ahead);
     // Every list of ours has run: nothing names our textures or the feature.
     crate::host::settle_now();
-    crate::present_queue::idle();
     drop(old);
     if let Some(host) = crate::host::host() {
         let_go_of_target(host);
@@ -1642,9 +1589,6 @@ pub(crate) fn present(
     if inputs.queue == crate::queues::COMPUTE {
         host.behind_compute();
     }
-    // The list writes the pictures, which a list sent to the swap chain's
-    // own queue may still read.
-    host.behind_presents();
     let (number, read_until) = host.fly_own(own, textures);
     // The list that makes the frame's pictures is sent: its submission ends
     // here, and the first picture shown from now is its present
@@ -1652,7 +1596,6 @@ pub(crate) fn present(
     // still waited, was not.
     crate::reflex::submit_end();
     p.lists[i].1 = number;
-    p.written = read_until;
     READ_UNTIL.fetch_max(read_until, SeqCst);
     if feature.is_none() || failed.is_some() {
         if let Some(result) = failed {

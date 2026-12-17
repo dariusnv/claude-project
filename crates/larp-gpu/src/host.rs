@@ -7786,9 +7786,9 @@ impl Host {
     /// them finishes before the present copy runs. The caller keeps the
     /// list and does not reset it before the submission whose number comes
     /// back has finished ([`FINISHED`]).
-    fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> (u64, u64) {
+    fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
         self.sweep(true);
-        self.fly_own(list, textures)
+        self.fly_own(list, textures).0
     }
 
     /// [`Host::execute_own`] without the sweep before it, for a list of
@@ -7858,31 +7858,10 @@ impl Host {
         self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE]);
     }
 
-    /// The graphics queue runs nothing sent to it from here on before the
-    /// swap chain's own queue (`crate::present_queue`) has run every list
-    /// sent to it so far: for a list that writes what those read (frame
-    /// generation's pictures, the performance panel's texture). Not from
-    /// inside a submission.
-    pub(crate) fn behind_presents(&self) {
-        let Some(own) = crate::present_queue::get() else { return };
-        let value = own.last();
-        if own.completed() >= value {
-            return;
-        }
-        const FAILED: &str = "the graphics queue could not be told to wait for the swap chain's";
-        let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: our queue and the swap chain's queue's fence, at a value
-        // signalled on that queue.
-        if let Err(e) = unsafe { crate::calls::wait(&self.queues[crate::queues::GRAPHICS], own.fence(), value, FAILED) } {
-            fail(format_args!("{FAILED} ({e})"));
-        }
-    }
-
     /// Presents `swap_chain` for frame generation (`crate::dlssfg`), whose
     /// pacer presents from its own thread while the title's threads send
     /// lists: in turn with the submissions, since a present works on the
-    /// graphics queue too (where the swap chain has no queue of its own,
-    /// `crate::present_queue`). Not from inside a submission.
+    /// graphics queue too. Not from inside a submission.
     pub(crate) fn present_in_turn(&self, swap_chain: &IDXGISwapChain3) {
         let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // (Behind every call lined up for the queue, `crate::calls`.)
@@ -10776,22 +10755,8 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-/// The swap chain's back buffers: on the graphics queue, and on a queue of
-/// its own (`crate::present_queue`), where frame generation's pictures are
-/// sent to their buffers ahead of the card.
+/// The swap chain's back buffers.
 const BUFFERS: u32 = 2;
-const OWN_QUEUE_BUFFERS: u32 = 4;
-
-fn back_buffers() -> u32 {
-    if crate::present_queue::get().is_some() { OWN_QUEUE_BUFFERS } else { BUFFERS }
-}
-
-/// As [`settle_now`], and the swap chain's own queue has run what was sent
-/// to it: nothing of ours holds a back buffer in a list still to run.
-fn settle_presents() {
-    settle_now();
-    crate::present_queue::idle();
-}
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
@@ -10905,7 +10870,7 @@ impl Host {
             && !window_alive(p.hwnd)
         {
             // As before a resize: nothing of ours still holds a back buffer.
-            settle_presents();
+            settle_now();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
@@ -10923,11 +10888,11 @@ impl Host {
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
-            settle_presents();
+            settle_now();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(back_buffers(), width, height, format, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)
+                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)
             };
             match resized {
                 Ok(()) => {
@@ -11010,39 +10975,22 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
             copy.close();
-            // The list wrote the performance panel's texture, which a list
-            // of frame generation's on the swap chain's queue may read.
-            self.behind_presents();
-            // The graphics fence's value behind the list, where it flies.
-            let behind = match slot {
+            match slot {
                 Some(i) => {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
                         .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize));
-                    let (number, fence) = self.execute_own(copy, textures);
-                    p.ahead[i].1 = number;
-                    Some((self.graphics_fence(), fence))
+                    p.ahead[i].1 = self.execute_own(copy, textures);
                 }
-                None => {
-                    self.execute(&[copy]);
-                    None
-                }
-            };
+                None => self.execute(&[copy]),
+            }
             // The frame's last list is sent: its submission ends here, and
             // the present below is its own (`crate::reflex`).
             crate::reflex::submit_end();
-            match crate::present_queue::get() {
-                // The swap chain's queue waits for the list and presents.
-                Some(own) => {
-                    own.present(behind, None, &p.swap_chain);
-                }
-                None => {
-                    // (Behind every call lined up for the queue, `crate::calls`.)
-                    crate::calls::drain();
-                    let frame = crate::reflex::present_start();
-                    let _ = p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
-                    crate::reflex::present_end(frame);
-                }
-            }
+            // (Behind every call lined up for the queue, `crate::calls`.)
+            crate::calls::drain();
+            let frame = crate::reflex::present_start();
+            let _ = p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
+            crate::reflex::present_end(frame);
             let now = std::time::Instant::now();
             if now.saturating_duration_since(p.sampled) >= std::time::Duration::from_secs(5) {
                 p.sampled = now;
@@ -11097,9 +11045,6 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            // On a queue of its own, where the device makes one
-            // (`crate::present_queue`); else on the graphics queue.
-            let own = crate::present_queue::make(&self.device);
             // Tearing allowed (named again at every resize), and presents at
             // interval 0 name it: one goes to the screen when it is made, which
             // a screen of variable refresh follows (G-SYNC), and is not held to
@@ -11113,19 +11058,13 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: if own.is_some() { OWN_QUEUE_BUFFERS } else { BUFFERS },
+                BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32,
                 ..Default::default()
             };
             let swap_chain = factory
-                .CreateSwapChainForHwnd(
-                    own.map_or(&self.queues[crate::queues::GRAPHICS], |own| own.queue()),
-                    hwnd,
-                    &desc,
-                    None,
-                    None,
-                )?
+                .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                 .cast::<IDXGISwapChain3>()?;
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
