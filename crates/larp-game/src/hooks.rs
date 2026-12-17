@@ -973,6 +973,20 @@ pub struct TransientPages {
     pub context_cmdbuf_at: usize,
     pub submit_flag_at: usize,
     pub submit_flag: u8,
+    /// A context's close-and-release routine (the page state in RCX, the
+    /// keep flag in DL): its call of the close proper
+    /// (`close_call`, to `close`, which takes the page state), after which
+    /// the final cursor stands until the routine clears it. In a page
+    /// record: its references (u32), its generation (u32, raised when a
+    /// context takes it) and its owner (the context, 0 once released). The
+    /// context's batch, which the routine hands to the enqueue, at the page
+    /// state minus `batch_below`.
+    pub close_call: CallSite,
+    pub close: usize,
+    pub page_refs_at: usize,
+    pub page_generation_at: usize,
+    pub page_owner_at: usize,
+    pub batch_below: usize,
 }
 
 /// A material's constant instances in the matcb pool. P = *material,
@@ -1983,6 +1997,13 @@ const HOOKS: &[Hooks] = &[Hooks {
             context_cmdbuf_at: 0x1_2780,
             submit_flag_at: 0xC,
             submit_flag: 1,
+            // The close-and-release routine 0x144DAA110 calls the close 0x140007270 at +0xB.
+            close_call: CallSite { rva: 0x4DA_A11B, bytes: [0xE8, 0x50, 0xD1, 0x25, 0xFB] },
+            close: 0x7270,
+            page_refs_at: 0x20,
+            page_generation_at: 0x24,
+            page_owner_at: 0x40,
+            batch_below: 0x590,
         },
         materials: MaterialInstances {
             handles_at: 0x30,

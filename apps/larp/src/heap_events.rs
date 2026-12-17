@@ -77,6 +77,9 @@ struct Pool {
     base: usize,
     page: usize,
     marks: Box<[AtomicUsize]>,
+    /// Per page, what its context's close saw and its last release
+    /// ([`closing`], [`unused_below`]).
+    closes: Box<[Mutex<Closes>]>,
 }
 
 impl Pool {
@@ -87,6 +90,12 @@ impl Pool {
             return None;
         }
         self.marks.get(offset / self.page)
+    }
+
+    /// The close notes of the page at `memory`, if it is a page of the pool.
+    fn closes(&self, memory: usize) -> Option<std::sync::MutexGuard<'_, Closes>> {
+        self.mark(memory)?;
+        Some(self.closes[(memory - self.base) / self.page].lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -137,7 +146,8 @@ impl Marks {
             return None;
         }
         let marks = (0..count).map(|_| AtomicUsize::new(0)).collect();
-        let _ = self.pool.set(Pool { base, page, marks });
+        let closes = (0..count).map(|_| Mutex::default()).collect();
+        let _ = self.pool.set(Pool { base, page, marks, closes });
         self.pool.get()
     }
 }
@@ -228,13 +238,13 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
 }
 
 /// Each page on the freed chains of a batch's entries, the pages the title
-/// releases with the batch: `each(pool, memory, page size)`.
+/// releases with the batch: `each(pool, record, memory, page size)`.
 ///
 /// # Safety
 /// `batch` is a submit batch the title passed to an enqueue or a discard,
 /// alive for the call, laid out as the table says; `t` is the table of the
 /// image at `image`.
-unsafe fn walk_freed(t: &HeapEvents, image: usize, batch: usize, each: impl FnMut(Option<&Pool>, usize, usize)) {
+unsafe fn walk_freed(t: &HeapEvents, image: usize, batch: usize, each: impl FnMut(Option<&Pool>, usize, usize, usize)) {
     let tp = &t.transient;
     // SAFETY: by the contract.
     unsafe { walk_pages(t, image, batch, tp.entry_freed_at, tp.page_next_at, each) };
@@ -252,7 +262,7 @@ unsafe fn walk_pages(
     batch: usize,
     head_at: usize,
     next_at: usize,
-    mut each: impl FnMut(Option<&Pool>, usize, usize),
+    mut each: impl FnMut(Option<&Pool>, usize, usize, usize),
 ) {
     let tp = &t.transient;
     let pool = MARKS.pool(t, image);
@@ -279,7 +289,7 @@ unsafe fn walk_pages(
                 if pages > most {
                     return;
                 }
-                each(pool, load(record + tp.page_memory_at), page);
+                each(pool, record, load(record + tp.page_memory_at), page);
                 record = load(record + next_at);
             }
             entry = load(entry + tp.entry_next_at);
@@ -295,7 +305,7 @@ unsafe fn walk_pages(
 /// As [`walk_freed`].
 unsafe fn release_freed(t: &HeapEvents, image: usize, batch: usize) {
     // SAFETY: by the contract.
-    unsafe { walk_freed(t, image, batch, release_page) };
+    unsafe { walk_freed(t, image, batch, |pool, record, memory, page| release_page(t, pool, record, memory, page, 0)) };
 }
 
 /// What a keep-enqueue's context holds at its nested enqueue: its kept
@@ -393,11 +403,11 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
         freed.clear();
         // SAFETY: by the contract.
         unsafe {
-            walk_freed(t, image, batch, |pool, memory, page| {
+            walk_freed(t, image, batch, |pool, record, memory, page| {
                 freed.push(memory);
-                release_page(pool, memory, page);
+                release_page(t, pool, record, memory, page, batch);
             });
-            walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
+            walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, _, memory, page| {
                 if memory != 0 && memory != held.kept && !freed.contains(&memory) {
                     heapfeed::written(memory, page);
                 }
@@ -420,8 +430,11 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
     }
 }
 
-/// One released page at `memory`, `page` bytes.
-fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
+/// One released page at `memory`, `page` bytes, its record `record`;
+/// `batch` the graphics batch it is released with (0: another release).
+/// Below the final cursor its context's close saw nothing goes up
+/// ([`unused_below`]).
+fn release_page(t: &HeapEvents, pool: Option<&Pool>, record: usize, memory: usize, page: usize, batch: usize) {
     if memory == 0 {
         return;
     }
@@ -439,8 +452,103 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
             end
         }
     };
-    if top > memory {
-        heapfeed::written(memory, top - memory);
+    // SAFETY: the record on the freed chain the enqueue walks, before the
+    // title puts it back on the free list.
+    let unused = pool.map_or(0, |pool| unsafe { unused_below(t, pool, record, memory, top - memory, batch) });
+    if top > memory + unused {
+        heapfeed::written(memory + unused, top - memory - unused);
+    }
+}
+
+/// What a page's context's close saw ([`closing`]): the page's record, its
+/// generation and the context's batch then, and the bytes below the final
+/// cursor on 4 KiB; and the record and generation of the page's last
+/// release with a graphics batch, unkicked ([`unused_below`]).
+#[derive(Default)]
+struct Closes {
+    closed: Option<(usize, u32, usize, usize)>,
+    previous: Option<(usize, u32)>,
+}
+
+/// In place of the close-and-release routine's call of the close proper
+/// (`TransientPages::close_call`): the close, which may flush barriers and
+/// so allocate or change pages; then, for a close that releases the
+/// context's page (`keep` 0), the cursor it leaves, before the routine
+/// clears it and drops the context's reference. Allocations descend from
+/// the page's end, so nothing of this lifetime lies below that cursor.
+extern "system" fn closing(cmdbuf: usize, keep: u8) {
+    let Some((t, image)) = TABLE.get() else { unreachable!("the table is set before the hooks are placed") };
+    // SAFETY: the function the call site called, which takes the page state.
+    let close: extern "system" fn(usize) = unsafe { std::mem::transmute(image + t.transient.close) };
+    close(cmdbuf);
+    if keep != 0 || !heapfeed::on() {
+        return;
+    }
+    let Some(pool) = MARKS.pool(t, *image) else { return };
+    let tp = &t.transient;
+    // SAFETY: the closing context's page state and its current page's
+    // record, which it still owns, and the context's batch.
+    unsafe {
+        let p = page_state(t, cmdbuf);
+        if p.record == 0 || p.left < 4096 || p.left > pool.page || p.cursor.checked_sub(p.left) != Some(p.memory) {
+            return;
+        }
+        let owner: usize = load(p.record + tp.page_owner_at);
+        let refs: u32 = load(p.record + tp.page_refs_at);
+        let generation: u32 = load(p.record + tp.page_generation_at);
+        let batch: usize = load(cmdbuf - tp.batch_below);
+        if owner != cmdbuf - tp.context_cmdbuf_at || refs != 1 || batch == 0 {
+            return;
+        }
+        if let Some(mut closes) = pool.closes(p.memory) {
+            closes.closed = Some((p.record, generation, batch, p.left & !4095));
+        }
+    }
+}
+
+/// The bytes at the start of the page at `memory` (record `record`, `len`
+/// bytes to go up from its start) that its release need not send: those
+/// below the final cursor its context's close saw ([`closing`]), where that
+/// close is of this very lifetime (the same record, generation and batch),
+/// the page is released with the graphics batch `batch` whole and unkicked,
+/// its release before was of the generation before, and nothing else holds
+/// it. 0 otherwise. The notes are taken either way: a kick, a release of
+/// another kind or a discard breaks the chain.
+///
+/// # Safety
+/// `record` is the page's record on the freed chain an enqueue walks.
+unsafe fn unused_below(t: &HeapEvents, pool: &Pool, record: usize, memory: usize, len: usize, batch: usize) -> usize {
+    let Some(mut closes) = pool.closes(memory) else { return 0 };
+    let closed = closes.closed.take();
+    let previous = closes.previous.take();
+    if batch == 0 || len != pool.page {
+        return 0;
+    }
+    let tp = &t.transient;
+    // SAFETY: by the contract, the page's record at its release.
+    let (generation, refs, owner) = unsafe {
+        (
+            load::<u32>(record + tp.page_generation_at),
+            load::<u32>(record + tp.page_refs_at),
+            load::<usize>(record + tp.page_owner_at),
+        )
+    };
+    if refs != 0 || owner != 0 {
+        return 0;
+    }
+    closes.previous = Some((record, generation));
+    match (previous, closed) {
+        (Some((last, n)), Some((r, g, b, below)))
+            if last == record
+                && n.checked_add(1) == Some(generation)
+                && r == record
+                && g == generation
+                && b == batch
+                && below <= len =>
+        {
+            below
+        }
+        _ => 0,
     }
 }
 
@@ -624,9 +732,12 @@ extern "system" fn discarding(queue: usize, batch: usize) -> u64 {
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: the batch the title passed, alive for this call.
         unsafe {
-            walk_freed(t, *image, batch, |pool, memory, _| {
+            walk_freed(t, *image, batch, |pool, _, memory, _| {
                 if let Some(mark) = pool.and_then(|p| p.mark(memory)) {
                     mark.store(0, Ordering::Release);
+                }
+                if let Some(mut closes) = pool.and_then(|p| p.closes(memory)) {
+                    *closes = Closes::default();
                 }
             })
         };
@@ -1435,6 +1546,11 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
                 return;
             }
         }
+    }
+    let close = &e.transient.close_call;
+    // SAFETY: as the detours above; the hook calls the function the call named.
+    if let Err(e) = unsafe { larp_loader::call_site(base + close.rva, &close.bytes, closing as *const () as usize) } {
+        tracing::warn!("hook: the close of a context at title+{:#x} not placed: {e}; transient pages go up whole", close.rva);
     }
     heapfeed::hooked();
 }
