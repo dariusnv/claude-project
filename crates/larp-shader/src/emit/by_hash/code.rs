@@ -114,6 +114,30 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         to: 0x1304c,
         words: &[0xBF85_0062], // s_cbranch_scc1 0x131d4 (s_endpgm)
     },
+    // CS_ShadowTileBalanceRTCost (7b2c3c1db2298f44, wave64, 8 x 6 threads): fills a
+    // 12-entry register array v11..v22 with slices 1 to 12 of a 3D texture, reads a range
+    // (lo, hi) = (v28, v29) from slice 0 and loops `for i in lo..=hi` reading entry i
+    // (v_movrels_b32 at 0x14e4). Lanes that read a range past 11 run to the loop cap on the
+    // PC. Clamp hi to 11 before the loop entry test: every valid range stays as it was. The
+    // test moves to 0x116c, whose v_mov_b32 v42, v32 wrote the 0 v42 already holds
+    // (v32 = 0 at 0x1118, v42 = v32 at 0x112c); vcc and v29 are not used in between.
+    Code {
+        len: 11648,
+        fnv: 0xeb7c_72a6_9ce3_49c3,
+        from: 0x114c,
+        to: 0x1170,
+        words: &[
+            0x263A_3A8B, // v_min_u32 v29, 11, v29
+            0xD403_0002, // v_cmp_le_f32 s[2:3], s40, v32
+            0x0002_4028,
+            0xD403_0000, // v_cmp_le_f32 s[0:1], s41, v39
+            0x0002_4E29,
+            0x7E40_0280, // v_mov_b32 v32, 0
+            0x8880_0002, // s_or_b64 s[0:1], s[2:3], s[0:1]
+            0x7E4E_0320, // v_mov_b32 v39, v32
+            0x7D88_3B1C, // v_cmp_gt_u32 vcc, v28, v29 (lo > hi)
+        ],
+    },
     // The reflections' temporal resolves, CS_TemporalResolve2_Opaque_FrameStatistics
     // (71883e40620a567a) and TemporalResolve1_Alpha (34992f2b65a789a5): the cache of reflection
     // texels a thread group keeps in LDS, made to hold what a group reads when the reflections
