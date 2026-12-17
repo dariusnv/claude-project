@@ -3042,15 +3042,32 @@ impl Module {
         WaveUniformity { uni, def_block, div_exit_loops }
     }
 
-    /// [`FOLD`]: `waveReadLaneFirst` of a value the same in every lane where
-    /// it is read ([`Self::wave_uniformity`]) is the value, and a view taken
+    /// [`FOLD`]: `waveReadLaneFirst`, `waveReadLaneAt`, `waveAnyTrue` and the wave's `and`,
+    /// `or`, `min` and `max` of a value the same in every lane where it is read
+    /// ([`Self::wave_uniformity`]) are the value (the last four after GimzzyLarp v5's D2
+    /// `WAVESPLIT` pass, `emit/bitcode/d2.rs`), and a view taken
     /// from the heap at such an index is marked uniform (`nonUniformIndex`
     /// false) unless the view is read after leaving a loop that lanes leave
     /// in different rounds. Returns whether one changed.
     fn fold_uniform_wave_reads(&mut self) -> bool {
-        if !self.funcs.iter().any(|f| {
-            f.name.starts_with("dx.op.waveReadLaneFirst.") || f.name == "dx.op.createHandleFromHeap"
-        }) {
+        // The wave operation (opcode, operation-kind values) whose result is its operand
+        // when that is the same in every lane.
+        let same_as_operand = |m: &Self, args: &[V]| {
+            let k = |a: Option<&V>| a.and_then(|&a| m.int_k(a)).map(|k| k.1);
+            match k(args.first()) {
+                Some(117 | 118 | 113) => true,
+                Some(120) => matches!(k(args.get(2)), Some(0 | 1)),
+                Some(119) => matches!(k(args.get(2)), Some(2 | 3)),
+                _ => false,
+            }
+        };
+        let wave_read = |name: &str| {
+            ["dx.op.waveReadLaneFirst.", "dx.op.waveReadLaneAt.", "dx.op.waveActiveBit.", "dx.op.waveActiveOp."]
+                .iter()
+                .any(|p| name.starts_with(p))
+                || name == "dx.op.waveAnyTrue"
+        };
+        if !self.funcs.iter().any(|f| wave_read(&f.name) || f.name == "dx.op.createHandleFromHeap") {
             return false;
         }
         let uni = self.wave_uniformity();
@@ -3097,8 +3114,8 @@ impl Module {
             for &id in &blk.body {
                 if let Op::Call(f, args) = &self.insts[id as usize].op {
                     let name = self.funcs[*f as usize].name.as_str();
-                    if name.starts_with("dx.op.waveReadLaneFirst.")
-                        && args.first().is_some_and(|&op| self.int_k(op) == Some((32, 118)))
+                    if wave_read(name)
+                        && same_as_operand(self, args)
                         && let Some(&arg) = args.get(1)
                         && uni.is_uniform_at(arg, b)
                     {
