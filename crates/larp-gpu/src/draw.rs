@@ -88,7 +88,7 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
@@ -96,7 +96,7 @@ pub(crate) struct VertexView {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
@@ -464,7 +464,9 @@ fn index_view_match(bound: Option<D3D12_INDEX_BUFFER_VIEW>, next: D3D12_INDEX_BU
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
-/// rests on, beside the title's own set calls (which empty the note): the
+/// rests on, beside the title's own set calls (which empty the note where
+/// they change a slot: the title sets the same buffers again between
+/// draws): the
 /// list and its refreshes ([`HostList::refresh_key`]: another host list has
 /// nothing set, and after the list's refreshes were emptied each copy is
 /// asked again), the count of changes and the frame the host copies were
@@ -2483,6 +2485,19 @@ impl Sent {
     }
 }
 
+/// Writes `views` into `slots` from `start` (those past the end are not
+/// kept); whether any slot changed.
+fn set_slots<T: Copy + PartialEq>(slots: &mut [T], start: usize, views: impl Iterator<Item = T>) -> bool {
+    let mut changed = false;
+    for (slot, v) in slots.iter_mut().skip(start).zip(views) {
+        if *slot != v {
+            *slot = v;
+            changed = true;
+        }
+    }
+    changed
+}
+
 // D3D12 preserves untouched root constants. Keep one call even when
 // unchanged words separate the first and last changed word.
 fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
@@ -3143,25 +3158,26 @@ impl State {
         }
     }
 
+    // The recorded input ([`State::input_buffers`]) is dropped only where a
+    // slot changes: the title sets the same buffers again between draws.
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        self.input_vertex = None;
-        for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i) {
-                *slot = *v;
-            }
+        if set_slots(&mut self.vertex, start as usize, views.iter().copied()) {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        self.input_vertex = None;
-        for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            *slot = VertexView::default();
+        if set_slots(&mut self.vertex, start as usize, std::iter::repeat_n(VertexView::default(), count as usize)) {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
-        self.input_index = None;
-        self.index = view.copied().unwrap_or_default();
+        let next = view.copied().unwrap_or_default();
+        if self.index != next {
+            self.index = next;
+            self.input_index = None;
+        }
     }
 
     /// Render targets and depth, set on the host list at once.
