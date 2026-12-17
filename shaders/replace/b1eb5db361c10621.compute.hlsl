@@ -102,6 +102,8 @@
 // value as the visibility and its sqrt (`_<n>_stored`) where the console's code has the root. The other
 // replacements of the same atlas and its two translated writers (e6ac855a4cddb16d and eb9a057a81d18c42,
 // crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
+// Not the console's either: the wide class-0 path's sum of nine taps is averaged and saturated before it is packed
+// (VODKA #3847): a sum above 1 overflowed the 6-bit field (stepped, bright squares on the shadows' edges).
 
 #include "view_heap_layout.hlsli"
 
@@ -1566,6 +1568,9 @@ void comp_main()
         _5309 = xch[_5305];
     }
     precise float _5347 = asfloat(_5309) + asfloat(_5303);
+    // The wide class-0 path (_4913) stores the nine taps' sum; the atlas holds a visibility in [0, 1], so the sum is
+    // averaged before round(63 v) packs it (VODKA #3847). The half-width atlas (_175 bit 0) and _4852 keep theirs.
+    if ((_175 & 1u) == 0u) _5347 = saturate(_5347 * (1.0f / 9.0f));
     uint _5349 = _4913 ? asuint(_5347) : _4852;
     precise float _5355 = 0.5f + asfloat(_1102 ? (_4850 ? _1074 : (_1102 ? asuint((_4837 || (_4843 == 0.0f)) ? 0.0f : _4844) : _4805)) : _4805);
     uint _5369 = _1102 ? ((_925 ? false : (0.0f == asfloat(_4824))) ? 0u : (_1102 ? uint(asfloat(_1102 ? asuint(_5355) : _5349)) : _5349)) : _5349;
