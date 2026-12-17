@@ -18,6 +18,8 @@ use crate::object::{
 use crate::perf::{self, Count, Work};
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D};
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -1715,6 +1717,39 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+/// The width and height of subresource `sub` of texture `desc` (a 2D
+/// texture of one plane, as a resolve's are), if it has that subresource.
+fn resolve_extent(desc: &D3D12_RESOURCE_DESC, sub: u32) -> Option<[i32; 2]> {
+    let mips = u32::from(desc.MipLevels.max(1));
+    if sub >= mips * u32::from(desc.DepthOrArraySize.max(1)) {
+        return None;
+    }
+    let mip = sub % mips;
+    Some([i32::try_from((desc.Width >> mip).max(1)).ok()?, ((desc.Height >> mip).max(1)) as i32])
+}
+
+/// How a resolve of subresource `src_sub` of `src` into `dst_sub` of `dst`
+/// is recorded: whole where the two textures and the chosen mips are alike,
+/// else a region clipped to the smaller of the two mips (the console clips
+/// a larger source to the destination); `Err` for a resolve D3D12 does not
+/// define (no 2D textures, a source of one sample or a destination of
+/// more, a subresource neither has).
+fn resolve_dispatch(dst: &D3D12_RESOURCE_DESC, dst_sub: u32, src: &D3D12_RESOURCE_DESC, src_sub: u32) -> Result<Option<RECT>, &'static str> {
+    if src.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dst.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        return Err("not 2D textures");
+    }
+    if src.SampleDesc.Count <= 1 || dst.SampleDesc.Count != 1 {
+        return Err("the source is not multisampled or the destination is");
+    }
+    let (Some(to), Some(from)) = (resolve_extent(dst, dst_sub), resolve_extent(src, src_sub)) else {
+        return Err("a subresource the texture has not");
+    };
+    if (dst.Width, dst.Height, dst.DepthOrArraySize) == (src.Width, src.Height, src.DepthOrArraySize) && to == from {
+        return Ok(None);
+    }
+    Ok(Some(RECT { left: 0, top: 0, right: to[0].min(from[0]), bottom: to[1].min(from[1]) }))
+}
+
 extern "system" fn resolve(
     this: This,
     dst: This,
@@ -1730,7 +1765,6 @@ extern "system" fn resolve(
             crate::resource::host_resource(src),
         )
     {
-        use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
         const RESOLVE_DEST: u32 = 0x1000;
@@ -1738,24 +1772,26 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
+        // SAFETY: live textures.
+        let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+        // Before, sizes were compared at the base and clipped by it: a
+        // resolve into a mip of a larger texture got a region larger than
+        // the mip, which D3D12 does not define.
+        let region = match resolve_dispatch(&a, dst_sub, &b, src_sub) {
+            Ok(region) => region,
+            Err(why) => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::warn!(dst_sub, src_sub, "resolve: left out, {why} (said once)"));
+                return;
+            }
+        };
         uses(list, dst, RESOLVE_DEST);
         uses(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
-                list.list()
-                    .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else {
-                // The console clips a larger source to the destination.
-                let rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
-                };
+            if let Some(rect) = region {
                 list.list7().ResolveSubresourceRegion(
                     to,
                     dst_sub,
@@ -1767,6 +1803,9 @@ extern "system" fn resolve(
                     format,
                     D3D12_RESOLVE_MODE_AVERAGE,
                 );
+            } else {
+                list.list()
+                    .ResolveSubresource(to, dst_sub, from, src_sub, format);
             }
         }
     }
@@ -3182,3 +3221,37 @@ const fn list_table() -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table());
 
+
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::{RECT, resolve_dispatch};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    fn texture(width: u64, height: u32, mips: u16, slices: u16, samples: u32) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            MipLevels: mips,
+            DepthOrArraySize: slices,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_resolve_is_clipped_by_the_mips_it_resolves() {
+        let rect = |right, bottom| Ok(Some(RECT { left: 0, top: 0, right, bottom }));
+        // Alike: whole.
+        assert_eq!(resolve_dispatch(&texture(256, 128, 1, 1, 1), 0, &texture(256, 128, 1, 1, 4), 0), Ok(None));
+        // Mip 1 of a larger destination: clipped to the mip, not the base.
+        assert_eq!(resolve_dispatch(&texture(512, 256, 3, 1, 1), 1, &texture(512, 256, 1, 1, 4), 0), rect(256, 128));
+        // A larger source: clipped to the destination.
+        assert_eq!(resolve_dispatch(&texture(256, 128, 1, 1, 1), 0, &texture(512, 256, 1, 1, 4), 0), rect(256, 128));
+        // Left out: no such subresource, or no multisampled source.
+        assert!(resolve_dispatch(&texture(256, 128, 2, 2, 1), 4, &texture(256, 128, 1, 1, 4), 0).is_err());
+        assert!(resolve_dispatch(&texture(256, 128, 1, 1, 1), 0, &texture(256, 128, 1, 1, 1), 0).is_err());
+    }
+}
