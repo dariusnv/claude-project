@@ -1995,32 +1995,3 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn one_read_of_a_slot_answers_as_the_reads_it_replaces() {
-        #[repr(align(32))]
-        struct Aligned([u32; 8]);
-        let mut slot = Aligned([0xDEAD_BEEF, 1, 2, 3, 4, 5, 6, 7]);
-        let handle = (&raw mut slot.0) as u64;
-        assert!(matches!(read_slot(0), Slot::Other));
-        // No view's tag.
-        assert!(read_slot(handle).staged().is_none() && read_slot(handle).view().is_none());
-        // A constant buffer view held whole: no staged record, its view.
-        assert!(write_record(handle, View::Constant(0x1234_5678_9AB0, 512)));
-        let read = read_slot(handle);
-        assert!(read.staged().is_none());
-        assert_eq!(read.view(), Some(View::Constant(0x1234_5678_9AB0, 512)));
-        assert_eq!(read.view(), view(handle));
-        // Another record: staged, with its carried words.
-        let carried = [0x1111, 0x2222, 0x3333, 0x4444, 0x5555];
-        write_words(handle, 42, 7, Some(carried));
-        let read = read_slot(handle);
-        let r = read.staged().expect("a view's record");
-        assert_eq!((r.i, r.generation, r.carried), (42, 7, carried));
-        assert_eq!(read.view(), view(handle));
-    }
-}

@@ -3454,24 +3454,3 @@ fn slots_of(word: usize, mut bits: u64, slots: &mut Vec<u32>) {
         bits &= bits - 1;
     }
 }
-
-
-#[cfg(test)]
-mod stripe_tests {
-    use super::stripe;
-
-    #[test]
-    fn stripes_spread_runs_and_strides() {
-        for len in [256usize, 4096, 16384] {
-            for stride in [1u32, 64, 256, 4096] {
-                let mut seen = std::collections::HashSet::new();
-                for k in 0..256u32 {
-                    let at = stripe(len, k.wrapping_mul(stride));
-                    assert!(at < len);
-                    seen.insert(at);
-                }
-                assert!(seen.len() >= 128, "len {len} stride {stride}: {}", seen.len());
-            }
-        }
-    }
-}

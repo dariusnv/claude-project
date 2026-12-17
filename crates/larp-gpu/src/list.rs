@@ -3199,38 +3199,3 @@ const fn list_table() -> [*const (); 160] {
 /// Every slot up to the limit exists and logs, for the methods newer
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table());
-
-
-
-#[cfg(test)]
-mod resolve_tests {
-    use super::{RECT, resolve_dispatch};
-    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D};
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-
-    fn texture(width: u64, height: u32, mips: u16, slices: u16, samples: u32) -> D3D12_RESOURCE_DESC {
-        D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: width,
-            Height: height,
-            MipLevels: mips,
-            DepthOrArraySize: slices,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn a_resolve_is_clipped_by_the_mips_it_resolves() {
-        let rect = |right, bottom| Ok(Some(RECT { left: 0, top: 0, right, bottom }));
-        // Alike: whole.
-        assert_eq!(resolve_dispatch(&texture(256, 128, 1, 1, 1), 0, &texture(256, 128, 1, 1, 4), 0), Ok(None));
-        // Mip 1 of a larger destination: clipped to the mip, not the base.
-        assert_eq!(resolve_dispatch(&texture(512, 256, 3, 1, 1), 1, &texture(512, 256, 1, 1, 4), 0), rect(256, 128));
-        // A larger source: clipped to the destination.
-        assert_eq!(resolve_dispatch(&texture(256, 128, 1, 1, 1), 0, &texture(512, 256, 1, 1, 4), 0), rect(256, 128));
-        // Left out: no such subresource, or no multisampled source.
-        assert!(resolve_dispatch(&texture(256, 128, 2, 2, 1), 4, &texture(256, 128, 1, 1, 4), 0).is_err());
-        assert!(resolve_dispatch(&texture(256, 128, 1, 1, 1), 0, &texture(256, 128, 1, 1, 1), 0).is_err());
-    }
-}

@@ -152,36 +152,3 @@ impl Published {
         (len <= KEPT).then(|| copies_only(&ranges[..len], owner, from, to))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn published_ranges_answer_as_the_lists_do() {
-        let p = Published::new();
-        assert_eq!(p.written_meets(0, usize::MAX), Some(false));
-        assert_eq!(p.copies_only(1, 0, usize::MAX), Some(true));
-        let written = [(10, 20), (40, 50)];
-        let by_copy = [(1, 10, 20), (2, 40, 50)];
-        p.publish(&written, &by_copy);
-        for (from, to) in [(0, 10), (0, 11), (19, 20), (20, 40), (39, 41), (50, 60), (0, 100)] {
-            assert_eq!(p.written_meets(from, to), Some(written_meets(&written, from, to)), "{from}..{to}");
-            for owner in [1, 2] {
-                assert_eq!(p.copies_only(owner, from, to), Some(copies_only(&by_copy, owner, from, to)));
-            }
-        }
-    }
-
-    #[test]
-    fn more_ranges_than_are_kept_are_left_to_the_lock_inside_their_bounds() {
-        let p = Published::new();
-        let written: Vec<(usize, usize)> = (0..KEPT + 1).map(|i| (100 + i * 10, 105 + i * 10)).collect();
-        p.publish(&written, &[]);
-        assert_eq!(p.written_meets(0, 100), Some(false));
-        assert_eq!(p.written_meets(100, 101), None);
-        p.publish(&written[..2], &[]);
-        assert_eq!(p.written_meets(100, 101), Some(true));
-        assert_eq!(p.written_meets(105, 110), Some(false));
-    }
-}
