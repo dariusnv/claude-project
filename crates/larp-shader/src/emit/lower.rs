@@ -956,6 +956,9 @@ struct Lower<'a> {
     /// With `split_lds`: the meetings left out where no LDS write can lie since the halves last
     /// met ([`lds_left_out`]).
     lds_left: LdsLeft,
+    /// A group of one host wave with LDS: per IR block, a group barrier at its start
+    /// ([`one_wave_lds_meetings`]).
+    wave_meet: Vec<bool>,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -4429,49 +4432,13 @@ fn lds_meetings(
             LaneExit::End | LaneExit::Indirect => Vec::new(),
         }
     };
-    // regions: blocks not every lane runs, joined by the edges between them
-    let mut region: Vec<usize> = (0..n).collect();
-    fn find(region: &mut [usize], mut b: usize) -> usize {
-        while region[b] != b {
-            region[b] = region[region[b]];
-            b = region[b];
-        }
-        b
-    }
-    for b in 0..n {
-        for t in succ(b) {
-            if !all[b] && !all[t] {
-                let (x, y) = (find(&mut region, b), find(&mut region, t));
-                region[x] = y;
-            }
-        }
-    }
-    // per region: LDS reads, LDS writes
-    let mut reads = vec![false; n];
-    let mut writes = vec![false; n];
-    for (b, block) in p.blocks.iter().enumerate().take(n) {
-        if all[b] {
-            continue;
-        }
-        let r = find(&mut region, b);
-        for i in &block.insts {
-            let name = i.name();
-            if !matches!(i.fields, Fields::Ds { .. }) || name.starts_with("ds_swizzle") || name.contains("permute") {
-                continue;
-            }
-            if name.starts_with("ds_read") {
-                reads[r] = true;
-            } else {
-                writes[r] = true;
-            }
-        }
-    }
+    let LdsRegions { of: region, reads, writes } = lds_regions(p, st, all);
     let halves = lane.map(|v| half_atoms(p, v));
     let mut memo: HashMap<(Bool, Atom), bool> = HashMap::new();
     for r in (0..n).filter(|&r| reads[r] && writes[r]) {
         // the region's one block, between a branch of an all-lane block and that branch's
         // other way
-        let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && find(&mut region, b) == r).collect();
+        let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && region[b] == r).collect();
         let one_half = match (&blocks[..], &halves) {
             (&[b], Some((lower, upper))) => {
                 let skipped = match (&p.blocks[b].preds[..], st.exits[b]) {
@@ -4493,16 +4460,131 @@ fn lds_meetings(
     for b in 0..n {
         for t in succ(b) {
             if all[b] && !all[t] {
-                let r = find(&mut region, t);
+                let r = region[t];
                 meet[b].exit |= reads[r] || writes[r];
                 meet[b].exit_writes |= writes[r];
             } else if !all[b] && all[t] {
-                let r = find(&mut region, b);
+                let r = region[b];
                 meet[t].start |= reads[r] || writes[r];
             }
         }
     }
     Some(meet)
+}
+
+/// The regions of [`lds_meetings`] and [`one_wave_lds_meetings`]: the blocks not in `all`,
+/// joined by the edges between them, each block's region as one of its blocks, and per region
+/// whether it reads and whether it writes LDS.
+struct LdsRegions {
+    of: Vec<usize>,
+    reads: Vec<bool>,
+    writes: Vec<bool>,
+}
+
+fn lds_regions(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> LdsRegions {
+    let n = st.exits.len();
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    let mut region: Vec<usize> = (0..n).collect();
+    fn find(region: &mut [usize], mut b: usize) -> usize {
+        while region[b] != b {
+            region[b] = region[region[b]];
+            b = region[b];
+        }
+        b
+    }
+    for b in 0..n {
+        for t in succ(b) {
+            if !all[b] && !all[t] {
+                let (x, y) = (find(&mut region, b), find(&mut region, t));
+                region[x] = y;
+            }
+        }
+    }
+    let of: Vec<usize> = (0..n).map(|b| find(&mut region, b)).collect();
+    let mut reads = vec![false; n];
+    let mut writes = vec![false; n];
+    for (b, block) in p.blocks.iter().enumerate().take(n) {
+        if all[b] {
+            continue;
+        }
+        for i in &block.insts {
+            let name = i.name();
+            if !matches!(i.fields, Fields::Ds { .. }) || name.starts_with("ds_swizzle") || name.contains("permute") {
+                continue;
+            }
+            if name.starts_with("ds_read") {
+                reads[of[b]] = true;
+            } else {
+                writes[of[b]] = true;
+            }
+        }
+    }
+    LdsRegions { of, reads, writes }
+}
+
+/// Per IR block of a compute program whose group is one host wave (32 threads or fewer) and
+/// that has LDS: a group barrier at its start. The console runs the wave's lanes in step, and
+/// its compiler leaves the barriers out of such a group: lanes that write LDS in a loop each
+/// leaves on its own, or under a branch, have all written before any lane goes on behind it.
+/// The host runs a wave's threads on their own (NVIDIA's independent thread scheduling), so a
+/// read behind such a region may come before another thread's last write in it. The barrier
+/// goes at each block every lane runs once (not a test of a loop each lane leaves on its own,
+/// [`own_loop_tests`]) that such a region that writes LDS enters, where some block from there
+/// on reads LDS, and not in a ray query site's candidate loop
+/// ([`super::sites::candidate_loops`]). Empty where none of the blocks every lane runs are known.
+fn one_wave_lds_meetings(p: &crate::ir::Program, st: &Structured, all: Option<&[bool]>) -> Vec<bool> {
+    let (Some(all), Some(tests)) = (all, own_loop_tests(st)) else {
+        return Vec::new();
+    };
+    let n = st.exits.len();
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    let once: Vec<bool> = (0..n).map(|b| all[b] && !tests[b]).collect();
+    let regions = lds_regions(p, st, &once);
+    let candidates = super::sites::candidate_loops(p);
+    // (an LDS read, or an LDS operation that returns what it found)
+    let reads_lds = |i: &Inst| {
+        let name = i.name();
+        match lds_use(i) {
+            LdsUse::Read => true,
+            LdsUse::Write => {
+                matches!(i.fields, Fields::Ds { .. })
+                    && (name.contains("_rtn") || name.starts_with("ds_append") || name.starts_with("ds_consume"))
+            }
+            LdsUse::Barrier | LdsUse::None => false,
+        }
+    };
+    let mut later: Vec<bool> = p.blocks[..n].iter().map(|blk| blk.insts.iter().any(reads_lds)).collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..n).rev() {
+            if !later[b] && succ(b).iter().any(|&t| later[t]) {
+                later[b] = true;
+                changed = true;
+            }
+        }
+    }
+    let mut meet = vec![false; n];
+    for b in (0..n).filter(|&b| !once[b] && regions.writes[regions.of[b]]) {
+        for t in succ(b) {
+            if once[t] && later[t] && !candidates.get(t).copied().unwrap_or(false) {
+                meet[t] = true;
+            }
+        }
+    }
+    meet
 }
 
 /// [`lds_meetings`] for one IR block that every lane runs.
@@ -5473,6 +5555,7 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<Meetings>)> = None;
         // with `split_lds`, the meetings left out (`lds_left_out`)
         let mut lds_left = LdsLeft::default();
+        let mut wave_meet = Vec::new();
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
@@ -5664,6 +5747,9 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            if group <= 32 && lds_guest > 0 && !own_barriers && !LANE_PAIRS.get() {
+                wave_meet = one_wave_lds_meetings(p, x.st, fixed.whole_blocks(x.st));
+            }
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
@@ -5827,6 +5913,7 @@ impl<'a> Lower<'a> {
             lds_guest,
             lds_meet,
             lds_left,
+            wave_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -6595,6 +6682,9 @@ impl<'a> Lower<'a> {
                 if !left {
                     self.lds_meeting();
                 }
+            }
+            if self.wave_meet.get(b).copied().unwrap_or(false) {
+                self.lds_meeting();
             }
             if b == 0 {
                 self.early_after(0, EARLY_ENTRY)?;

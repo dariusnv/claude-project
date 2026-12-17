@@ -2987,6 +2987,38 @@ pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Prog
 /// which is the program the lowering emits. Copies of a block share their instructions'
 /// offsets and need not be proven alike, so every instruction of `q` at the offset of a
 /// compare proven on `p` must be proven on `q`.
+/// Per block of `p`, a program with its sites substituted: whether it lies in a site's
+/// candidate loop, the natural loop of a loop head P (the block holding a [`Kind::Proceed`]):
+/// P and the blocks that reach P's back edges without passing P. Each lane goes around such a
+/// loop on its own, as often as its query has candidates: no group barrier may stand there.
+pub(crate) fn candidate_loops(p: &Program) -> Vec<bool> {
+    let n = p.blocks.len();
+    let mut inside = vec![false; n];
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut index = vec![usize::MAX; n];
+    for (k, &b) in order.iter().enumerate() {
+        index[b] = k;
+    }
+    for (h, block) in p.blocks.iter().enumerate() {
+        let head = block.insts.iter().any(|i| Synthetic::of(&i.machine).is_some_and(|s| s.kind == Kind::Proceed));
+        if !head || index[h] == usize::MAX {
+            continue;
+        }
+        inside[h] = true;
+        // (a back edge: from a block not before P in reverse postorder)
+        let mut work: Vec<usize> = block.preds.iter().copied().filter(|&q| index[q] != usize::MAX && index[q] >= index[h]).collect();
+        let mut seen = vec![false; n];
+        while let Some(b) = work.pop() {
+            if b == h || std::mem::replace(&mut seen[b], true) {
+                continue;
+            }
+            inside[b] = true;
+            work.extend(p.blocks[b].preds.iter().copied().filter(|&q| index[q] != usize::MAX));
+        }
+    }
+    inside
+}
+
 fn loops_kept(native: &crate::NativeProgram, p: &Program, q: &Program) -> bool {
     let proven = |p: &Program| -> Option<BTreeSet<(usize, usize)>> {
         let st = crate::structure::structure(p).ok()?;
