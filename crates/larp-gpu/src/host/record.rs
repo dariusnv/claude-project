@@ -450,6 +450,34 @@ impl HostList {
         unsafe { self.raw.DrawIndexedInstanced(count, instances, first, base, first_instance) };
     }
 
+    /// An `ExecuteIndirect` of `max` records at `offset` in `arguments`,
+    /// with the count at the offset in `counter` if given: buffers the list
+    /// keeps until it is reset, and a signature made for the session.
+    pub(crate) fn execute_indirect(
+        &self,
+        signature: &ID3D12CommandSignature,
+        max: u32,
+        arguments: &ID3D12Resource,
+        offset: u64,
+        counter: Option<(&ID3D12Resource, u64)>,
+    ) {
+        self.contents_may_change();
+        let indirect = crate::record::Indirect {
+            signature: signature.as_raw() as usize,
+            arguments: arguments.as_raw() as usize,
+            offset,
+            counter: counter.map_or(0, |(c, _)| c.as_raw() as usize),
+            counter_offset: counter.map_or(0, |(_, at)| at),
+            max,
+        };
+        if self.stream.capture(|chunk| Command::Indirect(chunk.stash(&[indirect]))) {
+            return;
+        }
+        // SAFETY: an open list with a pipeline and arguments that fit the
+        // signature, and live buffers.
+        unsafe { self.raw.ExecuteIndirect(signature, max, arguments, offset, counter.map(|(c, _)| c), counter.map_or(0, |(_, at)| at)) };
+    }
+
     pub(crate) fn topology(&self, topology: i32) {
         if self.stream.capture(|_| Command::Topology(topology)) {
             return;

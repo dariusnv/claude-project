@@ -6067,28 +6067,19 @@ impl State {
         {
             crate::rrhit::capture(list, source, said, camera, render);
         }
-        // SAFETY: an open list with everything set; the scratch buffer and
-        // host copies are kept alive by the list, and the signature is cached.
-        unsafe {
-            if let Some(((param, dword), signature)) = parts {
-                for part in 0..crate::indirect::SPLIT {
-                    list.list().SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
-                    let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list().ExecuteIndirect(signature, 1, bounded, at, None, 0);
-                }
-                list.list().SetComputeRoot32BitConstant(param, 0, dword);
-                self.sent.forget(true, param);
-            } else {
-                list.list().ExecuteIndirect(
-                    signature,
-                    max,
-                    bounded,
-                    at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                )
+        // (An open list with everything set; the scratch buffer and host
+        // copies are kept alive by the list, and the signature is cached.)
+        if let Some(((param, dword), signature)) = parts {
+            for part in 0..crate::indirect::SPLIT {
+                list.compute_constant(param, part * crate::indirect::PART, dword);
+                let at = at + u64::from(part) * crate::indirect::PART_BYTES;
+                list.execute_indirect(signature, 1, bounded, at, None);
             }
-        };
+            list.compute_constant(param, 0, dword);
+            self.sent.forget(true, param);
+        } else {
+            list.execute_indirect(signature, max, bounded, at, counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))));
+        }
         if let Some(wait) = p.wait_after.filter(|_| kind == DISPATCH) {
             crate::barriers::wait(list, wait);
         }

@@ -85,6 +85,21 @@ pub(crate) enum Command {
     /// pass's of that number, or a draw's), and the one begun last ends.
     RangePush(u32),
     RangePop,
+    /// One `ExecuteIndirect`, an [`Indirect`] in the chunk's data.
+    Indirect(Span),
+}
+
+/// An `ExecuteIndirect`'s arguments, objects by interface pointer (the
+/// list keeps the buffers, and the signature is cached for the session);
+/// `counter` 0 for none.
+#[derive(Clone, Copy)]
+pub(crate) struct Indirect {
+    pub(crate) signature: usize,
+    pub(crate) arguments: usize,
+    pub(crate) offset: u64,
+    pub(crate) counter: usize,
+    pub(crate) counter_offset: u64,
+    pub(crate) max: u32,
 }
 
 /// Captured commands and the data they name.
@@ -214,6 +229,14 @@ impl Sink for Card {
                     Command::Resolve(block, used) => crate::gpuprof::resolve(l, block, used),
                     Command::RangePush(name) => crate::nvperf::ranges::push(l.as_raw(), name),
                     Command::RangePop => crate::nvperf::ranges::pop(l.as_raw()),
+                    Command::Indirect(span) => {
+                        let i = chunk.items::<Indirect>(span)[0];
+                        let (signature, arguments, counter) =
+                            (i.signature as *mut std::ffi::c_void, i.arguments as *mut std::ffi::c_void, i.counter as *mut std::ffi::c_void);
+                        let Some(signature) = ID3D12CommandSignature::from_raw_borrowed(&signature) else { continue };
+                        let Some(arguments) = ID3D12Resource::from_raw_borrowed(&arguments) else { continue };
+                        l.ExecuteIndirect(signature, i.max, arguments, i.offset, ID3D12Resource::from_raw_borrowed(&counter), i.counter_offset);
+                    }
                 }
             }
         }
