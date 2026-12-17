@@ -510,6 +510,46 @@ unsafe fn bind_cbv(base: usize, ctx: usize, id_rva: usize, cbv_rva: usize) {
     }
 }
 
+/// The two constant buffers of the deferred mirrors, set on `ctx` as the
+/// lights' second part sets them (`title+0x025E_83D0`, after its history
+/// call at `0x15B54DB`): the flags, and the blend weights with their two
+/// fades over the frame's time.
+///
+/// # Safety
+/// On a recording thread of the lights, with its graphics context `ctx`.
+unsafe fn bind_mirror_cbvs(base: usize, ctx: usize) {
+    #[repr(C, align(16))]
+    struct Constants<T>(T);
+    // SAFETY: the build's mirror ids, values and functions, called as
+    // `0x025E_83D0` calls them.
+    unsafe {
+        let upload: extern "system" fn(usize, u32, *const u8, usize) -> usize = std::mem::transmute(base + 0x04E3_D460);
+        let notify: extern "system" fn(usize, u32, usize) = std::mem::transmute(base + 0x04DA_8E20);
+        let set = |id: u16, data: *const u8, len: usize| {
+            let at = upload(ctx, u32::from(id), data, len);
+            notify(ctx, u32::from(id), at);
+            *((ctx + 0x70C0 + usize::from(id >> 2) * 2) as *mut u16) = 0;
+        };
+        let flags_id = *((base + 0x0765_8A00) as *const u16);
+        if flags_id != 0 {
+            let flags = Constants([*((base + 0x0765_8974) as *const u32), 0, 0, 0]);
+            set(flags_id, flags.0.as_ptr().cast(), size_of_val(&flags));
+        }
+        let blend_id = *((base + 0x0765_8A02) as *const u16);
+        if blend_id != 0 {
+            let weights: extern "system" fn() -> *const [f32; 5] = std::mem::transmute(base + 0x025E_85C0);
+            let tau: extern "system" fn() -> f32 = std::mem::transmute(base + 0x025E_6980);
+            let expf: extern "system" fn(f32) -> f32 = std::mem::transmute(base + 0x05F4_0780);
+            let [w0, w1, w2, w3, w4] = *weights();
+            let dt = *((base + 0x0A94_3794) as *const f32);
+            let fade = expf(-dt / tau());
+            let half = expf(dt / (tau() * -0.5));
+            let blend = Constants([w0, w1, w2, w3, w4, 0.0, 0.0, 0.0, fade, half, 0.0, 0.0]);
+            set(blend_id, blend.0.as_ptr().cast(), size_of_val(&blend));
+        }
+    }
+}
+
 /// Sets for the thread what the code a later part jumps over would have
 /// set. The command lists stay next to each other in the title's order.
 ///
@@ -540,6 +580,9 @@ unsafe fn bind_part(base: usize, part: Part, object: usize) {
             bind(ctx);
             bind_cbv(base, ctx, 0x0876_A790, 0x0876_A750);
             bind_cbv(base, ctx, 0x0876_F2E0, 0x0876_F2A0);
+            if part == Part::C {
+                bind_mirror_cbvs(base, ctx);
+            }
         }
         if part == Part::WaterB {
             let worker = *((block + 0x1294) as *const u8) as usize;
@@ -568,14 +611,29 @@ extern "system" fn past_46(ctx: usize, id: u32) -> u64 {
 }
 
 /// In place of the lights' history call: the third part waits here for the
-/// second to be past its marker.
+/// second to be past its marker, and after the call sets the deferred
+/// mirrors' view and constants the second part set after its own history
+/// call (`0x15B552D` and `0x15B5532`), which the third's code reads.
 extern "system" fn history(a: usize, b: usize, c: usize, d: usize) -> u64 {
-    if PART.get() == Part::B {
+    let part_b = PART.get() == Part::B;
+    if part_b {
         wait_for(Part::A2);
     }
+    let base = image();
     // SAFETY: the function the compared call named, with its four register arguments.
-    let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(image() + HISTORY) };
-    original(a, b, c, d)
+    let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(base + HISTORY) };
+    let result = original(a, b, c, d);
+    if part_b && let Some(block) = larp_loader::title_tls_block() {
+        // SAFETY: a lights' recording thread with its graphics context; the
+        // view's setter is called as `0x15B552D` calls it.
+        unsafe {
+            let ctx = *((block + 0x12A8) as *const usize);
+            let bind_view: extern "system" fn(usize, u8) = std::mem::transmute(base + 0x0202_E7D0);
+            bind_view(ctx, 0);
+            bind_mirror_cbvs(base, ctx);
+        }
+    }
+    result
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
