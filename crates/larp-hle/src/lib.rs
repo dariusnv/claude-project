@@ -12,6 +12,7 @@
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
 pub mod cheats;
+pub mod childguard;
 mod host;
 pub mod modules;
 mod rain;
