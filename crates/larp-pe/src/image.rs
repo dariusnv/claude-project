@@ -76,9 +76,6 @@ pub struct TlsInfo {
     pub callback_rvas: Vec<u32>,
 }
 
-/// Upper bound on TLS callbacks we are willing to walk (defends against garbage).
-const MAX_TLS_CALLBACKS: usize = 1024;
-
 impl ImageInfo {
     /// Parses a complete PE32+ x86-64 image from its file bytes.
     pub fn parse(data: &[u8]) -> Result<Self, PeError> {
@@ -311,7 +308,7 @@ fn parse_tls(
         let array = sections
             .pe_data_at(data, array_rva)
             .ok_or_else(|| PeError::Malformed("TLS callback array outside of sections".into()))?;
-        for slot in array.as_chunks::<8>().0.iter().take(MAX_TLS_CALLBACKS) {
+        for slot in array.as_chunks::<8>().0.iter() {
             let va = u64::from_le_bytes(*slot);
             if va == 0 {
                 break;

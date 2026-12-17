@@ -312,10 +312,7 @@ pub(crate) fn end_title(then: Box<dyn FnOnce() + Send>) {
 const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
 
 /// Starts `larp` again with `args` (after the title has suspended); the
-/// new process waits until this one has ended. It is started with the
-/// address randomization the game's process runs with (`crate::aslr`), so
-/// that it need not start itself once more for it; if that start fails, an
-/// ordinary one is made.
+/// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
@@ -332,20 +329,13 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
         )
     } != 0;
     let from = (me as usize).to_string();
-    let protected = if duplicated {
-        crate::aslr::spawn(&args, Some((RELAUNCHED_FROM, &from)), &[me])
-    } else {
-        crate::aslr::spawn(&args, None, &[])
-    };
-    let spawned = protected.map(drop).or_else(|_| {
-        std::env::current_exe().and_then(|exe| {
-            let mut command = std::process::Command::new(exe);
-            command.args(&args);
-            if duplicated {
-                command.env(RELAUNCHED_FROM, &from);
-            }
-            command.spawn().map(drop)
-        })
+    let spawned = std::env::current_exe().and_then(|exe| {
+        let mut command = std::process::Command::new(exe);
+        command.args(&args);
+        if duplicated {
+            command.env(RELAUNCHED_FROM, &from);
+        }
+        command.spawn().map(drop)
     });
     if let Err(e) = spawned {
         tracing::warn!(%e, "relaunch: failed, the title just ends");

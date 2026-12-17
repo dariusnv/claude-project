@@ -99,7 +99,6 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     larp_hle::runtime::use_game_priority();
     // What this PC lacks for a session, said in the log and on the screen.
     crate::startcheck::run();
-    larp_hle::aslr::report();
     // The driver's shader cache file of the game, before the device maps it.
     crate::drivercache::at_start(&cfg.cache_dir);
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.

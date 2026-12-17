@@ -38,8 +38,6 @@ const CO_E_NOTINITIALIZED: HRESULT = 0x8004_01F0_u32 as i32;
 /// no default processor), and for a mastering voice (no virtual client).
 const ENGINE_FLAGS: u32 = 0x2000 | 0x8000 | 0x1_0000;
 const MASTERING_FLAGS: u32 = 0x1_0000;
-/// `AudioCategory_GameEffects`, the default stream category.
-const GAME_EFFECTS: u32 = 6;
 
 type Out = *mut *mut c_void;
 /// A host object: its first field is its method table.
@@ -242,18 +240,6 @@ extern "system" fn mastering_voice(
             init(std::ptr::null(), 0);
         }
         hr = f(host, voice, channels, rate, flags, std::ptr::null(), effects, category);
-    }
-    if hr < 0 {
-        // The output's own channel count and rate, as a plain game stream.
-        let first = hr;
-        hr = f(host, voice, 0, 0, flags, std::ptr::null(), effects, GAME_EFFECTS);
-        tracing::warn!(
-            channels,
-            rate,
-            first = format_args!("{:#010x}", first as u32),
-            hr = format_args!("{:#010x}", hr as u32),
-            "videos' sound: the output refused the title's format; asked for its own"
-        );
     }
     hr
 }

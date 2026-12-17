@@ -2,9 +2,6 @@
 # SC_CLOSE), which the layer turns into the title's suspend and a clean exit; a plain WM_CLOSE (taskkill
 # without /F) is ignored. A game with no window of its own yet (the first start's compile), or one still
 # running after 15 s, is stopped. Other larp.exe processes (the owner's own game) are left alone.
-# Where Windows has address randomization off system-wide, the game is two larp.exe processes: the one
-# that was started, which only waits, and the one it started again, which has the window (larp_hle::aslr).
-# The window's process is closed; stopping the waiting one stops both.
 # Run: pwsh -NoProfile -File stop.ps1
 $exe = Join-Path (Split-Path $PSScriptRoot) 'experiment-bin\bin\larp.exe'
 $games = @(Get-Process larp -ErrorAction SilentlyContinue | Where-Object Path -eq $exe)

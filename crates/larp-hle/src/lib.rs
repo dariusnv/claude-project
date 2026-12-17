@@ -11,7 +11,6 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
-pub mod aslr;
 pub mod cheats;
 mod host;
 pub mod modules;
