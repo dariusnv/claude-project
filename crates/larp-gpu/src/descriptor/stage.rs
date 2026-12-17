@@ -206,8 +206,8 @@ struct Heap {
     next: Apart<AtomicU32>,
     /// The heap's table of raw view shifts (`super::host::write_shift`).
     shifts: Option<Arc<super::host::Shifts>>,
-    /// Slots given back.
-    free: Apart<Mutex<Vec<u32>>>,
+    /// Slots given back, handed out lowest first ([`FreeSlots`]).
+    free: Apart<Mutex<FreeSlots>>,
     /// Of each staging slot, the serial of the set of views of per-frame
     /// memory ([`FrameSet`]) that has it while the view there stands; 0:
     /// none (a slot of a kept view, a free one, or a view a change met).
@@ -222,6 +222,73 @@ struct Heap {
 unsafe impl Send for Heap {}
 // SAFETY: as above.
 unsafe impl Sync for Heap {}
+
+/// The staging slots given back ([`Staged`]'s drop, an ended set's), a bit
+/// per slot (set: free), handed out lowest first.
+///
+/// A plain list handed out the slots given back last first, in the order
+/// views ended: kept views end one at a time and the recording threads'
+/// sets end together. After a few frames every block a thread took held
+/// slots from all over the region, so the views one draw's tables name,
+/// made one after another on one thread, each lay on a descriptor cache
+/// line of its own. Lowest first, a block is the lowest free slots in
+/// ascending order: the runs a whole set gave back come back whole, and the
+/// live views stay packed at the low end of the region. Which free slot is
+/// handed out is free to choose: a slot is given back only once no list
+/// may name it ([`retire`]).
+struct FreeSlots {
+    bits: Box<[u64]>,
+    /// The free slots.
+    len: usize,
+    /// No word below this has a free slot.
+    low: usize,
+}
+
+impl FreeSlots {
+    fn new(slots: u32) -> Self {
+        FreeSlots { bits: vec![0; (slots as usize).div_ceil(64)].into_boxed_slice(), len: 0, low: usize::MAX }
+    }
+
+    fn put(&mut self, slot: u32) {
+        let (word, bit) = (slot as usize / 64, 1u64 << (slot % 64));
+        let w = &mut self.bits[word];
+        if *w & bit == 0 {
+            *w |= bit;
+            self.len += 1;
+            self.low = self.low.min(word);
+        }
+    }
+
+    fn extend(&mut self, slots: impl IntoIterator<Item = u32>) {
+        for slot in slots {
+            self.put(slot);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Takes the lowest `most` free slots (all if fewer) onto `into`, the
+    /// lowest last: popped, they come in ascending order.
+    fn take(&mut self, most: usize, into: &mut Vec<u32>) {
+        let from = into.len();
+        let mut word = self.low;
+        while into.len() - from < most && self.len > 0 {
+            let w = &mut self.bits[word];
+            while *w != 0 && into.len() - from < most {
+                into.push(word as u32 * 64 + w.trailing_zeros());
+                *w &= *w - 1;
+                self.len -= 1;
+            }
+            if *w == 0 {
+                word += 1;
+            }
+        }
+        self.low = if self.len == 0 { usize::MAX } else { word };
+        into[from..].reverse();
+    }
+}
 
 /// The region of the shader-visible view heap made first
 /// (`super::host::HostHeap::new`).
@@ -246,7 +313,7 @@ pub(crate) fn use_region(
         step: step as usize,
         next: Apart(AtomicU32::new(0)),
         shifts,
-        free: Apart(Mutex::new(Vec::new())),
+        free: Apart(Mutex::new(FreeSlots::new(slots))),
         base,
         slots,
         owner: (0..slots).map(|_| AtomicU64::new(0)).collect(),
@@ -300,7 +367,7 @@ impl Drop for Staged {
                 .try_with(|b| b.borrow_mut().as_mut().map(|b| b.push(self.slot)).is_some())
                 .unwrap_or(false);
             if !batched {
-                heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
+                heap.free.lock().unwrap_or_else(|e| e.into_inner()).put(self.slot);
             }
         }
         // A running submission may still read it.
@@ -2003,7 +2070,7 @@ impl Drop for Mine {
         // Only unused slots return immediately. The set's
         // own Drop retires its views after this free-list guard is gone.
         if !self.slots.is_empty() && let Some(heap) = heap() {
-            heap.free.lock().unwrap_or_else(|e| e.into_inner()).append(&mut self.slots);
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(self.slots.drain(..));
         }
     }
 }
@@ -2106,19 +2173,16 @@ impl Mine {
         if let Some(slot) = self.slots.pop() {
             return Some(slot);
         }
-        {
-            let mut free = heap.free.lock().unwrap_or_else(|e| e.into_inner());
-            let n = free.len().min(BLOCK as usize);
-            let at = free.len() - n;
-            self.slots.extend(free.drain(at..));
-        }
+        heap.free.lock().unwrap_or_else(|e| e.into_inner()).take(BLOCK as usize, &mut self.slots);
         if self.slots.is_empty() {
             let first = heap.next.fetch_add(BLOCK, Relaxed);
             if first.checked_add(BLOCK).is_none_or(|end| end > heap.slots) {
                 heap.next.fetch_sub(BLOCK, Relaxed);
                 return None;
             }
-            self.slots.extend(first..first + BLOCK);
+            // Popped from the end: handed out ascending, as
+            // [`FreeSlots::take`] leaves them.
+            self.slots.extend((first..first + BLOCK).rev());
         }
         self.slots.pop()
     }
