@@ -20,6 +20,7 @@ larp-shader = { path = "crates/larp-shader" }
 larp-formats = { path = "crates/larp-formats" }
 larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
+larp-deflate = { path = "crates/larp-deflate" }
 
 # External crates
 anyhow = "1.0.104"
