@@ -220,7 +220,6 @@ fn gate_pending(queue: &ID3D12CommandQueue) {
     use std::sync::atomic::Ordering::Release;
     let key = queue.as_raw() as usize;
     let mut done = Vec::new();
-    let mut by_cpu = Vec::new();
     {
         let mut p = paging();
         let mut i = 0;
@@ -240,8 +239,6 @@ fn gate_pending(queue: &ID3D12CommandQueue) {
                 // SAFETY: a live queue and fence; in its turn with the queue's other calls.
                 if unsafe { crate::calls::wait(queue, &e.fence, e.value, "a queue could not be made to wait for paging") }.is_ok() {
                     e.waited.push(key);
-                } else {
-                    by_cpu.push((e.fence.clone(), e.value));
                 }
             }
             i += 1;
@@ -250,11 +247,4 @@ fn gate_pending(queue: &ID3D12CommandQueue) {
     }
     // (Released outside the lock.)
     drop(done);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    for (fence, value) in by_cpu {
-        // SAFETY: plain queries of a live fence.
-        while unsafe { fence.GetCompletedValue() } < value && std::time::Instant::now() < until {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    }
 }

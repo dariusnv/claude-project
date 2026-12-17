@@ -1160,12 +1160,6 @@ fn make_feature(
     })
 }
 
-/// What a Super Resolution feature for `output` takes of the card's
-/// memory, about: asked of the card before one is made as a spare.
-fn super_bytes(output: [u32; 2]) -> u64 {
-    u64::from(output[0]) * u64::from(output[1]) * 48
-}
-
 /// The `dlss_reactive_mask` option is off ([`ask_reactive`]).
 static REACTIVE_OFF: AtomicBool = AtomicBool::new(false);
 
@@ -1283,7 +1277,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mut guides = crate::rr::ready(list, &crate::rr::Dispatch {
             depth: title.0,
             render,
-            output: upscale,
             planes: [read(desc, 0x19C), read(desc, 0x1A0)],
             fov: read(desc, 0x1A4),
             depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
@@ -1388,14 +1381,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     return None;
                 };
                 match slot.replace(made.clone()) {
-                    Some(old) if old.kind != kind && crate::rr::keeps_spare(0) => gone.extend(spare.replace(old)),
+                    Some(old) if old.kind != kind => gone.extend(spare.replace(old)),
                     Some(old) => gone.push(old),
                     None => {}
                 }
                 let spare_fits = |f: &Feature| {
                     f.kind == Kind::Super && f.quality == quality && f.output == upscale && render[0] <= f.render[0] && render[1] <= f.render[1]
                 };
-                kind == Kind::Reconstruction && !spare.as_deref().is_some_and(spare_fits) && crate::rr::keeps_spare(super_bytes(upscale))
+                kind == Kind::Reconstruction && !spare.as_deref().is_some_and(spare_fits)
             };
             // Super Resolution's made beside Ray Reconstruction's, in the
             // frame that makes the one anyway. The list holds it from here:
@@ -1548,8 +1541,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
-        if feature.kind == Kind::Reconstruction {
-            crate::rr::evaluated(result, succeeded(result));
+        if feature.kind == Kind::Reconstruction && !succeeded(result) {
+            crate::rr::evaluated(result);
         }
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));

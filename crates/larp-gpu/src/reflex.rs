@@ -61,7 +61,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use windows::core::Interface;
 
@@ -161,9 +161,6 @@ pub(crate) fn asked_name() -> &'static str {
 /// generated frame adds a frame of latency, which Reflex's shorter queue
 /// takes back, as NVIDIA requires of frame generation).
 fn wanted_now() -> u8 {
-    if TRIPPED.load(Relaxed) {
-        return Mode::Off as u8;
-    }
     let wanted = WANTED.load(Relaxed);
     if wanted == Mode::Off as u8 && crate::dlssfg::asked() { Mode::On as u8 } else { wanted }
 }
@@ -327,36 +324,12 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
     unsafe { (api.marker)(api.device as *mut c_void, &mut marker) };
 }
 
-/// A driver's sleep longer than this is one that held the frames.
-const SLEEP_LONG: std::time::Duration = std::time::Duration::from_millis(250);
-/// So many long sleeps in a row turn the mode off for the rest of the run.
-const SLEEPS_LONG: u32 = 3;
-/// The long sleeps in a row so far (only the update thread sleeps), and whether they turned
-/// the mode off ([`wanted_now`] then answers off, whatever is asked).
-static LONG_RUN: AtomicU32 = AtomicU32::new(0);
-static TRIPPED: AtomicBool = AtomicBool::new(false);
-
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
-///
-/// The sleep is the driver's to end. One that does not (after a switch away from the window, a
-/// mode change, a driver fault) holds every tick: the game runs at under 4 frames a second
-/// with nothing in the layer to end it. Three sleeps in a row over 250 ms turn the low latency
-/// mode off for the rest of the run.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
-    let before = std::time::Instant::now();
     // SAFETY: the host device.
     unsafe { (api.sleep)(api.device as *mut c_void) };
-    if before.elapsed() <= SLEEP_LONG {
-        LONG_RUN.store(0, Relaxed);
-    } else if LONG_RUN.fetch_add(1, Relaxed) + 1 >= SLEEPS_LONG && !TRIPPED.swap(true, Relaxed) {
-        tracing::warn!(
-            "Reflex: the driver's sleep before the game tick lasted over {} ms {SLEEPS_LONG} times in a row; the low \
-             latency mode is off for the rest of the run",
-            SLEEP_LONG.as_millis()
-        );
-    }
     let frame = number();
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);

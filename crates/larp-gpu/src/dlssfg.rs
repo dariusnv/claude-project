@@ -106,10 +106,6 @@ const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_
 /// buffer reads them.
 const PICTURE_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_SOURCE;
 
-/// A generation that fails this many times in a row is given up for the
-/// run.
-const FAILURES_TO_GIVE_UP: u32 = 8;
-
 /// A longer time than this between two of the title's presents is a halt
 /// (a loading screen, a hitch): nothing is generated across it.
 const HALT: Duration = Duration::from_millis(100);
@@ -778,7 +774,6 @@ struct Presenting {
     /// The next evaluation starts anew: the frame before it was not given
     /// to the feature.
     anew: bool,
-    failures: u32,
     /// The first generated picture of the title's last frame, until the card
     /// has made it ([`Anchor`]). The pictures that wait are shown at their
     /// steps from the present put off by the generation's time: the first
@@ -877,7 +872,6 @@ impl Presenting {
             each: 0,
             earlier: None,
             anew: true,
-            failures: 0,
             anchor: None,
             generation: Duration::ZERO,
             pace,
@@ -1157,9 +1151,6 @@ enum Ahead {
 
 static AHEAD: Mutex<Option<Ahead>> = Mutex::new(None);
 
-/// The longest the card is waited for to run the list a feature is made on.
-const AHEAD_WAIT: Duration = Duration::from_secs(20);
-
 /// The feature for `wanted` once it has been made. Until then its making is
 /// begun, on a thread and a list of its own, unless one is under way:
 /// NGX's creation takes long enough that the title's present, which made
@@ -1203,17 +1194,10 @@ fn made_on_own_list(made: Made) -> Option<Arc<NgxFeature>> {
     let own = host.new_list().ok()?;
     let feature = make_ngx(own.own(), made);
     own.close();
-    let (number, _) = host.fly_own(&own, std::iter::empty());
-    let began = Instant::now();
-    while crate::host::finished() < number {
-        if began.elapsed() > AHEAD_WAIT {
-            tracing::warn!("DLSS frame generation: the list the feature was made on did not run in {AHEAD_WAIT:?}");
-            // Neither may go while the list may still run.
-            std::mem::forget((own, feature));
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let (_, value) = host.fly_own(&own, std::iter::empty());
+    // SAFETY: the host's graphics fence; no event: returns once it reaches
+    // the value behind the list.
+    unsafe { host.graphics_fence().SetEventOnCompletion(value, HANDLE::default()) }.ok()?;
     feature.map(Arc::new)
 }
 
@@ -1605,10 +1589,6 @@ pub(crate) fn present(
                     "DLSS frame generation: an evaluation returned {result:#x}; the frame is presented as it is (said once)"
                 );
             }
-            p.failures += 1;
-            if p.failures >= FAILURES_TO_GIVE_UP {
-                give_up(format_args!("{FAILURES_TO_GIVE_UP} evaluations failed in a row, the last with {result:#x}"));
-            }
         }
         p.anew = true;
         p.earlier = None;
@@ -1616,7 +1596,6 @@ pub(crate) fn present(
         p.show(host, Shown::Kept);
         return true;
     }
-    p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
     if late {

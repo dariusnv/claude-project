@@ -19,14 +19,14 @@
 //! It answers a dispatch only while all of this holds: the option is on,
 //! NGX offers the feature (its model `nvngx_dlssd.dll` in DLSS's model
 //! folder), the title traces rays ([`crate::rt::lately`]), its upscaler
-//! context is HDR, the card has the room, the title's camera is read and
+//! context is HDR, the title's camera is read and
 //! agrees with the dispatch, and the G-buffer was drawn again since the
 //! last dispatch and is in a layout shaders read at this one. A dispatch
 //! without fresh guides takes the last ones for up to [`STALE_MOST`]
 //! dispatches, then Super Resolution answers for [`PAUSE_FRAMES`] frames
 //! (`crate::dlss` keeps that feature beside this one). A guides pass that
-//! cannot be made, a creation NGX refuses, or [`GIVE_UP_AFTER`] evaluations it
-//! refuses in a row, end it for the run. Off, or where NGX does not offer it, the title's setting of its
+//! cannot be made, or a creation or evaluation NGX refuses, ends it for the
+//! run. Off, or where NGX does not offer it, the title's setting of its
 //! targets pays one length test and nothing else runs.
 //!
 //! After `presentation/upscale/rr.rs`, `rr/camera.rs`, `rr/guides.rs` and
@@ -137,22 +137,6 @@ fn end_for_the_run(why: std::fmt::Arguments) {
 
 fn held<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// What the feature and its guides take of the card's memory, about.
-const MODEL_BYTES_PER_PIXEL: u64 = 70;
-/// What the card keeps free beside it.
-const RESERVE: u64 = 512 << 20;
-
-fn footprint(render: [u32; 2], output: [u32; 2]) -> u64 {
-    let pixels = |s: [u32; 2]| u64::from(s[0]) * u64::from(s[1]);
-    pixels(render) * 8 * 3 + pixels(output) * MODEL_BYTES_PER_PIXEL
-}
-
-/// Whether the card has `bytes` and the reserve to spare (yes while its
-/// figures are unknown).
-pub(crate) fn keeps_spare(bytes: u64) -> bool {
-    crate::cardmem::figures().is_none_or(|f| f.budget.saturating_sub(f.used) >= bytes.saturating_add(RESERVE))
 }
 
 // ---------------------------------------------------------------------------
@@ -746,7 +730,6 @@ pub(crate) struct Dispatch {
     /// The title's depth target.
     pub(crate) depth: This,
     pub(crate) render: [u32; 2],
-    pub(crate) output: [u32; 2],
     /// `cameraNear`, `cameraFar`, `cameraFovAngleVertical`.
     pub(crate) planes: [f32; 2],
     pub(crate) fov: f32,
@@ -779,9 +762,6 @@ pub(crate) fn ready(list: &HostList, d: &Dispatch) -> Option<Ready> {
     }
     let now = crate::frame::current();
     if held(&FOLLOW).waits(now) {
-        return None;
-    }
-    if !d.running && !keeps_spare(footprint(d.render, d.output)) {
         return None;
     }
     let camera = crate::dlssfg::camera_now().and_then(|c| matrices(&c, d.planes, d.fov, d.depth_inverted));
@@ -834,30 +814,9 @@ pub(crate) fn answering() -> Option<[u32; 2]> {
     held(&GUIDES).as_ref().map(|g| g.render).filter(|r| !r.contains(&0))
 }
 
-/// Evaluations NGX refused in a row after which the feature ends for the run (larpcity #189,
-/// `GIVE_UP_AFTER`): one refusal can be of the moment (a size or a device state in change),
-/// and ended the feature until the next start; a feature that refuses every frame is given
-/// up within a third of a second.
-const GIVE_UP_AFTER: u32 = 30;
-
-/// An evaluation of the feature came back with `result`; `ok`: NGX took it. A refused one is
-/// answered by the frame's own colour (`crate::dlss`), and the next is asked with a reset.
-pub(crate) fn evaluated(result: u32, ok: bool) {
-    static REFUSED: AtomicU32 = AtomicU32::new(0);
-    if ok {
-        REFUSED.store(0, Relaxed);
-        return;
-    }
-    let n = REFUSED.fetch_add(1, Relaxed) + 1;
-    if n >= GIVE_UP_AFTER {
-        end_for_the_run(format_args!("NGX refused {n} evaluations in a row (the last {result:#x})"));
-    } else if n == 1 {
-        tracing::warn!(
-            result = format_args!("{result:#x}"),
-            "DLSS Ray Reconstruction: NGX refused an evaluation; asked again at the next frame, {GIVE_UP_AFTER} \
-             in a row end it for the run"
-        );
-    }
+/// NGX refused an evaluation of the feature.
+pub(crate) fn evaluated(result: u32) {
+    end_for_the_run(format_args!("NGX refused an evaluation ({result:#x})"));
 }
 
 /// NGX would not make the feature.
