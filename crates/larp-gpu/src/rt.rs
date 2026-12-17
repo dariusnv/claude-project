@@ -1801,7 +1801,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else {
         return;
     };
-    let count = u64::from(count.min(4096));
+    let count = u64::from(count);
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
     // (Up to 16 of them in place, as most calls have.)
@@ -1947,7 +1947,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8) {
     };
     let mut jobs = Vec::new();
     // (the description's index, its address, its destination)
-    let dests: Vec<(u64, u64, u64)> = (0..u64::from(count.min(4096)))
+    let dests: Vec<(u64, u64, u64)> = (0..u64::from(count))
         .filter_map(|i| {
             let d = descs as u64 + i * 48;
             read::<u64>(d).filter(|&a| a != 0).map(|dest| (i, d, dest))
@@ -2174,7 +2174,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         return Some(job);
     }
     let mut copies = Vec::new();
-    for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
+    for i in 0..u64::from(count) {
         match geometry(at + i * 56, &mut copies) {
             Some((g, decode, positions, transform)) => {
                 if let Some((source, triangles, swap)) = decode {
@@ -2249,10 +2249,6 @@ fn vertex_bytes(format: u32) -> u64 {
         _ => 2,
     }
 }
-
-/// Geometries of one bottom level the host builds and sizes at most (the rest of a longer
-/// list are not built).
-const MOST_GEOMETRIES: u32 = 1 << 16;
 
 /// The 24-byte D3D12 inputs at `at` (type, flags, count, layout, pointer) as the host takes
 /// them: the level, the D3D12 build flags (the title's bits above them dropped), the count, the
@@ -2469,7 +2465,7 @@ pub(crate) fn prebuild(inputs: u64) -> Option<[u64; 3]> {
     let sized = header(inputs).and_then(|h| {
         let mut geometries = Vec::new();
         if !h.top {
-            for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
+            for i in 0..u64::from(h.count) {
                 geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
             }
         }
