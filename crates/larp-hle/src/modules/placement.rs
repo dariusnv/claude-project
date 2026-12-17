@@ -20,6 +20,13 @@
 //! kept ([`SetThreadPriority`]; from fablinoo/kelvaroq@0.3.1-test.46,
 //! `crates/kelvaroq-hle/src/modules/system/placement.rs` `given_priority`,
 //! GPL-3.0-or-later, the Kelvaroq contributors).
+//!
+//! At its start the title turns the host's wake boost off for its whole
+//! process (`SetProcessPriorityBoost(process, TRUE)`, its only call of it),
+//! so every thread woken from a wait, the layer's too, waited its turn at
+//! its base priority. The call is answered done and not passed on
+//! ([`SetProcessPriorityBoost`]; from TrustNo1/Darner@31fd6961,
+//! GPL-3.0-or-later).
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
@@ -93,6 +100,13 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     super::realtime::apply(thread, given, || set(thread, given))
 }
 
+/// The title's call turning the process's wake boost off: answered done,
+/// and the boost every Windows process starts with is kept (the module's
+/// text).
+pub extern "system" fn SetProcessPriorityBoost(_process: *mut c_void, _disable: i32) -> i32 {
+    1
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         dlls: &[
@@ -105,6 +119,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(SetThreadGroupAffinity),
             hle_export!(SetThreadAffinityMask),
             hle_export!(SetThreadPriority),
+            hle_export!(SetProcessPriorityBoost),
         ],
     }
 }
