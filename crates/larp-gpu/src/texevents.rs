@@ -2134,7 +2134,16 @@ struct Lingering {
     hosted: Arc<Hosted>,
 }
 
-static LINGER: Mutex<Vec<Lingering>> = Mutex::new(Vec::new());
+static LINGER: Mutex<Linger> = Mutex::new(Linger { all: Vec::new(), first_frame: u64::MAX, first_stamp: u64::MAX });
+
+/// [`LINGER`]'s entries, with the earliest frame an unstamped one is
+/// stamped at and the earliest stamp: a call before both has nothing to
+/// stamp or end and skips the walk.
+struct Linger {
+    all: Vec<Lingering>,
+    first_frame: u64,
+    first_stamp: u64,
+}
 static LINGERING: AtomicU64 = AtomicU64::new(0);
 
 /// Frames a slot keeps a released texture before its stamp: the title's
@@ -2158,12 +2167,11 @@ const LINGER_FRAMES: u64 = 3;
 /// could be on the card when the slot was made null, and a draw read a
 /// null slot (a black or stale flash on streamed textures).
 pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>) {
-    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push(Lingering {
-        since: crate::frame::current(),
-        stamp: 0,
-        handle,
-        hosted,
-    });
+    let since = crate::frame::current();
+    let mut l = LINGER.lock().unwrap_or_else(|e| e.into_inner());
+    l.all.push(Lingering { since, stamp: 0, handle, hosted });
+    l.first_frame = l.first_frame.min(since + LINGER_FRAMES);
+    drop(l);
     LINGERING.fetch_add(1, Relaxed);
 }
 
@@ -2182,10 +2190,15 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
     {
-        let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
+        let mut l = LINGER.lock().unwrap_or_else(|e| e.into_inner());
+        if frame < l.first_frame && finished < l.first_stamp {
+            return Vec::new();
+        }
         // A freed slot held on it stays until its hold ends ([`freed_held`]).
         let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed);
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
+        let (mut first_frame, mut first_stamp) = (u64::MAX, u64::MAX);
+        let all = &mut l.all;
         let mut i = 0;
         while i < all.len() {
             let one = &mut all[i];
@@ -2194,6 +2207,9 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
             if one.stamp == 0 {
                 if one.since + LINGER_FRAMES <= frame {
                     one.stamp = started;
+                    first_stamp = first_stamp.min(started);
+                } else {
+                    first_frame = first_frame.min(one.since + LINGER_FRAMES);
                 }
                 i += 1;
                 continue;
@@ -2205,9 +2221,11 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
                 let Lingering { handle, hosted, .. } = all.swap_remove(i);
                 over.push((handle, hosted));
             } else {
+                first_stamp = first_stamp.min(one.stamp);
                 i += 1;
             }
         }
+        (l.first_frame, l.first_stamp) = (first_frame, first_stamp);
     }
     drop(holding);
     if over.is_empty() {
