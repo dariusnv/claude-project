@@ -729,20 +729,51 @@ impl Module {
     /// +0.0 (`fadd`, no fast-math flags). A zero factor, or a denormal one
     /// that the compare and the multiply both flush, gives `±0 + +0 = +0`;
     /// any other gives a product that cannot be zero, unchanged by the add.
+    ///
+    /// By a normal constant `k` of at most 1 in magnitude (where the product can
+    /// underflow, and the sum would make its `-0.0` a `+0.0`), it is the other
+    /// factor's zero made `+0.0` first, times `k`: `(x + 0.0) * k`, or
+    /// `(0.0 - x) * -k` for a negative `k`. A zero or flushed `x` gives `+0.0`
+    /// times a positive constant, `+0.0`; any other `x` is unchanged by the add
+    /// (or exactly negated), so the product is `x * k`'s own, an underflow's
+    /// `-0.0` and NaNs included. One add, shared by the guards of `x` in a
+    /// block, for a compare and a select.
     fn add_zero_to_legacy_muls(&mut self) {
         let reached = self.reached();
         for b in (0..self.blocks.len()).filter(|&b| reached[b]) {
+            let mut zeroed: FxHashMap<(V, bool), V> = FxHashMap::default();
+            let mut body = Vec::with_capacity(self.blocks[b].body.len());
             for n in 0..self.blocks[b].body.len() {
                 let i = self.blocks[b].body[n];
                 if let Op::Select(c, t, f) = self.insts[i as usize].op
                     && matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float)
-                    && let Some((_, k, true)) = self.match_legacy_mul_select(c, t, f)
-                    && self.float_k(k).is_some_and(|k| k.is_normal() && k.abs() > 1.0)
+                    && let Some((x, k, true)) = self.match_legacy_mul_select(c, t, f)
+                    && let Some(kv) = self.float_k(k).filter(|k| k.is_normal())
                     && self.fold_legacy_mul_select(c, t, f).is_none()
                 {
-                    self.insts[i as usize].op = Op::Bin(Bin::Add, f, t);
+                    if kv.abs() > 1.0 {
+                        self.insts[i as usize].op = Op::Bin(Bin::Add, f, t);
+                    } else {
+                        let ty = self.insts[i as usize].ty;
+                        let negative = kv < 0.0;
+                        let z = match zeroed.get(&(x, negative)) {
+                            Some(&z) => z,
+                            None => {
+                                let id = self.insts.len() as u32;
+                                let op = if negative { Op::Bin(Bin::Sub, t, x) } else { Op::Bin(Bin::Add, x, t) };
+                                self.insts.push(Inst { ty, op });
+                                body.push(id);
+                                zeroed.insert((x, negative), V::Inst(id));
+                                V::Inst(id)
+                            }
+                        };
+                        let k = if negative { self.f32((-kv).to_bits()) } else { k };
+                        self.insts[i as usize].op = Op::Bin(Bin::Mul, z, k);
+                    }
                 }
+                body.push(i);
             }
+            self.blocks[b].body = body;
         }
     }
 
