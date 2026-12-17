@@ -73,13 +73,6 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::host::HostList;
 use crate::resource::HostTexture;
 
-macro_rules! once {
-    ($($arg:tt)*) => {{
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!($($arg)*));
-    }};
-}
-
 /// A readback buffer of the layer's, mapped from its making to its
 /// release.
 struct Block {
@@ -111,8 +104,7 @@ impl Block {
                 &mut buffer,
             )
         };
-        if let Err(e) = made {
-            once!(error = %e, size, "readback buffers: none could be made for a texture the card writes and the CPU reads");
+        if made.is_err() {
             return None;
         }
         let buffer = buffer?;
@@ -209,15 +201,6 @@ fn make_kept(resource: usize) -> Result<usize, &'static str> {
     let host = crate::host::host().ok_or("no host")?;
     // SAFETY: a live texture.
     let d = unsafe { copy.texture.GetDesc() };
-    let parts = u32::from(d.MipLevels).max(1)
-        * if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
-    if parts > 1 {
-        once!(
-            ?desc,
-            parts,
-            "a texture the card writes and the CPU reads has more than one subresource: its first alone is copied"
-        );
-    }
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut rows = 0u32;
     let mut total = 0u64;
@@ -242,22 +225,6 @@ fn make_kept(resource: usize) -> Result<usize, &'static str> {
     let total = total.max(
         u64::from(footprint.Footprint.RowPitch) * u64::from(rows) * u64::from(footprint.Footprint.Depth.max(1)),
     );
-    // The readers find texels in the console's plain layout, rows at its
-    // pitch of level 0: the buffer's rows must be at the same.
-    let console = crate::resource::texture_layout(&desc).and_then(|texture| {
-        let plane = texture.planes.first()?;
-        let mip = plane.layout.mips.first()?;
-        Some((plane.layout.desc.swizzle.0 == 0, u64::from(mip.pitch) * u64::from(plane.layout.desc.element_bytes)))
-    });
-    if console != Some((true, u64::from(footprint.Footprint.RowPitch))) {
-        once!(
-            ?desc,
-            ?console,
-            buffer = footprint.Footprint.RowPitch,
-            "a texture the card writes and the CPU reads is not in the plain layout with rows at its buffer's pitch \
-             (console: plain, row pitch): its readers find texels elsewhere than the console's"
-        );
-    }
     let block = Block::make(total).ok_or("no read-back buffer")?;
     let k = Arc::new(Kept {
         buffer: block.buffer,
@@ -423,12 +390,10 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     if footprint.Footprint.RowPitch == 0 || rows == 0 {
         return Err("no copyable footprint of the item's level");
     }
-    // Rows in order at the item's pitch, which its getter reads with; a
-    // pitch the host's copy cannot write is logged, and the host's is kept.
+    // Rows in order at the item's pitch, which its getter reads with; for a
+    // pitch the host's copy cannot write, the host's is kept.
     if pitch >= footprint.Footprint.RowPitch && pitch.is_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) {
         footprint.Footprint.RowPitch = pitch;
-    } else {
-        once!(pitch, host = footprint.Footprint.RowPitch, "a readback item's row pitch is not one the host's copy can write: its block's rows are at the host's");
     }
     let bytes = u64::from(footprint.Footprint.RowPitch) * u64::from(rows) * u64::from(footprint.Footprint.Depth.max(1));
     let block = Block::make(bytes.max(u64::from(size))).ok_or("no read-back buffer")?;
@@ -447,9 +412,7 @@ pub fn item_copy(list: usize, block: usize) -> bool {
     let Some((buffer, resource, subresource, footprint)) = found else {
         return false;
     };
-    if !crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint) {
-        once!(resource, "a readback item's copy into its block was not recorded");
-    }
+    crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint);
     true
 }
 

@@ -46,13 +46,6 @@ use crate::resource::HostTexture;
 pub mod buffers;
 pub(crate) mod readbacks;
 
-macro_rules! once {
-    ($($arg:tt)*) => {{
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!($($arg)*));
-    }};
-}
-
 /// Whether host state `state` writes the texture: render target,
 /// unordered access, depth write, copy or resolve destination.
 pub(crate) fn writes(state: u32) -> bool {
@@ -147,28 +140,9 @@ pub(crate) fn mapped(
         usize::from_le_bytes(begin)
     };
     if offset != 0 {
-        once!(
-            resource = resource as usize,
-            offset,
-            "a read Map of a texture the card writes adds an offset to its answer: answered with title memory, \
-             which holds no copy of the card's"
-        );
         return None;
     }
-    match buffers::texture_buffer(resource as usize) {
-        Ok(address) => {
-            Some(address as *mut u8)
-        }
-        Err(why) => {
-            once!(
-                resource = resource as usize,
-                why,
-                "a read Map of a texture the card writes has no readback buffer: answered with title memory, which \
-                 holds no copy of the card's"
-            );
-            None
-        }
-    }
+    buffers::texture_buffer(resource as usize).ok().map(|address| address as *mut u8)
 }
 
 // ----- The copies -----

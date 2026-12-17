@@ -35,13 +35,6 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::host::{Host, HostList};
 use crate::shadow::{Shadow, joined};
 
-macro_rules! once {
-    ($($arg:tt)*) => {{
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!($($arg)*));
-    }};
-}
-
 /// A readback object.
 pub(crate) struct Readback {
     pub(crate) start: usize,
@@ -140,15 +133,12 @@ impl Readback {
     /// snapshot under the `seq` seqlock ([`Self::try_snapshot`]), so a
     /// landing meanwhile neither has bytes from before it sent up over what
     /// the card wrote nor leaves them for the next close to take for a CPU
-    /// write. A try that met a landing (a short copy on the completion
-    /// thread) is made again; after [`Self::TRIES`] of them the last read
-    /// goes up as it is and the next close sends the object again.
+    /// write. Where the try met a landing (a short copy on the completion
+    /// thread), the read goes up as it is and the next close sends the
+    /// object again.
     fn snapshot_upload(&self, out: &mut Vec<u8>) {
-        for _ in 0..Self::TRIES {
-            if self.try_snapshot(out) {
-                return;
-            }
-            std::thread::yield_now();
+        if self.try_snapshot(out) {
+            return;
         }
         self.resend.store(true, Ordering::Release);
         if !read_object(self, out) {
@@ -156,8 +146,6 @@ impl Readback {
         }
         self.finish_upload(out);
     }
-
-    const TRIES: usize = 8;
 
     /// Reads its title memory under the `seq` seqlock and compares it with
     /// `self.left` only if `seq` remained unchanged and even across both the
@@ -450,7 +438,6 @@ pub(crate) fn land(backs: Vec<Back>) {
         // SAFETY: our read-back buffer, written by the submission that has
         // run; the range lies inside it.
         if unsafe { c.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
-            once!("a readback object's read-back buffer could not be mapped: not written");
             continue;
         }
         rb.begin_land();

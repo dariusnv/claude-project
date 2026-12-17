@@ -674,9 +674,7 @@ impl Hosted {
 
     /// The texture, made now if none needed it before (`by`: who asks; one
     /// that asks while another makes it waits for that one's). `None`:
-    /// the host had no memory for it, and has none at any later ask; or
-    /// no allocator was made for it yet (`crate::texheap::allocator_ready`),
-    /// which is not kept: a later ask makes it again.
+    /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self) -> Option<&ID3D12Resource> {
         if let Some(made) = self.made.get() {
             return made.as_ref().map(|(texture, _)| texture);
@@ -689,14 +687,7 @@ impl Hosted {
         // From here on none is made early.
         let made = match self.early.close() {
             Some(made) => Some(made),
-            None => {
-                let was = crate::texheap::allocator_ready();
-                let made = self.make_texture();
-                if made.is_none() && !(was && crate::texheap::allocator_ready()) {
-                    return None;
-                }
-                made
-            }
+            None => self.make_texture(),
         };
         self.made.get_or_init(|| made).as_ref().map(|(texture, _)| texture)
     }

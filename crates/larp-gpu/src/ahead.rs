@@ -1,7 +1,6 @@
 //! One thread, `larp-gpu-ahead`, that makes GPU memory before a thread that
-//! must not wait needs it, lets go of memory whose release waits in the
-//! driver, and samples the host's RAM off the threads that hold the
-//! layer's locks.
+//! must not wait needs it, and lets go of memory whose release waits in the
+//! driver.
 //!
 //! A caller only asks ([`want`]): it notes the time of its ask and unparks
 //! the thread. No lock is taken and no thread is spawned, so it may ask under
@@ -52,15 +51,13 @@ pub(crate) enum Step {
     More,
     /// Not allowed now (a budget refusal): run again after [`LATER`].
     Later,
-    /// A driver call failed (or the job panicked): run again after
-    /// [`BACK_OFF`].
+    /// A driver call failed (or the job panicked): run again at its next
+    /// ask.
     Failed,
 }
 
 /// How long a job waits after `Step::Later`.
 const LATER: Duration = Duration::from_millis(100);
-/// How long a job waits after `Step::Failed`.
-const BACK_OFF: Duration = Duration::from_secs(1);
 /// An ask older than this goes before the priority order (the oldest
 /// first), so that no job waits for good behind others asked again and again.
 const OVERDUE_MS: u64 = 250;
@@ -150,8 +147,8 @@ enum Pick {
     Sleep,
 }
 
-/// Which job runs: among the jobs asked whose `Failed` back-off is over and
-/// whose `Later` back-off is over (or that are urgent), an overdue one (the
+/// Which job runs: among the jobs asked whose `Later` back-off is over (or
+/// that are urgent), an overdue one (the
 /// oldest ask first, then by priority), else the first by priority. With
 /// none ready, sleep until the earliest of the asked jobs is, or until an
 /// ask.
@@ -159,14 +156,11 @@ fn next_job(
     asked: &[u64; N],
     urgent: u32,
     later_until: &[Option<Instant>; N],
-    failed_until: &[Option<Instant>; N],
     now: Instant,
     now_ms: u64,
 ) -> Pick {
     let ready = |i: usize| {
-        asked[i] != 0
-            && failed_until[i].is_none_or(|t| now >= t)
-            && (later_until[i].is_none_or(|t| now >= t) || urgent & (1 << i) != 0)
+        asked[i] != 0 && (later_until[i].is_none_or(|t| now >= t) || urgent & (1 << i) != 0)
     };
     let overdue = (0..N)
         .filter(|&i| ready(i) && now_ms.saturating_sub(asked[i]) >= OVERDUE_MS)
@@ -174,15 +168,9 @@ fn next_job(
     if let Some(i) = overdue.or_else(|| (0..N).find(|&i| ready(i))) {
         return Pick::Run(i);
     }
-    // When each asked job is ready: its `Failed` back-off, and its `Later`
-    // one unless urgent, whichever ends last.
-    let ready_at = |i: usize| {
-        let later = if urgent & (1 << i) != 0 { None } else { later_until[i] };
-        match (failed_until[i], later) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        }
-    };
+    // When each asked job is ready: at the end of its `Later` back-off
+    // unless urgent.
+    let ready_at = |i: usize| if urgent & (1 << i) != 0 { None } else { later_until[i] };
     match (0..N).filter(|&i| asked[i] != 0).filter_map(ready_at).min() {
         Some(t) => Pick::SleepUntil(t),
         None => Pick::Sleep,
@@ -197,13 +185,11 @@ fn rearm(i: usize) {
 
 fn run() {
     let mut later_until = [None::<Instant>; N];
-    let mut failed_until = [None::<Instant>; N];
-    let mut failures = [0u32; N];
     let mut warmed = false;
     loop {
         let now = Instant::now();
         let asked: [u64; N] = std::array::from_fn(|i| PENDING[i].load(Acquire));
-        let i = match next_job(&asked, URGENT.load(Acquire), &later_until, &failed_until, now, now_ms()) {
+        let i = match next_job(&asked, URGENT.load(Acquire), &later_until, now, now_ms()) {
             Pick::Run(i) => i,
             // Idle the first time: the pipeline of the dispatch split, made
             // before a recording thread needs it.
@@ -225,31 +211,17 @@ fn run() {
         URGENT.fetch_and(!(1 << i), AcqRel);
         let step = catch_unwind(AssertUnwindSafe(JOBS[i].1)).unwrap_or(Step::Failed);
         match step {
-            Step::Done => {
-                (later_until[i], failed_until[i]) = (None, None);
-                failures[i] = 0;
-            }
+            // A failed job runs again at its next ask.
+            Step::Done | Step::Failed => later_until[i] = None,
             Step::More => {
                 later_until[i] = None;
-                failures[i] = 0;
                 rearm(i);
             }
             Step::Later => {
                 later_until[i] = Some(Instant::now() + LATER);
                 rearm(i);
             }
-            Step::Failed => {
-                failed_until[i] = Some(Instant::now() + BACK_OFF);
-                // Tried again after the back-off, a few times; then only a new ask tries again.
-                failures[i] += 1;
-                if failures[i] < RETRIES {
-                    rearm(i);
-                }
-            }
         }
     }
 }
-
-/// How many times in a row a failed job is tried again with no new ask.
-const RETRIES: u32 = 3;
 
