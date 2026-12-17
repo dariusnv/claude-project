@@ -1277,6 +1277,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         }
         return true;
     }
+    list.pass(crate::gpuprof::GAME_COPIES);
     from.refresh(list, src, len);
     to.refresh(list, dst, len);
     to.gpu_writes(list, dst, len);
@@ -1367,6 +1368,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         if to.as_raw() == from.as_raw() || unlike(dst, src) {
             return;
         }
+        list.pass(crate::gpuprof::GAME_COPIES);
         uses(list, dst, COPY_DEST);
         uses(list, src, COPY_SOURCE);
         crate::texture::host_written(dst);
@@ -1417,6 +1419,7 @@ extern "system" fn copy_texture_region(
     }) else {
         return;
     };
+    list.pass(crate::gpuprof::GAME_COPIES);
     let Some(to) = crate::resource::host_resource(dst.resource) else {
         // Texture to buffer: a read back. The list copies the texels
         // into a host buffer of ours; once it has run they go to the
@@ -1663,6 +1666,7 @@ pub(crate) fn copy_into_block(
     let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
         return false;
     };
+    list.pass(crate::gpuprof::GAME_COPIES);
     uses(list, resource, COPY_SOURCE);
     // (A texture of the layer's own is taken to the state by `uses`.)
     let around = if copy.rest().is_some() {
@@ -1785,6 +1789,7 @@ extern "system" fn resolve(
                 return;
             }
         };
+        list.pass(crate::gpuprof::GAME_RESOLVES);
         uses(list, dst, RESOLVE_DEST);
         uses(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
@@ -1871,6 +1876,7 @@ extern "system" fn clear_rtv(
     let rects = whole_clear(texture, rects);
     const RENDER_TARGET: u32 = 0x4;
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
+    list.pass(crate::gpuprof::GAME_CLEARS);
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
@@ -1913,6 +1919,7 @@ extern "system" fn clear_dsv(
         return;
     }
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
+    list.pass(crate::gpuprof::GAME_CLEARS);
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list()
@@ -2035,6 +2042,7 @@ fn clear_uav_with<T>(
         &[]
     };
     with_state_raw(this, true, |list, state| {
+        list.pass(crate::gpuprof::GAME_CLEARS);
         let Some(host_gpu) = state.stage_clear_uav(list, gpu, host_cpu, &host_res) else {
             return;
         };

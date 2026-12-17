@@ -148,6 +148,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if !first && !written && !list.alias_behind(alias_key, source_key) {
         return true;
     }
+    let _pass = list.pass_own(crate::gpuprof::ALIASES);
     crate::list::uses(list, placed, COPY_DEST);
     list.alias_copied(alias_key, source_key);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {

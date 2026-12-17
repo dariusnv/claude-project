@@ -119,6 +119,7 @@ pub(crate) fn bound_split(list: &HostList, (src, offset): (&ID3D12Resource, u64)
     if !src_gpu.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) {
         return None;
     }
+    let _pass = list.pass_own(crate::gpuprof::INDIRECT);
     // SAFETY: an open list; our root signature and pipeline; live source and
     // scratch buffers. The source stays in `COMMON` / `GENERIC_READ` via
     // implicit buffer promotion, and the scratch stays `COMMON`, as the host

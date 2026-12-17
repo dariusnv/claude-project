@@ -363,6 +363,7 @@ pub(crate) fn dispatched(list: &HostList, d: &Dispatched) {
             back.push(from);
         }
     }
+    let _pass = list.pass_own(crate::gpuprof::GENERATION);
     crate::barriers::record_textures7(&list.list7(), &there);
     // SAFETY: an open host list; the title's two textures in a layout a
     // copy reads; our two, which every list leaves in their state of rest.
@@ -923,6 +924,7 @@ impl Presenting {
         let i = self.list(host)?;
         let own = &self.lists[i].0;
         own.reset();
+        own.pass(crate::gpuprof::PRESENT);
         let list = own.own();
         let mut state = D3D12_RESOURCE_STATE_PRESENT;
         let mut to = |next: D3D12_RESOURCE_STATES| {
@@ -1192,6 +1194,7 @@ fn feature_ahead(wanted: Made) -> Result<Arc<NgxFeature>, bool> {
 fn made_on_own_list(made: Made) -> Option<Arc<NgxFeature>> {
     let host = crate::host::host()?;
     let own = host.new_list().ok()?;
+    own.pass(crate::gpuprof::GENERATION);
     let feature = make_ngx(own.own(), made);
     own.close();
     let (_, value) = host.fly_own(&own, std::iter::empty());
@@ -1471,6 +1474,7 @@ pub(crate) fn present(
     let mut failed: Option<u32> = None;
     let own = &p.lists[i].0;
     own.reset();
+    own.pass(crate::gpuprof::GENERATION);
     let list = own.own();
     let kept = &pictures.kept;
     let mut state = PICTURE_REST;

@@ -336,7 +336,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
         let cpu = row.cycles as f64 / per_ms;
         let at = row.end - began;
         let late = spikes.row(row.index, row.end_tsc, frame, busy, at.as_secs_f64(), per_ms);
-        passes.row(row.index, at.as_secs_f64(), frame, late);
+        passes.row(row.index, row.end_tsc, at.as_secs_f64(), frame, late);
         if let Some(counters) = counters.as_mut() {
             counters.row(at.as_secs_f64());
         }

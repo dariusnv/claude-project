@@ -150,7 +150,7 @@ impl Call {
         match self {
             // SAFETY: closed lists of the queue's kind, as the caller of
             // [`lists`] said, held by the call.
-            Call::Lists { on, lists } => unsafe { on.ExecuteCommandLists(&lists) },
+            Call::Lists { on, lists } => unsafe { execute(&on, &lists) },
             Call::Signal { on, fence, value, failed } => {
                 // SAFETY: a queue and a fence of the device.
                 if let Err(e) = unsafe { on.Signal(&fence, value) } {
@@ -293,6 +293,17 @@ fn flush() {
     }
 }
 
+/// `on.ExecuteCommandLists(lists)`, where it is made: the pass profiler is
+/// told the lists go to the queue now (`crate::gpuprof::sent`).
+///
+/// # Safety
+/// As the call's: closed lists of the queue's kind.
+unsafe fn execute(on: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+    crate::gpuprof::sent(on, lists);
+    // SAFETY: the caller's.
+    unsafe { on.ExecuteCommandLists(lists) };
+}
+
 fn issue(on: &ID3D12CommandQueue, lists: Vec<Option<ID3D12CommandList>>) {
     if lining() {
         LINE.put(Call::Lists { on: on.clone(), lists });
@@ -300,7 +311,7 @@ fn issue(on: &ID3D12CommandQueue, lists: Vec<Option<ID3D12CommandList>>) {
         settle();
         // SAFETY: closed lists of the queue's kind, as the callers of
         // [`lists`] and [`lists_held`] said.
-        unsafe { on.ExecuteCommandLists(&lists) };
+        unsafe { execute(on, &lists) };
     }
 }
 
@@ -322,7 +333,7 @@ pub(crate) unsafe fn lists(on: &ID3D12CommandQueue, lists: &[Option<ID3D12Comman
     } else {
         settle();
         // SAFETY: the caller's.
-        unsafe { on.ExecuteCommandLists(lists) };
+        unsafe { execute(on, lists) };
     }
 }
 

@@ -2061,6 +2061,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
+        let _pass = l.pass_own(crate::gpuprof::STRUCTURES);
         l.noted_barrier();
         l.structure_read(from_gpu, from_size);
         l.structure_write(gpu, size);
@@ -2707,7 +2708,7 @@ fn next_indexed<'a, T>(items: &'a [(usize, T)], cursor: &mut usize, index: usize
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
-    l.pass(crate::gpuprof::STRUCTURES);
+    let _pass = l.pass_own(crate::gpuprof::STRUCTURES);
     let l4 = &l.list7();
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {

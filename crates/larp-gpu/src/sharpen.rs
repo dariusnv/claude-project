@@ -343,7 +343,6 @@ pub(crate) fn record(list: &HostList, output: *mut c_void, hdr: bool) -> bool {
     if strength <= 0.0 {
         return false;
     }
-    list.pass(crate::gpuprof::SHARPEN);
     // SAFETY: a live host resource, borrowed for the call.
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else {
         return false;
@@ -362,6 +361,7 @@ pub(crate) fn record(list: &HostList, output: *mut c_void, hdr: bool) -> bool {
     let Some(copy) = pass.copy_for(&host.device, &desc) else {
         return false;
     };
+    let _pass = list.pass_own(crate::gpuprof::SHARPEN);
     let words = constants(strength, desc.Width as u32, desc.Height);
     pass.encode(&host.device, &list.list(), output, &copy, &desc, pipeline, &words);
     list.keep(&copy);

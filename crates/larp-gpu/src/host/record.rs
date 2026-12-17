@@ -21,6 +21,22 @@ impl Drop for HostList {
     }
 }
 
+/// A list in a pass of the layer's own ([`HostList::pass_own`]): back in
+/// the pass it was in before when this is dropped.
+pub(crate) struct OwnPass<'a> {
+    /// `None` for a list that takes no timestamps.
+    list: Option<&'a HostList>,
+    before: u32,
+}
+
+impl Drop for OwnPass<'_> {
+    fn drop(&mut self) {
+        if let Some(list) = self.list {
+            list.pass(self.before);
+        }
+    }
+}
+
 impl HostList {
     /// A borrow starts: what was captured is issued first, and a close
     /// handed to the stream has been made.
@@ -92,13 +108,28 @@ impl HostList {
         self.stream.close(closed)
     }
 
+    /// Who records the list, for the pass profiler.
+    fn pass_who(&self) -> u8 {
+        if self.title { crate::gpuprof::TITLE } else { crate::gpuprof::LAYER }
+    }
+
     /// The list was opened: it takes a block of the pass profiler's
     /// timestamps (`crate::gpuprof`) while that runs, and the first of them.
+    /// The blocks of its last recording are done with if it never went to a
+    /// queue (a list a submission left out).
     pub(super) fn pass_open(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         self.prof.pass.store(crate::gpuprof::UNNAMED, Relaxed);
-        let block = if crate::gpuprof::runs() { crate::gpuprof::block() } else { crate::gpuprof::NO_BLOCK };
+        let block = if crate::gpuprof::runs() {
+            crate::gpuprof::block(self.pass_who(), crate::gpuprof::NO_BLOCK)
+        } else {
+            crate::gpuprof::NO_BLOCK
+        };
         self.prof.block.store(block, Relaxed);
+        let last = self.prof.first.swap(block, Relaxed);
+        if last != crate::gpuprof::NO_BLOCK {
+            crate::gpuprof::opened_again(last);
+        }
         self.prof.used.store(0, Relaxed);
         if block != crate::gpuprof::NO_BLOCK {
             self.pass_stamp(crate::gpuprof::UNNAMED);
@@ -106,13 +137,28 @@ impl HostList {
     }
 
     /// What the list records from here on is of pass `id`
-    /// (`crate::gpuprof`): at a draw's or dispatch's bind, and around the
-    /// layer's own work.
+    /// (`crate::gpuprof`): at a draw's or dispatch's bind, at the title's
+    /// copies, clears and resolves, and in the layer's own lists.
     #[inline]
     pub(crate) fn pass(&self, id: u32) {
         if self.prof.pass.load(std::sync::atomic::Ordering::Relaxed) != id {
             self.pass_changed(id);
         }
+    }
+
+    /// [`HostList::pass`] for work of the layer's own inside a list, until
+    /// what it gives is dropped: the list is in the pass it was in again
+    /// then, so that what the title records next is not counted as the
+    /// layer's. While the profiler does not run, one load.
+    #[inline]
+    pub(crate) fn pass_own(&self, id: u32) -> OwnPass<'_> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.prof.block.load(Relaxed) == crate::gpuprof::NO_BLOCK {
+            return OwnPass { list: None, before: 0 };
+        }
+        let before = self.prof.pass.load(Relaxed);
+        self.pass(id);
+        OwnPass { list: Some(self), before }
     }
 
     fn pass_changed(&self, id: u32) {
@@ -130,7 +176,7 @@ impl HostList {
         let (mut block, mut used) = (self.prof.block.load(Relaxed), self.prof.used.load(Relaxed));
         if used == crate::gpuprof::BLOCK - 1 {
             self.pass_end(block, used);
-            block = crate::gpuprof::block();
+            block = crate::gpuprof::block(self.pass_who(), self.prof.first.load(Relaxed));
             used = 0;
             self.prof.block.store(block, Relaxed);
         }
@@ -154,12 +200,22 @@ impl HostList {
         }
     }
 
-    /// The list is about to close: its block of timestamps ends.
+    /// The list is about to close: its block of timestamps ends, and the
+    /// profiler is told the list waits for its call to a queue.
     pub(super) fn pass_close(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         let block = self.prof.block.swap(crate::gpuprof::NO_BLOCK, Relaxed);
         if block != crate::gpuprof::NO_BLOCK {
             self.pass_end(block, self.prof.used.load(Relaxed));
+            crate::gpuprof::waits(&self.raw, self.prof.first.load(Relaxed));
+        }
+    }
+
+    /// The list is a title's from here on: so is the block it has open.
+    pub(super) fn pass_title(&self) {
+        let first = self.prof.first.load(std::sync::atomic::Ordering::Relaxed);
+        if first != crate::gpuprof::NO_BLOCK {
+            crate::gpuprof::of_title(first);
         }
     }
 

@@ -5247,7 +5247,9 @@ fn hand_back(back: &[Declared]) {
 impl Host {
     /// A new list, open for recording on one of this thread's allocators.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
-        self.make_list(true)
+        let list = self.make_list(true)?;
+        list.pass_open();
+        Ok(list)
     }
 
     /// A new list, closed and on no allocator, as one given back is
@@ -5400,7 +5402,13 @@ impl Host {
     /// had, the wait not be recorded or the list not be closed.
     fn sync_list(&self, number: u64) -> Option<ID3D12CommandList> {
         let (lease, list) = self.small_list()?;
+        let timed = crate::gpuprof::own(&list, crate::gpuprof::SYNC, false);
         let recorded = crate::barriers::sync_on(&list).is_ok();
+        if recorded {
+            timed.end(&list);
+        } else {
+            timed.unused();
+        }
         // (A list not sent is not closed for the card's times: they are
         // not read.)
         // SAFETY: an open list of ours; closed also where nothing was
@@ -5535,12 +5543,14 @@ impl Host {
         // with the list until this one has).
         let closed = unsafe {
             (|| -> windows::core::Result<ID3D12CommandList> {
+                let timed = crate::gpuprof::own(&list, crate::gpuprof::BUFFER_UPLOADS, false);
                 scoped_uav_barriers(&list, owned.iter().map(|send| &send.copy.buffer));
                 for send in &owned {
                     for (at, offset, len) in send.copies() {
                         list.CopyBufferRegion(&send.copy.buffer, at, &*send.upload, offset, len);
                     }
                 }
+                timed.end(&list);
                 list.Close()?;
                 list.cast()
             })()
@@ -5640,6 +5650,7 @@ impl Host {
         // caller keeps them until this one has). A piece lies inside its copy.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
+                let timed = crate::gpuprof::own(&list, crate::gpuprof::BUFFER_UPLOADS, true);
                 match &pieces {
                     Some(pieces) => {
                         for piece in pieces {
@@ -5649,6 +5660,7 @@ impl Host {
                     }
                     None => emit_run(&list, 0),
                 }
+                timed.end(&list);
                 list.Close()?;
                 crate::residency::gate(&self.copy_queue);
                 crate::calls::lists(&self.copy_queue, &[Some(list.cast()?)]);
@@ -5818,6 +5830,7 @@ impl Host {
             // footprints inside them.
             let sent = unsafe {
                 (|| -> windows::core::Result<ID3D12CommandList> {
+                    let timed = crate::gpuprof::own(&list, crate::gpuprof::TEXTURE_UPLOADS, false);
                     if !to_copy.is_empty() {
                         list.ResourceBarrier(&to_copy);
                     }
@@ -5846,6 +5859,7 @@ impl Host {
                     if !to_read.is_empty() {
                         list.ResourceBarrier(&to_read);
                     }
+                    timed.end(&list);
                     list.Close()?;
                     list.cast()
                 })()
@@ -5936,6 +5950,7 @@ impl Host {
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<Option<ID3D12CommandList>> {
+                let timed = crate::gpuprof::own(&list, crate::gpuprof::TEXTURE_UPLOADS, false);
                 let mut barriers = Vec::new();
                 let mut wave_ops: Vec<WaveOp<'_>> = Vec::new();
                 let mut wave_gen: u32 = 1;
@@ -6033,6 +6048,11 @@ impl Host {
                     list.ResourceBarrier(&barriers);
                     recorded = true;
                 }
+                if recorded {
+                    timed.end(&list);
+                } else {
+                    timed.unused();
+                }
                 list.Close()?;
                 if recorded { list.cast().map(Some) } else { Ok(None) }
             })()
@@ -6097,6 +6117,7 @@ impl Host {
         // inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
+                let timed = crate::gpuprof::own(&list, crate::gpuprof::TEXTURE_UPLOADS, false);
                 crate::barriers::record_textures(&list, &to_copy);
                 for u in &uploads {
                     for &(subresource, footprint) in &u.copies {
@@ -6114,6 +6135,7 @@ impl Host {
                     }
                 }
                 crate::barriers::record_textures(&list, &back);
+                timed.end(&list);
                 (|| -> windows::core::Result<()> {
                     list.Close()?;
                     crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
@@ -6290,6 +6312,7 @@ impl Host {
                         allocator.Reset()?;
                         list.Reset(allocator, None)
                     })()?;
+                    let timed = crate::gpuprof::own(list, crate::gpuprof::CARD_COPIES, false);
                     let copies = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
                         for &(a, b) in ranges {
                             list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
@@ -6355,6 +6378,7 @@ impl Host {
                             }
                         }
                     }
+                    timed.end(list);
                     (|| -> windows::core::Result<()> {
                         list.Close()?;
                         both[0] = Some(list.cast()?);
@@ -6387,9 +6411,11 @@ impl Host {
                         allocator.Reset()?;
                         list.Reset(allocator, None)
                     })()?;
+                    let timed = crate::gpuprof::own(list, crate::gpuprof::CARD_COPIES, false);
                     for c in &copies {
                         list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
                     }
+                    timed.end(list);
                     (|| -> windows::core::Result<()> {
                         list.Close()?;
                         both[1] = Some(list.cast()?);
@@ -6479,6 +6505,7 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    let timed = crate::gpuprof::own(list, crate::gpuprof::CARD_COMPARE, false);
                     // What the submission's shaders wrote, first.
                     scoped_uav_barriers(
                         list,
@@ -6526,6 +6553,7 @@ impl Host {
                         plan.inflight = every;
                         plan.inflight_landed = inflight.landed;
                     }
+                    timed.end(list);
                     list.Close()?;
                     list.cast()
                 })()
@@ -6634,6 +6662,7 @@ impl Host {
             (|| -> windows::core::Result<()> {
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
+                let timed = crate::gpuprof::own(list, crate::gpuprof::READ_BACK, false);
                 for (sub, footprint) in parts {
                     let to = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::transmute_copy(&buffer),
@@ -6647,6 +6676,7 @@ impl Host {
                     };
                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                 }
+                timed.end(list);
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
                 crate::residency::gate(&graphics);
@@ -6773,9 +6803,11 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
+                let timed = crate::gpuprof::own(&list, crate::gpuprof::CARD_FETCH, false);
                 for (shadow, lo, hi, at) in &pieces {
                     list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
                 }
+                timed.end(&list);
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 // In the order of the graphics queue, where every send
@@ -7158,9 +7190,11 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    let timed = crate::gpuprof::own(list, crate::gpuprof::CARD_FETCH, false);
                     for &(i, lo, hi, at) in &pieces {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
+                    timed.end(list);
                     list.Close()?;
                     crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
                     crate::calls::lists(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
@@ -9001,6 +9035,7 @@ impl HostList {
             n.write = true;
             n.writes = n.writes.wrapping_add(1);
         }
+        let _pass = self.pass_own(crate::gpuprof::TWINS);
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
         record_twin_copy(&self.list(), depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
@@ -9052,6 +9087,7 @@ impl HostList {
             return;
         }
         let Some(plane) = &twin.plane else { return };
+        let _pass = self.pass_own(crate::gpuprof::TWINS);
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures7(&self.list7(), &[write]);
@@ -9099,6 +9135,7 @@ impl HostList {
         // buffers are live.
         let recorded = unsafe {
             self.open_side(LEASE_PRELUDE, list).and_then(|()| {
+                let timed = crate::gpuprof::own(list, crate::gpuprof::FILLS, false);
                 scoped_uav_barriers(list, fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer));
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
@@ -9112,6 +9149,7 @@ impl HostList {
                     .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
                     .collect();
                 list.ResourceBarrier(&read);
+                timed.end(list);
                 list.Close()
             })
         };
@@ -9139,6 +9177,7 @@ impl HostList {
     /// Marks this host list as title-owned so `Host::submit` may skip it when untouched.
     pub(crate) fn mark_title(&mut self) {
         self.title = true;
+        self.pass_title();
     }
 
     /// Whether this host list is owned by a title command list (`crate::list`).
@@ -9270,6 +9309,7 @@ impl HostList {
         let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
             | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
             | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let _pass = self.pass_own(crate::gpuprof::CONSTANTS);
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
@@ -9473,7 +9513,9 @@ impl HostList {
         // SAFETY: as above; the caller records commands on live objects.
         let recorded = unsafe {
             self.open_side(LEASE_BEHIND, list).and_then(|()| {
+                let timed = crate::gpuprof::own(list, crate::gpuprof::COPY_BACK, false);
                 record(list);
+                timed.end(list);
                 list.Close()
             })
         };
@@ -10744,6 +10786,7 @@ impl Host {
                 None => &p.copy,
             };
             copy.reset();
+            copy.pass(crate::gpuprof::PRESENT);
             let list = copy.own();
             let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
             let mut read = Vec::new();
@@ -11055,6 +11098,12 @@ impl Host {
                 .ok()?;
         }
         Some([own.Budget, own.CurrentUsage])
+    }
+
+    /// The graphics, the compute and the copy queue, as the pass profiler
+    /// numbers them (`crate::gpuprof`).
+    pub(crate) fn card_queues(&self) -> [&ID3D12CommandQueue; 3] {
+        [&self.queues[crate::queues::GRAPHICS], &self.queues[crate::queues::COMPUTE], &self.copy_queue]
     }
 
     /// Ticks per second of the card's timestamps on the graphics queue.

@@ -274,6 +274,7 @@ pub(crate) fn copy_into(list: &HostList, copy: Arc<HostTexture>, layout: u32, to
         .then(|| crate::barriers::around(&copy.texture, [0; 6], layout, ACCESS_COPY_SOURCE));
     let [ours_there, ours_back] = crate::barriers::around(to, WHOLE, LAYOUT_COMMON, ACCESS_COPY_DEST);
     let whole = D3D12_BOX { left: 0, top: 0, front: 0, right: size[0], bottom: size[1], back: 1 };
+    let _pass = list.pass_own(crate::gpuprof::RECONSTRUCTION);
     // SAFETY: an open host list; both textures live and kept by the list; the title's goes to a
     // layout a copy reads and back around the copy, ours from its rest to copy destination and
     // back. The bound pipeline and roots are not touched.

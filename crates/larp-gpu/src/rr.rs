@@ -876,6 +876,7 @@ fn record(
     ];
     let slot = pass.next.fetch_add(1, Relaxed) % RING * VIEWS;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
+    let _pass = list.pass_own(crate::gpuprof::RECONSTRUCTION);
     let native = list.list();
     let l: &ID3D12GraphicsCommandList = &native;
     // SAFETY: an open host list; live textures, views in our heap, our root
