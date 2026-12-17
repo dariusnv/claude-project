@@ -470,6 +470,27 @@ impl State {
         found
     }
 
+    /// [`State::meeting`] for a release of `[a, b)`, whose pieces the caller
+    /// releases under the same lock. Every piece listed for a page the range
+    /// covers whole meets it, so where `[a, b)` is whole pages their lists
+    /// are taken out once instead of filtered piece by piece, and
+    /// [`State::release`] then only edits the lists of pages a piece crosses
+    /// into outside the range.
+    fn take_for_release(&mut self, a: usize, b: usize) -> Vec<u64> {
+        if !a.is_multiple_of(REACH) || !b.is_multiple_of(REACH) {
+            return self.meeting(a, b);
+        }
+        let mut pages = (a / REACH..b / REACH).filter_map(|part| self.by_system.remove(&part));
+        let mut found = pages.next().unwrap_or_default();
+        for page in pages {
+            found.extend(page);
+        }
+        // In address order, a piece over several pages once, as `meeting`.
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
     /// What waited for submissions that have now finished is free again.
     /// Returns detached buffers so the caller drops them outside `STATE`.
     fn settle(&mut self) -> Vec<SettledDrop> {
@@ -1056,7 +1077,7 @@ pub(crate) fn released(system: usize, len: usize) {
     let gone: Vec<(u64, u64)> = {
         let mut g = state();
         let Some(s) = g.as_mut() else { return };
-        s.meeting(system, system + len.max(1)).into_iter().filter_map(|address| s.release(address)).collect()
+        s.take_for_release(system, system + len.max(1)).into_iter().filter_map(|address| s.release(address)).collect()
     };
     for range in gone {
         views_left(Some(range));
