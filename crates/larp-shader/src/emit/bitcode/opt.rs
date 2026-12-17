@@ -741,36 +741,140 @@ impl Module {
         }
     }
 
-    /// [`DEAD`]: a group barrier of the same mode as the barrier before it in
-    /// its block, with nothing between them but instructions without an
-    /// effect (no memory access, no wave operation), goes: every thread has
-    /// already met there and nothing between has anything to order.
+    /// [`DEAD`]: a group barrier goes when an earlier one already did its work: every
+    /// thread that runs the earlier one runs this one next and nothing between them reads or
+    /// writes memory (arithmetic, constant reads and wave operations may lie between), so
+    /// every thread has already met there and nothing between has anything to order. The
+    /// earlier one is before it in its block, or in a block that dominates it, with every
+    /// way from there leading to it, none back to the earlier one first and none round from
+    /// it to itself without the earlier one. The kept barrier takes both modes. (After
+    /// GimzzyLarp v5's D2 barrier pass, `emit/bitcode/d2.rs`, which finds these with its
+    /// own uniformity analysis.)
     fn dedup_barriers(&mut self) {
+        use std::collections::{BTreeMap, HashSet};
         let Some(barrier) = self.funcs.iter().position(|f| f.name == "dx.op.barrier") else {
             return;
         };
         let effects = self.effects();
-        let reached = self.reached();
-        for b in (0..self.blocks.len()).filter(|&b| reached[b]) {
-            let mut last = None;
-            let mut gone = Vec::new();
-            for &i in &self.blocks[b].body {
-                if let Op::Call(f, args) = &self.insts[i as usize].op
-                    && *f as usize == barrier
-                {
-                    let mode = args.get(1).and_then(|&m| self.int_k(m));
-                    if mode.is_some() && mode == last {
-                        gone.push(i);
+        let tree = self.dominator_tree();
+        let mode_of = |m: &Self, i: u32| match &m.insts[i as usize].op {
+            Op::Call(f, args) if *f as usize == barrier => args.get(1).and_then(|&a| m.int_k(a)).map(|k| k.1),
+            _ => None,
+        };
+        let mut gone: HashSet<u32> = HashSet::new();
+        let mut modes: BTreeMap<u32, u64> = BTreeMap::new();
+        let quiet = |m: &Self, gone: &HashSet<u32>, i: u32| {
+            gone.contains(&i) || matches!(m.class(&effects, i), Effect::Pure | Effect::Lanes)
+        };
+        // Blocks reached from `from`'s successors without entering `stop`, or `None` if one
+        // ends the program or `from` itself is among them.
+        let between = |m: &Self, from: usize, stop: usize| {
+            let mut seen = HashSet::new();
+            let mut work: Vec<usize> = successors(m.blocks[from].term).to_vec();
+            while let Some(b) = work.pop() {
+                if b == stop || !seen.insert(b) {
+                    continue;
+                }
+                let next = successors(m.blocks[b].term);
+                if b == from || next.is_empty() {
+                    return None;
+                }
+                work.extend(next.iter().copied());
+            }
+            Some(seen)
+        };
+        for &b in &tree.order {
+            let body = self.blocks[b].body.clone();
+            let mut last: Option<u32> = None;
+            let mut first = true;
+            for i in body {
+                let Some(mode) = mode_of(self, i) else {
+                    if !quiet(self, &gone, i) {
+                        last = None;
+                        first = false;
                     }
-                    last = mode;
-                } else if !matches!(self.class(&effects, i), Effect::Pure) {
-                    last = None;
+                    continue;
+                };
+                let earlier = match last {
+                    Some(e) => Some(e),
+                    None if first => self.barrier_before(b, &tree, &gone, &mode_of, &quiet, &between),
+                    None => None,
+                };
+                first = false;
+                match earlier {
+                    Some(e) => {
+                        let m = modes.get(&e).copied().or_else(|| mode_of(self, e)).unwrap_or(0);
+                        modes.insert(e, m | mode);
+                        gone.insert(i);
+                        last = Some(e);
+                    }
+                    None => last = Some(i),
                 }
             }
-            if !gone.is_empty() {
-                self.blocks[b].body.retain(|i| !gone.contains(i));
+        }
+        if gone.is_empty() {
+            return;
+        }
+        for (e, mode) in modes {
+            if mode_of(self, e) != Some(mode) {
+                let k = self.i32(mode as u32);
+                if let Op::Call(_, args) = &mut self.insts[e as usize].op {
+                    args[1] = k;
+                }
             }
         }
+        for b in 0..self.blocks.len() {
+            self.blocks[b].body.retain(|i| !gone.contains(i));
+        }
+    }
+
+    /// For a barrier at block `b` with only quiet instructions before it: the barrier of a
+    /// dominating block that it can go for ([`Self::dedup_barriers`]).
+    #[allow(clippy::type_complexity)]
+    fn barrier_before(
+        &self,
+        b: usize,
+        tree: &Tree,
+        gone: &std::collections::HashSet<u32>,
+        mode_of: &dyn Fn(&Self, u32) -> Option<u64>,
+        quiet: &dyn Fn(&Self, &std::collections::HashSet<u32>, u32) -> bool,
+        between: &dyn Fn(&Self, usize, usize) -> Option<std::collections::HashSet<usize>>,
+    ) -> Option<u32> {
+        let mut d = b;
+        let earlier = loop {
+            if d == 0 {
+                return None;
+            }
+            d = tree.idom[d];
+            if d == usize::MAX {
+                return None;
+            }
+            let body = &self.blocks[d].body;
+            match body.iter().rposition(|&i| !gone.contains(&i) && mode_of(self, i).is_some()) {
+                Some(at) if body[at + 1..].iter().all(|&i| quiet(self, gone, i)) => break body[at],
+                Some(_) => return None,
+                None if body.iter().all(|&i| quiet(self, gone, i)) => {}
+                None => return None,
+            }
+        };
+        // Every way from `d` leads to `b` through quiet blocks, none back to `d`, and none
+        // from `b` round to itself without `d`.
+        let region = between(self, d, b)?;
+        if region.iter().any(|&r| !self.blocks[r].body.iter().all(|&i| quiet(self, gone, i))) {
+            return None;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut work: Vec<usize> = successors(self.blocks[b].term).to_vec();
+        while let Some(x) = work.pop() {
+            if x == d || !seen.insert(x) {
+                continue;
+            }
+            if x == b {
+                return None;
+            }
+            work.extend(successors(self.blocks[x].term).iter().copied());
+        }
+        Some(earlier)
     }
 
     /// Per function: what a call of it does.
