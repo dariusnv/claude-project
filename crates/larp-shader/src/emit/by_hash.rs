@@ -312,6 +312,20 @@ pub(super) fn exact_first_lane_of(h: u64) -> bool {
     EXACT_FIRST_LANE.contains(&h)
 }
 
+/// Programs whose legacy multiplies give the console's product (`lower`'s `legacy_mul`):
+/// +0 where a factor is 0, so a 0 beside an infinity or a NaN stays 0 instead of becoming the
+/// NaN that later passes spread as black or white specks.
+const SOUND_LEGACY_MULS: &[u64] = include!("by_hash/sound_legacy_muls.rs");
+
+fn sound_legacy_muls_of(h: u64) -> bool {
+    SOUND_LEGACY_MULS.contains(&h)
+}
+
+/// Whether the program being emitted on this thread is one of [`SOUND_LEGACY_MULS`].
+pub(super) fn sound_legacy_muls() -> bool {
+    sound_legacy_muls_of(HASH.get())
+}
+
 /// The reads of one program that count only where a ray was written (`ray_id_reads.rs`):
 /// the code offset of its ray-ID read, the ID of a ray that missed, and the code offsets of
 /// the image loads that give zeros where the ID at their texel is that one.
@@ -749,6 +763,9 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
     }
     if exact_first_lane_of(h) {
         f.u64(17);
+    }
+    if sound_legacy_muls_of(h) {
+        f.u64(18);
     }
     f.u64(100);
     f.u64(101);

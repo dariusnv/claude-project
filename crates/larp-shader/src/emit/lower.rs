@@ -8078,8 +8078,32 @@ impl<'a> Lower<'a> {
     /// ±0 (a denormal too, where the compare flushes), so `0 × ±Inf` and `0 × NaN`
     /// become NaN here and `-0` products keep their sign. The owner chose it on
     /// 2026-12-12 for its GPU time (about 0.8 ms a frame).
+    ///
+    /// The programs of `by_hash::SOUND_LEGACY_MULS` get the console's product: +0 where a
+    /// factor that is not a normal constant equals 0. A value times itself needs no test
+    /// (where it is 0 its square is +0 too).
     fn legacy_mul(&mut self, a: V, b: V) -> V {
-        self.s.m.bin(self.cur, Bin::Mul, a, b)
+        let c = self.cur;
+        let m = self.s.m.bin(c, Bin::Mul, a, b);
+        if a == b || !super::by_hash::sound_legacy_muls() {
+            return m;
+        }
+        let zero = self.s.m.f32(0);
+        let mut any = None;
+        for x in [a, b] {
+            if self.s.m.float_k(x).is_some_and(f32::is_normal) {
+                continue;
+            }
+            let t = self.s.m.cmp(c, pred::OEQ, x, zero);
+            any = Some(match any {
+                Some(p) => self.s.m.bin(c, Bin::Or, p, t),
+                None => t,
+            });
+        }
+        match any {
+            Some(t) => self.s.m.select(c, t, zero, m),
+            None => m,
+        }
     }
 
     // ---- lane booleans ----
