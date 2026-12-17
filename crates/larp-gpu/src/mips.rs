@@ -1449,9 +1449,10 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 
 /// Frames after a drop when its bytes are taken to be free space of the
 /// heaps by the allocator's own count: the slots that showed the texture keep it for up to
-/// `crate::texevents`' two frames of linger, and its memory goes when the
-/// submissions running at the drop have finished (`crate::host::retire`).
-const GOING_FRAMES: u64 = 3;
+/// `crate::texevents`' three frames of linger and the submission started
+/// then, and its memory goes when the submissions running at the drop have
+/// finished (`crate::host::retire`).
+const GOING_FRAMES: u64 = 4;
 
 /// A texture of the store.
 struct Stored {

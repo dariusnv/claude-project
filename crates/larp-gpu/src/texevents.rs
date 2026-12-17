@@ -2123,28 +2123,47 @@ pub(crate) fn due() -> Vec<u64> {
     due
 }
 
-/// Slots that show a texture whose memory the title released: the
-/// submission whose lists were the last sent when the drain heard of it,
-/// the frame then, the slot and the texture.
-static LINGER: Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
+/// A slot that shows a texture whose memory the title released.
+struct Lingering {
+    /// The frame the drain heard of it.
+    since: u64,
+    /// The last submission started once [`LINGER_FRAMES`] frames had gone
+    /// by since; 0 until then.
+    stamp: u64,
+    handle: u64,
+    hosted: Arc<Hosted>,
+}
+
+static LINGER: Mutex<Vec<Lingering>> = Mutex::new(Vec::new());
 static LINGERING: AtomicU64 = AtomicU64::new(0);
 
-/// Frames a slot keeps a released texture: the title's own wait between a
-/// range's last view and its free (`g_frame_render_counter + 2`).
-const LINGER_FRAMES: u64 = 2;
+/// Frames a slot keeps a released texture before its stamp: the title's
+/// own wait between a range's last view and its free
+/// (`g_frame_render_counter + 2`), and one more for the frame the drain
+/// heard of it in.
+const LINGER_FRAMES: u64 = 3;
 
 /// The slot at `handle` shows `hosted`, whose memory the title released
-/// (the drain ahead of submission `number`, `Host::texture_drain`). The
-/// console's slot goes on naming that memory until the title writes the
-/// slot again, and a list that picks the slot by index reads the old
-/// texture till then. So the host slot keeps the texture (the layer's own
-/// copy): until it is made from a record ([`hold`] takes the released
-/// texture for what the slot shows, and a record of the same texture is
-/// held on it until its copy runs before every reader), or else until
-/// submission `number` and every one before it have finished and
-/// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
-pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
-    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((number, crate::frame::current(), handle, hosted));
+/// (the drain of a submission, `Host::texture_drain`). The console's slot
+/// goes on naming that memory until the title writes the slot again, and a
+/// list that picks the slot by index reads the old texture till then. So
+/// the host slot keeps the texture (the layer's own copy): until it is made
+/// from a record ([`hold`] takes the released texture for what the slot
+/// shows, and a record of the same texture is held on it until its copy
+/// runs before every reader), or else in two steps ([`lingered`]): once
+/// [`LINGER_FRAMES`] frames have gone by it is stamped with the last
+/// submission started then, and it ends once that submission and every one
+/// before it have finished. The submission current at the drain was not
+/// enough: lists of the frames after it, which may still pick the slot,
+/// could be on the card when the slot was made null, and a draw read a
+/// null slot (a black or stale flash on streamed textures).
+pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>) {
+    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push(Lingering {
+        since: crate::frame::current(),
+        stamp: 0,
+        handle,
+        hosted,
+    });
     LINGERING.fetch_add(1, Relaxed);
 }
 
@@ -2159,7 +2178,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     if LINGERING.load(Relaxed) == 0 {
         return Vec::new();
     }
-    let frame = crate::frame::current();
+    let (frame, started) = (crate::frame::current(), crate::host::started());
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
     {
@@ -2169,13 +2188,21 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
         let mut i = 0;
         while i < all.len() {
-            let (number, since, handle, _) = &all[i];
-            if *number <= finished
-                && since + LINGER_FRAMES <= frame
-                && !holding.as_ref().is_some_and(|h| h.contains_key(handle))
-                && !freed_held(handle)
+            let one = &mut all[i];
+            // Stamped in one call, over in a later one at the soonest: the
+            // stamp is a submission started and not yet finished.
+            if one.stamp == 0 {
+                if one.since + LINGER_FRAMES <= frame {
+                    one.stamp = started;
+                }
+                i += 1;
+                continue;
+            }
+            if one.stamp <= finished
+                && !holding.as_ref().is_some_and(|h| h.contains_key(&one.handle))
+                && !freed_held(&one.handle)
             {
-                let (_, _, handle, hosted) = all.swap_remove(i);
+                let Lingering { handle, hosted, .. } = all.swap_remove(i);
                 over.push((handle, hosted));
             } else {
                 i += 1;

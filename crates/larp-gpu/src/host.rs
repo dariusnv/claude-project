@@ -5791,7 +5791,7 @@ impl Host {
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
         for (handle, hosted) in drained.unbind {
-            crate::texevents::linger(handle, hosted, number);
+            crate::texevents::linger(handle, hosted);
         }
         if !drained.uploads.is_empty() {
             // (Its textures are the title's streamed ones, named by views
