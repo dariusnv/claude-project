@@ -1520,6 +1520,12 @@ impl Queue {
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.pop_for(worker, !reserved(worker))
+    }
+
+    /// [`Queue::pop`], for a worker that takes queued pipelines
+    /// (`background`) or only those a draw asked for ([`reserved`]).
+    fn pop_for(&mut self, worker: usize, background: bool) -> Option<Arc<Pending>> {
         self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
@@ -1527,10 +1533,14 @@ impl Queue {
         // A queued entry can have been asked for since, and claimed.
         let p = requested
             .or_else(|| {
-                std::iter::from_fn(|| self.compute_queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+                background
+                    .then(|| {
+                        std::iter::from_fn(|| self.compute_queued.pop_front())
+                            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+                    })
+                    .flatten()
             })
-            .or_else(|| self.pop_graphics())?;
+            .or_else(|| if background { self.pop_graphics() } else { None })?;
         for key in p.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
@@ -1576,6 +1586,23 @@ impl Queue {
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+/// What the reserved workers ([`reserved`]) wait on: a pipeline a draw
+/// asked for.
+static URGENT: Condvar = Condvar::new();
+
+/// Workers kept for pipelines a draw asks for once the world is in play
+/// ([`PHASES_DONE`]): the last of [`WORKERS`]. Before, a draw's pipeline
+/// went to the front of the queue but waited for a worker to finish what
+/// it was making, and with every worker on queued pipelines (a cold run's
+/// warm, the title's creations in play) that took up to a pipeline's
+/// whole compile, seconds for a new shader. The world's load keeps every
+/// worker: then nothing draws.
+const URGENT_RESERVE: usize = 2;
+
+/// Whether worker `worker` takes only pipelines a draw asked for.
+fn reserved(worker: usize) -> bool {
+    worker >= WORKERS - URGENT_RESERVE && PHASES_DONE.load(Ordering::Relaxed)
+}
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
@@ -1601,6 +1628,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
             WAITING.fetch_add(1, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
+        if priority == REQUESTED {
+            URGENT.notify_one();
+        }
     }
 }
 
@@ -1621,7 +1651,14 @@ fn next(worker: usize) -> Arc<Pending> {
         if let Some(p) = queue.pop(worker) {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        queue = if reserved(worker) {
+            // A wake for a queued pipeline, which it does not take, goes on
+            // to a worker that does.
+            AVAILABLE.notify_one();
+            URGENT.wait(queue).unwrap_or_else(|e| e.into_inner())
+        } else {
+            AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner())
+        };
     }
 }
 
@@ -1947,6 +1984,17 @@ mod tests {
         assert_eq!(world_load_cap(Some((31 * GIB + GIB / 2, 14 * GIB, 18 * GIB))), 2048);
         assert_eq!(world_load_cap(Some((31 * GIB + GIB / 2, 11 * GIB, 18 * GIB))), 1024);
         assert_eq!(world_load_cap(Some((63 * GIB, 40 * GIB, 60 * GIB))), 4096);
+    }
+
+    #[test]
+    fn a_reserved_worker_takes_only_what_a_draw_asked_for() {
+        let mut queue = Queue::new();
+        let (queued, asked) = (Arc::new(Pending::new(Vec::new(), None)), Arc::new(Pending::new(Vec::new(), None)));
+        queue.push(&queued, QUEUED);
+        assert!(queue.pop_for(11, false).is_none());
+        queue.push(&asked, REQUESTED);
+        assert!(queue.pop_for(11, false).is_some_and(|p| Arc::ptr_eq(&p, &asked)));
+        assert!(queue.pop_for(0, true).is_some_and(|p| Arc::ptr_eq(&p, &queued)));
     }
 
     #[test]
