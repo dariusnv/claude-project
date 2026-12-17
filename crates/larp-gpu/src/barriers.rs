@@ -75,8 +75,8 @@
 //! (`crate::host::Host::send_groups`), the waiter's list is sent after it,
 //! and D3D12 finishes and flushes a call's work at its completion
 //! (DirectX-Specs `D3D12EnhancedBarriers.md`). The layer orders only what it
-//! writes itself, the clamp's scratch ([`Wait::ClampAfter`]), and one
-//! dispatch of the title's that it leaves unordered ([`Wait::after_compute`]).
+//! writes itself, the clamp's scratch ([`Wait::ClampAfter`]), and two
+//! dispatches of the title's that it orders behind ([`Wait::after_compute`]).
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
@@ -839,8 +839,8 @@ pub(crate) enum Wait {
     /// After a copy on the card.
     CopyAfter,
     /// After a dispatch of the title's that writes what later work on the
-    /// queue reads with no barrier of the title's between
-    /// ([`Wait::after_compute`]).
+    /// queue reads with no barrier of the title's between, or none that
+    /// orders it on the host ([`Wait::after_compute`]).
     ComputeAfter,
 }
 
@@ -851,8 +851,12 @@ impl Wait {
     /// seen and their draw arguments, and the title records no barrier
     /// before what reads them. Without one the host may run the readers
     /// on what the dispatch has not written yet: far windows flash white.
+    /// And the temporal resolve (CS_SceneColorTemporalResolveDualOutputDOFAware),
+    /// whose outputs later shaders sample through typed views: on Blackwell
+    /// the title's own barriers were seen not to order those reads behind
+    /// its stores (dagorhir 03af738).
     pub(crate) fn after_compute(hash: &str) -> Option<Self> {
-        (hash == "a1f6cdf8874960a9").then_some(Wait::ComputeAfter)
+        matches!(hash, "a1f6cdf8874960a9" | "c89f7bd38af4f529").then_some(Wait::ComputeAfter)
     }
 
     /// The global barrier it is: from the accesses that may have written
