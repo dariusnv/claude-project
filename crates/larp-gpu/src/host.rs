@@ -1548,15 +1548,17 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
 /// every ask ([`held_lately`], [`held_now`]).
 const HELD_LATELY: usize = 128;
 
-/// Whether `copy` is at one of its two places in a list's `held_lately`.
+/// Whether `copy` is at one of its two places in a list's `held_lately`
+/// (or `read_lately`, laid out the same).
 #[inline(always)]
 fn held_lately(lately: &[std::sync::atomic::AtomicUsize; HELD_LATELY], copy: usize) -> bool {
     let place = place_of_64(copy) * 2;
     lately[place].load(Ordering::Relaxed) == copy || lately[place + 1].load(Ordering::Relaxed) == copy
 }
 
-/// `copy` is held (the list's `deferred` is locked and has it): it takes
-/// the first of its two places, and the copy that was there the second.
+/// `copy` is held (the list's `deferred` is locked and has it), or read
+/// last (`read_lately`): it takes the first of its two places, and the copy
+/// that was there the second.
 #[inline]
 fn held_now(lately: &[std::sync::atomic::AtomicUsize; HELD_LATELY], copy: usize) {
     let place = place_of_64(copy) * 2;
@@ -1567,8 +1569,10 @@ fn held_now(lately: &[std::sync::atomic::AtomicUsize; HELD_LATELY], copy: usize)
     lately[place].store(copy, Ordering::Relaxed);
 }
 
-/// Places of a list's `read_lately`.
-const READ_LATELY: usize = 64;
+/// Places of a list's `read_lately`: two for each of the 64 a copy's
+/// address falls on, as in `held_lately`, so two textures read in turn that
+/// fall on one place both skip the lock.
+const READ_LATELY: usize = HELD_LATELY;
 
 /// Places of a list's `kept_lately`.
 const KEPT_LATELY: usize = 64;
@@ -1577,7 +1581,7 @@ const KEPT_LATELY: usize = 64;
 fn place_of_64(address: usize) -> usize {
     address.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58
 }
-const _: () = assert!(HELD_LATELY == 2 * 64 && READ_LATELY == 64 && KEPT_LATELY == 64);
+const _: () = assert!(HELD_LATELY == 2 * 64 && READ_LATELY == 2 * 64 && KEPT_LATELY == 64);
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -1623,8 +1627,8 @@ pub(crate) struct HostList {
     /// releases the resource first.
     named: Mutex<FastMap<usize, Named>>,
     /// Textures whose last use by the list is a read (`Named::last` is
-    /// [`TEXTURE_READ`]), each at the place its copy's address falls on, 0
-    /// for none: another read of one of them changes nothing, and
+    /// [`TEXTURE_READ`]), each at one of the two places its copy's address
+    /// falls on ([`held_lately`]), 0 for none: another read of one of them changes nothing, and
     /// [`HostList::uses`] returns with no lock (a write of any texture has
     /// every table that reads textures note its reads again, `crate::draw`'s
     /// `Seen`). Written by the thread that records the list; emptied with
@@ -8878,8 +8882,7 @@ impl HostList {
         // A read of a texture the list read last: the same use again. (A
         // write for the copy back is never a read.)
         let key = std::sync::Arc::as_ptr(copy) as usize;
-        let lately = &self.read_lately[place_of_64(key)];
-        if class == TEXTURE_READ && lately.load(Ordering::Relaxed) == key {
+        if class == TEXTURE_READ && held_lately(&self.read_lately, key) {
             return false;
         }
         self.touch(touched::NAMED);
@@ -8899,9 +8902,15 @@ impl HostList {
             self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
         }
         if class == TEXTURE_READ {
-            lately.store(key, Ordering::Relaxed);
-        } else if lately.load(Ordering::Relaxed) == key {
-            lately.store(0, Ordering::Relaxed);
+            // (Not at its places: a read of it found there returned above.)
+            held_now(&self.read_lately, key);
+        } else {
+            let place = place_of_64(key) * 2;
+            for lately in &self.read_lately[place..place + 2] {
+                if lately.load(Ordering::Relaxed) == key {
+                    lately.store(0, Ordering::Relaxed);
+                }
+            }
         }
         if before == class {
             return false;
