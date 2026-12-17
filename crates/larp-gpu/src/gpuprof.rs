@@ -750,7 +750,11 @@ impl Passes {
             for (k, t) in ticks[..used].iter_mut().enumerate() {
                 *t = data.add(k).read_volatile();
             }
-            ticks[used - 1] != 0
+            // Every one of them: the resolve can land while they are read,
+            // and then the last is there beside a first read as still empty
+            // (one block in 831,226 of a session, its first 64 bytes: a pass
+            // as long as the card's clock had run, 57 years).
+            ticks[..used].iter().all(|&t| t != 0)
         };
         // When and where the list went: its first block has it.
         let first = s.first[at].load(Relaxed);
