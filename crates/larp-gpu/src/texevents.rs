@@ -101,9 +101,6 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
 
-mod retry;
-pub(crate) use retry::drawn;
-
 const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
 /// bytes are read and detiled at the drain instead. 256 MiB gives streamed
@@ -887,8 +884,6 @@ struct Registry {
     mip_creations: BTreeMap<u64, BTreeSet<u64>>,
     /// The same by title slot, to forget a slot written again.
     creation_slots: BTreeMap<u64, u64>,
-    /// Entries whose last read was refused, to try again ([`retry`]).
-    retries: retry::Tickets,
 }
 
 impl Registry {
@@ -958,7 +953,6 @@ impl Registry {
     /// The entry at `address` leaves the registry, and those waiting
     /// behind it (a mip handle's, [`handle_shows`]).
     fn remove_entry(&mut self, address: u64) {
-        self.retries.forget(address);
         if let Some(e) = self.entries.remove(&address) {
             self.span_left(e.shape.span());
             e.hosted.leave();
@@ -970,7 +964,6 @@ impl Registry {
     fn insert_entry(&mut self, address: u64, entry: Entry) -> Option<Entry> {
         *self.spans.entry(entry.shape.span()).or_default() += 1;
         let old = self.entries.insert(address, entry);
-        self.retries.forget(address);
         if let Some(old) = &old {
             self.span_left(old.shape.span());
         }
@@ -1035,9 +1028,6 @@ struct Late {
     shape: Arc<Shape>,
     address: u64,
     state: Mutex<Bytes>,
-    /// Why its read left the texture without all its bytes (0: it did not;
-    /// [`retry::UPLOAD`], [`retry::PAGES`]): tried again ([`retry`]).
-    refused: std::sync::atomic::AtomicU8,
     /// Told when a read ends or the upload is dropped (a drain waits for a
     /// read the texture thread is in).
     settled: std::sync::Condvar,
@@ -1062,14 +1052,7 @@ enum Bytes {
 
 impl Late {
     fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
-        Arc::new(Late {
-            hosted,
-            shape,
-            address,
-            state: Mutex::new(Bytes::Waiting),
-            refused: std::sync::atomic::AtomicU8::new(0),
-            settled: std::sync::Condvar::new(),
-        })
+        Arc::new(Late { hosted, shape, address, state: Mutex::new(Bytes::Waiting), settled: std::sync::Condvar::new() })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
@@ -1159,22 +1142,13 @@ fn read_late(late: &Late, by_drain: bool) {
         )
     });
     let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
-        // No upload memory: the drain's turn, which goes without the copy
-        // (tried again while the texture is drawn, `retry`).
-        if by_drain && footprints.is_some() {
-            late.refused.store(retry::UPLOAD, Relaxed);
-        }
+        // No upload memory: the drain's turn, which goes without the copy.
         settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
         return;
     };
-    MISSED.set(false);
     let detiled = with_runs(late.address, late.shape.size, &[(0, late.shape.size as u64)], |tiled| {
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
-    // Pages not there were read as zeros: tried again once they are.
-    if detiled && MISSED.get() {
-        late.refused.store(retry::PAGES, Relaxed);
-    }
     let counted = if by_drain { 0 } else { f.total };
     settle_reading(
         &late.state,
@@ -1526,9 +1500,6 @@ static EVENT: Mutex<()> = Mutex::new(());
 
 thread_local! {
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// A read of [`with_runs`] on this thread found pages not there since
-    /// this was last made false.
-    static MISSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Maximum retained capacity of each thread's [`READ`] staging scratch when
@@ -1567,7 +1538,6 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], f: impl FnOnce(&
             if !crate::host::read_title(from as *const u8, piece) {
                 // The piecewise copy skips what is not there: zeros first,
                 // not the bytes of an earlier read of this thread's.
-                MISSED.set(true);
                 piece.fill(0);
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
@@ -3203,7 +3173,6 @@ fn drain_unread_with<T>(unread: &mut [(T, bool)], mut is_waiting: impl FnMut(&T)
 }
 
 pub(crate) fn take() -> Option<Drained> {
-    retry::schedule();
     if !QUEUE_HAS_WORK.load(Acquire) {
         return None;
     }
@@ -3242,12 +3211,7 @@ pub(crate) fn take() -> Option<Drained> {
     let mut uploads = Vec::with_capacity(pending.len());
     for p in pending {
         let late = p.late;
-        let state = std::mem::replace(&mut *late.state(), Bytes::Dropped);
-        // (A read dropped for its memory's release has no entry any more.)
-        if !matches!(state, Bytes::Dropped) {
-            retry::finished(&late, matches!(state, Bytes::Read(Some(_), _)) && late.refused.load(Relaxed) == 0);
-        }
-        let from = match state {
+        let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
             Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
             _ => None,
         };

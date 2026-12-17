@@ -635,10 +635,7 @@ impl HostHeap {
         };
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
-        if self.raw_at(self.dynamic_base, &buffer, 0, len).is_none() {
-            range[0].store(u64::MAX, Release);
-            return None;
-        }
+        self.raw_at(self.dynamic_base, &buffer, 0, len);
         // The same bytes as constant buffer views, 64 KiB each from every
         // 32 KiB (`larp_shader::emit::CONSTANT_WINDOW`), before any list
         // names an offset: the windows that show all their 64 KiB
@@ -1077,10 +1074,9 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
-    /// the host placed after the buffer. None if the runtime refused it:
-    /// the slot is then a null view that holds nothing.
-    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> Option<()> {
-        let host = host()?;
+    /// the host placed after the buffer.
+    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -1095,13 +1091,9 @@ impl HostHeap {
                 },
             },
         };
+        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
-        if !crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index)) {
-            self.keep(index, None);
-            return None;
-        }
         self.keep_shown(index, buffer);
-        Some(())
     }
 
     /// Makes slot `index` (a dynamic one) a constant buffer view of `len`
@@ -2088,10 +2080,7 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    // (Refused: the caller makes the slot null.)
-    if !crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at) {
-        return None;
-    }
+    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
     Some((on_grid, shift))
 }
 
@@ -3199,7 +3188,7 @@ fn null_uav_desc(dimension: Option<u32>, format: Option<u32>) -> D3D12_UNORDERED
 
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
-pub(crate) fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = null_buffer_view_desc();
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
