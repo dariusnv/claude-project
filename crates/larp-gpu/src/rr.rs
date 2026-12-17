@@ -10,7 +10,8 @@
 //! Resolution takes and, besides, what the surface in each pixel is: its
 //! diffuse and specular albedo, its normal and roughness, and the camera's
 //! matrices, and how far each reflection's ray went (`crate::rrhit`, filled in by the same
-//! pass). The title has the first of these in its G-buffer, which this module finds
+//! pass), or in its place where the title's camera for its reflections was read, the motion of
+//! each reflection (the specular motion vectors). The title has the first of these in its G-buffer, which this module finds
 //! by its shape (six targets of known formats and a depth target, noted as
 //! the title sets them: [`targets_set`]) and turns into the three guides
 //! with one compute pass on the title's list right before the evaluation
@@ -298,6 +299,43 @@ struct Matrices {
     right: [f32; 3],
     up: [f32; 3],
     forward: [f32; 3],
+    /// Where the camera is in the world.
+    at: [f64; 3],
+}
+
+impl Matrices {
+    /// These with the axes and the view's size of the camera the title traced its reflections with
+    /// (`crate::rrhit`), the position kept; none where its axes are not near these. After VODKA PRO
+    /// (`ViewFrame::with_reflection_camera`): the camera read here can be another frame's than the
+    /// one the title renders.
+    fn traced(&self, c: &crate::rrhit::Camera) -> Option<Matrices> {
+        let w = &self.world_to_view;
+        let column = |i: usize| [w[0][i], w[1][i], w[2][i]].map(f64::from);
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let back = c.forward.map(|v| -v);
+        if dot(c.right, column(0)) <= 0.5 || dot(c.up, column(1)) <= 0.5 || dot(back, column(2)) <= 0.5 {
+            return None;
+        }
+        let at = self.at;
+        let world_to_view = [
+            [c.right[0], c.up[0], back[0], 0.0],
+            [c.right[1], c.up[1], back[1], 0.0],
+            [c.right[2], c.up[2], back[2], 0.0],
+            [-dot(at, c.right), -dot(at, c.up), -dot(at, back), 1.0],
+        ];
+        let mut view_to_clip = self.view_to_clip;
+        view_to_clip[0][0] = (1.0 / c.half[0]) as f32;
+        view_to_clip[1][1] = (1.0 / c.half[1]) as f32;
+        let scaled = |v: [f64; 3], s: f64| v.map(|x| (x * s) as f32);
+        Some(Matrices {
+            world_to_view: world_to_view.map(|row| row.map(|v| v as f32)),
+            view_to_clip,
+            right: scaled(c.right, c.half[0]),
+            up: scaled(c.up, c.half[1]),
+            forward: scaled(c.forward, 1.0),
+            at,
+        })
+    }
 }
 
 /// The matrices NGX is given and the axes the guides' pass finds each
@@ -347,6 +385,7 @@ fn matrices(camera: &Camera, planes: [f32; 2], fov: f32, inverted: bool) -> Opti
         right: scaled(right, half * aspect),
         up: scaled(up, half),
         forward: scaled(back, -1.0),
+        at,
     })
 }
 
@@ -408,11 +447,11 @@ static FOLLOW: Mutex<Follow> = Mutex::new(Follow { missing: 0, until: 0, hand_ov
 // The guides.
 
 const SOURCE: &str = include_str!("rr/guides.hlsl");
-const CONSTANT_WORDS: u32 = 20;
-/// Views a pass: the three targets, the hit distance's capture and the depth read, the four
-/// guides written.
-const READS: u32 = 5;
-const GUIDES_MADE: usize = 4;
+const CONSTANT_WORDS: u32 = 40;
+/// Views a pass: the three targets, the hit distance's capture, the depth and the motion vectors
+/// read, the five guides written.
+const READS: u32 = 6;
+const GUIDES_MADE: usize = 5;
 const VIEWS: u32 = READS + GUIDES_MADE as u32;
 const RING: u32 = 64;
 const GROUP: u32 = 8;
@@ -420,9 +459,15 @@ const SYNC_COMPUTE_SHADING: u32 = 0x80;
 const GUIDE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 /// The hit distance's, in metres.
 const HIT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
+/// The specular motion vectors'.
+const MOTION_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16_FLOAT;
 /// The format guide `i` is made and written in.
 fn guide_format(i: usize) -> DXGI_FORMAT {
-    if i == 3 { HIT_FORMAT } else { GUIDE_FORMAT }
+    match i {
+        3 => HIT_FORMAT,
+        4 => MOTION_FORMAT,
+        _ => GUIDE_FORMAT,
+    }
 }
 /// `guides.hlsl`'s flags: target 0's view decodes sRGB itself; a pixel no
 /// geometry wrote gets neutral guides.
@@ -432,6 +477,8 @@ const UNWRITTEN_NEUTRAL: u32 = 8;
 const HIT_BOUND: u32 = 16;
 const DEPTH_INVERTED: u32 = 32;
 const DEPTH_BOUND: u32 = 64;
+/// The motion vectors are bound and the specular motion vectors written.
+const SPEC_MOTION: u32 = 128;
 
 struct Pass {
     views: ID3D12DescriptorHeap,
@@ -500,8 +547,8 @@ fn make_pass() -> Result<Pass, String> {
     }
 }
 
-/// The four guides (diffuse albedo, specular albedo, normals with the
-/// roughness, the reflections' hit distance), the size they were made at
+/// The five guides (diffuse albedo, specular albedo, normals with the
+/// roughness, the reflections' hit distance, the specular motion vectors), the size they were made at
 /// and the render size they were last written at.
 struct Guides {
     textures: [ID3D12Resource; GUIDES_MADE],
@@ -545,7 +592,7 @@ fn textures_for(render: [u32; 2]) -> Result<[ID3D12Resource; GUIDES_MADE], Strin
         .map_err(|e| format!("a guide of {}x{} ({e})", render[0], render[1]))?;
         made.ok_or_else(|| "a guide (none made)".to_owned())
     };
-    let textures = [make(0)?, make(1)?, make(2)?, make(3)?];
+    let textures = [make(0)?, make(1)?, make(2)?, make(3)?, make(4)?];
     if let Some(old) = guides.replace(Guides { textures: textures.clone(), size: render, render: [0, 0] }) {
         crate::host::retire(old.textures);
     }
@@ -605,14 +652,17 @@ fn guide_barrier(texture: &ID3D12Resource, to_write: bool) -> crate::barriers::T
 /// read (in a layout shaders read), the guides written and left readable.
 /// The hit distance guide is filled from this frame's capture of the
 /// reflections' (`crate::rrhit`), weighed by `d`'s depth where that is a
-/// texture shaders read (`crate::dlss` took it to that layout). The list's
-/// heaps, compute root signature and pipeline are the pass's after it.
+/// texture shaders read (`crate::dlss` took it to that layout). The specular
+/// motion vectors are written where the capture has the camera the title traced
+/// with and `d`'s motion vectors are read: then whether they were, and the
+/// matrices made with that camera (`m`'s else). The list's heaps, compute root
+/// signature and pipeline are the pass's after it.
 fn record(
     list: &HostList,
     sources: &[Arc<HostTexture>; 3],
     d: &Dispatch,
     m: &Matrices,
-) -> Result<[ID3D12Resource; GUIDES_MADE], String> {
+) -> Result<([ID3D12Resource; GUIDES_MADE], Matrices, bool), String> {
     let render = d.render;
     let pass = pass()?;
     let host = crate::host::host().ok_or("no host device")?;
@@ -639,6 +689,18 @@ fn record(
     };
     let hit = crate::rrhit::newest(list);
     let hit_size = hit.as_ref().map_or([0, 0], |h| h.1);
+    let traced = hit.as_ref().and_then(|h| h.2).and_then(|c| m.traced(&c).map(|m| (m, c.previous)));
+    let m = traced.as_ref().map_or(m, |t| &t.0);
+    let motion = crate::resource::host_resource(d.vectors).and_then(|texture| {
+        // SAFETY: a live texture's description.
+        let desc = unsafe { texture.GetDesc() };
+        let format = match desc.Format {
+            DXGI_FORMAT_R16G16_TYPELESS | DXGI_FORMAT_R16G16_FLOAT => DXGI_FORMAT_R16G16_FLOAT,
+            DXGI_FORMAT_R32G32_TYPELESS | DXGI_FORMAT_R32G32_FLOAT => DXGI_FORMAT_R32G32_FLOAT,
+            _ => return None,
+        };
+        (desc.Width >= u64::from(render[0]) && desc.Height >= render[1]).then_some((texture, format))
+    });
     let depth = crate::resource::host_resource(d.depth).and_then(|texture| {
         // SAFETY: a live texture's description.
         let desc = unsafe { texture.GetDesc() };
@@ -650,6 +712,9 @@ fn record(
             && desc.Height >= render[1];
         Some((texture, depth_read_format(desc.Format).filter(|_| reads)?))
     });
+    let spec_motion = traced.is_some() && motion.is_some() && depth.is_some() && d.motion_scale.is_some();
+    let mv_scale = d.motion_scale.unwrap_or([1.0; 2]);
+    let previous = traced.map_or([[0.0; 4]; 4], |t| t.1);
     let (near, far) = (d.planes[0].min(d.planes[1]), d.planes[0].max(d.planes[1]));
     let write = |i: usize| D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: guide_format(i),
@@ -664,7 +729,8 @@ fn record(
             | UNWRITTEN_NEUTRAL
             | u32::from(hit.is_some()) * HIT_BOUND
             | u32::from(d.depth_inverted) * DEPTH_INVERTED
-            | u32::from(depth.is_some()) * DEPTH_BOUND,
+            | u32::from(depth.is_some()) * DEPTH_BOUND
+            | u32::from(spec_motion) * SPEC_MOTION,
         0,
         f(m.right[0]),
         f(m.right[1]),
@@ -682,6 +748,26 @@ fn record(
         hit_size[1],
         f(near),
         f(far),
+        f(mv_scale[0]),
+        f(mv_scale[1]),
+        0,
+        0,
+        f(previous[0][0]),
+        f(previous[0][1]),
+        f(previous[0][2]),
+        f(previous[0][3]),
+        f(previous[1][0]),
+        f(previous[1][1]),
+        f(previous[1][2]),
+        f(previous[1][3]),
+        f(previous[2][0]),
+        f(previous[2][1]),
+        f(previous[2][2]),
+        f(previous[2][3]),
+        f(previous[3][0]),
+        f(previous[3][1]),
+        f(previous[3][2]),
+        f(previous[3][3]),
     ];
     let slot = pass.next.fetch_add(1, Relaxed) % RING * VIEWS;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
@@ -699,6 +785,11 @@ fn record(
             depth.map(|(texture, _)| texture),
             Some(&plain(depth.map_or(DXGI_FORMAT_R32_FLOAT, |(_, format)| format))),
             cpu(4),
+        );
+        host.device.CreateShaderResourceView(
+            motion.filter(|_| spec_motion).map(|(texture, _)| texture),
+            Some(&plain(motion.map_or(MOTION_FORMAT, |(_, format)| format))),
+            cpu(5),
         );
         for (i, guide) in guides.iter().enumerate() {
             host.device.CreateUnorderedAccessView(guide, None::<&ID3D12Resource>, Some(&write(i)), cpu(READS + i as u32));
@@ -719,7 +810,7 @@ fn record(
     if let Some(g) = held(&GUIDES).as_mut() {
         g.render = render;
     }
-    Ok(guides)
+    Ok((guides, *m, spec_motion))
 }
 
 // ---------------------------------------------------------------------------
@@ -727,9 +818,13 @@ fn record(
 
 /// What a dispatch of the title's upscaler says of itself.
 pub(crate) struct Dispatch {
-    /// The title's depth target.
+    /// The title's depth target and motion vectors.
     pub(crate) depth: This,
+    pub(crate) vectors: This,
     pub(crate) render: [u32; 2],
+    /// What turns a motion vector into pixels, where they are at the render size and without the
+    /// jitter.
+    pub(crate) motion_scale: Option<[f32; 2]>,
     /// `cameraNear`, `cameraFar`, `cameraFovAngleVertical`.
     pub(crate) planes: [f32; 2],
     pub(crate) fov: f32,
@@ -750,6 +845,9 @@ pub(crate) struct Ready {
     /// The reflections' hit distance in metres; none before the first capture of it
     /// (`crate::rrhit`).
     pub(crate) hit_distance: Option<*mut c_void>,
+    /// The specular motion vectors, where this dispatch's guides have them: given in place of
+    /// the hit distance.
+    pub(crate) spec_motion: Option<*mut c_void>,
     pub(crate) matrices: Box<[[[f32; 4]; 4]; 2]>,
 }
 
@@ -770,11 +868,11 @@ pub(crate) fn ready(list: &HostList, d: &Dispatch) -> Option<Ready> {
     let kept = held(&GUIDES).as_ref().is_some_and(|g| g.render == d.render);
     let continuing = d.running && held(&LAST_MATRICES).is_some();
     let step = held(&FOLLOW).step(found.is_some(), continuing, kept, now);
-    let (guides, matrices) = match (step, found) {
+    let (guides, matrices, spec_motion) = match (step, found) {
         (Step::Fresh, Some((matrices, sources))) => match record(list, &sources, d, &matrices) {
-            Ok(guides) => {
+            Ok((guides, matrices, spec_motion)) => {
                 *held(&LAST_MATRICES) = Some(matrices);
-                (guides, matrices)
+                (guides, matrices, spec_motion)
             }
             Err(why) => {
                 end_for_the_run(format_args!("the guides' pass could not be made: {why}"));
@@ -783,17 +881,19 @@ pub(crate) fn ready(list: &HostList, d: &Dispatch) -> Option<Ready> {
         },
         (Step::Stale, _) => {
             let matrices = *held(&LAST_MATRICES);
-            last(list, d.render).zip(matrices)?
+            let (guides, matrices) = last(list, d.render).zip(matrices)?;
+            (guides, matrices, false)
         }
         _ => return None,
     };
-    let [diffuse, specular, normals, hit] = guides.each_ref().map(Interface::as_raw);
+    let [diffuse, specular, normals, hit, motion] = guides.each_ref().map(Interface::as_raw);
     LAST_READY.store(now, Relaxed);
     Some(Ready {
         diffuse,
         specular,
         normals,
         hit_distance: crate::rrhit::ever().then_some(hit),
+        spec_motion: spec_motion.then_some(motion),
         matrices: Box::new([matrices.world_to_view, matrices.view_to_clip]),
     })
 }

@@ -1276,7 +1276,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|f| f.kind == Kind::Reconstruction);
         let mut guides = crate::rr::ready(list, &crate::rr::Dispatch {
             depth: title.0,
+            vectors: title.1,
             render,
+            motion_scale: (ctx.flags & (FFX_MV_JITTERED | FFX_DISPLAY_RESOLUTION_MV) == 0
+                && scale.iter().all(|v| v.is_finite() && *v != 0.0))
+            .then_some(scale),
             planes: [read(desc, 0x19C), read(desc, 0x1A0)],
             fov: read(desc, 0x1A4),
             depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
@@ -1509,8 +1513,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_resource(c"DLSS.Input.SpecularAlbedo", g.specular);
                 map.set_resource(c"GBuffer.Normals", g.normals);
                 map.set_resource(c"GBuffer.Roughness", std::ptr::null_mut());
-                // (Set at every evaluation: the map keeps what it was last given.)
-                map.set_resource(c"DLSSD.SpecularHitDistance", g.hit_distance.unwrap_or(std::ptr::null_mut()));
+                // (Set at every evaluation: the map keeps what it was last given.) The specular
+                // motion vectors where there are some, else the hit distance, which NVIDIA's guide
+                // asks for only where they are not given (DLSS-RR Integration Guide 3.4.8, 3.4.9).
+                let motion = g.spec_motion.unwrap_or(std::ptr::null_mut());
+                map.set_resource(c"MotionVectorsReflection", motion);
+                map.set_resource(c"GBuffer.SpecularMvec", motion);
+                let hit = g.hit_distance.filter(|_| g.spec_motion.is_none());
+                map.set_resource(c"DLSSD.SpecularHitDistance", hit.unwrap_or(std::ptr::null_mut()));
                 map.set_pointer(c"WorldToViewMatrix", g.matrices[0].as_ptr().cast());
                 map.set_pointer(c"ViewToClipMatrix", g.matrices[1].as_ptr().cast());
             }

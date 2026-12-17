@@ -19,6 +19,12 @@
 //! run in the order the title submits them, and a texture is written again four captures later)
 //! and its guess of the region from the quality setting where the constant buffer is not read
 //! (no guide then).
+//!
+//! The same dispatch has the camera the reflections were traced with ([`camera`]): its rays' basis
+//! and the matrix from a point relative to this frame's camera to the previous frame's clip space,
+//! which the guides' pass reprojects each reflection's virtual point with (the specular motion
+//! vectors). After VODKA PRO (GCSC666/VODKA-PRO@0ea416a `crates/larp-gpu/src/dlssrr/camera.rs`,
+//! after rickestrickster/larp ed7eb43).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -37,6 +43,15 @@ pub(crate) const VIEW: (usize, u64) = (1, 16);
 /// Its constant buffer with the reflections' size: the first root table, 1032 dwords (4128
 /// bytes) in. Its first eight bytes are the width and the height, two `f32`.
 pub(crate) const SIZE_CONSTANTS: (usize, u64) = (0, 1032);
+/// Its buffer of the rays' basis: the second root table, 8 dwords in. A world ray is
+/// `x * vx + y * vy + vz` at normalised device coordinates x, y; `vx` at bytes 16, 28 and 40, `vy`
+/// at 20, 32 and 44, `vz` at 24, 36 and 48.
+pub(crate) const RAY_BASIS: (usize, u64) = (1, 8);
+/// Its constant buffer with the previous frame's matrix: the second root table, 152 dwords in;
+/// bytes 416 to 480 hold the row-major matrix from a point relative to this frame's camera to the
+/// previous frame's clip space (row vectors, the fourth row the translation).
+pub(crate) const PREVIOUS_CONSTANTS: (usize, u64) = (1, 152);
+const PREVIOUS_AT: u64 = 416;
 /// Captures in turn.
 const RING: usize = 4;
 
@@ -44,8 +59,21 @@ struct Ring {
     size: [u32; 2],
     textures: [ID3D12Resource; RING],
     next: usize,
-    /// The last one written, and the frame it was written in.
-    newest: Option<(usize, u64)>,
+    /// The last one written, the frame it was written in and the camera of its dispatch.
+    newest: Option<(usize, u64, Option<Camera>)>,
+}
+
+/// The camera the reflections were traced with, from the resolve's bindings.
+#[derive(Clone, Copy)]
+pub(crate) struct Camera {
+    /// Its axes in the world, of length one, and the half width and height of the view at
+    /// distance 1.
+    pub(crate) right: [f64; 3],
+    pub(crate) up: [f64; 3],
+    pub(crate) forward: [f64; 3],
+    pub(crate) half: [f64; 2],
+    /// From a point relative to this frame's camera to the previous frame's clip space.
+    pub(crate) previous: [[f32; 4]; 4],
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -76,6 +104,75 @@ pub(crate) fn size_constants(address: u64, len: u32) -> Option<[f32; 2]> {
         let word = |at: usize| f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
         [word(0), word(4)]
     })
+}
+
+fn read_bytes<const N: usize>(address: u64, len: u64) -> Option<[u8; N]> {
+    // (A buffer the card owns holds its bytes there, not at the title's address.)
+    if address == 0 || len < N as u64 || crate::regions::touches_taken(address as usize, N) {
+        return None;
+    }
+    let mut bytes = [0u8; N];
+    crate::host::read_title(address as *const u8, &mut bytes).then_some(bytes)
+}
+
+fn f32_at(bytes: &[u8], at: usize) -> f32 {
+    f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// The camera in the rays' basis buffer at title memory `ray` and the previous frame's matrix in
+/// the constant buffer at `previous` (address, bytes); none unless the basis is a camera's (axes
+/// at right angles, a forward axis of length one) and the matrix moves the camera less than 50 m
+/// since the previous frame.
+pub(crate) fn camera(ray: (u64, u64), previous: (u64, u64)) -> Option<Camera> {
+    let basis: [u8; 52] = read_bytes(ray.0, ray.1)?;
+    let matrix: [u8; 64] = read_bytes(previous.0.checked_add(PREVIOUS_AT)?, previous.1.checked_sub(PREVIOUS_AT)?)?;
+    let axis = |at: usize| [at, at + 12, at + 24].map(|at| f64::from(f32_at(&basis, at)));
+    let (vx, vy, vz) = (axis(16), axis(20), axis(24));
+    let (sx, sy, z) = (dot(vx, vx).sqrt(), dot(vy, vy).sqrt(), dot(vz, vz).sqrt());
+    if !(0.05..6.0).contains(&sx) || !(0.05..6.0).contains(&sy) || !(0.9..1.1).contains(&z) {
+        return None;
+    }
+    let right = vx.map(|v| v / sx);
+    let up_hint = vy.map(|v| v / sy);
+    if dot(right, up_hint).abs() > 0.02 {
+        return None;
+    }
+    let mut forward = cross(right, up_hint);
+    let length = dot(forward, forward).sqrt();
+    forward = forward.map(|v| v / length);
+    if dot(forward, vz) < 0.0 {
+        forward = forward.map(|v| -v);
+    }
+    if dot(forward, vz) / z < 0.995 {
+        return None;
+    }
+    let mut up = cross(forward, right);
+    if dot(up, up_hint) < 0.0 {
+        up = up.map(|v| -v);
+    }
+    let clip: [[f32; 4]; 4] = std::array::from_fn(|r| std::array::from_fn(|c| f32_at(&matrix, 16 * r + 4 * c)));
+    if !clip.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    // The camera's move since the previous frame, solved from the rows' x, y and w, which hold the
+    // whole basis with any depth projection.
+    let row = |i: usize| [clip[i][0], clip[i][1], clip[i][3]].map(f64::from);
+    let (a, b, c, t) = (row(0), row(1), row(2), row(3));
+    let bc = cross(b, c);
+    let det = dot(a, bc);
+    if det.abs() <= 1e-6 {
+        return None;
+    }
+    let moved = [dot(t, bc), dot(a, cross(t, c)), dot(a, cross(b, t))].map(|v| v / det);
+    (dot(moved, moved) < 50.0f64.powi(2)).then_some(Camera { right, up, forward, half: [sx, sy], previous: clip })
 }
 
 /// The reflections' region of a texture of `source` pixels: what the constant buffer says
@@ -120,7 +217,7 @@ fn textures(size: [u32; 2]) -> Option<[ID3D12Resource; RING]> {
 /// At the resolve's dispatch on `list`: copies the reflections' region of its hit-distance
 /// texture `source` (the title's; `said` its constant buffer's size) into the ring's next
 /// texture, for `render`, the size the title renders at.
-pub(crate) fn capture(list: &HostList, source: This, said: Option<[f32; 2]>, render: [u32; 2]) {
+pub(crate) fn capture(list: &HostList, source: This, said: Option<[f32; 2]>, camera: Option<Camera>, render: [u32; 2]) {
     let Some(copy) = crate::resource::host_copy(source) else { return };
     // (A texture of the layer's own is none of the title's reflections.)
     if copy.rest().is_some() {
@@ -180,21 +277,21 @@ pub(crate) fn capture(list: &HostList, source: This, said: Option<[f32; 2]>, ren
     list.keep(&to);
     list.hold(Box::new(copy));
     if let Some(r) = ring().as_mut().filter(|r| r.size == size) {
-        r.newest = Some((at, frame));
+        r.newest = Some((at, frame, camera));
         EVER.store(true, Relaxed);
     }
 }
 
-/// The capture of this frame and its size, kept by `list`.
-pub(crate) fn newest(list: &HostList) -> Option<(ID3D12Resource, [u32; 2])> {
+/// The capture of this frame, its size and its dispatch's camera, kept by `list`.
+pub(crate) fn newest(list: &HostList) -> Option<(ID3D12Resource, [u32; 2], Option<Camera>)> {
     let ring = ring();
     let r = ring.as_ref()?;
-    let (at, frame) = r.newest?;
+    let (at, frame, camera) = r.newest?;
     if frame != crate::frame::current() {
         return None;
     }
     list.keep(&r.textures[at]);
-    Some((r.textures[at].clone(), r.size))
+    Some((r.textures[at].clone(), r.size, camera))
 }
 
 /// The title's frame reset: its targets are made again.

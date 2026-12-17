@@ -5913,8 +5913,9 @@ impl State {
 
     /// The hit-distance texture the reflections' temporal resolve is bound (`crate::rrhit`),
     /// and the reflections' size in its constant buffer where that is read: from the compute
-    /// root's tables, each view in the bound view heap.
-    fn resolve_hit_distance(&self) -> Option<(This, Option<[f32; 2]>)> {
+    /// root's tables, each view in the bound view heap; and the camera its reflections were
+    /// traced with, where its buffers are read.
+    fn resolve_hit_distance(&self) -> Option<(This, Option<[f32; 2]>, Option<crate::rrhit::Camera>)> {
         let heap = match self.heaps[0] {
             0 => return None,
             h => crate::descriptor::heap(h as This),
@@ -5931,7 +5932,13 @@ impl State {
             Some(crate::descriptor::View::Constant(address, len)) => crate::rrhit::size_constants(address, len),
             _ => None,
         };
-        Some((source as This, said))
+        let ray = view(crate::rrhit::RAY_BASIS).and_then(|v| crate::descriptor::host::buffer_range(&v));
+        let previous = match view(crate::rrhit::PREVIOUS_CONSTANTS) {
+            Some(crate::descriptor::View::Constant(address, len)) => Some((address, u64::from(len))),
+            _ => None,
+        };
+        let camera = ray.zip(previous).and_then(|(ray, previous)| crate::rrhit::camera(ray, previous));
+        Some((source as This, said, camera))
     }
 
     /// [`State::execute_indirect`] with `p`, the bound pipeline's.
@@ -6054,9 +6061,9 @@ impl State {
         if kind == DISPATCH
             && let Some(render) = crate::rr::answering()
             && p.stages.first().is_some_and(|s| s.shader.hash == crate::rrhit::RESOLVE)
-            && let Some((source, said)) = self.resolve_hit_distance()
+            && let Some((source, said, camera)) = self.resolve_hit_distance()
         {
-            crate::rrhit::capture(list, source, said, render);
+            crate::rrhit::capture(list, source, said, camera, render);
         }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
