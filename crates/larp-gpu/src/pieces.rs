@@ -54,7 +54,9 @@
 //!   them or for an upload to be given up, at most a second. The table's
 //!   lock protects the table: upload memory is made with no lock held and
 //!   installed under the lock afterwards ([`upload`]), as a new large
-//!   buffer is ([`large_buffer`]).
+//!   buffer is ([`large_buffer`]). The copies waiting and their bytes have
+//!   a lock of their own ([`PENDING`]), so a submission's [`take`] never
+//!   waits behind a making or a release holding the table.
 //! - **A piece lives as long as its buffer object.** It is made where the
 //!   title makes the object's resource (`gbuf_create_resource`) and
 //!   released where the title ends it: `gbuf_release`, which every buffer
@@ -243,11 +245,6 @@ struct State {
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission.
-    copies: Vec<crate::host::CopyUp>,
-    /// Their bytes, and those of uploads still being prepared with the
-    /// lock let go ([`wait_for_room`]).
-    bytes: u64,
     upload: Option<Upload>,
     next_id: u64,
 }
@@ -256,12 +253,29 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// Lock-free mirrors of `State::copies` non-empty and the earliest
-/// `State::resting` submission number so [`take`] skips `STATE` when idle.
+/// The copies waiting for the next submission and the upload bytes counted.
+/// Locked alone, or inside `STATE` (a copy is queued while its piece is
+/// known live), never the other way round.
+static PENDING: Mutex<Pending> = Mutex::new(Pending { copies: Vec::new(), bytes: 0 });
+/// Lock-free mirrors of `Pending::copies` non-empty and the earliest
+/// `State::resting` submission number so [`take`] skips both locks when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Signalled when a submission took what waited, or an upload was given up.
 static DRAINED: Condvar = Condvar::new();
+
+struct Pending {
+    copies: Vec<crate::host::CopyUp>,
+    /// Their bytes, and those of uploads still being prepared with no lock
+    /// held ([`wait_for_room`]).
+    bytes: u64,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Pending {}
+
+fn pending() -> std::sync::MutexGuard<'static, Pending> {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -906,7 +920,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once)");
-        release_room(state(), len as u64);
+        release_room(len as u64);
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -918,15 +932,19 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         into.fill(0);
         crate::host::copy_mapped(into.as_mut_ptr(), system as *const u8, len, false);
     }
-    let mut g = state();
-    let s = g.get_or_insert_with(State::default);
-    let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
+    let g = state();
+    let Some(to) = g
+        .as_ref()
+        .and_then(|s| s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset))))
     else {
-        release_room(g, len as u64);
+        drop(g);
+        release_room(len as u64);
         return;
     };
     let (to, offset_in) = to;
-    s.copies.push(crate::host::CopyUp {
+    // Queued with the table still held: a release of the piece comes before
+    // the check above or after the copy is queued.
+    pending().copies.push(crate::host::CopyUp {
         to,
         from: buffer,
         offset,
@@ -934,6 +952,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         len: len as u64,
     });
     HAS_COPIES.store(true, Ordering::Release);
+    drop(g);
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
@@ -942,55 +961,59 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
 /// wait in the queue, until its copy is taken ([`take`]) or it is given up
 /// ([`release_room`]).
 fn wait_for_room(len: u64) {
-    let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
-    if busy(&g) {
+    let mut p = pending();
+    let busy = |p: &Pending| p.bytes > 0 && p.bytes + len > MOST;
+    if busy(&p) {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while busy(&g) {
+        while busy(&p) {
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 break;
             }
-            g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+            p = DRAINED.wait_timeout(p, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    g.get_or_insert_with(State::default).bytes += len;
+    p.bytes += len;
 }
 
 /// An upload counted by [`wait_for_room`] is given up: its `len` bytes are
-/// counted no more, under the table's lock `g`, and who waits for room is
-/// woken with the lock let go (larpcity@45fb5606e: unwoken, it slept out
-/// its second or until the next submission).
-fn release_room(mut g: std::sync::MutexGuard<'_, Option<State>>, len: u64) {
-    if let Some(s) = g.as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
-    }
-    drop(g);
+/// counted no more, and who waits for room is woken with the lock let go
+/// (larpcity@45fb5606e: unwoken, it slept out its second or until the next
+/// submission).
+fn release_room(len: u64) {
+    let mut p = pending();
+    p.bytes = p.bytes.saturating_sub(len);
+    drop(p);
     DRAINED.notify_all();
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {
-    if !HAS_COPIES.load(Ordering::Acquire)
-        && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
-    {
+    // What rests is settled only where the table is free: a making or a
+    // release holding it settles itself, or the next submission does.
+    if NEXT_REST.load(Ordering::Acquire) <= crate::host::submissions().1 {
+        let settled_drop = match STATE.try_lock() {
+            Ok(mut g) => g.as_mut().map(State::settle),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().as_mut().map(State::settle),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        if let Some(settled_drop) = settled_drop.filter(|d| !d.is_empty()) {
+            crate::host::reap_now(0, settled_drop);
+        }
+    }
+    if !HAS_COPIES.load(Ordering::Acquire) {
         return Vec::new();
     }
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
-    let settled_drop = s.settle();
-    let copies = std::mem::take(&mut s.copies);
+    let mut p = pending();
+    let copies = std::mem::take(&mut p.copies);
     HAS_COPIES.store(false, Ordering::Release);
     // Only the copies taken: the bytes of uploads still being prepared
     // (counted, not queued yet) stay counted until their copies are taken
     // in turn (larpcity@45fb5606e).
     let taken: u64 = copies.iter().map(|c| c.len).sum();
-    s.bytes = s.bytes.saturating_sub(taken);
-    drop(g);
-    if !settled_drop.is_empty() {
-        crate::host::reap_now(0, settled_drop);
-    }
+    p.bytes = p.bytes.saturating_sub(taken);
+    drop(p);
     if taken != 0 {
         DRAINED.notify_all();
     }
