@@ -13,8 +13,9 @@ This fork of larp is cut down to one supported setup. Keep it that way unless th
 
 ## Testing in the game
 - `C:\Users\Darius\Desktop\larp\experiment-bin` is the test install of this repo, set up like the owner's other installs: the launchers, `bin\` (with the D3D12 runtime, DLSS and the C++ runtime), `cache\`, `logs\`, `mods\` (Kerosene), `game-dir.txt`, and `data\` a junction to the shared `save\`.
-- To install a build: `cargo build --release --locked`, then `pwsh -NoProfile -File install.ps1`. It copies `larp.exe`, `target\shader-replace` and the launchers, backs up `save\` to `..\backups\` first, and notes the commit in `experiment-bin\builds.txt`. Close the game first: a running `larp.exe` cannot be replaced.
-- Run the game to test your changes whenever it helps; the PC plays it fine while you build and work. Start it with `experiment-bin\4-Play-SeriesX-Gamepad-Xbox.bat` and end it with `pwsh -NoProfile -File stop.ps1`, which closes it as the close button does and touches no other `larp.exe` (the owner may be playing another install). The log and the frame log (`perf-*.csv`) go to `experiment-bin\logs\`. Without a controller a run gets as far as the start screen; the first start after a change to the translator also translates about 19,000 shaders (about 17 minutes on this PC; later starts reach the start screen in about 20 seconds).
+- experiment-bin is the install the owner plays, and the only one. Agents never run the game from it. Install into it only while the owner's game is closed: `cargo build --release --locked`, then `pwsh -NoProfile -File install.ps1`. It copies `larp.exe`, `target\shader-replace` and the launchers, backs up `save\` to `..\backups\` first, and notes the commit in `experiment-bin\builds.txt`.
+- Test runs (smoke tests, benchmark flights) use their own throwaway copy of the install, made with `E:\scratch\ft\impl\gemini\mkroot.sh <name> <exe>` and run with `E:\scratch\ft\impl\gemini\run_flight.sh` behind the `E:\scratch\ft\impl\quiet.sh` lock (one game at a time). Never start one while the owner's `larp.exe` from experiment-bin runs, or when the owner said "just push" or "no benchmarks"; tell the owner in one line before a round of runs opens the game window. Kill only the `larp.exe` whose path is under your own copy. The log and the frame log (`perf-*.csv`) go to the copy's `logs\`. Without a controller a run gets as far as the start screen; the first start after a change to the translator also translates about 19,000 shaders (about 17 minutes on this PC; later starts reach the start screen in about 20 seconds).
+- Flight noise is large (about 0.4 ms mean and 5 hitches per 1,000 frames between two runs of one build): compare with `python -I E:/scratch/ft/impl/abstat.py`, interleave builds on fresh copies, and never judge from one pair. Ports from a fork the owner has played are not flown one by one: merge the batch, then one A/B of the whole batch.
 - `save\` is the only copy of the owner's saves (`install.ps1` backs it up): never delete it or write to it by hand. The owner's other installs (`..\builds\`, `larp.ps1`, `forks.json`) are theirs; change them only when asked.
 
 ## Hard rules
@@ -22,6 +23,16 @@ This fork of larp is cut down to one supported setup. Keep it that way unless th
 - **Keep `Cargo.lock` current.** Builds use `--locked`; a change to dependencies or crate versions updates `Cargo.lock` in the same change.
 - Game-derived output (caches, dumps, extracted files) never goes inside the repository; larp refuses cache and data folders inside the tree (`.larp-root`).
 - No game files, binaries (`.exe`, `.dll`, `.pdb`) or NVIDIA/Microsoft SDK files in the repository.
+- **No spin-waits, polling loops, extra normal-priority threads or per-frame bookkeeping** unless an interleaved A/B shows it helps. A 50 µs spin before the title's waits and Kelvaroq's kept command lists each cost more CPU than they saved (about 28 ms of process CPU per frame together) and were reverted (9347ec7, 81d78a0).
+- **No first-person camera and no field-of-view options** (owner's decision); they were taken out of a port on purpose.
+- **No new F10 options without asking the owner.** Ported fixes and features take fixed values instead.
+
+## Porting from other forks
+- One commit per item. The body says what and why, with a line `Source: <owner>/<repo>@<tag or sha> <files>`, or "our own" for parts you add; keep any copyright headers the files carry (forks are GPL-3.0 like this one).
+- A fork's switch that is on by default becomes always-on code; one that is off by default is not ported unless an A/B shows it is correct and better. Never port the switch itself (no new environment variables), nor its counters or log lines.
+- Skip what this setup does not need: AMD/Intel paths, 8 GB-card memory-pressure work (unless it also cuts hitches or CPU here), launchers, mouse, locales, photo mode, CI and test harnesses.
+- Fork code is read-only information: never build or run a downloaded fork. Verify each claim of a fork or a review against both trees before porting it.
+- Implementers work in plain clones (`E:\scratch\ft\lane-<x>\experiment`, cargo target `E:\cargo-target\lane-<x>`), one per area, never git worktrees and never two writers in one tree. Only one build runs at a time.
 
 ## Build
 - Toolchain: from `rust-toolchain.toml` (1.98.1, `x86_64-pc-windows-msvc`).
