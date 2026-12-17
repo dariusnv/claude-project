@@ -92,7 +92,7 @@ struct PackState {
     readers: [Option<Arc<File>>; PACK_SHARDS],
 }
 
-struct Pack {
+pub(crate) struct Pack {
     dir: PathBuf,
     state: RwLock<PackState>,
     /// An entry was added since the index was last written: set after the
@@ -130,7 +130,7 @@ fn index_path(dir: &Path) -> PathBuf {
 }
 
 impl Pack {
-    fn open(dir: &Path) -> Arc<Self> {
+    pub(crate) fn open(dir: &Path) -> Arc<Self> {
         let mut known = HashMap::new();
         if let Ok(bytes) = std::fs::read(index_path(dir))
             && bytes.len() >= PACK_IDX_MAGIC.len()
@@ -159,7 +159,7 @@ impl Pack {
         })
     }
 
-    fn contains(&self, name: &str) -> bool {
+    pub(crate) fn contains(&self, name: &str) -> bool {
         let Some(key) = parse_name_key(name) else { return false };
         self.state.read().unwrap_or_else(|e| e.into_inner()).known.contains_key(&key)
     }
@@ -216,7 +216,17 @@ impl Pack {
         Some(Found::Blob(Payload::Disk(buf)))
     }
 
-    fn append(&self, name: &str, blob: &[u8], replace: bool) -> bool {
+    /// The entry named `name`, whole and as written; none when there is
+    /// none or it cannot be read whole.
+    pub(crate) fn bytes(&self, name: &str) -> Option<Vec<u8>> {
+        match self.read_blob(name)? {
+            Found::Blob(Payload::Disk(bytes)) => Some(bytes),
+            Found::Blob(Payload::Queued(blob)) => Some(blob.to_vec()),
+            Found::Absent | Found::Damaged => None,
+        }
+    }
+
+    pub(crate) fn append(&self, name: &str, blob: &[u8], replace: bool) -> bool {
         let Some(key) = parse_name_key(name) else { return false };
         if !replace && self.state.read().unwrap_or_else(|e| e.into_inner()).known.contains_key(&key) {
             return true;
@@ -279,7 +289,7 @@ impl Pack {
     /// is read from `known` under the read lock: readers go on meanwhile, and
     /// an entry added after the dirty mark was cleared is in what is read or
     /// marks the index dirty again for the next flush.
-    fn flush_index(&self) {
+    pub(crate) fn flush_index(&self) {
         if !self.dirty.swap(false, Ordering::SeqCst) {
             return;
         }
@@ -649,6 +659,7 @@ fn send(job: Job) -> bool {
                         if let Some(store) = store() {
                             store.pack.flush_index();
                         }
+                        crate::shader_cache::flush_index();
                         save_created();
                     }
                 }
@@ -700,5 +711,31 @@ pub(crate) fn end() {
     if let Some(store) = store() {
         store.pack.flush_index();
     }
+    crate::shader_cache::flush_index();
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::Pack;
+
+    #[test]
+    fn a_pack_entry_is_read_back_after_the_index_is_written_and_reopened() {
+        let dir = std::env::temp_dir().join(format!("larp-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let name = "00112233445566778899aabbccddeeff";
+        let pack = Pack::open(&dir);
+        assert!(pack.append(name, b"shader bytes", false));
+        assert_eq!(pack.bytes(name).as_deref(), Some(&b"shader bytes"[..]));
+        // Replaced, as an entry that cannot be read whole is.
+        assert!(pack.append(name, b"again", true));
+        pack.flush_index();
+        drop(pack);
+        let pack = Pack::open(&dir);
+        assert!(pack.contains(name));
+        assert_eq!(pack.bytes(name).as_deref(), Some(&b"again"[..]));
+        assert_eq!(pack.bytes("ffffffffffffffffffffffffffffffff"), None);
+        drop(pack);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

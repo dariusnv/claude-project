@@ -23,10 +23,18 @@ use larp_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 
+/// The translations, in the packs of `pack` under the cache's folder
+/// (`crate::pipeline::blobs::Pack`, as the pipelines' blobs are kept): some
+/// 19,000 files of their own made a cold start open, and the scanner look
+/// at, each of them. An entry still in a file of its own from an earlier
+/// run is read there and added to the packs.
+static PACK: OnceLock<std::sync::Arc<crate::pipeline::blobs::Pack>> = OnceLock::new();
+
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
     match Cache::open(dir) {
         Ok(cache) => {
+            let _ = PACK.set(crate::pipeline::blobs::Pack::open(&cache.root().join("pack")));
             let _ = CACHE.set(cache);
         }
         Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
@@ -116,7 +124,16 @@ fn cached(
 ) -> Result<HostShader, String> {
     // Version 1 did not distinguish translations made for 32-lane hosts.
     let key = CacheKey::new(id, 2, &[&build[..], &rules[..], container]);
-    if let Some(shader) = std::fs::read(cache.path_for(&key)).ok().and_then(decode) {
+    let pack = PACK.get();
+    let name = &key.to_hex()[..32];
+    if let Some(shader) = pack.and_then(|pack| pack.bytes(name)).and_then(decode) {
+        return Ok(shader);
+    }
+    // In a file of its own (an earlier run's): moved into the packs.
+    if let Some((bytes, shader)) = std::fs::read(cache.path_for(&key)).ok().and_then(|b| decode(b.clone()).map(|s| (b, s))) {
+        if let Some(pack) = pack {
+            pack.append(name, &bytes, pack.contains(name));
+        }
         return Ok(shader);
     }
     // The translation is the caller's whether or not its entry can be written: a shader
@@ -124,7 +141,10 @@ fn cached(
     // write may fail for a moment (a full disk, a scanner holding the file).
     let shader = translate(container)?;
     let entry = encode(&shader);
-    if crate::cache_space::admit(cache.root(), entry.len())
+    if let Some(pack) = pack {
+        // (One there that cannot be read whole is written over.)
+        pack.append(name, &entry, pack.contains(name));
+    } else if crate::cache_space::admit(cache.root(), entry.len())
         && let Err(e) = cache.store(&key, &entry)
     {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -133,6 +153,14 @@ fn cached(
         });
     }
     Ok(shader)
+}
+
+/// Writes the packs' index if an entry was added since it was last
+/// written (with the pipelines' blobs' index).
+pub(crate) fn flush_index() {
+    if let Some(pack) = PACK.get() {
+        pack.flush_index();
+    }
 }
 
 const MAGIC: &[u8; 4] = b"VSH2";
