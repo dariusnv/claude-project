@@ -23,7 +23,9 @@
 //!   names ([`title_scratch`]);
 //! - **rehydrate**: a full build from the call's geometry descriptions (the build does not
 //!   read the dehydrated bytes), with
-//!   scratch of the layer's own (the title gives a rehydrate none);
+//!   scratch of the layer's own (the title gives a rehydrate none); a large one whose inputs
+//!   are byte for byte those of a structure built before and kept is that structure, not built
+//!   again ([`SHARED`]);
 //! - **copy**: a clone of the source's host structure, or a compaction of it (below).
 //!
 //! **The title's structure memory is the layer's buffers.** Every block of it the title asks
@@ -355,9 +357,20 @@ fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
     POOL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A range of `len` bytes (on 16), or `None` when the pool has no room.
+/// A range of `len` bytes (on 16), or `None` when the pool has no room even with the
+/// structures kept for reuse let go ([`SHARED`]).
 fn allocate(len: u64) -> Option<Arc<Range>> {
     let len = len.max(16).next_multiple_of(16);
+    let taken = ranges().as_mut()?.take(len);
+    if taken.is_some() {
+        return taken.map(Arc::new);
+    }
+    // (dropped with no lock of the pool's held: their ranges go back to it)
+    let kept = std::mem::take(&mut *shared());
+    if kept.is_empty() {
+        return None;
+    }
+    drop(kept);
     ranges().as_mut()?.take(len).map(Arc::new)
 }
 
@@ -490,6 +503,9 @@ struct Structure {
     /// A bottom level built with `ALLOW_UPDATE`: its packed index buffers as decoded for it,
     /// which its updates take ([`Kept`]). A copy keeps its source's.
     indices: Option<Arc<Kept>>,
+    /// A rehydrate's kept for reuse ([`SHARED`]): its range of a slab and its copy may stand
+    /// under other names too, so nothing is built or copied into them in place again.
+    shared: bool,
 }
 
 /// A bottom level's packed index buffers, decoded once and kept for its updates: an update's
@@ -1786,6 +1802,8 @@ struct Job {
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
+    /// A rehydrate's that may be reused: the key of its inputs ([`shared_key`]).
+    key: Option<blake3::Hash>,
 }
 
 /// In place of the DLL's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`:
@@ -1954,14 +1972,212 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8) {
         })
         .collect();
     for (_, d, dest) in dests {
-        if let Some(mut job) = job(dest, d + 8) {
-            job.flags &= !0x20;
-            size_job(ready, &mut job);
-            jobs.push(job);
+        let start = COPIES.with_borrow(Vec::len);
+        let Some(mut job) = job(dest, d + 8) else { continue };
+        job.flags &= !0x20;
+        // A large structure built before from the same inputs, and run: mapped here too, and
+        // not built again.
+        if job.decodes.iter().map(|d| u64::from(d.2)).sum::<u64>() >= SHARED_TRIANGLES {
+            job.key = COPIES.with_borrow(|copies| shared_key(&job, &copies[start..]));
+            if let Some(hit) = job.key.and_then(reused) {
+                COPIES.with_borrow_mut(|copies| copies.truncate(start));
+                let old = put(map().get_or_insert_with(BTreeMap::new), dest, hit);
+                drop(old);
+                continue;
+            }
         }
+        size_job(ready, &mut job);
+        jobs.push(job);
     }
     record(list, jobs);
 }
+
+/// The triangles from which a rehydrate's structure is kept for reuse ([`SHARED`]): smaller
+/// ones build quickly.
+const SHARED_TRIANGLES: u64 = 12_000;
+
+/// The bytes of the structures kept for reuse at most (their ranges of a slab and their
+/// copies), past which the oldest go, those under [`SHARED_SMALL`] triangles first.
+const SHARED_MOST: u64 = 216 << 20;
+
+/// Structures kept for reuse of fewer triangles than this go first when [`SHARED_MOST`] is
+/// passed.
+const SHARED_SMALL: u64 = 60_000;
+
+/// A rehydrate's structure kept for reuse ([`SHARED`]): what a structure mapped under another
+/// name from it takes, its triangles, and whether the list that built it has run.
+struct Shared {
+    resource: ID3D12Resource,
+    gpu: u64,
+    size: u64,
+    lease: Arc<Lease>,
+    range: Arc<Range>,
+    flags: u32,
+    triangles: u64,
+    ran: Arc<std::sync::atomic::AtomicBool>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Shared {}
+
+/// The streamed drawables' structures the title rehydrates are the console builder's output
+/// for the same meshes each time one streams in again: a large one built from inputs that
+/// are byte for byte the same as a structure kept here ([`shared_key`]) is that structure,
+/// mapped under its new name too ([`Structure::shared`]), instead of being built again.
+/// Least recently used last. Locked after [`MAP`]'s where both are, never the reverse; what
+/// it lets go is dropped with its lock let go.
+static SHARED: Mutex<Vec<(blake3::Hash, Shared)>> = Mutex::new(Vec::new());
+
+fn shared() -> std::sync::MutexGuard<'static, Vec<(blake3::Hash, Shared)>> {
+    SHARED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Sets its flag when dropped: [`crate::host::retire`]d at a list's submission, once that
+/// submission has run.
+struct Ran(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Ran {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// The key of a rehydrate's inputs that a structure kept for reuse is found by: its flags,
+/// counts, formats, strides and transforms, and the bytes of every geometry's vertices and
+/// packed indices. `None` (not kept) for one that takes updates or compaction, and for one
+/// whose inputs are not all in pieces no program was declared to write (`copies`: the job's
+/// host copies, two a geometry, its vertices then its indices, as [`geometry`] takes them):
+/// those are the bytes the card reads, the same as long as the piece stands.
+fn shared_key(job: &Job, copies: &[(Arc<crate::shadow::Shadow>, u64, u64)]) -> Option<blake3::Hash> {
+    if job.top
+        || job.flags & (0x1 | ALLOW_COMPACTION) != 0
+        || job.decodes.len() != job.geometries.len()
+        || copies.len() != job.geometries.len() * 2
+    {
+        return None;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(&job.flags.to_le_bytes()).update(&job.count.to_le_bytes());
+    let mut bytes = Vec::new();
+    for ((g, &(_, _, triangles, swap)), pair) in job.geometries.iter().zip(&job.decodes).zip(copies.chunks_exact(2)) {
+        // SAFETY: triangle descriptions (`geometry` makes only those).
+        let t = unsafe { g.Anonymous.Triangles };
+        for n in [g.Flags.0 as u32, t.VertexFormat.0 as u32, t.VertexCount, t.IndexCount, u32::from(swap)] {
+            hash.update(&n.to_le_bytes());
+        }
+        hash.update(&t.VertexBuffer.StrideInBytes.to_le_bytes());
+        for (j, (_, at, len)) in pair.iter().enumerate() {
+            let (from, n, piece) = crate::pieces::readable_piece(*at, *len as usize)?;
+            // (the vertices whole; packed indices are sized for the furthest corner the format
+            // can place, and every corner their triangles name must be in the bytes there are)
+            if n > 16 << 20 || (j == 0 && n < *len as usize) {
+                return None;
+            }
+            bytes.resize(n, 0);
+            piece.with_source(from, n, || crate::host::read_title(from as *const u8, &mut bytes).then_some(()))?;
+            if j == 1 && !packed_fits(&bytes, triangles as usize) {
+                return None;
+            }
+            hash.update(&(n as u64).to_le_bytes()).update(&bytes);
+        }
+    }
+    hash.update(&(job.positions.len() as u64).to_le_bytes());
+    for &(g, _, vertices, stride) in &job.positions {
+        hash.update(&(g as u64).to_le_bytes()).update(&vertices.to_le_bytes()).update(&stride.to_le_bytes());
+    }
+    hash.update(&(job.transforms.len() as u64).to_le_bytes());
+    for (g, _, matrix) in &job.transforms {
+        hash.update(&(*g as u64).to_le_bytes());
+        for v in matrix {
+            hash.update(&v.to_le_bytes());
+        }
+    }
+    Some(hash.finalize())
+}
+
+/// Whether every corner the first `triangles` triangles of the packed index buffer `data`
+/// name lies in `data` ([`crate::bvh::packed_indices`]: its length is the furthest the format
+/// can place, which may run past the bytes a piece holds).
+fn packed_fits(data: &[u8], triangles: usize) -> bool {
+    let word = |i: usize| data.get(i..i + 4).map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]) as usize);
+    if data.len() < 12 {
+        return false;
+    }
+    let blocks = word(0) & 0x1FFFF;
+    let first = 12 + 16 * blocks;
+    let indices = first + 4 * word(4);
+    if word(4) < triangles || indices > data.len() {
+        return false;
+    }
+    (0..triangles).all(|i| {
+        let t = word(first + 4 * i);
+        if t >> 21 >= blocks {
+            return false;
+        }
+        let r = 12 + 16 * (t >> 21);
+        let base = ((word(r) << 2) & 0x1_0000) | (word(r + 4) & 0xFFFF);
+        let corner = (t & 127).max((t >> 7) & 127).max((t >> 14) & 127);
+        indices + 2 * (base + corner + 1) <= data.len()
+    })
+}
+
+/// The structure kept for reuse under `key` ([`SHARED`]), as a record of its own to map under a
+/// new name, if the list that built it has run (until then the card may not have built it
+/// when a list sent before that one reads it under the new name).
+fn reused(key: blake3::Hash) -> Option<Structure> {
+    let mut kept = shared();
+    let i = kept.iter().position(|(k, s)| *k == key && s.ran.load(Ordering::Acquire))?;
+    let entry = kept.remove(i);
+    let s = &entry.1;
+    let hit = Structure {
+        resource: s.resource.clone(),
+        gpu: s.gpu,
+        size: s.size,
+        lease: Some(s.lease.clone()),
+        span: None,
+        top: false,
+        updatable: false,
+        flags: s.flags,
+        holds: None,
+        range: Some(s.range.clone()),
+        ranges: None,
+        compactable: false,
+        compacted: None,
+        updated: None,
+        indices: None,
+        shared: true,
+    };
+    kept.push(entry);
+    Some(hit)
+}
+
+/// Keeps `new` (structures built on `l` from inputs of these keys) for reuse once `l` has run,
+/// the oldest let go past [`SHARED_MOST`] bytes.
+fn remember(l: &HostList, new: Vec<(blake3::Hash, Shared)>) {
+    if new.is_empty() {
+        return;
+    }
+    let ran = new[0].1.ran.clone();
+    l.defer_host(move || crate::host::retire(Ran(ran.clone())));
+    let bytes = |s: &Shared| s.lease.len + s.range.len;
+    let mut gone = Vec::new();
+    let mut kept = shared();
+    for (key, s) in new {
+        if !kept.iter().any(|(k, _)| *k == key) {
+            kept.push((key, s));
+        }
+    }
+    let mut used: u64 = kept.iter().map(|(_, s)| bytes(s)).sum();
+    while used > SHARED_MOST {
+        let i = kept.iter().position(|(_, s)| s.triangles < SHARED_SMALL).unwrap_or(0);
+        let (_, s) = kept.remove(i);
+        used -= bytes(&s);
+        gone.push(s);
+    }
+    drop(kept);
+    drop(gone);
+}
+
 
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
 /// copy in the compacting mode (D3D12's, 1) of a source built with `ALLOW_COMPACTION` whose
@@ -1981,7 +2197,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let from = m.get(&source)?;
         let compact = (mode == COMPACT && from.compactable).then(|| from.compacted_size()).flatten();
         let new = from.range.as_ref().map(|f| f.len).filter(|&len| {
-            !m.get(&dest).is_some_and(|s| s.top == from.top && s.range.as_ref().is_some_and(|d| d.len >= len))
+            !m.get(&dest).is_some_and(|s| !s.shared && s.top == from.top && s.range.as_ref().is_some_and(|d| d.len >= len))
         });
         Some((compact, compact.unwrap_or(from.size), new))
     });
@@ -2027,8 +2243,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                     let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
                     // The copy's positions: the destination's own range again where it holds
                     // them, else a new one.
-                    let fits =
-                        |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
+                    let fits = |s: &Structure| {
+                        !s.shared && s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len)
+                    };
                     let range = from_range.as_ref().and_then(|f| {
                         let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
                         own.or_else(|| early.take_if(|r| r.len >= f.len)).or_else(|| allocate(f.len))
@@ -2120,6 +2337,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compacted,
                 updated,
                 indices,
+                shared: false,
             },
         );
         drop(old);
@@ -2155,6 +2373,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         range: 0,
         scratch: None,
         posts: Vec::new(),
+        key: None,
     };
     if count == 0 {
         return Some(job);
@@ -2953,6 +3172,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    // The rehydrates' structures to keep for reuse ([`SHARED`]), and the flag of this list's run.
+    let mut to_keep: Vec<(blake3::Hash, Shared)> = Vec::new();
+    let mut ran: Option<Arc<std::sync::atomic::AtomicBool>> = None;
     {
         let mut table_cursor = 0;
         for (k, job) in jobs.iter_mut().enumerate() {
@@ -2982,6 +3204,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                     s.range.as_ref().map(|r| r.len),
                     s.compactable,
                     s.flags,
+                    s.shared,
                 )
             });
             let mapped_copy = mapped.as_ref().and_then(|s| Some((s.4, s.6?)));
@@ -3038,7 +3261,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             let in_block = block.is_some();
             let placed = match &block {
                 Some(block) => Some((block.clone(), job.dest, None)),
-                None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
+                None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some() && !s.9) {
                     Some(s) => {
                         Some((s.3, s.4, s.5))
                     }
@@ -3193,6 +3416,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             // is its newest update's, [`Structure::compacted_size`])
             let (compacted, updated) =
                 if updating { (current.and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            // A rehydrate's kept for reuse once the builds are recorded ([`remember`]).
+            let keep = job.key.zip(lease.clone()).zip(range.clone()).map(|((key, lease), range)| {
+                let triangles = job.decodes.iter().map(|d| u64::from(d.2)).sum();
+                let ran = ran.get_or_insert_with(Default::default).clone();
+                let flags = flags & !0x20;
+                (key, Shared { resource: resource.clone(), gpu, size, lease, range, flags, triangles, ran })
+            });
+            let shared = keep.is_some();
+            to_keep.extend(keep);
             _ended = put_on(
                 l,
                 m,
@@ -3213,6 +3445,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                     compacted,
                     updated,
                     indices: job.kept.clone(),
+                    shared,
                 },
             );
             descs.push((
@@ -3306,6 +3539,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
+    remember(l, to_keep);
     give_sizes(l, post.as_ref(), &jobs, &descs);
     if let Some(scratch) = &scratch {
         l.keep(scratch);
