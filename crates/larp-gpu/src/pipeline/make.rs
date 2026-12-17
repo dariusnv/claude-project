@@ -179,6 +179,11 @@ pub(crate) struct Pending {
     /// to [`Pending::lasting`] is not lost frame after frame (#335); another
     /// ask in that same frame does not wait again (larpcity #1642).
     dropped_frame: AtomicU64,
+    /// When ([`crate::host::now_ms`]) a budgeted wait first dropped it
+    /// (`u64::MAX`: never), and in how many frames since: its grace
+    /// ([`in_drop_grace`]).
+    first_dropped_ms: AtomicU64,
+    dropped_frames: AtomicU32,
     /// When ([`crate::host::now_ms`]) a draw with this cold pipeline was
     /// first skipped while a worker made it ([`skips_new`]); `u64::MAX`
     /// before that.
@@ -238,6 +243,8 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+            first_dropped_ms: AtomicU64::new(u64::MAX),
+            dropped_frames: AtomicU32::new(0),
             skipped_since: AtomicU64::new(u64::MAX),
             slow: AtomicBool::new(false),
             done: AtomicBool::new(false),
@@ -264,6 +271,8 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+            first_dropped_ms: AtomicU64::new(u64::MAX),
+            dropped_frames: AtomicU32::new(0),
             skipped_since: AtomicU64::new(u64::MAX),
             slow: AtomicBool::new(false),
             done: AtomicBool::new(false),
@@ -607,7 +616,8 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 const NO_DROPPED_FRAME: u64 = u64::MAX;
 
 /// How long an ask in frame `frame` may wait for `p` (none: without a
-/// limit): 6 ms at first; 20 ms in a frame after one whose wait dropped it;
+/// limit): 6 ms at first; 1 ms in the frames after one whose wait dropped
+/// it while its grace lasts ([`in_drop_grace`]), 20 ms after that;
 /// nothing more in the frame that dropped it (or one before it, for a
 /// thread still recording that). The second draw of a frame with a
 /// pipeline its first draw had waited 6 ms for and dropped waited the 14 ms
@@ -624,17 +634,44 @@ fn effective_wait_budget(p: &Pending, frame: u64) -> Option<Duration> {
         6
     } else if frame <= dropped {
         0
+    } else if in_drop_grace(
+        p.first_dropped_ms.load(Ordering::Relaxed),
+        p.dropped_frames.load(Ordering::Relaxed),
+        crate::host::now_ms(),
+    ) {
+        1
     } else {
         20
     }))
 }
 
-/// A budgeted wait in frame `frame` ended with the pipeline not made: its
-/// [`Pending::dropped_frame`] is the newest such frame.
-fn note_dropped(dropped: &AtomicU64, frame: u64) {
-    let _ = dropped.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |at| {
+/// How long a pipeline a budgeted wait dropped is left out of draws while
+/// the workers make it, at least ([`in_drop_grace`]); in frames too, so a
+/// few long frames do not use it up; and the longest, whatever the frames.
+/// Before, the frame after a drop waited up to 20 ms for it, a hitch of its
+/// own for a pipeline that takes longer to make.
+const DROP_GRACE_MS: u64 = 3000;
+const DROP_GRACE_FRAMES: u32 = 8;
+const DROP_GRACE_MOST_MS: u64 = 10 * DROP_GRACE_MS;
+
+/// Whether a pipeline first dropped at `first_ms` (`u64::MAX`: never), in
+/// `frames` frames since, is still in its grace at `now_ms`.
+fn in_drop_grace(first_ms: u64, frames: u32, now_ms: u64) -> bool {
+    let passed = now_ms.saturating_sub(first_ms);
+    first_ms != u64::MAX && passed < DROP_GRACE_MOST_MS && (passed < DROP_GRACE_MS || frames < DROP_GRACE_FRAMES)
+}
+
+/// A budgeted wait in frame `frame` ended with `p` not made: its
+/// [`Pending::dropped_frame`] is the newest such frame, and a frame newer
+/// than the last counts toward its grace.
+fn note_dropped(p: &Pending, frame: u64) {
+    let newer = p.dropped_frame.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |at| {
         (at == NO_DROPPED_FRAME || frame > at).then_some(frame)
     });
+    if newer.is_ok() {
+        let _ = p.first_dropped_ms.compare_exchange(u64::MAX, crate::host::now_ms(), Ordering::Relaxed, Ordering::Relaxed);
+        p.dropped_frames.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// How long draws with a cold non-storing graphics pipeline may be skipped
@@ -780,7 +817,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
         BudgetedWait::Wait(budget) => {
             wait_budgeted(p, frame, budget, asked);
             if p.made.is_none() {
-                note_dropped(&p.dropped_frame, frame);
+                note_dropped(p, frame);
             }
         }
         BudgetedWait::DefaultPath => wait_for(p),
@@ -1984,6 +2021,21 @@ mod tests {
         assert_eq!(world_load_cap(Some((31 * GIB + GIB / 2, 14 * GIB, 18 * GIB))), 2048);
         assert_eq!(world_load_cap(Some((31 * GIB + GIB / 2, 11 * GIB, 18 * GIB))), 1024);
         assert_eq!(world_load_cap(Some((63 * GIB, 40 * GIB, 60 * GIB))), 4096);
+    }
+
+    #[test]
+    fn a_dropped_pipeline_keeps_its_grace_for_its_time_and_frames() {
+        assert!(!in_drop_grace(u64::MAX, 0, 5));
+        assert!(in_drop_grace(1000, 1, 1000 + DROP_GRACE_MS - 1));
+        // Past the time but in fewer frames: still in it, up to the longest.
+        assert!(in_drop_grace(1000, DROP_GRACE_FRAMES - 1, 1000 + DROP_GRACE_MS));
+        assert!(!in_drop_grace(1000, DROP_GRACE_FRAMES, 1000 + DROP_GRACE_MS));
+        assert!(!in_drop_grace(1000, 1, 1000 + DROP_GRACE_MOST_MS));
+        let p = Pending::new(Vec::new(), None);
+        note_dropped(&p, 4);
+        note_dropped(&p, 4);
+        note_dropped(&p, 5);
+        assert_eq!(p.dropped_frames.load(Ordering::Relaxed), 2);
     }
 
     #[test]
