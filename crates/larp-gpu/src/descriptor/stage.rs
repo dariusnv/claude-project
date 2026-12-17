@@ -2174,6 +2174,16 @@ fn is_buffer_kept(view: &View, range: Option<(u64, u64)>) -> bool {
     range.is_some() && !is_placed_texture(view)
 }
 
+/// Whether `view`, a placed buffer view, lies in the title's graphics heap
+/// (per-frame memory, as [`carry`] makes its slot), for `super::setnames`.
+pub(super) fn per_frame(view: &View) -> bool {
+    let Some((start, end)) = range(view) else { return false };
+    with_mine(|m| {
+        m.begin();
+        within(&m.heap, start, end)
+    })
+}
+
 /// The addresses whose changes ([`changed`]) `view` is made again for: the
 /// title memory a buffer view's host copy is found by; the address of a
 /// placed texture (for the title's texture events, for `crate::formatviews`,
