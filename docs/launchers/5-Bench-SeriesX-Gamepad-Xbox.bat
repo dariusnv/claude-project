@@ -49,7 +49,7 @@ echo In-game:  F10 or View+Menu = settings menu, F9 = performance panel
 echo.
 
 pushd "%LARP_ROOT%"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-seriesx-xbox-bench-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-x --execute --bench 2>&1 | ForEach-Object { [string]$_ } | Tee-Object -LiteralPath $log; exit $LASTEXITCODE"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-seriesx-xbox-bench-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --execute --bench 2>&1 | ForEach-Object { [string]$_ } | Tee-Object -LiteralPath $log; exit $LASTEXITCODE"
 set "RC=%ERRORLEVEL%"
 popd
 if not "%RC%"=="0" pause

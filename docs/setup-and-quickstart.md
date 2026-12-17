@@ -18,7 +18,6 @@ Larp\
 ├── 2b-Optional-Defender-Exclusion-RunAsAdmin.bat
 ├── 4-Play-SeriesX-Gamepad-Xbox.bat
 ├── 5-Bench-SeriesX-Gamepad-Xbox.bat   optional: bench mode (see launchers\README.md)
-├── 6-Bench-SeriesS-Gamepad-Xbox.bat   optional: bench mode as a Series S (see launchers\README.md)
 ├── mods\                      optional (see controls-and-input.md)
 └── bin\
     ├── larp.exe               target\release\larp.exe from the build
@@ -63,7 +62,7 @@ From PowerShell, in the `Larp` folder:
 $env:LARP_CACHE_DIR = "$PWD\cache"
 $env:LARP_DATA_DIR = "$PWD\data"
 $env:LARP_DLSS_PATH = "$PWD\bin\dlss"
-& .\bin\larp.exe run "D:\Games\GameFolder\game_scarlett_master.exe" --console series-x --execute
+& .\bin\larp.exe run "D:\Games\GameFolder\game_scarlett_master.exe" --execute
 ```
 
 larp stops with an error when `LARP_CACHE_DIR` or `LARP_DATA_DIR` is not set; the launcher sets both. `bin\dlss\` and `bin\shader-replace\` beside `larp.exe` are found without variables. See [environment-variables.md](environment-variables.md).

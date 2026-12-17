@@ -2,9 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::Console;
-
-pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[String]) -> Result<()> {
+pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     use std::sync::Arc;
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::WithTitleDlls;
@@ -53,12 +51,6 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
-    // The command line's console, else Series X: before any title code asks.
-    let series_s = console == Some(Console::SeriesS);
-    if series_s {
-        larp_hle::console::set(larp_hle::console::Console::SeriesS);
-        println!("console        {}", larp_hle::console::current().name());
-    }
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         larp_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
@@ -101,10 +93,7 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
-        crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
-    } else if series_s {
-        // Its own output is 1920x1080, under an interface plane of 3840x2160.
-        larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
+        crate::hooks::ui_pool_for_resolution(&hash, image.base(), res);
     }
     larp_hle::runtime::use_console_timers();
     larp_hle::runtime::use_game_priority();
@@ -144,7 +133,7 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
-    dlss(&hash, &image, series_s)?;
+    dlss(&hash, &image)?;
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
@@ -154,7 +143,7 @@ pub fn run(exe: &Path, execute: bool, console: Option<Console>, title_args: &[St
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::hair_box(&hash, image.base());
     crate::hooks::heat_haze(&hash, image.base());
-    crate::hooks::reflections(&hash, image.base(), series_s);
+    crate::hooks::reflections(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::screen_fx(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
@@ -213,19 +202,14 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// and the title's upscaler pick is detoured to the FidelityFX path.
 /// Everything is checked first (the build's hooks, the imports, NGX on the
 /// host device); what is missing is said, and the title is then left as it
-/// is, but for a Series S's pick: the title picks FidelityFX there by
-/// itself, which nothing answers then, so the pick alone is detoured and
-/// gives the title's own upscaler.
-fn dlss(hash: &str, image: &larp_loader::LoadedImage, series_s: bool) -> Result<()> {
+/// is.
+fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
     const DLL: &str = "amd_fidelityfx_loader_xbox";
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
     let not_used = |why: &str| {
         println!("dlss           not used: {why}");
         dlss::not_used();
-        if let (true, Some(mode)) = (series_s, &mode) {
-            crate::hooks::upscaler_mode_pick_only(image.base(), mode);
-        }
     };
     let Some(mode) = mode else {
         return Ok(());

@@ -79,26 +79,20 @@ pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 
-/// Patches the UI memory pool size of the console the title sees, Series X
-/// (`+0x247AD4A`) or Series S (`+0x247AD45`), in the retail build when a
-/// custom output resolution is requested, preventing the `+0x247AF2D`
-/// (`exit -2147483645`) assert at `System Init`. The Series S's own pool is
-/// for its 1920x1080 output under a 3840x2160 interface plane; a requested
-/// size keeps the plane at 3840x2160 (`larp_hle::settings`), and
+/// Patches the Series X's UI memory pool size (`+0x247AD4A`) in the retail
+/// build when a custom output resolution is requested, preventing the
+/// `+0x247AF2D` (`exit -2147483645`) assert at `System Init`. A requested
+/// size keeps the interface plane at 3840x2160 (`larp_hle::settings`), and
 /// [`ui_pool_bytes_for`] is the pool of that plane and the requested output.
-pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
-    const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
-    const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
+pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, (w, h): (u32, u32)) {
+    const UI_POOL: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
     if blake3_hex != RETAIL_BUILD {
         return;
     }
     let pool = ui_pool_bytes_for(w, h);
     let bytes = pool.to_le_bytes();
-    let (rva, expected, replacement) = if series_s {
-        (UI_POOL_S, [0xB8, 0x00, 0x00, 0x20, 0x05], [0xB8, bytes[0], bytes[1], bytes[2], bytes[3]])
-    } else {
-        (UI_POOL_X, [0xB9, 0x00, 0x00, 0x00, 0x04], [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]])
-    };
+    let (rva, expected, replacement) =
+        (UI_POOL, [0xB9, 0x00, 0x00, 0x00, 0x04], [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]]);
     // SAFETY: verified retail build hash and exact stock opcode bytes before patching.
     match unsafe { larp_loader::patch(base + rva, &expected, &replacement) } {
         Ok(()) => (),
@@ -1842,23 +1836,16 @@ static PICK_MODE: AtomicUsize = AtomicUsize::new(0);
 static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 
 /// Maps the title's native upscaler mode pick using its capability byte and whether
-/// a PC upscaler (DLSS/FSR) is answering in this run. Without one, a
-/// FidelityFX pick (7), which the title makes by itself only as a Series S,
-/// becomes its own upscaler (6): nothing here runs the console's FidelityFX.
+/// a PC upscaler (DLSS/FSR) is answering in this run: its own upscaler (6)
+/// becomes FidelityFX (7), which that answers, when the caps have 0x40.
 fn map_upscaler_mode(picked: u32, caps: u8, pc_upscaler_answers: bool) -> u32 {
-    if pc_upscaler_answers {
-        if picked == 6 && caps & 0x40 != 0 { 7 } else { picked }
-    } else if picked == 7 {
-        6
-    } else {
-        picked
-    }
+    if pc_upscaler_answers && picked == 6 && caps & 0x40 != 0 { 7 } else { picked }
 }
 
 /// In place of `frame_upscaler_pick_mode() -> u32`: the function itself,
-/// then where it picked the title's own upscaler (6) on a device that is
-/// not a Series S, FidelityFX (7) under the same condition on the caps as
-/// its Series S branch (0x40), read after the call (it fills them on first
+/// then where it picked the title's own upscaler (6) on the Series X,
+/// FidelityFX (7) under the same condition on the caps as the title's
+/// Series S branch (0x40), read after the call (it fills them on first
 /// use), while the settings have DLSS or FSR as the title last took them
 /// (`larp_gpu::dlss` `answers`). FidelityFX is then answered by that.
 extern "system" fn upscaler_mode_picked() -> u32 {
@@ -1959,10 +1946,9 @@ extern "system" fn reset_sizes() {
 }
 
 /// In place of `frame_upscaler_fsr_render_size`: the function itself, then
-/// a render size of ours over its results. On a device that is not a
-/// Series S the function gives the output size, which no state of the
-/// title renders at (its own upscaler renders at 0.6667 of the output on
-/// both consoles, its Series S branch here too) and whose render targets
+/// a render size of ours over its results. On the Series X the function
+/// gives the output size, which no state of the title renders at (its own
+/// upscaler renders at 0.6667 of the output) and whose render targets
 /// the title's write-combined heap has no room for.
 /// The render size on the path DLSS or FSR answers is the part of the output size
 /// the settings ask for, on the title's grid (`larp_gpu::dlss`
@@ -1988,24 +1974,6 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
         height.write(h);
     }
     h
-}
-
-/// Detours only the title's upscaler pick in the image at `base`, for a
-/// Series S where DLSS cannot answer in this run: its FidelityFX pick (7)
-/// becomes the title's own upscaler (6, [`map_upscaler_mode`]). Nothing if
-/// [`upscaler_mode`] placed the detour already.
-pub fn upscaler_mode_pick_only(base: usize, mode: &larp_game::hooks::UpscalerMode) {
-    if PICK_MODE.load(Ordering::Acquire) != 0 {
-        return;
-    }
-    UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
-    let f = &mode.pick;
-    let entry = upscaler_mode_picked as *const () as usize;
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`, and no title code runs yet.
-    if let Err(e) = unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
-        tracing::warn!("upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
-    }
 }
 
 /// Detours the title's upscaler pick in the image at `base` so that the
@@ -2428,12 +2396,12 @@ extern "system" fn reflection_teardown() -> usize {
 /// result to the screen by its upscale from a coarser grid, which shows as a grid pattern.
 /// The upscale's selector is set to 0 (the direct resolve) in the image at `base`, and the
 /// title's own store of it is made to store 0; the grid's shifts are left as they are. Only
-/// for a Series X, only if the build's grid and selector are the ones this was made for, and
+/// if the build's grid and selector are the ones this was made for, and
 /// only with ultra written at the start: the option then takes effect at the next start
 /// (`larp_hle::settings::ultra_gi_kept_for_run`). Call after the settings are loaded and
 /// before the title runs.
-pub fn reflections(blake3_hex: &str, base: usize, series_s: bool) {
-    if series_s || !larp_hle::settings::ultra_gi_at_start() {
+pub fn reflections(blake3_hex: &str, base: usize) {
+    if !larp_hle::settings::ultra_gi_at_start() {
         return;
     }
     let Some(sites) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.reflections) else {

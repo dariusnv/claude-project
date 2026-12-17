@@ -133,6 +133,10 @@ const _: () = assert!(size_of::<AdapterDescription>() == 0x130);
 
 const AMD: u32 = 0x1002;
 
+/// The title's memory in bytes on an Xbox Series X (the console the title
+/// sees), in the advanced configuration: (GPU-optimal, standard).
+pub const TITLE_MEMORY: (usize, usize) = (10 << 30, 7 << 29);
+
 extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
@@ -143,7 +147,7 @@ extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) ->
     }
     // shortcut: memory sizes are the title's split (GPU-optimal, standard),
     // not measured; revisit once memory is emulated.
-    let (gpu_optimal, standard) = crate::console::current().title_memory();
+    let (gpu_optimal, standard) = TITLE_MEMORY;
     let description = AdapterDescription {
         name,
         vendor: AMD,

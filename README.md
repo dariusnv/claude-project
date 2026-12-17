@@ -24,7 +24,7 @@ Same benchmark, same PC (Ryzen 7 7800X3D, RTX 5080, 2560×1440, DLSS Quality; 60
 | **GPU** | NVIDIA RTX 50 series, Resizable BAR on, driver 621 or later | ❌ AMD and Intel paths were removed. No fallbacks, no checks. |
 | **OS** | Windows 11 | ❌ No Linux, Wine or Proton. |
 | **Game** | The Xbox Series X executable, 1.0.2.1 (build `b99f876b…`) | ❌ The hooks are for this one build. Another version runs without them or breaks. |
-| **Console profile** | Series X for play; Series S only for the benchmark's fair test (`--console series-s`) | ❌ Series S isn't a play setup. |
+| **Console profile** | Series X | ❌ The Series S profile was removed. |
 | **Upscaler** | DLSS (DLAA = `native`) | ❌ FSR and the other upscalers were removed. |
 | **Frame generation** | DLSS frame generation, off by default (F10 menu) | ❌ No FSR or other frame generators. |
 | **Input** | Xbox controller over XInput | ❌ No keyboard and mouse play, no PlayStation pads. |
@@ -32,7 +32,7 @@ Same benchmark, same PC (Ryzen 7 7800X3D, RTX 5080, 2560×1440, DLSS Quality; 60
 
 ## Bench mode
 
-`5-Bench-SeriesX-Gamepad-Xbox.bat` starts the game with `--bench`, and `6-Bench-SeriesS-Gamepad-Xbox.bat` does the same on the Series S profile, which is what the benchmark's fair test uses. That's for benchmark runs that must pass the "4-Gate Benchmark Integrity" check:
+`5-Bench-SeriesX-Gamepad-Xbox.bat` starts the game with `--bench`. That's for benchmark runs that must pass the "4-Gate Benchmark Integrity" check:
 
 - every draw waits for its pipeline;
 - ray-tracing structures are built before rays use them;

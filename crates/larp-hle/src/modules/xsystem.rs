@@ -1,6 +1,5 @@
 //! XSystem: the console's identity and sandbox, and how analytics describe
-//! the device. Fixed values: one offline retail console, the model the user
-//! chose ([`larp_gpu::console`]).
+//! the device. Fixed values: one offline retail Xbox Series X.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use super::xgameruntime::{
@@ -107,7 +106,7 @@ extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut Anal
         os: OS,
         hosting_os: OS,
         family: text("Xbox"),
-        form: text(larp_gpu::console::current().name()),
+        form: text("Xbox Series X"),
     };
     // SAFETY: the caller passes room for the struct.
     unsafe { out.write(info) };
@@ -138,8 +137,6 @@ mod device_type {
 
     use std::ffi::c_void;
 
-    use larp_gpu::console::{self, Console};
-
     use crate::modules::files::host;
     use crate::{HleModule, hle_export};
 
@@ -159,13 +156,8 @@ mod device_type {
         (&raw const OEM).cast_mut().cast()
     }
 
-    /// What the title's code maps to each model's device type.
-    fn console_mode(console: Console) -> u32 {
-        match console {
-            Console::SeriesX => 0x64,
-            Console::SeriesS => 0x60,
-        }
-    }
+    /// What the title's code maps to a Series X's device type.
+    const SERIES_X: u32 = 0x64;
 
     fn is(text: *const u16, expected: &str) -> bool {
         if text.is_null() {
@@ -254,8 +246,7 @@ mod device_type {
             if room < 4 {
                 return MORE_DATA;
             }
-            data.cast::<u32>()
-                .write_unaligned(console_mode(console::current()));
+            data.cast::<u32>().write_unaligned(SERIES_X);
         }
         SUCCESS
     }

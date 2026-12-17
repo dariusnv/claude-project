@@ -6,26 +6,16 @@
 
 | Command | What it does |
 |---|---|
-| `larp.exe run "<game folder>\game_scarlett_master.exe" --console series-x --execute` | Runs the game. This is what `4-Play-SeriesX-Gamepad-Xbox.bat` runs. |
+| `larp.exe run "<game folder>\game_scarlett_master.exe" --execute` | Runs the game. This is what `4-Play-SeriesX-Gamepad-Xbox.bat` runs. |
 | `larp.exe run "<game exe>"` | Without `--execute`: loads the game executable and binds its imports, prints what it found (the build, the title id, the storage folder, any missing imports), then stops. A quick check that the game files and larp fit together. |
 | `larp.exe run "<game exe>" --execute -- <arguments>` | Everything after `--` is passed to the game as its command line. |
-| `larp.exe run "<game exe>" --console series-x --execute --bench` | Bench mode, which `5-Bench-SeriesX-Gamepad-Xbox.bat` runs: every draw waits for its pipeline, ray-tracing dispatches are not dropped, a present waits for its queue's GPU waits, translated loops have no iteration cap and mesh dispatches are passed whole; one `gates: G<n> ...` line per gate is written to the log every 10 seconds and at the end. It is slower and may stutter or hang the GPU, and its translated shaders are cached apart from the play mode's. Without the flag nothing of it runs. |
-| `larp.exe run "<game exe>" --console series-s --execute --bench` | The same as a Series S, which `6-Bench-SeriesS-Gamepad-Xbox.bat` runs (see [below](#the-series-s-profile)). `--console series-s` also works without `--bench`. |
+| `larp.exe run "<game exe>" --execute --bench` | Bench mode, which `5-Bench-SeriesX-Gamepad-Xbox.bat` runs: every draw waits for its pipeline, ray-tracing dispatches are not dropped, a present waits for its queue's GPU waits, translated loops have no iteration cap and mesh dispatches are passed whole; one `gates: G<n> ...` line per gate is written to the log every 10 seconds and at the end. It is slower and may stutter or hang the GPU, and its translated shaders are cached apart from the play mode's. Without the flag nothing of it runs. |
 | `larp.exe nv-profile` | Shows the NVIDIA shader heap setting (driver setting `0x001ABC0F`) that applies to `larp.exe`. No administrator rights needed. |
 | `larp.exe nv-profile --mb 2048` (or `--mb 1024`) | Creates or updates the driver profile `Larp (shader heap)` with that heap size for `larp.exe`. Use 2048 on cards with 12 GB or more and 1024 on cards with 8 to 10 GB. Run it from an administrator prompt. |
 | `larp.exe nv-profile --remove` | Removes the `Larp (shader heap)` profile. Run it from an administrator prompt. |
 | `--exe <name>` (with `nv-profile`) | Adds another executable name to the profile or the check, beside `larp.exe`. Can be given more than once. |
 
-`--console` accepts `series-x` and `series-s`. Left out, the game sees an Xbox Series X.
-
-### The Series S profile
-
-`--console series-s` makes the game see an Xbox Series S: its device type and memory figures, and with them the game's own Series S values for everything `settings.ini` leaves at `default`. It is here for an outside benchmark's "fair test", which runs the Series S profile; play uses Series X.
-
-- **Output size.** With `resolution = default` the picture is the console's 1920x1080 (the game's interface is drawn at 3840x2160 and scaled into it, as on the console). A `resolution` in `settings.ini` is taken as on Series X.
-- **Upscaler.** As a Series S the game picks its FidelityFX upscaler by itself. With `upscaler = dlss` (or `default`) DLSS answers it, at the render size `upscaler_mode` gives. With `upscaler = off` larp makes the pick the game's own upscaler, which renders at two thirds of the output: 1280x720 for 1920x1080. The console's FidelityFX code never runs.
-- **For the fair test** (1920x1080 from a 1280x720 render with the game's own upscaler): set `resolution = default` (or `1920x1080`) and `upscaler = off`, leave the graphics options at `default` and set the ray-tracing options to their lowest. `settings.ini` is shared with Series X play, so set your play values back afterwards.
-- The F9 panel's list is headed `ABOVE SERIES S`.
+The game always sees an Xbox Series X.
 
 ## Environment variables
 

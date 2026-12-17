@@ -12,7 +12,7 @@
 //! descriptor heaps, [`root`] root signatures, [`query`] query heaps,
 //! [`signature`] command signatures, [`pipeline`] pipeline states,
 //! [`frame`] frame pacing, [`object`] what all console graphics objects
-//! share, [`console`] which console model the title sees.
+//! share.
 
 mod allocators;
 mod texheap;
@@ -39,7 +39,6 @@ pub mod slotfree;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
-pub mod console;
 pub mod copyback;
 pub mod density;
 pub mod descriptor;
@@ -106,7 +105,7 @@ pub mod wcheap;
 pub mod wcdemand;
 
 pub use host::{hide_cursor, on_failure, renderer_resetting, window_message};
-pub use output_mode::{set_default_present_cap, set_present_size};
+pub use output_mode::set_present_size;
 pub use titleviews::title_memory_view;
 /// The F10 `vignette` option, for the translator (`larp_shader::emit::set_vignette`).
 pub use larp_shader::emit::set_vignette;

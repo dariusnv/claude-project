@@ -8,7 +8,7 @@ This is a cut-down fork of larp, a translation layer that runs the Xbox Series X
 
 - **Windows 11** (x64) with an **NVIDIA RTX** graphics card.
 - **The game's Xbox Series executable.** At start larp prints `build Xbox Series master (<hash>)`. Any other executable prints `build unknown` and is not supported.
-- **Series X profile.** The game sees an Xbox Series X unless told otherwise; `--console series-x` says the same. The **Series S profile** (`--console series-s`, `6-Bench-SeriesS-Gamepad-Xbox.bat`) is back for one use, an outside benchmark's "fair test": see [the Series S profile](environment-variables.md#the-series-s-profile).
+- **Series X profile.** The game sees an Xbox Series X.
 - **An Xbox controller over XInput**, with rumble. There are no keyboard or mouse controls for the game. The keyboard is only for the F10 settings menu, the F9 performance panel, the F1-F5 keys and the mod menu key (F4 in Kerosene).
 - **DLSS** in place of the game's own upscaler. The settings menu offers its modes, and `native` is DLAA. The menu also has NVIDIA Reflex, DLSS frame generation (2x to 4x, off unless asked for), a frame-rate cap (30, 40, 60 or 90) and the output resolution.
 - **A borderless window** that covers the monitor it opens on.
@@ -62,7 +62,7 @@ Then:
 3. Start the game with `4-Play-SeriesX-Gamepad-Xbox.bat` (not as administrator). It runs:
 
    ```bat
-   bin\larp.exe run "<game folder>\game_scarlett_master.exe" --console series-x --execute
+   bin\larp.exe run "<game folder>\game_scarlett_master.exe" --execute
    ```
 
 On the first start larp compiles the game's graphics pipelines, which takes a while, and shows a count across the top of the picture. The game gets no controller input until that is done. Later starts load the compiled pipelines from the cache. A new NVIDIA driver makes them compile again once.

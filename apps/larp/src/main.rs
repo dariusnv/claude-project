@@ -24,7 +24,7 @@ mod title_patches;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 
 /// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
 /// bundles it with its default features), whose per-thread heaps keep the
@@ -104,11 +104,6 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory): Series X
-        /// unless `series-s` is named (the profile of the outside
-        /// benchmark's fair test).
-        #[arg(long, value_enum)]
-        console: Option<Console>,
         /// Bench mode: run without the shortcuts the "4-Gate Benchmark
         /// Integrity" check names (draws skipped while pipelines compile,
         /// ray-tracing dispatches dropped, waits passed at a present, loops
@@ -134,12 +129,6 @@ enum Command {
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Console {
-    SeriesX,
-    SeriesS,
 }
 
 fn main() -> Result<()> {
@@ -168,7 +157,6 @@ fn main() -> Result<()> {
         Command::Run {
             exe,
             execute,
-            console,
             bench,
             title_args,
         } => {
@@ -178,7 +166,7 @@ fn main() -> Result<()> {
             if execute && !bench {
                 mods::load_mods();
             }
-            run::run(&exe, execute, console, &title_args)
+            run::run(&exe, execute, &title_args)
         }
         Command::NvProfile { mb, remove, exes } => {
             let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
