@@ -227,11 +227,6 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     files().get(&(hash, stage))
 }
 
-/// Whether there is a file for program `hash` of `stage`.
-pub(crate) fn replaces(hash: &str, stage: &str) -> bool {
-    entry(hash, stage).is_some()
-}
-
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     entry(hash, stage)

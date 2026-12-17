@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -632,24 +632,6 @@ fn with_rect_fallback<T>(
     }
 }
 
-thread_local! {
-    /// The code the host refused this thread's last creation with
-    /// ([`take_refusal`]).
-    static REFUSED: std::cell::Cell<Option<windows::core::HRESULT>> = const { std::cell::Cell::new(None) };
-}
-
-/// Notes that the host refused a root signature or pipeline of
-/// [`HostPipeline::new`] on this thread with `e`.
-fn refused_by_host(e: &windows::core::Error) {
-    REFUSED.set(Some(e.code()));
-}
-
-/// The code the host refused this thread's last [`HostPipeline::new`] with,
-/// taken; none where it was made, passed over or refused by us.
-pub(super) fn take_refusal() -> Option<windows::core::HRESULT> {
-    REFUSED.take()
-}
-
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -892,7 +874,6 @@ impl HostPipeline {
         let mut root_blob = match serialize_root_signature(&params, &samplers, compute.is_some()) {
             Ok(blob) => blob,
             Err(e) => {
-                refused_by_host(&e);
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
@@ -904,7 +885,6 @@ impl HostPipeline {
         let make_root = || match cached_root(&host.device, &root_blob[..root_len]) {
             Ok(root) => Some(root),
             Err(e) => {
-                refused_by_host(&e);
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 None
             }
@@ -948,7 +928,6 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
-                    refused_by_host(&e);
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     return None;
                 }
@@ -999,7 +978,6 @@ impl HostPipeline {
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
-                    refused_by_host(&e);
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     return None;
                 }
@@ -1125,7 +1103,6 @@ impl HostPipeline {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             Fallback::PassedOver => return None,
             Fallback::Refused(e) => {
-                refused_by_host(&e);
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 return None;
             }
@@ -1497,51 +1474,26 @@ fn serialized(
 struct SharedRoot(ID3D12RootSignature);
 
 /// The root signature `device` makes of the serialized `bytes`, made once
-/// per device and bytes: many title pipelines translate to the same few
-/// root signatures, and the host makes each anew otherwise. A failure is
-/// not kept. Keyed by the device's address as well, so a second device (a
-/// test's) never gets the first one's; the host itself makes one device for
-/// the run (`crate::host::host`).
-///
-/// Keying by the raw address is sound although the map holds no reference
-/// to the device itself: every root signature kept under an address is a
-/// child of that device, and a D3D12 device child holds a reference on the
-/// device that made it (`ID3D12DeviceChild::GetDevice` hands it back). The
-/// entries are never removed, so a device with an entry here stays alive
-/// for the process, and its address can never be freed and reused by
-/// another device that would then be served the first one's root signatures.
+/// per bytes: many title pipelines translate to the same few root
+/// signatures, and the host makes each anew otherwise. A failure is not
+/// kept. The host makes one device for the run (`crate::host::host`).
 fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
-    use windows::core::Interface;
-    type Roots = HashMap<usize, HashMap<Vec<u8>, SharedRoot>>;
-    static ROOTS: LazyLock<RwLock<Roots>> = LazyLock::new(Default::default);
-    let raw = device.as_raw() as usize;
-    {
-        let roots = ROOTS.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(root) = roots.get(&raw).and_then(|roots| roots.get(bytes)) {
-            return Ok(root.0.clone());
-        }
-        if !roots.contains_key(&raw) {
-            drop(roots);
-            // The device's first: those earlier runs made, in the order
-            // they made them (`super::roots`), before any other, under the
-            // lock so that no other is made meanwhile.
-            let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
-            if !roots.contains_key(&raw) {
-                let listed = super::roots::listed(device).into_iter().map(|(k, v)| (k, SharedRoot(v))).collect();
-                roots.insert(raw, listed);
-            }
-            if let Some(root) = roots[&raw].get(bytes) {
-                return Ok(root.0.clone());
-            }
-        }
+    static ROOTS: OnceLock<RwLock<HashMap<Vec<u8>, SharedRoot>>> = OnceLock::new();
+    // The first: those earlier runs made, in the order they made them
+    // (`super::roots`), before any other, so that no other is made meanwhile.
+    let roots = ROOTS.get_or_init(|| {
+        RwLock::new(super::roots::listed(device).into_iter().map(|(k, v)| (k, SharedRoot(v))).collect())
+    });
+    if let Some(root) = roots.read().unwrap_or_else(|e| e.into_inner()).get(bytes) {
+        return Ok(root.0.clone());
     }
     // Made outside the lock: the driver may take a while.
     // SAFETY: `bytes` is a whole serialized root signature.
     let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes)? };
-    let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
+    let mut roots = roots.write().unwrap_or_else(|e| e.into_inner());
     // Another thread may have made the same one meanwhile: every caller
     // takes the one kept first, and the first lists it.
-    match roots.entry(raw).or_default().entry(bytes.to_vec()) {
+    match roots.entry(bytes.to_vec()) {
         std::collections::hash_map::Entry::Occupied(kept) => Ok(kept.get().0.clone()),
         std::collections::hash_map::Entry::Vacant(new) => {
             new.insert(SharedRoot(made.clone()));

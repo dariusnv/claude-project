@@ -159,9 +159,7 @@ fn cached(
     if let Some(pack) = pack {
         // (One there that cannot be read whole is written over.)
         pack.append(name, &entry, pack.contains(name));
-    } else if crate::cache_space::admit(cache.root(), entry.len())
-        && let Err(e) = cache.store(&key, &entry)
-    {
+    } else if let Err(e) = cache.store(&key, &entry) {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(error = %format!("{e:#}"), "shader cache: an entry was not written, the translation is used without it")

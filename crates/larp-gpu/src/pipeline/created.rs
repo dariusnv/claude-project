@@ -236,94 +236,9 @@ struct Disk {
     quads: HashSet<String>,
     drawn: HashSet<String>,
     drawn_whole: u64,
-    /// Seeded ([`Disk::seeded`]) and not yet checked against the files by
-    /// a save ([`Disk::still_seeded`]): the content fingerprints as the seed read them.
-    seed: Option<SeedFingerprints>,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
-
-/// A catalog file as it was read, to tell later whether it still holds the
-/// exact same bytes without re-parsing its records: missing, or its length
-/// and BLAKE3 content hash ([`read_fingerprinted`]). Using a content digest
-/// instead of filesystem metadata avoids timestamp-resolution and delayed-
-/// write-time holes (such as FAT's 2 s granularity or same-length in-place
-/// overwrites with an unchanged mtime).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum FileFingerprint {
-    Missing,
-    Present { len: u64, hash: blake3::Hash },
-}
-
-impl FileFingerprint {
-    /// Whether the file at `path` still matches `self` and ends at `whole`
-    /// (no torn trailing bytes). Checks length before streaming the digest so
-    /// grown, truncated, missing, or torn files reject without hashing.
-    fn matches_at(self, path: &Path, whole: u64) -> bool {
-        match self {
-            Self::Missing => {
-                whole == 0 && matches!(File::open(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
-            }
-            Self::Present { len, hash } => {
-                if len != whole {
-                    return false;
-                }
-                let Ok(file) = File::open(path) else { return false };
-                if file.metadata().ok().map(|meta| meta.len()) != Some(len) {
-                    return false;
-                }
-                let mut reader = BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file);
-                let mut hasher = blake3::Hasher::new();
-                let mut read_len = 0u64;
-                loop {
-                    let chunk = match reader.fill_buf() {
-                        Ok([]) => break,
-                        Ok(chunk) => chunk,
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => return false,
-                    };
-                    let n = chunk.len();
-                    read_len = read_len.saturating_add(n as u64);
-                    if read_len > len {
-                        return false;
-                    }
-                    hasher.update(chunk);
-                    reader.consume(n);
-                }
-                read_len == len && hasher.finalize() == hash
-            }
-        }
-    }
-}
-
-/// Content fingerprints of the list and shader store as the listed thread
-/// read them ([`read_listed`]).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct SeedFingerprints {
-    list: FileFingerprint,
-    shaders: FileFingerprint,
-}
-
-impl Default for SeedFingerprints {
-    fn default() -> Self {
-        Self { list: FileFingerprint::Missing, shaders: FileFingerprint::Missing }
-    }
-}
-
-/// The file's bytes and its content fingerprint from one open file: empty and
-/// [`FileFingerprint::Missing`] for a missing file, any other error returned.
-fn read_fingerprinted(path: &Path) -> io::Result<(Vec<u8>, FileFingerprint)> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), FileFingerprint::Missing)),
-        Err(error) => return Err(error),
-    };
-    let cap = file.metadata().ok().and_then(|meta| usize::try_from(meta.len()).ok()).unwrap_or(0);
-    let mut bytes = Vec::with_capacity(cap);
-    file.read_to_end(&mut bytes)?;
-    let fingerprint = FileFingerprint::Present { len: bytes.len() as u64, hash: blake3::hash(&bytes) };
-    Ok((bytes, fingerprint))
-}
 
 impl Disk {
     fn read(dir: &Path) -> io::Result<Self> {
@@ -345,43 +260,21 @@ impl Disk {
             // Index drawn keys on their first save, independently of the shader catalog.
             drawn: HashSet::new(),
             drawn_whole: 0,
-            seed: None,
         })
-    }
-
-    /// Whether the list and the shader store still hold the exact bytes a seed
-    /// read ([`Disk::seeded`]) and end at their last whole record (no torn
-    /// record follows). Replaced or rewritten since (even with equal length
-    /// and unchanged timestamp), appended to by another larp instance sharing
-    /// the cache folder, or unreadable: changed. True for an index not seeded,
-    /// or checked already.
-    fn still_seeded(&self, dir: &Path) -> bool {
-        let Some(seed) = self.seed else { return true };
-        seed.list.matches_at(&dir.join(FILE), self.whole)
-            && seed.shaders.matches_at(&dir.join(SHADERS_FILE), self.shaders_whole)
     }
 
     fn append_drawn(&mut self, path: &Path, pending: &mut Vec<String>) -> io::Result<()> {
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        // A failed write can leave whole keys before a torn one. Re-index on the
-        // first nonempty file or a changed length. Normal saves reuse the index.
+        // Index on the first nonempty file or a changed length. Normal saves
+        // reuse the index.
         if file.metadata()?.len() != self.drawn_whole {
             let bytes = std::fs::read(path)?;
-            let (keys, whole) = drawn_index(&bytes);
-            let mut end = whole as u64;
-            if whole != bytes.len() {
-                // Windows append handles cannot truncate. Refuse to trim a file
-                // that changed while we were reading it.
-                let repair = OpenOptions::new().write(true).open(path)?;
-                if repair.metadata()?.len() != bytes.len() as u64 {
-                    return Err(io::Error::other("drawn pipeline history changed during recovery"));
-                }
-                repair.set_len(end)?;
-            } else if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            let mut end = bytes.len() as u64;
+            if !bytes.is_empty() && !bytes.ends_with(b"\n") {
                 file.write_all(b"\n")?;
                 end += 1;
             }
-            self.drawn = keys;
+            self.drawn = drawn_index(&bytes);
             self.drawn_whole = end;
         }
         pending.retain(|key| !self.drawn.contains(key));
@@ -398,28 +291,20 @@ impl Disk {
     /// that the first save reads everything itself.
     ///
     /// The boundaries are those of the files when the listed thread read
-    /// them at the start, not when the first save runs. A save writes at its
-    /// boundary (`open_at`, `set_len`) and leaves out what the index holds,
-    /// so the first save checks the files against what the listed thread
-    /// read ([`Disk::still_seeded`]) and reads them again if either changed:
-    /// records another larp instance sharing the cache folder appended since
-    /// the start are kept, and a file replaced since is indexed anew, as
-    /// without a seed. Two instances writing one cache folder at once can
-    /// still lose each other's appends after that, as they could before
-    /// seeding.
+    /// them at the start, not when the first save runs: a save writes at its
+    /// boundary (`open_at`, `set_len`) and leaves out what the index holds.
+    /// One larp runs on a cache folder at a time.
     fn seeded(dir: &Path, read: ListedRead) -> io::Result<Self> {
-        let ListedRead { keys, whole, shaders, shaders_whole, fingerprints } = read;
+        let ListedRead { keys, whole, shaders, shaders_whole } = read;
         Ok(Self {
             keys,
             whole,
             shaders,
             shaders_whole,
             quads: try_read_key_file(dir, QUADS_FILE)?,
-            // As in `Disk::read`: the first save indexes the drawn keys,
-            // and repairs a torn drawn file then (#1313).
+            // As in `Disk::read`: the first save indexes the drawn keys.
             drawn: HashSet::new(),
             drawn_whole: 0,
-            seed: Some(fingerprints),
         })
     }
 }
@@ -430,8 +315,7 @@ impl Disk {
 /// one being read (the lock taken) is left to that reading. Without a cache
 /// folder, or if a key file does not read, nothing is seeded and the first
 /// save reads the files as before. Seeding takes the files' boundaries at
-/// the start rather than at the first save ([`Disk::seeded`] on what that
-/// means, and how the first save checks them).
+/// the start rather than at the first save ([`Disk::seeded`]).
 pub(crate) fn seed(read: ListedRead) -> bool {
     let Some(dir) = super::blobs::dir() else { return false };
     seed_into(&DISK, dir, read)
@@ -544,16 +428,6 @@ fn save_to(
             noted.fresh_drawn.extend(new_drawn);
         }
     };
-    // A seed's boundaries and hashes are the files' at the start: read the
-    // files instead if they changed since, rather than cut what another
-    // instance appended off at them, or leave out what a replaced file no
-    // longer holds ([`Disk::seeded`]).
-    if disk.as_ref().is_some_and(|seeded| !seeded.still_seeded(dir)) {
-        *disk = None;
-    }
-    if let Some(seeded) = disk.as_mut() {
-        seeded.seed = None;
-    }
     let disk = match disk {
         Some(disk) => disk,
         slot => match Disk::read(dir) {
@@ -855,24 +729,23 @@ pub(crate) fn quads() -> HashSet<String> {
 pub(crate) fn drawn() -> HashSet<String> {
     super::blobs::dir()
         .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
-        .map_or_else(HashSet::new, |bytes| drawn_index(&bytes).0)
+        .map_or_else(HashSet::new, |bytes| drawn_index(&bytes))
 }
 
 /// make::key_of emits 32 hex digits. Only a short hex suffix is a torn key.
 /// Preserve complete keys without LF and leave unfamiliar records intact.
-fn drawn_index(bytes: &[u8]) -> (HashSet<String>, usize) {
+fn drawn_index(bytes: &[u8]) -> HashSet<String> {
     let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     let tail = &bytes[start..];
     let partial = !tail.is_empty() && tail.len() < 32 && tail.iter().all(u8::is_ascii_hexdigit);
     let whole = if partial { start } else { bytes.len() };
-    let keys = bytes[..whole]
+    bytes[..whole]
         .split(|&b| b == b'\n')
         .filter_map(|line| std::str::from_utf8(line).ok())
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
-        .collect();
-    (keys, whole)
+        .collect()
 }
 
 fn read_key_file(dir: &Path, file: &str) -> HashSet<String> {
@@ -976,11 +849,8 @@ fn decode_graphics_state(raw: &[u8]) -> GraphicsState {
 fn input_layout(data: &[u8]) -> Option<(Vec<CString>, Vec<[u32; 6]>)> {
     let mut at = Reader(data);
     let count = at.u32()? as usize;
-    // Each element takes at least 28 bytes (4-byte name length + six u32 fields);
-    // bound the preallocation so a corrupt untrusted count cannot abort on OOM.
-    let cap = count.min(at.0.len() / 28);
-    let mut names = Vec::with_capacity(cap);
-    let mut fields = Vec::with_capacity(cap);
+    let mut names = Vec::with_capacity(count);
+    let mut fields = Vec::with_capacity(count);
     for _ in 0..count {
         let len = at.u32()? as usize;
         names.push(CString::new(at.bytes(len)?).ok()?);
@@ -1059,8 +929,6 @@ pub(crate) struct ListedRead {
     whole: u64,
     shaders: HashSet<String>,
     shaders_whole: u64,
-    /// Content fingerprints of the files as read, for the first save to verify ([`Disk::still_seeded`]).
-    fingerprints: SeedFingerprints,
 }
 
 /// Reads the stored containers and the list in `dir`, hands each record whose
@@ -1084,9 +952,9 @@ pub(crate) fn read_listed_batched(
     batch_size: usize,
     mut hand_batch: impl FnMut(Vec<super::make::Pending>),
 ) -> io::Result<ListedRead> {
-    let (bytes, shaders_fingerprint) = read_fingerprinted(&dir.join(SHADERS_FILE))?;
+    let bytes = read_or_empty(&dir.join(SHADERS_FILE))?;
     let (mut stored, shaders_whole) = ListedShaders::new(&bytes);
-    let (list, list_fingerprint) = read_fingerprinted(&dir.join(FILE))?;
+    let list = read_or_empty(&dir.join(FILE))?;
     let mut states = GraphicsStates::default();
     let mut keys = HashSet::new();
     let batch_size = batch_size.max(1);
@@ -1111,7 +979,6 @@ pub(crate) fn read_listed_batched(
     if !batch.is_empty() {
         hand_batch(batch);
     }
-    let fingerprints = SeedFingerprints { list: list_fingerprint, shaders: shaders_fingerprint };
-    Ok(ListedRead { keys, whole, shaders: stored.hashes(), shaders_whole, fingerprints })
+    Ok(ListedRead { keys, whole, shaders: stored.hashes(), shaders_whole })
 }
 

@@ -50,7 +50,6 @@ Replace `bin\larp.exe` and `bin\shader-replace\` with the new build's. `cache\` 
 Saves are in `data\<title id>\saves` and `data\<title id>\storage`. The title id of this game is `7952987A`. The same folder holds `settings.ini` (the F10 menu's options).
 
 - Deleting `cache\` never touches saves.
-- With less than 4 GiB free on the drive of `cache\`, larp stops writing to it until there is room again, so that saves and logs keep theirs. The game runs on; what was not written is translated and compiled again at the next start.
 - To move or back up saves, copy both `saves` and `storage`, keeping the same folder level (`data\<title id>\saves`, not `data\<title id>\<title id>\saves`). Close the game first.
 
 ## 6. Running without the launcher

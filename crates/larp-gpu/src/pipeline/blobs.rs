@@ -13,9 +13,9 @@
 //!
 //! - A directory for the adapter and driver holds them in 16 packs, by the
 //!   name's first byte, with an index of where each entry is; without that
-//!   identity none is kept. Each entry has a header of ours (a tag, the
-//!   blob's length and a hash of it), then the host's blob. One that cannot
-//!   be read whole or whose hash does not match the index is damaged.
+//!   identity none is kept. Each entry has a header of ours (a tag and the
+//!   blob's length), then the host's blob. One that cannot be read whole is
+//!   damaged; the host refuses one damaged otherwise (below).
 //! - Entries are written once, by one writer thread below normal priority
 //!   fed by a channel, appended to their pack; the index is written whole,
 //!   to a temporary name renamed over it, and names only entries appended
@@ -83,7 +83,6 @@ struct PackLoc {
     shard: u8,
     offset: u64,
     len: u32,
-    hash16: [u8; 16],
 }
 
 #[derive(Default)]
@@ -144,8 +143,7 @@ impl Pack {
                 }
                 let offset = u64::from_le_bytes(chunk[17..25].try_into().unwrap());
                 let len = u32::from_le_bytes(chunk[25..29].try_into().unwrap());
-                let hash16: [u8; 16] = chunk[29..45].try_into().unwrap();
-                known.insert(key, PackLoc { shard, offset, len, hash16 });
+                known.insert(key, PackLoc { shard, offset, len });
             }
         }
         Arc::new(Self {
@@ -210,9 +208,6 @@ impl Pack {
         if !ok {
             return Some(Found::Damaged);
         }
-        if loc.hash16 != blake3::hash(&buf).as_bytes()[..16] {
-            return Some(Found::Damaged);
-        }
         Some(Found::Blob(Payload::Disk(buf)))
     }
 
@@ -231,13 +226,9 @@ impl Pack {
         if !replace && self.state.read().unwrap_or_else(|e| e.into_inner()).known.contains_key(&key) {
             return true;
         }
-        if !crate::cache_space::admit(&self.dir, HEADER + blob.len()) {
-            return false;
-        }
         let Ok(len_u32) = u32::try_from(blob.len()) else { return false };
         let shard = key[0] & ((PACK_SHARDS - 1) as u8);
         let hdr = header(blob);
-        let hash16: [u8; 16] = hdr[16..HEADER].try_into().unwrap();
         let written = {
             let mut writers = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
             let _ = std::fs::create_dir_all(&self.dir);
@@ -268,7 +259,6 @@ impl Pack {
                             shard,
                             offset: payload_offset,
                             len: len_u32,
-                            hash16,
                         },
                     );
                 }
@@ -302,30 +292,17 @@ impl Pack {
                 out.push(loc.shard);
                 out.extend_from_slice(&loc.offset.to_le_bytes());
                 out.extend_from_slice(&loc.len.to_le_bytes());
-                out.extend_from_slice(&loc.hash16);
+                out.extend_from_slice(&[0; 16]);
             }
             out
         };
         let _ = std::fs::create_dir_all(&self.dir);
         let idx = index_path(&self.dir);
         let tmp = idx.with_extension(format!("{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, &out).is_ok() {
-            // A rename another program refuses for a moment (a scanner or
-            // the indexer holding the index) is tried again; the index is
-            // never deleted for it: the old one names only entries written
-            // whole, and with none every pipeline would be made again.
-            let placed = (0..4).any(|i| {
-                if i > 0 {
-                    std::thread::sleep(Duration::from_millis(25 << i));
-                }
-                std::fs::rename(&tmp, &idx).is_ok()
-            });
-            if !placed {
-                // Not written: the old index stays, the next flush tries again.
-                let _ = std::fs::remove_file(&tmp);
-                self.dirty.store(true, Ordering::SeqCst);
-            }
-        } else {
+        // The index is never deleted: the old one names only entries
+        // written whole, and with none every pipeline would be made again.
+        if !(std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, &idx).is_ok()) {
+            // Not written: the old index stays, the next flush tries again.
             let _ = std::fs::remove_file(&tmp);
             self.dirty.store(true, Ordering::SeqCst);
         }
@@ -393,7 +370,8 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[[u8; 32]], state: &str) -> S
 }
 
 /// An entry's header: [`TAG`], the blob's length (u64, little-endian) and
-/// the first 16 bytes of its blake3 hash; the blob follows.
+/// 16 bytes once its hash, now zeros and never read (entries of older runs
+/// read the same); the blob follows.
 const TAG: &[u8; 8] = b"VICBLOB1";
 const HEADER: usize = 8 + 8 + 16;
 
@@ -401,7 +379,6 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
     let mut header = [0u8; HEADER];
     header[..8].copy_from_slice(TAG);
     header[8..16].copy_from_slice(&(blob.len() as u64).to_le_bytes());
-    header[16..].copy_from_slice(&blake3::hash(blob).as_bytes()[..16]);
     header
 }
 
@@ -510,7 +487,7 @@ enum Found {
     Blob(Payload),
     /// No entry.
     Absent,
-    /// An entry that cannot be read whole or whose hash does not match.
+    /// An entry that cannot be read whole.
     Damaged,
 }
 

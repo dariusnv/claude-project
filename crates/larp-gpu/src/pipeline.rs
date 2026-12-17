@@ -77,9 +77,6 @@ pub(crate) struct Shader {
     builder: OnceLock<bool>,
     /// Whether its code can store anything ([`Shader::stores_anything`]).
     stores_any: OnceLock<bool>,
-    /// The translation its replacement stands in for, as a shader of its
-    /// own (`replacement_retry`); none for a program with no replacement.
-    original: OnceLock<Arc<Shader>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -115,7 +112,6 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 rules: OnceLock::new(),
                 builder: OnceLock::new(),
                 stores_any: OnceLock::new(),
-                original: OnceLock::new(),
             })
         })
         .clone()
@@ -146,7 +142,6 @@ pub(crate) fn fp16_variant(ps: &Arc<Shader>, mask: u8) -> Arc<Shader> {
                 rules: OnceLock::new(),
                 builder: OnceLock::new(),
                 stores_any: OnceLock::new(),
-                original: OnceLock::new(),
             })
         })
         .clone()
@@ -236,16 +231,8 @@ impl Shader {
                 // output.
                 match &mut done {
                     Ok(t) => {
-                        // The translation, kept where a replacement takes its
-                        // place (`replacement_retry`).
-                        let before = (!without && crate::shader_replace::replaces(&self.hash, self.stage)).then(|| t.host.clone());
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
-                        if applied.is_some()
-                            && let Some(host) = before
-                        {
-                            self.keep_original(t, host);
-                        }
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
@@ -320,7 +307,6 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         rules: OnceLock::new(),
         builder: OnceLock::new(),
         stores_any: OnceLock::new(),
-        original: OnceLock::new(),
     }))
 }
 
@@ -796,7 +782,6 @@ mod firstbind;
 pub(crate) mod host;
 mod make;
 mod manifest;
-mod replacement_retry;
 mod roots;
 
 /// Whether a pipeline contains any shader in the dependent culling chain.
