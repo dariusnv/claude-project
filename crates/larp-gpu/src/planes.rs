@@ -11,7 +11,8 @@
 //! console's display lays them over each other.
 //!
 //! Here the window's back buffer is the screen: every plane is drawn over
-//! all of it, stretched if it is of another size, the base plane as it is
+//! all of it, stretched if it is of another size (a larger one area-filtered,
+//! a smaller one sampled bilinearly), the base plane as it is
 //! and each other one, in the order the title gives them, blended over what
 //! is there by its alpha. The blend takes the plane's colours as already
 //! weighted by its alpha (one, one minus alpha): that is what blending
@@ -40,8 +41,41 @@ Corner corner(uint i : SV_VertexID) {
     c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
     return c;
 }
+// A plane larger than the window: each texel the window's pixel covers,
+// weighted by the area it covers (at most 8 x 8), so that thin interface
+// strokes are not lost between the bilinear samples. Of the window's size
+// or smaller: the bilinear sample.
+float4 fetch(Texture2D<float4> t, float2 uv) {
+    uint w, h;
+    t.GetDimensions(w, h);
+    float2 size = float2(w, h);
+    float2 step = float2(abs(ddx(uv.x)), abs(ddy(uv.y))) * size;
+    float4 result = 0.0;
+    [branch] if (step.x <= 1.01 && step.y <= 1.01) {
+        result = t.SampleLevel(stretch, uv, 0.0);
+    } else {
+        float2 lo = uv * size - 0.5 * step;
+        float2 hi = lo + step;
+        int2 first = int2(floor(lo));
+        int2 last = min(int2(ceil(hi)) - 1, first + 7);
+        int2 most = int2(w, h) - 1;
+        float4 sum = 0.0;
+        float total = 0.0;
+        [loop] for (int y = first.y; y <= last.y; ++y) {
+            float wy = max(min(hi.y, y + 1.0) - max(lo.y, float(y)), 0.0);
+            [loop] for (int x = first.x; x <= last.x; ++x) {
+                float wx = max(min(hi.x, x + 1.0) - max(lo.x, float(x)), 0.0);
+                float k = wx * wy;
+                sum += k * t.Load(int3(clamp(int2(x, y), int2(0, 0), most), 0));
+                total += k;
+            }
+        }
+        result = sum / max(total, 1e-6);
+    }
+    return result;
+}
 float4 texel(Corner c) : SV_Target {
-    return plane.Sample(stretch, c.uv);
+    return fetch(plane, c.uv);
 }
 "#;
 
