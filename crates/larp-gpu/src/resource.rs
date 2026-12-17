@@ -2506,12 +2506,16 @@ pub(crate) enum ObjectAt {
 
 /// `desc` (resource description words, of a texture of `mips` levels)
 /// with its levels from `first` on as the whole texture: width and height
-/// halved `first` times (at least 1), `first` fewer levels.
+/// halved `first` times (at least 1), a volume's depth too (array layers
+/// stay), `first` fewer levels.
 pub(crate) fn placed_desc_from(desc: &[u32; 14], first: u32, mips: u32) -> [u32; 14] {
     // SAFETY: 56 bytes in the description's layout.
     let mut d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     d.width = (d.width >> first.min(63)).max(1);
     d.height = (d.height >> first.min(31)).max(1);
+    if d.dimension == TEXTURE_3D {
+        d.depth_or_array_size = (d.depth_or_array_size >> first.min(15)).max(1);
+    }
     d.mip_levels = mips.saturating_sub(first).clamp(1, u32::from(u16::MAX)) as u16;
     let mut out = [0u32; 14];
     // SAFETY: as above, into 56 bytes.
