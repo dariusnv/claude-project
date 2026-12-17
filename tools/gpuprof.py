@@ -32,6 +32,10 @@ A session is given as any of its files, or as what their names begin with.
 
 Times are ms. A pass's time per frame is its time over all the session's frames, the ones it did not run in too.
 
+Beside each mean stands a median (p50): of a pass's, the median of its seconds' means. A time longer than the session
+itself is left out and counted: until the recorder asked for every one of a block's timestamps, a block could be read
+while the card was still writing it (about one in a session), and gave its frame and one pass the card's whole clock.
+
 The card is busy from a list's first timestamp to its last, on the graphics or the compute queue (the copy queue's
 lists are counted apart). An idle gap is the time between two such stretches, and is the next list's to explain:
 
@@ -130,7 +134,32 @@ def read(path):
             before, counter, after, per_second = struct.unpack_from("<4Q", body)
             queues = {q: (card, processor) for q, card, processor in struct.iter_unpack("<BQQ", body[32:])}
             session["clocks"].append({"before": before, "qpc": counter, "after": after, "per_second": per_second, "queues": queues})
+    # A block read while the card was still writing it has its first timestamps as zero, and the time from there to
+    # the next one is all the card's clock ever ran: its frame's lists and one of its passes have that in their sums.
+    # No list runs longer than the session: such times are left out, and counted.
+    limit = (session["frames"][-1]["t_s"] + 60.0) * 1e3 if session["frames"] else math.inf
+    left_out = {"frames": 0, "passes_in_a_second": 0, "passes_in_a_late_frame": 0}
+    for f in session["frames"]:
+        if f["gpu_whole_ms"] > limit:
+            f.update(gpu_whole_ms=None, gpu_ran_ms=None, gpu_sum_ms=None)
+            left_out["frames"] += 1
+    for second in session["seconds"]:
+        second["left_out"] = [p for p, (_, _, ms, _) in second["passes"].items() if ms > limit]
+        for p in second["left_out"]:
+            del second["passes"][p]
+        left_out["passes_in_a_second"] += len(second["left_out"])
+    for l in session["late"]:
+        passes = {p: v for p, v in l["passes"].items() if v[1] <= limit}
+        left_out["passes_in_a_late_frame"] += len(l["passes"]) - len(passes)
+        l["passes"] = passes
+    session["left_out"] = left_out
     return session
+
+
+def left_out_of(session):
+    """What `read` left out of a session, in words; nothing where it left nothing out."""
+    said = [f"{count} {what.replace('_', ' ')}" for what, count in session["left_out"].items() if count]
+    return f"left out, as longer than the session itself (a block read while the card wrote it): {', '.join(said)}" if said else ""
 
 
 def kind_of(name):
@@ -149,20 +178,26 @@ def passes_of(session):
     """Per pass name: its time per frame and how that time moved from second to second."""
     frames = sum(s["frames"] for s in session["seconds"])
     out = {}
+    of = lambda p: out.setdefault(session["names"].get(p, f"#{p}"), {"ms": 0.0, "ranges": 0, "ran_in": 0, "most_ms": 0.0, "per_second": {}, "frames_left_out": 0})
     for second in session["seconds"]:
         for p, (ran_in, ranges, ms, most) in second["passes"].items():
-            name = session["names"].get(p, f"#{p}")
-            o = out.setdefault(name, {"ms": 0.0, "ranges": 0, "ran_in": 0, "most_ms": 0.0, "per_second": {}})
+            o = of(p)
             o["ms"] += ms
             o["ranges"] += ranges
             o["ran_in"] += ran_in
             o["most_ms"] = max(o["most_ms"], most)
             o["per_second"][second["t_s"]] = ms / max(second["frames"], 1)
+        # A second `read` left the pass out of is none of the pass's seconds, and its frames none of its frames.
+        for p in second["left_out"]:
+            o = of(p)
+            o["per_second"][second["t_s"]] = None
+            o["frames_left_out"] += second["frames"]
     rows = []
     for name, o in out.items():
         # Seconds it did not run in count as zero.
-        seconds = [o["per_second"].get(s["t_s"], 0.0) for s in session["seconds"]]
-        mean = o["ms"] / max(frames, 1)
+        seconds = [v for s in session["seconds"] if (v := o["per_second"].get(s["t_s"], 0.0)) is not None]
+        over = max(frames - o["frames_left_out"], 1)
+        mean = o["ms"] / over
         var = sum((v - mean) ** 2 for v in seconds) / max(len(seconds) - 1, 1)
         rows.append(
             {
@@ -172,8 +207,8 @@ def passes_of(session):
                 "p50_second": percentile(seconds, 0.5),
                 "p99_second": percentile(seconds, 0.99),
                 "most_in_a_frame_ms": o["most_ms"],
-                "ranges_per_frame": o["ranges"] / max(frames, 1),
-                "frames_ran_in": o["ran_in"] / max(frames, 1),
+                "ranges_per_frame": o["ranges"] / over,
+                "frames_ran_in": o["ran_in"] / over,
                 "sd_second": math.sqrt(var),
                 "seconds": len(seconds),
             }
@@ -183,22 +218,32 @@ def passes_of(session):
 
 
 def card_of(session):
-    """The card's time per frame over the session, each frame's lists as they were recorded."""
+    """The card's time per frame over the session, each frame's lists as they were recorded: the means, and the
+    medians (p50) beside them."""
     f = session["frames"]
-    n = max(len(f), 1)
-    mean = lambda key: sum(x[key] for x in f) / n
-    idle = [x["gpu_whole_ms"] - x["gpu_ran_ms"] for x in f]
+    timed = [x for x in f if x["gpu_whole_ms"] is not None]
+    mean = lambda key, of=timed: sum(x[key] for x in of) / max(len(of), 1)
+    median = lambda key, of=timed: percentile([x[key] for x in of], 0.5)
+    idle = [x["gpu_whole_ms"] - x["gpu_ran_ms"] for x in timed]
+    at_once = [x["gpu_sum_ms"] - x["gpu_ran_ms"] for x in timed]
     return {
         "frames": len(f),
-        "frame_ms": mean("frame_ms"),
+        "frame_ms": mean("frame_ms", f),
+        "frame_p50_ms": median("frame_ms", f),
         "gpu_whole_ms": mean("gpu_whole_ms"),
+        "gpu_whole_p50_ms": median("gpu_whole_ms"),
         "gpu_ran_ms": mean("gpu_ran_ms"),
-        "gpu_idle_in_frame_ms": sum(idle) / n,
+        "gpu_ran_p50_ms": median("gpu_ran_ms"),
+        "gpu_idle_in_frame_ms": sum(idle) / max(len(idle), 1),
+        "gpu_idle_in_frame_p50_ms": percentile(idle, 0.5),
         "gpu_idle_in_frame_p99_ms": percentile(idle, 0.99),
-        "gpu_two_queues_at_once_ms": mean("gpu_sum_ms") - mean("gpu_ran_ms"),
+        "gpu_two_queues_at_once_ms": sum(at_once) / max(len(at_once), 1),
+        "gpu_two_queues_at_once_p50_ms": percentile(at_once, 0.5),
         "gpu_ran_share_of_frame": mean("gpu_ran_ms") / max(mean("frame_ms"), 1e-9),
-        "lists_per_frame": mean("lists"),
+        "gpu_ran_p50_share_of_frame": median("gpu_ran_ms") / max(median("frame_ms"), 1e-9),
+        "lists_per_frame": mean("lists", f),
         "blocks_lost": sum(x["lost"] for x in f),
+        "frames_left_out": len(f) - len(timed),
     }
 
 
@@ -212,10 +257,11 @@ def write_csv(path, rows):
 
 
 def print_passes(rows):
-    print(f"{'pass':<56} {'ms/frame':>9} {'share':>6} {'p99 s':>7} {'most':>7} {'ranges':>7}")
+    print(f"{'pass':<56} {'ms/frame':>9} {'share':>6} {'p50 s':>7} {'p99 s':>7} {'most':>7} {'ranges':>7}")
     total = sum(r["ms_per_frame"] for r in rows) or 1.0
     for r in rows[:40]:
-        print(f"{r['pass'][:56]:<56} {r['ms_per_frame']:9.3f} {r['ms_per_frame'] / total:6.1%} {r['p99_second']:7.3f} {r['most_in_a_frame_ms']:7.3f} {r['ranges_per_frame']:7.1f}")
+        print(f"{r['pass'][:56]:<56} {r['ms_per_frame']:9.3f} {r['ms_per_frame'] / total:6.1%} {r['p50_second']:7.3f} {r['p99_second']:7.3f} {r['most_in_a_frame_ms']:7.3f} {r['ranges_per_frame']:7.1f}")
+    print("(p50 s, p99 s: the median and the 99th percentile of the pass's ms per frame from second to second)")
 
 
 def summary(path):
@@ -223,19 +269,25 @@ def summary(path):
     base = base_of(path)
     rows, frames = passes_of(session)
     card = card_of(session)
-    by_kind = {}
+    by_kind, by_kind_p50 = {}, {}
     for r in rows:
         by_kind[r["kind"]] = by_kind.get(r["kind"], 0.0) + r["ms_per_frame"]
-    frames_csv = [dict(x, gpu_idle_ms=x["gpu_whole_ms"] - x["gpu_ran_ms"], gpu_overlap_ms=x["gpu_sum_ms"] - x["gpu_ran_ms"]) for x in session["frames"]]
+        by_kind_p50[r["kind"]] = by_kind_p50.get(r["kind"], 0.0) + r["p50_second"]
+    # (A frame whose card's time `read` left out has none.)
+    timed = lambda x: x["gpu_whole_ms"] is not None
+    frames_csv = [dict(x, gpu_idle_ms=x["gpu_whole_ms"] - x["gpu_ran_ms"] if timed(x) else None, gpu_overlap_ms=x["gpu_sum_ms"] - x["gpu_ran_ms"] if timed(x) else None) for x in session["frames"]]
     write_csv(base + ".gpu.frames.csv", frames_csv)
     write_csv(base + ".gpu.passes.csv", rows)
-    Path(base + ".gpu.summary.json").write_text(json.dumps({"card": card, "by_kind_ms_per_frame": by_kind, "passes": rows, "late_frames": len(session["late"])}, indent=1), encoding="utf-8")
+    out = {"card": card, "by_kind_ms_per_frame": by_kind, "by_kind_p50_ms_per_frame": by_kind_p50, "passes": rows, "late_frames": len(session["late"]), "left_out": session["left_out"]}
+    Path(base + ".gpu.summary.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
     print(f"{session['path']}: {card['frames']} frames, {frames} in whole seconds, {len(rows)} passes, {len(session['late'])} late frames")
-    print(
-        f"per frame: frame {card['frame_ms']:.2f} ms; card ran lists {card['gpu_ran_ms']:.2f} ms ({card['gpu_ran_share_of_frame']:.0%} of the frame), "
-        f"idle between a frame's lists {card['gpu_idle_in_frame_ms']:.2f} ms (p99 {card['gpu_idle_in_frame_p99_ms']:.2f}), two queues at once {card['gpu_two_queues_at_once_ms']:.2f} ms"
-    )
-    print("by whose work, ms per frame: " + ", ".join(f"{k} {v:.2f}" for k, v in sorted(by_kind.items())))
+    if left_out_of(session):
+        print(left_out_of(session))
+    print(f"{'per frame, ms':<32} {'mean':>8} {'median':>8}")
+    for key, text in (("frame", "frame"), ("gpu_ran", "card ran lists"), ("gpu_idle_in_frame", "idle between a frame's lists"), ("gpu_two_queues_at_once", "two queues at once")):
+        print(f"{text:<32} {card[key + '_ms']:8.2f} {card[key + '_p50_ms']:8.2f}")
+    print(f"the card ran lists {card['gpu_ran_share_of_frame']:.0%} of the frame (by the medians {card['gpu_ran_p50_share_of_frame']:.0%}); idle between a frame's lists p99 {card['gpu_idle_in_frame_p99_ms']:.2f} ms")
+    print("by whose work, ms per frame: " + ", ".join(f"{k} {v:.2f} (the medians' sum {by_kind_p50[k]:.2f})" for k, v in sorted(by_kind.items())))
     print_passes(rows)
 
 
@@ -257,6 +309,8 @@ def passes_compared(base, new):
                 "delta_ms": ms_b - ms_a,
                 "delta_pct": (ms_b - ms_a) / ms_a * 100 if ms_a > 0 else None,
                 "t": (ms_b - ms_a) / se if se > 0 else None,
+                "base_p50_ms": a["p50_second"] if a else 0.0,
+                "new_p50_ms": b["p50_second"] if b else 0.0,
                 "ranges_base": a["ranges_per_frame"] if a else 0.0,
                 "ranges_new": b["ranges_per_frame"] if b else 0.0,
             }
@@ -266,22 +320,31 @@ def passes_compared(base, new):
 
 
 def print_compared(rows):
-    print(f"total of passes              {sum(r['base_ms'] for r in rows):8.3f} -> {sum(r['new_ms'] for r in rows):8.3f}")
-    print(f"{'pass':<56} {'base':>8} {'new':>8} {'delta':>8} {'%':>7} {'t':>6}  ranges")
+    print(f"total of passes              {sum(r['base_ms'] for r in rows):8.3f} -> {sum(r['new_ms'] for r in rows):8.3f}   (of their medians {sum(r['base_p50_ms'] for r in rows):.3f} -> {sum(r['new_p50_ms'] for r in rows):.3f})")
+    print(f"{'pass':<56} {'base':>8} {'new':>8} {'delta':>8} {'%':>7} {'t':>6} {'p50 base':>9} {'p50 new':>8} {'delta':>8}  ranges")
     for r in rows[:40]:
         pct = f"{r['delta_pct']:+.1f}" if r["delta_pct"] is not None else "new"
         t = f"{r['t']:+.1f}" if r["t"] is not None else "-"
-        print(f"{r['pass'][:56]:<56} {r['base_ms']:8.3f} {r['new_ms']:8.3f} {r['delta_ms']:+8.3f} {pct:>7} {t:>6}  {r['ranges_base']:.1f} -> {r['ranges_new']:.1f}")
-    print("(|t| under 3 is within the sessions' own second-to-second spread; play differs between sessions, so read shares and repeat)")
+        print(
+            f"{r['pass'][:56]:<56} {r['base_ms']:8.3f} {r['new_ms']:8.3f} {r['delta_ms']:+8.3f} {pct:>7} {t:>6} {r['base_p50_ms']:9.3f} {r['new_p50_ms']:8.3f} {r['new_p50_ms'] - r['base_p50_ms']:+8.3f}"
+            f"  {r['ranges_base']:.1f} -> {r['ranges_new']:.1f}"
+        )
+    print("(p50: the median of the pass's ms per frame from second to second; |t| under 3 is within the sessions' own second-to-second spread; play differs between sessions, so read shares and repeat)")
 
 
 def compare(base_path, new_path):
     base, new = read(base_path), read(new_path)
     rows = passes_compared(passes_of(base)[0], passes_of(new)[0])
     card = {"base": card_of(base), "new": card_of(new)}
-    Path(base_of(new_path) + ".gpu.compare.json").write_text(json.dumps({"base": base["path"], "new": new["path"], "card": card, "passes": rows}, indent=1), encoding="utf-8")
-    for key in ("frame_ms", "gpu_ran_ms", "gpu_idle_in_frame_ms", "gpu_two_queues_at_once_ms"):
-        print(f"{key:<28} {card['base'][key]:8.3f} -> {card['new'][key]:8.3f}  ({card['new'][key] - card['base'][key]:+.3f})")
+    out = {"base": base["path"], "new": new["path"], "card": card, "passes": rows, "left_out": {"base": base["left_out"], "new": new["left_out"]}}
+    Path(base_of(new_path) + ".gpu.compare.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
+    for which, session in (("base", base), ("new", new)):
+        if left_out_of(session):
+            print(f"{which}: {left_out_of(session)}")
+    print(f"{'per frame, ms':<28} {'base':>8}    {'new':>8}  {'delta':>9}   {'p50 base':>8}    {'p50 new':>8}  {'delta':>9}")
+    for key in ("frame", "gpu_ran", "gpu_idle_in_frame", "gpu_two_queues_at_once"):
+        (a, b), (a50, b50) = [[card[which][key + end] for which in ("base", "new")] for end in ("_ms", "_p50_ms")]
+        print(f"{key + '_ms':<28} {a:8.3f} -> {b:8.3f}  ({b - a:+.3f})   {a50:8.3f} -> {b50:8.3f}  ({b50 - a50:+.3f})")
     print_compared(rows)
 
 
@@ -290,9 +353,13 @@ def late(path):
     rows, _ = passes_of(session)
     mean = {r["pass"]: r["ms_per_frame"] for r in rows}
     frames = {f["frame"]: f for f in session["frames"]}
+    if left_out_of(session):
+        print(left_out_of(session))
     for l in session["late"]:
         f = frames.get(l["frame"], {})
-        print(f"frame {l['frame']} at {f.get('t_s', 0):.2f} s: {f.get('frame_ms', 0):.1f} ms, card ran {f.get('gpu_ran_ms', 0):.1f} ms, idle between lists {f.get('gpu_whole_ms', 0) - f.get('gpu_ran_ms', 0):.1f} ms")
+        # (A frame whose card's time `read` left out has none.)
+        ran, whole = f.get("gpu_ran_ms") or 0.0, f.get("gpu_whole_ms") or 0.0
+        print(f"frame {l['frame']} at {f.get('t_s', 0):.2f} s: {f.get('frame_ms', 0):.1f} ms, card ran {ran:.1f} ms, idle between lists {whole - ran:.1f} ms")
         over = sorted(((ms - mean.get(session["names"].get(p, f"#{p}"), 0.0), session["names"].get(p, f"#{p}"), ms) for p, (_, ms) in l["passes"].items()), reverse=True)
         for delta, name, ms in over[:6]:
             if delta > 0.05:
@@ -475,15 +542,22 @@ def spread(F, t0, t1):
 def blocks(gpu, time):
     """The blocks that came back, each: its number, its list's first block, the frame it was opened in, who recorded it,
     its queue, when its list went there (the time-stamp counter), its first timestamp in seconds (None: of a queue
-    without a clock), a tick in seconds, and where its ranges lie in the file and how many."""
+    without a clock), a tick in seconds, and where its ranges lie in the file and how many. A block whose first
+    timestamp is zero was read while the card was still writing it: it is left out, and `gpu["blocks_left_out"]`
+    counts them."""
     data, frequency = gpu["data"], gpu["frequency"]
+    left_out = 0
     for at, size in gpu["back"]:
         stop = at + size
         while at + 32 <= stop:
             number, first, frame, who, queue, ranges, sent, start = struct.unpack_from("<IIIBBBxQQ", data, at)
-            line = time.queues.get(queue)
-            yield number, first, frame, who, queue, sent, line and line(start), 1 / (frequency[max(queue, 1) - 1] or 1), at + 32, ranges
+            if start:
+                line = time.queues.get(queue)
+                yield number, first, frame, who, queue, sent, line and line(start), 1 / (frequency[max(queue, 1) - 1] or 1), at + 32, ranges
+            else:
+                left_out += 1
             at += 32 + 8 * ranges
+    gpu["blocks_left_out"] = left_out
 
 
 def lists_of(gpu, time, F):
@@ -530,6 +604,7 @@ def lists_of(gpu, time, F):
             L["start"][i] = min(L["start"][i], t0)
             L["end"][i] = max(L["end"][i], t1)
             L["ranges"][i] += ranges
+    cover["blocks_read_half_written"] = gpu["blocks_left_out"]
     cover["lists"] = len(L["start"])
     cover["lists_of_a_queue_not_known"] = sum(q == 0 for q in L["queue"])
     return L, work, cover
@@ -977,6 +1052,7 @@ def merged(path):
         "passes": passes_of(gpu)[0],
         "threads": threads,
         "cover": dict(A["cover"], blocks_lost=sum(f["lost"] for f in gpu["frames"]), clock_drift_ppm=time.drift, tsc_per_second=time.rate),
+        "left_out": gpu["left_out"],
     }
     gaps = []
     for length, g0, i, split in card["longest"]:
@@ -1036,12 +1112,15 @@ def diff(base_path, new_path):
         y = b["columns"].get(name)
         if y:
             se = math.sqrt(x["se"] ** 2 + y["se"] ** 2)
-            rows.append({"column": name, "base": x["mean"], "new": y["mean"], "delta": y["mean"] - x["mean"], "t": (y["mean"] - x["mean"]) / se if se > 0 else None, "base_p99": x["p99"], "new_p99": y["p99"]})
-    print(f"{'per frame':<44} {'base':>10} {'new':>10} {'delta':>10} {'%':>7} {'t':>6} {'p99 base':>10} {'p99 new':>10}")
+            rows.append(
+                {"column": name, "base": x["mean"], "new": y["mean"], "delta": y["mean"] - x["mean"], "t": (y["mean"] - x["mean"]) / se if se > 0 else None}
+                | {"base_p50": x["p50"], "new_p50": y["p50"], "base_p99": x["p99"], "new_p99": y["p99"]}
+            )
+    print(f"{'per frame':<44} {'base':>10} {'new':>10} {'delta':>10} {'%':>7} {'t':>6} {'p50 base':>10} {'p50 new':>10} {'p99 base':>10} {'p99 new':>10}")
     for r in rows:
         pct = f"{r['delta'] / r['base'] * 100:+.1f}" if r["base"] else "-"
         t = f"{r['t']:+.1f}" if r["t"] is not None else "-"
-        print(f"{r['column'][:44]:<44} {r['base']:10.3f} {r['new']:10.3f} {r['delta']:+10.3f} {pct:>7} {t:>6} {r['base_p99']:10.3f} {r['new_p99']:10.3f}")
+        print(f"{r['column'][:44]:<44} {r['base']:10.3f} {r['new']:10.3f} {r['delta']:+10.3f} {pct:>7} {t:>6} {r['base_p50']:10.3f} {r['new_p50']:10.3f} {r['base_p99']:10.3f} {r['new_p99']:10.3f}")
     print("(t: the change against the spread of both sessions' whole seconds; under 3 it is within that spread)\n")
     # The threads by name: their numbers differ from session to session.
     by_name = lambda summary: {name: sum(t["ms_per_frame"] for t in summary["threads"] if t["thread"].rsplit(" [", 1)[0] == name) for name in {t["thread"].rsplit(" [", 1)[0] for t in summary["threads"]}}
