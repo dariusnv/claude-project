@@ -5,7 +5,7 @@
 //! Submissions are sent ahead and land on a thread of their own
 //! ([`Host::execute_late`]).
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Devices::Display::{
@@ -1925,11 +1925,24 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 
-/// Views of twins the pass reads, in a heap of ours used as a ring.
-/// shortcut: a view must last until its list has run; with a pass for
-/// each command that writes a twin of a depth plane (a handful a frame)
-/// the ring is far from coming round.
-const PLANE_VIEWS: u32 = 256;
+/// Views of twins the pass reads, in a heap of ours. A view lasts until
+/// its list has run: the list holds the slots it took ([`PlaneLease`])
+/// and gives them back at its reset. (Before, a ring of 256 slots came
+/// round under a list not yet run once enough slices and mips were in
+/// flight, and that list read another subresource's twin.)
+const PLANE_VIEWS: u32 = 4096;
+
+/// Slots of the pass's heap a list took, given back when the list lets
+/// go of what it holds (after it has run, or without running).
+struct PlaneLease(Vec<u32>);
+
+impl Drop for PlaneLease {
+    fn drop(&mut self) {
+        if let Some(pass) = plane_pass() {
+            pass.free.lock().unwrap_or_else(std::sync::PoisonError::into_inner).append(&mut self.0);
+        }
+    }
+}
 
 /// What the pass draws with: the heap of its views of twins, and per kind
 /// of twin (16-bit steps or floats) and depth format the root signature
@@ -1939,7 +1952,8 @@ struct PlanePass {
     cpu: usize,
     gpu: u64,
     step: u32,
-    next: AtomicU32,
+    /// The heap's slots no list holds.
+    free: Mutex<Vec<u32>>,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -1973,7 +1987,7 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: host.device.GetDescriptorHandleIncrementSize(kind),
                 views,
-                next: AtomicU32::new(0),
+                free: Mutex::new((0..PLANE_VIEWS).rev().collect()),
                 made: Mutex::default(),
             })
         }
@@ -2147,10 +2161,11 @@ impl PlanePass {
 /// nothing of the title's after it, or has the title's state set again
 /// (`HostList::pass_state_left`).
 fn record_plane_pass(
-    list: &ID3D12GraphicsCommandList,
+    host_list: &HostList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
 ) {
+    let list = &host_list.list();
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
         return;
     };
@@ -2173,12 +2188,48 @@ fn record_plane_pass(
     if slices == 0 || mips == 0 {
         return;
     }
+    // A slot per subresource, held by the list until it has run; with too
+    // few free (many passes in flight), a heap of the pass's own, which the
+    // list keeps as long: no subresource is left out.
+    let count = slices * mips;
+    let taken = {
+        let mut free = pass.free.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let left = free.len().checked_sub(count as usize);
+        left.map(|left| free.split_off(left))
+    };
+    let (views, cpu_start, gpu_start, slots) = match taken {
+        Some(slots) => {
+            let lease = PlaneLease(slots);
+            let slots = lease.0.clone();
+            host_list.hold(Box::new(lease));
+            (pass.views.clone(), pass.cpu, pass.gpu, slots)
+        }
+        None => {
+            // SAFETY: plain heap creation and queries.
+            let Ok(views) = (unsafe {
+                host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: count,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+            }) else {
+                return;
+            };
+            host_list.keep(&views);
+            // SAFETY: plain queries.
+            let (cpu, gpu) =
+                unsafe { (views.GetCPUDescriptorHandleForHeapStart().ptr, views.GetGPUDescriptorHandleForHeapStart().ptr) };
+            (views, cpu, gpu, (0..count).collect())
+        }
+    };
+    let mut slots = slots.into_iter();
     // Bind invariant descriptor heap, root signature, PSO and topology once
     // before the (slice, mip) loop instead of re-binding on every subresource.
-    // SAFETY: an open list; the pass's heap, root signature and pipeline live
-    // for the process.
+    // SAFETY: an open list; the heap lives until the list has run, the
+    // pass's root signature and pipeline for the process.
     unsafe {
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetDescriptorHeaps(&[Some(views)]);
         list.SetGraphicsRootSignature(&root);
         list.SetPipelineState(&pipeline);
         list.IASetPrimitiveTopology(
@@ -2187,7 +2238,7 @@ fn record_plane_pass(
     }
     for slice in 0..slices {
         for mip in 0..mips {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+            let Some(slot) = slots.next() else { return };
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -2217,10 +2268,10 @@ fn record_plane_pass(
             let target = host.dsv(depth, Some(&target));
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
             let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
+                ptr: cpu_start + (slot * pass.step) as usize,
             };
             let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
+                ptr: gpu_start + u64::from(slot * pass.step),
             };
             // SAFETY: an open list; a slot of our heap; live resources and
             // objects (the pass's own live as long as the process).
@@ -9146,7 +9197,7 @@ impl HostList {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures7(&self.list7(), &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list(), &depth.texture, &plane.texture);
+            record_plane_pass(self, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures7(&self.list7(), &[back]);
         });
