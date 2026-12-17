@@ -1355,7 +1355,11 @@ fn progress() {
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
-        let mut shown: Option<(u64, u64, bool)> = None;
+        let mut shown: Option<(u64, u64, bool, u64, Option<u64>)> = None;
+        // When the shown batch began, and its samples of the last 15 s
+        // ([`time_left`]).
+        let mut began: Option<Instant> = None;
+        let mut samples: std::collections::VecDeque<Sample> = std::collections::VecDeque::new();
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -1378,14 +1382,28 @@ fn progress() {
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
+                    began = None;
+                    samples.clear();
                     continue;
                 }
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
-                shown = Some((made, of, loading_cache));
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+            if hold || of >= SHOWN_FROM {
+                let elapsed = began.get_or_insert_with(Instant::now).elapsed();
+                let now = (elapsed, made, of);
+                let age = |s: &Sample| elapsed.saturating_sub(s.0);
+                while samples.len() > 1 && samples.get(1).is_some_and(|s| age(s) >= Duration::from_secs(15)) {
+                    samples.pop_front();
+                }
+                let recent = samples.iter().rev().find(|s| age(s) >= Duration::from_secs(5)).or(samples.front());
+                let left = samples.front().zip(recent).and_then(|(&start, &recent)| time_left(now, start, recent, waiting));
+                samples.push_back(now);
+                let key = Some((made, of, loading_cache, elapsed.as_secs(), left));
+                if shown != key {
+                    shown = key;
+                    crate::overlay::show_at_top(progress_panel(made, of, loading_cache, elapsed.as_secs(), left));
+                }
             }
         }
     });
@@ -1396,8 +1414,47 @@ fn progress() {
     }
 }
 
-/// The progress panel: the count, and a bar under it.
-fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
+/// A sample of the shown batch: when (from its start), how many of it were
+/// made, how many it had in all.
+type Sample = (Duration, u64, u64);
+
+/// Seconds left for `waiting` pipelines from samples of the batch: `now`,
+/// the oldest of the last 15 s (`start`) and the newest at least 5 s old
+/// (`recent`). None until the rate is steady (10 s of samples, 20 made,
+/// some in the last 5 s, a batch that is not growing, two rates within a
+/// factor of two); the slower of the two rates, so a fast pass over the
+/// cache does not hide a slow compile tail; rounded, so a long estimate
+/// does not claim the second.
+fn time_left(now: Sample, start: Sample, recent: Sample, waiting: u64) -> Option<u64> {
+    let span = now.0.saturating_sub(start.0).as_secs_f64();
+    let short = now.0.saturating_sub(recent.0).as_secs_f64();
+    let done = now.1.saturating_sub(start.1);
+    let last = now.1.saturating_sub(recent.1);
+    if span < 10.0 || short < 4.0 || done < 20 || last == 0 || now.2.abs_diff(start.2) > (done / 20).max(2) {
+        return None;
+    }
+    let (rate, latest) = (done as f64 / span, last as f64 / short);
+    if rate.max(latest) > 2.0 * rate.min(latest) {
+        return None;
+    }
+    let seconds = (waiting as f64 / rate.min(latest)).ceil() as u64;
+    let unit = match seconds {
+        0..=10 | 56..=59 => 1,
+        11..=55 => 5,
+        60..=300 => 15,
+        _ => 30,
+    };
+    Some(seconds.div_ceil(unit) * unit)
+}
+
+/// `seconds` as minutes and seconds.
+fn clock(seconds: u64) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// The progress panel: the count, a bar under it, and the time the batch
+/// has taken with the time it has left, once that is known ([`time_left`]).
+fn progress_panel(made: u64, of: u64, loading_cache: bool, elapsed: u64, left: Option<u64>) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 40;
     let title = if loading_cache { "Loading cached pipelines" } else { "Compiling pipelines" };
@@ -1414,6 +1471,17 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
                 ],
             },
             Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], thick: 4 }, spans: Vec::new() },
+            Row {
+                band: Band::Plain,
+                spans: vec![
+                    Span { column: 0, text: clock(elapsed), tone: Tone::Text },
+                    Span {
+                        column: COLUMNS.saturating_sub(left.map_or(0, |s| clock(s).len() as u16 + 5)),
+                        text: left.map_or_else(String::new, |s| format!("{} left", clock(s))),
+                        tone: Tone::Value,
+                    },
+                ],
+            },
         ],
     }
 }
@@ -2036,6 +2104,19 @@ mod tests {
         note_dropped(&p, 4);
         note_dropped(&p, 5);
         assert_eq!(p.dropped_frames.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn the_time_left_waits_for_a_steady_rate_and_is_rounded() {
+        let s = |secs: u64, made: u64, of: u64| (Duration::from_secs(secs), made, of);
+        // 100 made in 20 s, 25 of them in the last 5 s: 5 a second, 300 left.
+        assert_eq!(time_left(s(20, 100, 400), s(0, 0, 400), s(15, 75, 400), 300), Some(60));
+        // Too soon, or a batch that grows.
+        assert_eq!(time_left(s(8, 100, 400), s(0, 0, 400), s(3, 75, 400), 300), None);
+        assert_eq!(time_left(s(20, 100, 900), s(0, 0, 400), s(15, 75, 900), 800), None);
+        // The slower rate: 3 a second lately against 5 overall.
+        assert_eq!(time_left(s(20, 100, 400), s(0, 0, 400), s(15, 85, 400), 7), Some(3));
+        assert_eq!(clock(75), "1:15");
     }
 
     #[test]
