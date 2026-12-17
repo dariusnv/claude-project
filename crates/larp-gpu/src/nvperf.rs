@@ -30,6 +30,12 @@
 //!             per value of the turn
 //! ```
 //!
+//! The sampler says how busy the card was at each moment, not what for,
+//! and takes only the metrics that fit one configuration each. A range
+//! capture ([`ranges`], F8) is the other half: every metric the card has
+//! for each pass and each draw of a frame, the sampler's session lent to
+//! it for the seconds it takes.
+//!
 //! The driver lets one program at a time read the counters, and only an
 //! administrator unless NVIDIA Control Panel's "Manage GPU Performance
 //! Counters" (Developer) allows all users.
@@ -37,7 +43,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The card's time between samples, ns.
 const INTERVAL_NS: u32 = 1_000_000;
@@ -66,6 +72,8 @@ macro_rules! params {
         }
     };
 }
+
+pub(crate) mod ranges;
 
 // `nvperf_host.h`, `nvperf_target.h`, `nvperf_device_host.h` and
 // `nvperf_device_target.h` of 2026.3, the `_Params` structure of the call
@@ -141,6 +149,7 @@ const BY_GPU_TIME: u32 = 3;
 const CIRCULAR: u32 = 1;
 
 /// The loaded library.
+#[derive(Clone, Copy)]
 struct Library(usize);
 
 impl Library {
@@ -238,6 +247,188 @@ struct Metric {
     counters: Vec<u32>,
 }
 
+/// Every metric the card has, as an evaluator of the library's has them
+/// for the counters at hand: the sampler's, or the range profiler's.
+struct Catalogue {
+    library: Library,
+    /// The library's name for the card.
+    chip: *const c_char,
+    evaluator: *mut c_void,
+    /// What the evaluator was given and may still read: its scratch, and
+    /// the counters this card and driver have.
+    _scratch: Vec<u8>,
+    availability: Vec<u8>,
+    /// In the library's order.
+    metrics: Vec<Metric>,
+    /// Each value as the evaluator takes it, and its name; a value's
+    /// number is its place.
+    requests: Vec<EvalRequest>,
+    names: Vec<String>,
+    /// The counters the metrics are made from, by the library's names.
+    counters: Vec<*const c_char>,
+}
+
+/// One configuration of the card's counters ([`Catalogue::configuration`]).
+struct Configuration {
+    /// The library's image of it, and the passes it takes.
+    image: Vec<u8>,
+    passes: usize,
+    /// The numbers of the values it gives, in their order.
+    values: Vec<u32>,
+    /// What counter data of its counters looks like: the data is decoded
+    /// into an image made for exactly the counters it has.
+    prefix: Vec<u8>,
+}
+
+impl Catalogue {
+    /// The metrics of the card `chip` for the counters in `availability`,
+    /// with an evaluator from the calls `sized` and `made` (the device's or
+    /// D3D12's).
+    fn new(library: Library, chip: *const c_char, availability: Vec<u8>, sized: &CStr, made: &CStr) -> Result<Catalogue, String> {
+        let mut p = ScratchSize::new();
+        p.chip = chip;
+        library.call(sized, &mut p)?;
+        let mut scratch = vec![0u8; p.bytes];
+        let mut p = EvaluatorInit::new();
+        (p.scratch, p.scratch_bytes, p.chip) = (scratch.as_mut_ptr(), scratch.len(), chip);
+        (p.availability, p.availability_bytes) = (availability.as_ptr(), availability.len());
+        library.call(made, &mut p)?;
+        let evaluator = p.evaluator;
+
+        // Every metric, with the counters each is made from.
+        let mut metrics: Vec<Metric> = Vec::new();
+        let mut requests: Vec<EvalRequest> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        let mut counters: Vec<*const c_char> = Vec::new();
+        let mut numbered: HashMap<String, u32> = HashMap::new();
+        for (kind, forms) in FORMS.iter().enumerate() {
+            let mut p = MetricNames::new();
+            (p.evaluator, p.kind) = (evaluator, kind as u8);
+            library.call(c"NVPW_MetricsEvaluator_GetMetricNames", &mut p)?;
+            for index in 0..p.count {
+                // SAFETY: the library's table of `count` names, each terminated.
+                let name = unsafe { CStr::from_ptr(p.names.add(*p.begins.add(index))) }.to_string_lossy().into_owned();
+                // Each form has counters of its own: a share of a peak
+                // needs the cycles it is a share of.
+                let asked: Vec<EvalRequest> = forms.iter().map(|&(rollup, submetric, _)| EvalRequest { index, kind: kind as u8, rollup, submetric }).collect();
+                let mut d = Dependencies::new();
+                (d.evaluator, d.requests, d.count) = (evaluator, asked.as_ptr(), asked.len());
+                (d.request_bytes, d.stride) = (EVAL_REQUEST_BYTES, std::mem::size_of::<EvalRequest>());
+                if library.call(c"NVPW_MetricsEvaluator_GetMetricRawDependencies", &mut d).is_err() {
+                    continue;
+                }
+                let mut raw = vec![std::ptr::null::<c_char>(); d.raw_count];
+                let mut optional = vec![std::ptr::null::<c_char>(); d.optional_count];
+                (d.raw, d.optional) = (raw.as_mut_ptr(), optional.as_mut_ptr());
+                library.call(c"NVPW_MetricsEvaluator_GetMetricRawDependencies", &mut d)?;
+                let made_from = raw
+                    .iter()
+                    .map(|&counter| {
+                        // SAFETY: a terminated name of the library's.
+                        let text = unsafe { CStr::from_ptr(counter) }.to_string_lossy().into_owned();
+                        *numbered.entry(text).or_insert_with(|| {
+                            counters.push(counter);
+                            counters.len() as u32 - 1
+                        })
+                    })
+                    .collect();
+                metrics.push(Metric { name: name.clone(), first: requests.len() as u32, forms: forms.len() as u32, counters: made_from });
+                for &(rollup, submetric, form) in *forms {
+                    requests.push(EvalRequest { index, kind: kind as u8, rollup, submetric });
+                    names.push(format!("{name}{form}"));
+                }
+            }
+        }
+        Ok(Catalogue { library, chip, evaluator, _scratch: scratch, availability, metrics, requests, names, counters })
+    }
+
+    /// One configuration for `activity`, from the call `create`: each
+    /// metric of `order` not yet `placed` goes into it whole where its
+    /// counters still fit (`one_pass`: without a pass more), and is placed
+    /// then. None: no metric went in.
+    fn configuration(&self, create: &CStr, activity: u32, order: &[usize], placed: &mut [bool], one_pass: bool) -> Result<Option<Configuration>, String> {
+        let library = &self.library;
+        let mut p = ConfigCreate::new();
+        (p.chip, p.activity) = (self.chip, activity);
+        library.call(create, &mut p)?;
+        let config = p.config;
+        let mut p = ConfigAvailability::new();
+        (p.config, p.image) = (config, self.availability.as_ptr());
+        library.call(c"NVPW_RawCounterConfig_SetCounterAvailability", &mut p)?;
+        let mut domains = Domains::new();
+        domains.config = config;
+        library.call(c"NVPW_RawCounterConfig_GetAllAvailableRawCounterDomains", &mut domains)?;
+        let mut all = vec![0u32; domains.count];
+        domains.domains = all.as_mut_ptr();
+        library.call(c"NVPW_RawCounterConfig_GetAllAvailableRawCounterDomains", &mut domains)?;
+        library.call(c"NVPW_RawCounterConfig_BeginPassGroup", &mut domains)?;
+        let mut counted = vec![false; self.counters.len()];
+        let mut inside: Vec<usize> = Vec::new();
+        for &m in order {
+            if placed[m] {
+                continue;
+            }
+            let new: Vec<u32> = self.metrics[m].counters.iter().copied().filter(|&c| !counted[c as usize]).collect();
+            if !new.is_empty() {
+                let asked: Vec<CounterRequest> = new.iter().map(|&c| CounterRequest { private: 0, name: self.counters[c as usize], domain: 0, keep_instances: 0 }).collect();
+                let mut fits = Schedulable::new();
+                (fits.config, fits.request_bytes, fits.count, fits.requests, fits.no_more_passes) = (config, COUNTER_REQUEST_BYTES, asked.len(), asked.as_ptr(), u8::from(one_pass));
+                if library.call(c"NVPW_RawCounterConfig_AreRawCountersSchedulable", &mut fits).is_err() || fits.schedulable == 0 {
+                    continue;
+                }
+                let mut add = AddCounters::new();
+                (add.to, add.request_bytes, add.count, add.requests) = (config, COUNTER_REQUEST_BYTES, asked.len(), asked.as_ptr());
+                library.call(c"NVPW_RawCounterConfig_AddRawCounters", &mut add)?;
+                for c in new {
+                    counted[c as usize] = true;
+                }
+            }
+            placed[m] = true;
+            inside.push(m);
+        }
+        library.call(c"NVPW_RawCounterConfig_EndPassGroup", &mut domains)?;
+        let mut handle = Handle::new();
+        handle.handle = config;
+        if inside.is_empty() {
+            library.call(c"NVPW_RawCounterConfig_Destroy", &mut handle)?;
+            return Ok(None);
+        }
+        library.call(c"NVPW_RawCounterConfig_GenerateConfigImage", &mut handle)?;
+        let image = library.bytes(c"NVPW_RawCounterConfig_GetConfigImage", config)?;
+        library.call(c"NVPW_RawCounterConfig_Destroy", &mut handle)?;
+        let mut p = Passes::new();
+        p.config = image.as_ptr();
+        library.call(c"NVPW_Config_GetNumPasses_V2", &mut p)?;
+        let passes = p.passes;
+
+        let asked: Vec<CounterRequest> =
+            (0..self.counters.len()).filter(|&c| counted[c]).map(|c| CounterRequest { private: 0, name: self.counters[c], domain: 0, keep_instances: 0 }).collect();
+        let mut p = BuilderCreate::new();
+        p.chip = self.chip;
+        library.call(c"NVPW_CounterDataBuilder_Create", &mut p)?;
+        let builder = p.builder;
+        let mut add = AddCounters::new();
+        (add.to, add.request_bytes, add.count, add.requests) = (builder, COUNTER_REQUEST_BYTES, asked.len(), asked.as_ptr());
+        library.call(c"NVPW_CounterDataBuilder_AddRawCounters", &mut add)?;
+        let prefix = library.bytes(c"NVPW_CounterDataBuilder_GetCounterDataPrefix", builder)?;
+        let mut handle = Handle::new();
+        handle.handle = builder;
+        library.call(c"NVPW_CounterDataBuilder_Destroy", &mut handle)?;
+
+        inside.sort_unstable();
+        let values = inside.iter().flat_map(|&m| self.metrics[m].first..self.metrics[m].first + self.metrics[m].forms).collect();
+        Ok(Some(Configuration { image, passes, values, prefix }))
+    }
+}
+
+impl Drop for Catalogue {
+    fn drop(&mut self) {
+        let mut handle = Handle::new();
+        handle.handle = self.evaluator;
+        let _ = self.library.call(c"NVPW_MetricsEvaluator_Destroy", &mut handle);
+    }
+}
+
 /// A running session of the card's sampler.
 ///
 /// The card counts a few hundred things at once and has thousands, so its
@@ -247,13 +438,11 @@ struct Metric {
 /// every metric the sampler can take is read for a stretch each time
 /// round.
 pub(crate) struct Sampler {
-    library: Library,
+    all: Catalogue,
     /// The turn's samples decoded, a ring of [`SAMPLES`].
     image: Vec<u8>,
-    evaluator: *mut c_void,
-    /// What the evaluator was given and may still read.
-    _kept: [Vec<u8>; 2],
-    names: Vec<String>,
+    /// The bytes the card's samples of a session wait in.
+    record_bytes: usize,
     turns: Vec<Turn>,
     /// The turn sampled now, and how many were taken.
     turn: usize,
@@ -295,181 +484,54 @@ impl Sampler {
         let mut availability = vec![0u8; p.bytes];
         p.image = availability.as_mut_ptr();
         library.call(c"NVPW_GPU_PeriodicSampler_GetCounterAvailability", &mut p)?;
-
-        let mut p = ScratchSize::new();
-        p.chip = chip;
-        library.call(c"NVPW_Device_MetricsEvaluator_CalculateScratchBufferSize", &mut p)?;
-        let mut scratch = vec![0u8; p.bytes];
-        let mut p = EvaluatorInit::new();
-        (p.scratch, p.scratch_bytes, p.chip) = (scratch.as_mut_ptr(), scratch.len(), chip);
-        (p.availability, p.availability_bytes) = (availability.as_ptr(), availability.len());
-        library.call(c"NVPW_Device_MetricsEvaluator_Initialize", &mut p)?;
-        let evaluator = p.evaluator;
-
-        // Every metric the card has, in the library's order, with the
-        // counters each is made from.
-        let mut metrics: Vec<Metric> = Vec::new();
-        let mut requests: Vec<EvalRequest> = Vec::new();
-        let mut value_names: Vec<String> = Vec::new();
-        let mut counters: Vec<*const c_char> = Vec::new();
-        let mut numbered: HashMap<String, u32> = HashMap::new();
-        for (kind, forms) in FORMS.iter().enumerate() {
-            let mut p = MetricNames::new();
-            (p.evaluator, p.kind) = (evaluator, kind as u8);
-            library.call(c"NVPW_MetricsEvaluator_GetMetricNames", &mut p)?;
-            for index in 0..p.count {
-                // SAFETY: the library's table of `count` names, each terminated.
-                let name = unsafe { CStr::from_ptr(p.names.add(*p.begins.add(index))) }.to_string_lossy().into_owned();
-                // Each form has counters of its own: a share of a peak
-                // needs the cycles it is a share of.
-                let asked: Vec<EvalRequest> = forms.iter().map(|&(rollup, submetric, _)| EvalRequest { index, kind: kind as u8, rollup, submetric }).collect();
-                let mut d = Dependencies::new();
-                (d.evaluator, d.requests, d.count) = (evaluator, asked.as_ptr(), asked.len());
-                (d.request_bytes, d.stride) = (EVAL_REQUEST_BYTES, std::mem::size_of::<EvalRequest>());
-                if library.call(c"NVPW_MetricsEvaluator_GetMetricRawDependencies", &mut d).is_err() {
-                    continue;
-                }
-                let mut raw = vec![std::ptr::null::<c_char>(); d.raw_count];
-                let mut optional = vec![std::ptr::null::<c_char>(); d.optional_count];
-                (d.raw, d.optional) = (raw.as_mut_ptr(), optional.as_mut_ptr());
-                library.call(c"NVPW_MetricsEvaluator_GetMetricRawDependencies", &mut d)?;
-                let made_from = raw
-                    .iter()
-                    .map(|&counter| {
-                        // SAFETY: a terminated name of the library's.
-                        let text = unsafe { CStr::from_ptr(counter) }.to_string_lossy().into_owned();
-                        *numbered.entry(text).or_insert_with(|| {
-                            counters.push(counter);
-                            counters.len() as u32 - 1
-                        })
-                    })
-                    .collect();
-                metrics.push(Metric { name: name.clone(), first: requests.len() as u32, forms: forms.len() as u32, counters: made_from });
-                for &(rollup, submetric, form) in *forms {
-                    requests.push(EvalRequest { index, kind: kind as u8, rollup, submetric });
-                    value_names.push(format!("{name}{form}"));
-                }
-            }
-        }
-
-        // What a sample of some counters looks like: a turn's samples are
-        // decoded into a ring made for exactly the counters it has.
-        let prefix = |of: &[*const c_char]| -> Result<Vec<u8>, String> {
-            let asked: Vec<CounterRequest> = of.iter().map(|&name| CounterRequest { private: 0, name, domain: 0, keep_instances: 0 }).collect();
-            let mut p = BuilderCreate::new();
-            p.chip = chip;
-            library.call(c"NVPW_CounterDataBuilder_Create", &mut p)?;
-            let builder = p.builder;
-            let mut add = AddCounters::new();
-            (add.to, add.request_bytes, add.count, add.requests) = (builder, COUNTER_REQUEST_BYTES, asked.len(), asked.as_ptr());
-            library.call(c"NVPW_CounterDataBuilder_AddRawCounters", &mut add)?;
-            let prefix = library.bytes(c"NVPW_CounterDataBuilder_GetCounterDataPrefix", builder)?;
-            let mut handle = Handle::new();
-            handle.handle = builder;
-            library.call(c"NVPW_CounterDataBuilder_Destroy", &mut handle)?;
-            Ok(prefix)
-        };
+        let all = Catalogue::new(library, chip, availability, c"NVPW_Device_MetricsEvaluator_CalculateScratchBufferSize", c"NVPW_Device_MetricsEvaluator_Initialize")?;
 
         // The turns. The library packs counters into passes for a frame
         // that is replayed, a metric's counters in any of them; a sampler
         // sees each moment once, so here every metric goes whole into one
         // configuration of one pass: the headline first, then each metric
         // into the first configuration that still has room for it.
+        let metrics = &all.metrics;
         let mut order: Vec<usize> = (0..metrics.len()).filter(|&m| HEADLINE.contains(&metrics[m].name.as_str())).collect();
         order.extend((0..metrics.len()).filter(|&m| !HEADLINE.contains(&metrics[m].name.as_str())));
         let mut placed = vec![false; metrics.len()];
         let mut turns: Vec<Turn> = Vec::new();
         let mut record_bytes = 0;
-        loop {
-            let mut p = ConfigCreate::new();
-            (p.chip, p.activity) = (chip, SAMPLED);
-            library.call(c"NVPW_Device_RawCounterConfig_Create", &mut p)?;
-            let config = p.config;
-            let mut p = ConfigAvailability::new();
-            (p.config, p.image) = (config, availability.as_ptr());
-            library.call(c"NVPW_RawCounterConfig_SetCounterAvailability", &mut p)?;
-            let mut domains = Domains::new();
-            domains.config = config;
-            library.call(c"NVPW_RawCounterConfig_GetAllAvailableRawCounterDomains", &mut domains)?;
-            let mut all = vec![0u32; domains.count];
-            domains.domains = all.as_mut_ptr();
-            library.call(c"NVPW_RawCounterConfig_GetAllAvailableRawCounterDomains", &mut domains)?;
-            library.call(c"NVPW_RawCounterConfig_BeginPassGroup", &mut domains)?;
-            let mut counted = vec![false; counters.len()];
-            let mut inside: Vec<usize> = Vec::new();
-            for &m in &order {
-                if placed[m] {
-                    continue;
-                }
-                let new: Vec<u32> = metrics[m].counters.iter().copied().filter(|&c| !counted[c as usize]).collect();
-                if !new.is_empty() {
-                    let asked: Vec<CounterRequest> = new.iter().map(|&c| CounterRequest { private: 0, name: counters[c as usize], domain: 0, keep_instances: 0 }).collect();
-                    let mut fits = Schedulable::new();
-                    (fits.config, fits.request_bytes, fits.count, fits.requests, fits.no_more_passes) = (config, COUNTER_REQUEST_BYTES, asked.len(), asked.as_ptr(), 1);
-                    if library.call(c"NVPW_RawCounterConfig_AreRawCountersSchedulable", &mut fits).is_err() || fits.schedulable == 0 {
-                        continue;
-                    }
-                    let mut add = AddCounters::new();
-                    (add.to, add.request_bytes, add.count, add.requests) = (config, COUNTER_REQUEST_BYTES, asked.len(), asked.as_ptr());
-                    library.call(c"NVPW_RawCounterConfig_AddRawCounters", &mut add)?;
-                    for c in new {
-                        counted[c as usize] = true;
-                    }
-                }
-                placed[m] = true;
-                inside.push(m);
-            }
-            library.call(c"NVPW_RawCounterConfig_EndPassGroup", &mut domains)?;
-            let mut handle = Handle::new();
-            handle.handle = config;
-            if inside.is_empty() {
-                library.call(c"NVPW_RawCounterConfig_Destroy", &mut handle)?;
-                break;
-            }
-            library.call(c"NVPW_RawCounterConfig_GenerateConfigImage", &mut handle)?;
-            let image = library.bytes(c"NVPW_RawCounterConfig_GetConfigImage", config)?;
-            library.call(c"NVPW_RawCounterConfig_Destroy", &mut handle)?;
-            let mut p = Passes::new();
-            p.config = image.as_ptr();
-            library.call(c"NVPW_Config_GetNumPasses_V2", &mut p)?;
-            if p.passes != 1 {
-                return Err(format!("a configuration made for one pass has {}", p.passes));
+        while let Some(made) = all.configuration(c"NVPW_Device_RawCounterConfig_Create", SAMPLED, &order, &mut placed, true)? {
+            if made.passes != 1 {
+                return Err(format!("a configuration made for one pass has {}", made.passes));
             }
             let mut p = RecordSize::new();
-            (p.config, p.config_bytes, p.samples) = (image.as_ptr(), image.len(), SAMPLES as usize);
+            (p.config, p.config_bytes, p.samples) = (made.image.as_ptr(), made.image.len(), SAMPLES as usize);
             library.call(c"NVPW_GPU_PeriodicSampler_CalculateRecordBufferSize", &mut p)?;
             record_bytes = record_bytes.max(p.bytes);
-            inside.sort_unstable();
-            let values: Vec<u32> = inside.iter().flat_map(|&m| metrics[m].first..metrics[m].first + metrics[m].forms).collect();
-            let of: Vec<*const c_char> = (0..counters.len()).filter(|&c| counted[c]).map(|c| counters[c]).collect();
-            turns.push(Turn { config: image, prefix: prefix(&of)?, requests: values.iter().map(|&v| requests[v as usize]).collect(), values });
+            turns.push(Turn { requests: made.values.iter().map(|&v| all.requests[v as usize]).collect(), config: made.image, values: made.values, prefix: made.prefix });
         }
         if turns.is_empty() {
             return Err("the sampler takes none of the card's metrics".into());
         }
         let left_out: Vec<String> = (0..metrics.len()).filter(|&m| !placed[m]).map(|m| metrics[m].name.clone()).collect();
 
+        let values = vec![0.0; turns.iter().map(|t| t.values.len()).max().unwrap_or(0)];
+        let mut sampler = Sampler { all, image: Vec::new(), record_bytes, turns, turn: 0, taken: 0, left_out, given: None, values };
+        sampler.session()?;
+        sampler.begin()?;
+        Ok(sampler)
+    }
+
+    /// Begins the sampler's session with the driver.
+    fn session(&self) -> Result<(), String> {
         let triggers = [BY_GPU_TIME];
         let mut begin = Begin::new();
         (begin.ranges, begin.triggers, begin.trigger_count) = (1, triggers.as_ptr(), 1);
-        (begin.interval, begin.record_bytes) = (u64::from(INTERVAL_NS), record_bytes);
-        library.call(c"NVPW_GPU_PeriodicSampler_BeginSession_V2", &mut begin)?;
-        let values = vec![0.0; turns.iter().map(|t| t.values.len()).max().unwrap_or(0)];
-        let mut sampler = Sampler {
-            library,
-            image: Vec::new(),
-            evaluator,
-            _kept: [scratch, availability],
-            names: value_names,
-            turns,
-            turn: 0,
-            taken: 0,
-            left_out,
-            given: None,
-            values,
-        };
-        sampler.begin()?;
-        Ok(sampler)
+        (begin.interval, begin.record_bytes) = (u64::from(INTERVAL_NS), self.record_bytes);
+        self.all.library.call(c"NVPW_GPU_PeriodicSampler_BeginSession_V2", &mut begin)
+    }
+
+    /// Ends the session: the driver has one for the whole system.
+    fn end(&self) {
+        let _ = self.all.library.call(c"NVPW_GPU_PeriodicSampler_StopSampling", &mut Device::new());
+        let _ = self.all.library.call(c"NVPW_GPU_PeriodicSampler_EndSession", &mut Device::new());
     }
 
     /// Sets the card to the turn's configuration and starts it sampling
@@ -478,26 +540,26 @@ impl Sampler {
         let turn = &self.turns[self.turn];
         let mut p = SetConfig::new();
         (p.config, p.config_bytes) = (turn.config.as_ptr(), turn.config.len());
-        self.library.call(c"NVPW_GPU_PeriodicSampler_SetConfig", &mut p)?;
+        self.all.library.call(c"NVPW_GPU_PeriodicSampler_SetConfig", &mut p)?;
         let mut options = ImageOptions::new();
         (options.prefix, options.prefix_bytes, options.samples, options.append) = (turn.prefix.as_ptr(), turn.prefix.len(), SAMPLES, CIRCULAR);
         let mut p = ImageSize::new();
         p.options = &raw const options;
-        self.library.call(c"NVPW_GPU_PeriodicSampler_CounterDataImage_CalculateSize", &mut p)?;
+        self.all.library.call(c"NVPW_GPU_PeriodicSampler_CounterDataImage_CalculateSize", &mut p)?;
         self.image.resize(p.bytes, 0);
         let mut p = ImageInit::new();
         (p.options, p.image, p.bytes) = (&raw const options, self.image.as_mut_ptr(), self.image.len());
-        self.library.call(c"NVPW_GPU_PeriodicSampler_CounterDataImage_Initialize", &mut p)?;
+        self.all.library.call(c"NVPW_GPU_PeriodicSampler_CounterDataImage_Initialize", &mut p)?;
         let mut p = Attributes::new();
-        (p.evaluator, p.image, p.bytes) = (self.evaluator, self.image.as_ptr(), self.image.len());
-        self.library.call(c"NVPW_MetricsEvaluator_SetDeviceAttributes", &mut p)?;
+        (p.evaluator, p.image, p.bytes) = (self.all.evaluator, self.image.as_ptr(), self.image.len());
+        self.all.library.call(c"NVPW_MetricsEvaluator_SetDeviceAttributes", &mut p)?;
         self.given = None;
-        self.library.call(c"NVPW_GPU_PeriodicSampler_StartSampling", &mut Device::new())
+        self.all.library.call(c"NVPW_GPU_PeriodicSampler_StartSampling", &mut Device::new())
     }
 
     /// The name of every value, a value's number its place.
     pub(crate) fn names(&self) -> &[String] {
-        &self.names
+        &self.all.names
     }
 
     /// The metrics of the card's that are not sampled.
@@ -513,7 +575,7 @@ impl Sampler {
     /// The card's clock now, ns.
     pub(crate) fn clock(&self) -> Result<u64, String> {
         let mut p = GpuTime::new();
-        self.library.call(c"NVPW_GPU_PeriodicSampler_GetGpuTimestamp", &mut p)?;
+        self.all.library.call(c"NVPW_GPU_PeriodicSampler_GetGpuTimestamp", &mut p)?;
         Ok(p.timestamp)
     }
 
@@ -522,7 +584,7 @@ impl Sampler {
     /// and starts the next: the headline's after a pass of the whole set,
     /// the next pass after the headline's.
     pub(crate) fn turn(&mut self, each: impl FnMut(usize, u64, u64, &[f64])) -> Result<(), String> {
-        self.library.call(c"NVPW_GPU_PeriodicSampler_StopSampling", &mut Device::new())?;
+        self.all.library.call(c"NVPW_GPU_PeriodicSampler_StopSampling", &mut Device::new())?;
         let read = self.read(each);
         self.taken += 1;
         self.turn = if self.taken % 2 == 0 || self.turns.len() == 1 { 0 } else { 1 + (self.taken / 2) % (self.turns.len() - 1) };
@@ -533,27 +595,27 @@ impl Sampler {
     pub(crate) fn read(&mut self, mut each: impl FnMut(usize, u64, u64, &[f64])) -> Result<(), String> {
         let mut status = Status::new();
         status.ask_unread = 1;
-        self.library.call(c"NVPW_GPU_PeriodicSampler_GetRecordBufferStatus_V2", &mut status)?;
+        self.all.library.call(c"NVPW_GPU_PeriodicSampler_GetRecordBufferStatus_V2", &mut status)?;
         if status.unread == 0 {
             return Ok(());
         }
         let mut p = Decode::new();
         (p.image, p.image_bytes, p.bytes) = (self.image.as_mut_ptr(), self.image.len(), status.unread);
-        self.library.call(c"NVPW_GPU_PeriodicSampler_DecodeCounters_V3", &mut p)?;
+        self.all.library.call(c"NVPW_GPU_PeriodicSampler_DecodeCounters_V3", &mut p)?;
         let mut done = Acknowledge::new();
         done.bytes = p.consumed;
-        self.library.call(c"NVPW_GPU_PeriodicSampler_AcknowledgeRecordBuffer", &mut done)?;
+        self.all.library.call(c"NVPW_GPU_PeriodicSampler_AcknowledgeRecordBuffer", &mut done)?;
 
         let mut info = Info::new();
         (info.image, info.bytes) = (self.image.as_ptr(), self.image.len());
-        self.library.call(c"NVPW_PeriodicSampler_CounterData_GetInfo", &mut info)?;
+        self.all.library.call(c"NVPW_PeriodicSampler_CounterData_GetInfo", &mut info)?;
         if info.completed == 0 {
             return Ok(());
         }
         let last = info.completed as u32 - 1;
         let mut count = TriggerCount::new();
         (count.image, count.bytes, count.range) = (self.image.as_ptr(), self.image.len(), last as usize);
-        self.library.call(c"NVPW_PeriodicSampler_CounterData_GetTriggerCount", &mut count)?;
+        self.all.library.call(c"NVPW_PeriodicSampler_CounterData_GetTriggerCount", &mut count)?;
         // The samples not yet given: all up to the last on the first read,
         // then those numbered after the one given last, at most a ring.
         let (mut at, new) = match self.given {
@@ -567,12 +629,12 @@ impl Sampler {
         for _ in 0..new {
             let mut time = SampleTime::new();
             (time.image, time.range) = (self.image.as_ptr(), at as usize);
-            self.library.call(c"NVPW_PeriodicSampler_CounterData_GetSampleTime", &mut time)?;
+            self.all.library.call(c"NVPW_PeriodicSampler_CounterData_GetSampleTime", &mut time)?;
             let mut p = Evaluate::new();
-            (p.evaluator, p.requests, p.count) = (self.evaluator, turn.requests.as_ptr(), turn.requests.len());
+            (p.evaluator, p.requests, p.count) = (self.all.evaluator, turn.requests.as_ptr(), turn.requests.len());
             (p.request_bytes, p.stride) = (EVAL_REQUEST_BYTES, std::mem::size_of::<EvalRequest>());
             (p.image, p.image_bytes, p.range, p.values) = (self.image.as_ptr(), self.image.len(), at as usize, self.values.as_mut_ptr());
-            self.library.call(c"NVPW_MetricsEvaluator_EvaluateToGpuValues", &mut p)?;
+            self.all.library.call(c"NVPW_MetricsEvaluator_EvaluateToGpuValues", &mut p)?;
             each(self.turn, time.start, time.end, &self.values[..turn.requests.len()]);
             at = (at + 1) % SAMPLES;
         }
@@ -582,10 +644,8 @@ impl Sampler {
 }
 
 impl Drop for Sampler {
-    /// Ends the session: the driver has one for the whole system.
     fn drop(&mut self) {
-        let _ = self.library.call(c"NVPW_GPU_PeriodicSampler_StopSampling", &mut Device::new());
-        let _ = self.library.call(c"NVPW_GPU_PeriodicSampler_EndSession", &mut Device::new());
+        self.end();
     }
 }
 
@@ -598,6 +658,10 @@ pub(crate) struct Counters {
     out: std::io::BufWriter<std::fs::File>,
     frames: u32,
     record: Vec<u8>,
+    /// The file's path: a range capture's file goes beside it.
+    path: PathBuf,
+    /// A range capture has the driver's session, and nothing is sampled.
+    lent: bool,
 }
 
 impl Counters {
@@ -641,17 +705,19 @@ impl Counters {
             }
         }
         println!(
-            "perf           the card's counters: {} values over {} turns ({} metrics not sampled), {}",
+            "perf           the card's counters: {} values over {} turns ({} metrics not sampled), {}; F8 takes a range capture",
             names.len(),
             sampler.turns().count(),
             sampler.left_out().len(),
             path.display()
         );
-        Some(Counters { sampler, out, frames: 0, record: Vec::new() })
+        ranges::arm();
+        Some(Counters { sampler, out, frames: 0, record: Vec::new(), path: path.to_path_buf(), lent: false })
     }
 
     /// A frame of the log, ended `at` seconds into the session.
     pub(crate) fn row(&mut self, at: f64) {
+        self.capture();
         self.frames += 1;
         if self.frames % EVERY == 0 {
             self.read(Some(at));
@@ -661,13 +727,39 @@ impl Counters {
     /// A second without a frame: the card's samples are taken off it all
     /// the same, since it holds [`SAMPLES`] of them.
     pub(crate) fn idle(&mut self) {
+        self.capture();
         self.read(None);
         self.flush();
+    }
+
+    /// The steps of a range capture that are this thread's ([`ranges`]):
+    /// the capture has the driver's one session while it runs, and its
+    /// file is written when it is over.
+    fn capture(&mut self) {
+        match ranges::state() {
+            ranges::PREPARE => {
+                self.read(None);
+                self.sampler.end();
+                self.lent = true;
+                ranges::prepare(self.sampler.all.library, self.sampler.all.chip);
+            }
+            ranges::DONE => {
+                match self.sampler.session().and_then(|()| self.sampler.begin()) {
+                    Ok(()) => self.lent = false,
+                    Err(why) => println!("perf           the card's counters: not read from here on: {why}"),
+                }
+                ranges::write(&self.path);
+            }
+            _ => {}
+        }
     }
 
     /// Writes the samples the card took, after the card's clock at `at`
     /// seconds into the session where there is a frame to say so.
     fn read(&mut self, at: Option<f64>) {
+        if self.lent {
+            return;
+        }
         if let (Some(at), Ok(clock)) = (at, self.sampler.clock()) {
             let _ = self.out.write_all(&[CLOCK]);
             let _ = self.out.write_all(&16u32.to_le_bytes());

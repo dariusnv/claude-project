@@ -217,6 +217,8 @@ pub(crate) fn frame() {
     if log.is_none() && !hud {
         return;
     }
+    // (A range capture of the profiler's goes on from frame to frame here.)
+    crate::nvperf::ranges::frame();
     let spent = TICKS.each_ref().map(|n| n.swap(0, Relaxed));
     let counts = COUNTED.each_ref().map(|n| n.swap(0, Relaxed));
     let cycles = process_cycles();

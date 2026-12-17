@@ -590,7 +590,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "gpu_profiler",
         page: Page::Picture,
         label: "GPU profiler",
-        about: "For a session that is to be looked into, not for play: it costs frame time. Writes what each of the game's passes cost on the card, frame by frame (perf-*.gpu.bin), and, where NVIDIA's Nsight Perf library is in nvperf\\ beside larp.exe, every counter of the card's the library samples, a thousand times a second (perf-*.hw.bin, some gigabytes an hour); tools/gpuprof.py reads both and compares two sessions. Off, none of it runs. The passes apply to the lists opened from then on, the counters from the next start.",
+        about: "For a session that is to be looked into, not for play: it costs frame time. Writes what each of the game's passes and of the layer's own cost on the card, frame by frame (perf-*.gpu.bin), what every thread did on the processor (perf-*.cpu.bin), and, where NVIDIA's Nsight Perf library is in nvperf\\ beside larp.exe, every counter of the card's the library samples, a thousand times a second (perf-*.hw.bin, some gigabytes an hour); F8 then takes every counter per pass and per draw of a frame (perf-*.ranges-N.bin; stand still until the console says its frames are done, and keep the game open until it says taken). tools/gpuprof.py reads them and compares two sessions. Off, none of it runs. The passes apply to the lists opened from then on, the counters from the next start.",
         target: Target::GpuProfiler,
         choices: SWITCH,
         when: When::Now,

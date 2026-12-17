@@ -29,6 +29,17 @@ A session is given as any of its files, or as what their names begin with.
       <session>.hw.frames.csv: the headline per frame.
   python -I tools/gpuprof.py counters-compare <base session> <new session>
       Value by value, where the card's counters changed between two sessions. Writes <new>.hw.compare.json.
+  python -I tools/gpuprof.py ranges <session>.ranges-<n>.bin
+      A range capture (F8 in the game while the card's counters are read; crates/larp-gpu/src/nvperf/ranges.rs):
+      for the frame, each pass in it and each draw or dispatch in a pass, the card's time, how near its peak each
+      unit ran and which was nearest (the limiter), how full the shader cores were, what held their new warps up
+      (the occupancy's limiters) and what their warps waited for. Beside a pass's time as a range stands its time
+      by its timestamps in the seconds before the capture, where the session's .gpu.bin lies beside it: the card
+      finishes a range before it starts the next, so a pass of many short runs takes several times as long as a
+      range as it does in a frame. Writes <capture>.passes.csv, <capture>.draws.csv, <capture>.values.csv (every
+      value of every range) and <capture>.summary.json.
+  python -I tools/gpuprof.py ranges-compare <base capture> <new capture>
+      Two captures pass by pass, and the frame value by value. Writes <new capture>.compare.json.
 
 Times are ms. A pass's time per frame is its time over all the session's frames, the ones it did not run in too.
 
@@ -1360,6 +1371,277 @@ def counters_compare(base_path, new_path):
     Path(base_of(new_path) + ".hw.compare.json").write_text(json.dumps({"base": str(base_path), "new": str(new_path), "values": rows}, indent=1), encoding="utf-8")
 
 
+# A range capture (crates/larp-gpu/src/nvperf/ranges.rs). How near its peak a unit ran in a range are its values
+# the library names <unit>__throughput (the largest of them), and what the shader cores' warps waited for is the
+# share of the active warps that did.
+STALLED = ("smsp__warp_issue_stalled_", "_per_warp_active.ratio")
+# What held the shader cores' new warps up (the occupancy's limiters), as the share of the range's cycles a start
+# waited for it: per shader stage the registers, the warps' places, a compute group's shared memory and the like, and
+# for the stages before the pixel shader and for the pixel shader the store of their inputs (ISBE, TRAM).
+HELD = [("tpc__warp_launch_cycles_stalled_", PEAK), ("tpc__pe2sm_", "_cycles_stalled" + PEAK)]
+# A range's other columns: each the first of these values the capture has, times a factor.
+SHAPE = [
+    ("gpu_active_ms", ["gpu__time_active.sum"], 1e-6),
+    ("sm_active_pct", ["sm__cycles_active" + PEAK], 1),
+    ("warps_active_pct", ["sm__warps_active" + PEAK], 1),
+    ("warps_eligible_pct", ["smsp__warps_eligible" + PEAK], 1),
+    ("issue_active_pct", ["sm__issue_active" + PEAK], 1),
+    ("inst_per_issue", ["smsp__inst_issued_per_issue_active.ratio"], 1),
+    ("threads_per_warp", ["sm__average_threads_launched_per_warp.ratio"], 1),
+    ("registers_per_thread", ["tpc__average_registers_per_thread.ratio"], 1),
+    ("registers_per_thread_3d", ["tpc__average_registers_per_thread_shader_3d.ratio"], 1),
+    ("registers_per_thread_cs", ["tpc__average_registers_per_thread_shader_cs.ratio"], 1),
+    ("warp_latency_cycles", ["smsp__average_warp_latency.ratio"], 1),
+    ("inst_executed", ["sm__inst_executed.sum"], 1),
+    ("l1_hit_rate", ["l1tex__t_sector_hit_rate.ratio"], 1),
+    ("l2_hit_rate", ["lts__average_t_sector_hit_rate.ratio", "lts__average_t_sector_hit_rate_realtime.ratio"], 1),
+    ("dram_read_mb", ["dram__bytes_op_read.sum"], 2**-20),
+    ("dram_write_mb", ["dram__bytes_op_write.sum"], 2**-20),
+    ("rays", ["rtcore__rays.sum"], 1),
+]
+
+
+def read_ranges(path):
+    """A capture's file: the values' names, what the capture says of itself, and each range's names (the frame's,
+    the pass's, the draw's) with its values."""
+    data = opened(path)
+    if bytes(data[:8]) != b"LARPRNG1":
+        sys.exit(f"{path}: not a range capture")
+    at, lists = 8, []
+    for _ in range(2):
+        (count,) = struct.unpack_from("<I", data, at)
+        at, names = at + 4, []
+        for _ in range(count):
+            (size,) = struct.unpack_from("<H", data, at)
+            names.append(bytes(data[at + 2 : at + 2 + size]).decode("utf-8", "replace"))
+            at += 2 + size
+        lists.append(names)
+    passes, depths, first, ranges_dropped, bytes_dropped, frames = struct.unpack_from("<IIQIQI", data, at)
+    begun = list(struct.unpack_from(f"<{frames}I", data, at + 32))
+    at += 32 + 4 * frames
+    (count,) = struct.unpack_from("<I", data, at)
+    at, size, ranges = at + 4, 4 * len(lists[0]), []
+    for _ in range(count):
+        try:
+            names = []
+            for _ in range(data[at]):
+                (n,) = struct.unpack_from("<H", data, at + 1)
+                names.append(bytes(data[at + 3 : at + 3 + n]).decode("utf-8", "replace"))
+                at += 2 + n
+            at += 1
+        except (IndexError, struct.error):
+            break
+        if at + size > len(data):
+            break  # the game ended while the file was written
+        values = array("f")
+        values.frombytes(data[at : at + size])
+        ranges.append((tuple(names), values))
+        at += size
+    return {
+        "path": str(path),
+        "values": lists[0],
+        "left_out": lists[1],
+        "config_passes": passes,
+        "depths": depths,
+        "first_frame": first,
+        "ranges_dropped": ranges_dropped,
+        "mark_bytes_dropped": bytes_dropped,
+        "begun": begun,
+        "ranges": ranges,
+        "ranges_cut": count - len(ranges),
+    }
+
+
+def shaped(capture):
+    """Per range its row: the card's time, how near its peak each unit ran and which was nearest, how full the shader
+    cores were and what their warps waited for."""
+    place = {name: at for at, name in enumerate(capture["values"])}
+    units = {}
+    for name, at in place.items():
+        unit, found, rest = name.partition("__throughput")
+        if found and rest.endswith(PEAK) and "internal_activity" not in rest:
+            units.setdefault(unit, []).append(at)
+    stalls = {name[len(STALLED[0]) : -len(STALLED[1])]: at for name, at in place.items() if name.startswith(STALLED[0]) and name.endswith(STALLED[1])}
+    # (A reason with a pipe's name behind it is a part of the reason without it, and "selected" is the warp that
+    # was given the turn: neither is a wait of its own.)
+    waits_for = [r for r in stalls if r != "selected" and not any(r.startswith(other + "_") for other in stalls)]
+    held = {}
+    for name, at in place.items():
+        for head, tail in HELD:
+            if name.startswith(head) and name.endswith(tail):
+                held[name[len(head) : -len(tail)].replace("shader_", "").replace("_allocation", "")] = at
+    # (A stage's value without a reason is the sum of its reasons', and "vtg" the sum of the stages before the pixel
+    # shader: neither is a limiter of its own.)
+    holds = [h for h in held if h != "vtg" and not any(other.startswith(h + "_reason_") for other in held)]
+    # The warps each stage started in a range. A stage that started none was not held up in it, and the compute
+    # stage's count runs on while the drawing stages have the shader cores: it says something only where they
+    # started none.
+    started = {stage: place.get(f"sm__warps_launched_shader_{stage}.sum") for stage in ("cs", "ps", "vs", "gs", "tcs", "tes")}
+    shape = [(column, next((place[n] for n in names if n in place), None), by) for column, names, by in SHAPE]
+    time = place["gpu__time_duration.sum"]
+    rows = []
+    for names, v in capture["ranges"]:
+        known = lambda at: at is not None and not math.isnan(v[at])
+        row = {
+            "range": "/".join(names[1:]) or names[0],
+            "depth": len(names),
+            "pass": names[1] if len(names) > 1 else "",
+            "draw": names[2] if len(names) > 2 else "",
+            "kind": kind_of(names[1]) if len(names) > 1 else "",
+            "gpu_ms": v[time] / 1e6,
+        }
+        near = {unit: max(v[at] for at in ats if known(at)) for unit, ats in units.items() if any(known(at) for at in ats)}
+        row["limiter"] = max(near, key=near.get) if near else ""
+        row["limiter_pct"] = near[row["limiter"]] if near else ""
+        row["under_peak"] = int(bool(near) and row["limiter_pct"] < 60.0)
+        row.update({unit + "_pct": near.get(unit, "") for unit in sorted(units)})
+        row.update({column: (v[at] * by if known(at) else "") for column, at, by in shape})
+        waits = sorted(((v[stalls[r]], r) for r in waits_for if known(stalls[r])), reverse=True)
+        for n in range(3):
+            row[f"wait_{n + 1}"], row[f"wait_{n + 1}_share"] = (waits[n][1], waits[n][0]) if n < len(waits) else ("", "")
+        ran = {stage for stage, at in started.items() if known(at) and v[at] > 0}
+        if ran - {"cs"}:
+            ran.discard("cs")
+        if ran - {"cs", "ps"}:
+            ran.add("vtg")
+        most = sorted(((v[held[h]], h) for h in holds if h.split("_")[0] in ran and known(held[h])), reverse=True)
+        for n in range(2):
+            row[f"held_{n + 1}"], row[f"held_{n + 1}_pct"] = (most[n][1].replace("_reason", ""), most[n][0]) if n < len(most) and most[n][0] > 0 else ("", "")
+        row.update({"stalled_" + r: (v[at] if known(at) else "") for r, at in sorted(stalls.items())})
+        row.update({"held_" + h.replace("_reason", ""): (v[at] if known(at) else "") for h, at in sorted(held.items())})
+        rows.append(row)
+    return rows
+
+
+def timed_of(capture):
+    """Per pass its time and how often it ran per frame by its timestamps, where the session's passes' file lies
+    beside the capture: what the passes take in frames no capture slows. Each is the median of its seconds' means
+    over the twelve seconds before the capture began, since the capture's start stalls the card in one or two."""
+    base = capture["path"].split(".ranges-")[0]
+    if not Path(base + ".gpu.bin").exists():
+        return {}
+    session = read(base)
+    began = next((f["t_s"] for f in session["frames"] if f["frame"] >= capture["first_frame"]), 0.0)
+    seconds = [s for s in session["seconds"] if began - 12.0 <= s["t_s"] - 1.0 and s["t_s"] <= began]
+    of = {}
+    for at, second in enumerate(seconds):
+        for p, (_, ran, ms, _) in second["passes"].items():
+            times, runs = of.setdefault(session["names"].get(p, f"#{p}"), ([0.0] * len(seconds), [0.0] * len(seconds)))
+            times[at] += ms / max(second["frames"], 1)
+            runs[at] += ran / max(second["frames"], 1)
+    return {name: (percentile(times, 0.5), percentile(runs, 0.5)) for name, (times, runs) in of.items()}
+
+
+def text(value, form):
+    return format(value, form) if value != "" else "-"
+
+
+def print_ranges(rows):
+    print(f"{'pass':<40} {'ms':>7} {'alone':>7} {'runs':>6}  {'nearest its peak':<12} {'SM':>5} {'warps':>6} {'thr/warp':>8}  {'new warps held up by':<34} warps waited for")
+    for r in rows[:60]:
+        waits = ", ".join(f"{r[f'wait_{n}']} {r[f'wait_{n}_share']:.0%}" for n in (1, 2, 3) if r[f"wait_{n}"])
+        held = ", ".join(f"{r[f'held_{n}'].replace('_', ' ')} {r[f'held_{n}_pct']:.0f}%" for n in (1, 2) if r[f"held_{n}"])
+        limiter = f"{r['limiter']} {text(r['limiter_pct'], '.0f')}%"
+        print(f"{r['range'][:40]:<40} {text(r['timestamps_ms'], '7.3f'):>7} {r['gpu_ms']:7.3f} {text(r['runs_per_frame'], '6.1f'):>6}  {limiter:<12} {text(r.get('sm_pct', ''), '.0f'):>4}% {text(r['warps_active_pct'], '.0f'):>5}% {text(r['threads_per_warp'], '.1f'):>8}  {held:<34} {waits}")
+
+
+def ranges(path):
+    capture = read_ranges(path)
+    rows = shaped(capture)
+    timed = timed_of(capture)
+    frame = next((r for r in rows if r["depth"] == 1), None)
+    if frame is None:
+        sys.exit(f"{path}: no range of a frame in it")
+    frame["timestamps_ms"], frame["runs_per_frame"] = (sum(ms for ms, _ in timed.values()), 1.0) if timed else ("", "")
+    passes = [r for r in rows if r["depth"] == 2]
+    for r in passes:
+        r["timestamps_ms"], r["runs_per_frame"] = timed.get(r["pass"], ("", ""))
+    # By what a pass costs a frame: its timestamps' time; alone (a pass the capture saw and the frames before it
+    # did not, or no passes' file) its range's.
+    passes.sort(key=lambda r: -(r["timestamps_ms"] if r["timestamps_ms"] != "" else r["gpu_ms"]))
+    order = {r["pass"]: n for n, r in enumerate(passes)}
+    draws = sorted((r for r in rows if r["depth"] == 3), key=lambda r: (order.get(r["pass"], len(order)), int(r["draw"][1:]) if r["draw"][1:].isdigit() else 0))
+    in_draws = {}
+    for r in draws:
+        in_draws[r["pass"]] = in_draws.get(r["pass"], 0.0) + r["gpu_ms"]
+    for r in passes:
+        r["draws_ms"] = in_draws.get(r["pass"], "")
+    begun = sorted(capture["begun"])
+    out = {
+        "capture": capture["path"],
+        "values": len(capture["values"]),
+        "metrics_the_profiler_takes_in_no_pass": capture["left_out"],
+        "frames": len(begun),
+        "passes_of_the_counters": capture["config_passes"],
+        "depths": capture["depths"],
+        "first_frame": capture["first_frame"],
+        "ranges_begun_per_frame": {"least": begun[0] if begun else 0, "median": percentile(begun, 0.5), "most": begun[-1] if begun else 0},
+        "ranges": {"frame": 1, "passes": len(passes), "draws": len(draws)},
+        "ranges_dropped": capture["ranges_dropped"],
+        "mark_bytes_dropped": capture["mark_bytes_dropped"],
+        "ranges_cut_off_the_file": capture["ranges_cut"],
+        "frame_gpu_ms": frame["gpu_ms"],
+        "passes_gpu_ms": sum(r["gpu_ms"] for r in passes),
+        "draws_gpu_ms": sum(r["gpu_ms"] for r in draws),
+        "by_kind_gpu_ms": {kind: sum(r["gpu_ms"] for r in passes if r["kind"] == kind) for kind in KINDS},
+        "passes_timestamps_ms": sum(ms for ms, _ in timed.values()),
+        "by_kind_timestamps_ms": {kind: sum(ms for name, (ms, _) in timed.items() if kind_of(name) == kind) for kind in KINDS},
+        "passes_with_every_unit_under_60_pct": {"passes": sum(r["under_peak"] for r in passes), "gpu_ms": sum(r["gpu_ms"] for r in passes if r["under_peak"]), "timestamps_ms": sum(r["timestamps_ms"] for r in passes if r["under_peak"] and r["timestamps_ms"] != "")},
+        "frame": frame,
+        "passes": passes,
+    }
+    base = str(path)[: -len(".bin")] if str(path).endswith(".bin") else str(path)
+    write_csv(base + ".passes.csv", [frame] + passes)
+    write_csv(base + ".draws.csv", draws)
+    with open(base + ".values.csv", "w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(["range", "depth"] + capture["values"])
+        for names, v in capture["ranges"]:
+            writer.writerow(["/".join(names), len(names)] + ["" if math.isnan(x) else f"{x:.7g}" for x in v])
+    Path(base + ".summary.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
+    spread = out["ranges_begun_per_frame"]
+    print(f"{capture['path']}: {out['values']} values of {len(passes)} passes and {len(draws)} draws, over {out['frames']} frames from frame {out['first_frame']}")
+    print(f"ranges begun per frame {spread['least']} to {spread['most']} (the frames differed by that much); {out['ranges_dropped']} ranges and {out['mark_bytes_dropped']} bytes of marks dropped; {len(capture['left_out'])} metrics not taken")
+    if capture["ranges_cut"]:
+        print(f"the file ends early: {capture['ranges_cut']} of its {len(capture['ranges']) + capture['ranges_cut']} ranges are missing (the game was closed while the capture was written)")
+    print(f"the frame {frame['gpu_ms']:.3f} ms as one range; its passes each alone {out['passes_gpu_ms']:.3f} ms" + (f", by their timestamps before the capture {out['passes_timestamps_ms']:.3f} ms" if timed else "") + f"; their draws each alone {out['draws_gpu_ms']:.3f} ms")
+    kinds = out["by_kind_timestamps_ms"] if timed else out["by_kind_gpu_ms"]
+    print("by whose work, ms: " + ", ".join(f"{k} {v:.3f}" for k, v in kinds.items()))
+    under = out["passes_with_every_unit_under_60_pct"]
+    print(f"every unit under 60% of its peak in {under['passes']} of {len(passes)} passes: " + (f"{under['timestamps_ms']:.3f} of {out['passes_timestamps_ms']:.3f} ms\n" if timed else f"{under['gpu_ms']:.3f} of {out['passes_gpu_ms']:.3f} ms\n"))
+    print_ranges([frame] + passes)
+    print("\nms: the pass's time per frame by its timestamps, in the seconds before the capture. alone: its ranges' time. The card")
+    print("finishes a range before it starts the next, so that time is how long the work takes with nothing beside it: the same as")
+    print("the timestamps' for a pass of a few long runs, several times it for a pass of many short ones, whose draws the card")
+    print("otherwise overlaps. The percentages are of the range's time: of the unit's peak, and of the cycles a new warp was held up.")
+    print("A long pass with every unit far under its peak is where the card is wasted.")
+
+
+def ranges_compare(base_path, new_path):
+    captures = [read_ranges(p) for p in (base_path, new_path)]
+    base, new = ({r["range"]: r for r in shaped(c) if r["depth"] <= 2} for c in captures)
+    rows = []
+    for name in sorted(set(base) | set(new)):
+        a, b = base.get(name, {}), new.get(name, {})
+        row = {"range": name, "base_ms": a.get("gpu_ms", 0.0), "new_ms": b.get("gpu_ms", 0.0)}
+        row["delta_ms"] = row["new_ms"] - row["base_ms"]
+        for key in dict.fromkeys(list(a) + list(b)):
+            if key not in ("range", "depth", "pass", "draw", "kind", "gpu_ms"):
+                row["base_" + key], row["new_" + key] = a.get(key, ""), b.get(key, "")
+        rows.append(row)
+    rows.sort(key=lambda r: -abs(r["delta_ms"]))
+    print(f"{'pass':<44} {'base':>8} {'new':>8} {'delta':>8}  nearest its peak             SM              warps")
+    for r in rows[:50]:
+        pair = lambda key, form: f"{text(r.get('base_' + key, ''), form)} -> {text(r.get('new_' + key, ''), form)}"
+        limiter = f"{r.get('base_limiter', '') or '-'} {text(r.get('base_limiter_pct', ''), '.0f')} -> {r.get('new_limiter', '') or '-'} {text(r.get('new_limiter_pct', ''), '.0f')}"
+        print(f"{r['range'][:44]:<44} {r['base_ms']:8.3f} {r['new_ms']:8.3f} {r['delta_ms']:+8.3f}  {limiter:<28} {pair('sm_pct', '.0f'):<15} {pair('warps_active_pct', '.0f')}")
+    # The frame value by value.
+    frames = [next(({n: x for n, x in zip(c["values"], v)} for names, v in c["ranges"] if len(names) == 1), {}) for c in captures]
+    values = [{"value": n, "base": frames[0][n], "new": frames[1][n], "delta": frames[1][n] - frames[0][n]} for n in frames[0] if n in frames[1] and not math.isnan(frames[0][n]) and not math.isnan(frames[1][n])]
+    out = str(new_path)[: -len(".bin")] if str(new_path).endswith(".bin") else str(new_path)
+    Path(out + ".compare.json").write_text(json.dumps({"base": str(base_path), "new": str(new_path), "ranges": rows, "frame_values": values}, indent=1), encoding="utf-8")
+
+
 if __name__ == "__main__":
     commands = {
         "merge": (merge, 1),
@@ -1370,6 +1652,8 @@ if __name__ == "__main__":
         "late": (late, 1),
         "counters": (counters, 1),
         "counters-compare": (counters_compare, 2),
+        "ranges": (ranges, 1),
+        "ranges-compare": (ranges_compare, 2),
     }
     if len(sys.argv) < 2 or sys.argv[1] not in commands or len(sys.argv) != 2 + commands[sys.argv[1]][1]:
         sys.exit(__doc__)

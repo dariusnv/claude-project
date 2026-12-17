@@ -85,6 +85,11 @@ pub(crate) const END: u32 = u32::MAX;
 /// The pass of a list's work before its first named pass (the barriers
 /// ahead of it).
 pub(crate) const UNNAMED: u32 = 0;
+/// In the pass a list keeps ([`OnList::pass`]): the list marks its ranges
+/// for a range capture (`crate::nvperf::ranges`). No pass has such a
+/// number, so every bind of the list comes to `HostList::pass_changed` and
+/// begins a range of its own there.
+pub(crate) const RANGED: u32 = 1 << 31;
 
 /// The passes with names of their own, numbered from 1 in this order: the
 /// layer's work (`larp:`), in the title's lists and in lists of its own,
@@ -232,6 +237,27 @@ pub(crate) fn pass_of<'a>(stages: impl Iterator<Item = (&'a str, Option<&'a str>
     }
 }
 
+/// Pass `id`'s name into `into`, cut where it is longer: its length. For a
+/// range capture's ranges.
+pub(crate) fn name(id: u32, into: &mut [u8]) -> usize {
+    let names = names();
+    let name = names.get(id as usize).map_or("(unnamed)", String::as_str).as_bytes();
+    let length = name.len().min(into.len());
+    into[..length].copy_from_slice(&name[..length]);
+    length
+}
+
+/// As the keyboard is polled: a press of F8 takes a range capture
+/// (`crate::nvperf::ranges`), every counter of the card's for each pass and
+/// draw of a frame. `held` says whether the key is down, and is asked only
+/// where a capture can be taken; while none can, one load.
+#[inline]
+pub fn capture_key(held: impl FnOnce() -> bool) {
+    if crate::nvperf::ranges::armed() {
+        crate::nvperf::ranges::key(held());
+    }
+}
+
 /// The ring: the queries, the read-back buffer the lists resolve them into
 /// (mapped), the pass each slot's timestamp begins, and each block's head:
 /// bit 0 closed, bits 1 to 7 its timestamps, bits 8 to 39 the frame it was
@@ -351,13 +377,16 @@ fn make() -> Option<Stamps> {
 
 /// A list's place in the ring: its block's number ([`NO_BLOCK`] for none),
 /// the first block it took since it was opened, the timestamps it has in
-/// its block, and the pass it is in. Written by the thread that records
-/// the list.
+/// its block, and the pass it is in (with [`RANGED`] while it marks
+/// ranges). Then its ranges of a range capture: bit 0 a pass's is open,
+/// bit 1 a draw's, and above them the draws' ranges it has begun. Written
+/// by the thread that records the list.
 pub(crate) struct OnList {
     pub(crate) block: AtomicU32,
     pub(crate) first: AtomicU32,
     pub(crate) used: AtomicU32,
     pub(crate) pass: AtomicU32,
+    pub(crate) ranges: AtomicU32,
 }
 
 impl OnList {
@@ -367,6 +396,7 @@ impl OnList {
             first: AtomicU32::new(NO_BLOCK),
             used: AtomicU32::new(0),
             pass: AtomicU32::new(UNNAMED),
+            ranges: AtomicU32::new(0),
         }
     }
 }
@@ -448,6 +478,8 @@ pub(crate) fn resolve(list: &ID3D12GraphicsCommandList, n: u32, used: u32) {
 pub(crate) struct Own {
     block: u32,
     copy: bool,
+    /// The list has the pass's range of a range capture open.
+    ranged: bool,
 }
 
 /// `list`, of the layer's own and just opened, is timed whole as `pass`:
@@ -455,7 +487,7 @@ pub(crate) struct Own {
 /// ([`Own::end`]) before it closes the list. `copy`: a list of the copy
 /// queue's kind. While the profiler does not run, one load.
 pub(crate) fn own(list: &ID3D12GraphicsCommandList, pass: u32, copy: bool) -> Own {
-    let none = Own { block: NO_BLOCK, copy };
+    let none = Own { block: NO_BLOCK, copy, ranged: false };
     if !runs() {
         return none;
     }
@@ -463,7 +495,15 @@ pub(crate) fn own(list: &ID3D12GraphicsCommandList, pass: u32, copy: bool) -> Ow
     let n = block(WHOLE, NO_BLOCK);
     // SAFETY: an open list of the heap's kind; a query of our heap.
     unsafe { list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, slot(n, 0, pass)) };
-    Own { block: n, copy }
+    // (The library takes no ranges of a copy queue.)
+    let ranged = !copy && crate::nvperf::ranges::marks() && {
+        crate::nvperf::ranges::begun();
+        crate::nvperf::ranges::live()
+    };
+    if ranged {
+        crate::nvperf::ranges::push(list.as_raw(), pass);
+    }
+    Own { block: n, copy, ranged }
 }
 
 impl Own {
@@ -480,6 +520,9 @@ impl Own {
     pub(crate) fn end(self, list: &ID3D12GraphicsCommandList) {
         if self.block == NO_BLOCK {
             return;
+        }
+        if self.ranged {
+            crate::nvperf::ranges::pop(list.as_raw());
         }
         let Some((s, heap)) = STAMPS.get().and_then(Option::as_ref).and_then(|s| Some((s, s.heap(self.copy)?))) else { return };
         let first = self.block % BLOCKS * BLOCK;

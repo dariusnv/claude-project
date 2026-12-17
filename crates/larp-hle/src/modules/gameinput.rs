@@ -569,6 +569,8 @@ impl Hub {
         let pads: [_; PADS] = std::array::from_fn(host::pad);
         let (f9, key_held, cheat_keys) = host::menu_keys(crate::settings::is_open());
         crate::cheats::keys(cheat_keys);
+        // F8, read only while the profiler's sampler runs.
+        larp_gpu::gpuprof::capture_key(|| host::held(0x77));
         // The title gets pads at rest and no keys while the settings menu
         // or the pipeline progress screen has the input.
         let blocked = menu_input(&pads, f9, key_held) || larp_gpu::pipeline::holding_input();
@@ -1381,6 +1383,12 @@ mod host {
         }
         let cheats = (0..5).filter(|&i| down(0x70 + i)).fold(0, |all, i| all | 1 << i);
         (f9, held, cheats)
+    }
+
+    /// Key `vk` is held while our process has focus.
+    pub(super) fn held(vk: i32) -> bool {
+        // SAFETY: a plain query.
+        focused() && unsafe { GetAsyncKeyState(vk) } < 0
     }
 
     /// The foreground window is one of ours (the title's or our fallback).

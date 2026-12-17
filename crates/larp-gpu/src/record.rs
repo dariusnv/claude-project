@@ -81,6 +81,10 @@ pub(crate) enum Command {
     /// (`crate::gpuprof`), and the resolve of a block's first so many.
     Stamp(u32),
     Resolve(u32, u32),
+    /// A range of a range capture begins (`crate::nvperf::ranges`: the
+    /// pass's of that number, or a draw's), and the one begun last ends.
+    RangePush(u32),
+    RangePop,
 }
 
 /// Captured commands and the data they name.
@@ -208,6 +212,8 @@ impl Sink for Card {
                     ),
                     Command::Stamp(slot) => crate::gpuprof::stamp(l, slot),
                     Command::Resolve(block, used) => crate::gpuprof::resolve(l, block, used),
+                    Command::RangePush(name) => crate::nvperf::ranges::push(l.as_raw(), name),
+                    Command::RangePop => crate::nvperf::ranges::pop(l.as_raw()),
                 }
             }
         }

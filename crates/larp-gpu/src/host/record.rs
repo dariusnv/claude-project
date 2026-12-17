@@ -21,6 +21,14 @@ impl Drop for HostList {
     }
 }
 
+/// A list's ranges of a range capture (`crate::gpuprof::OnList::ranges`):
+/// a pass's is open, a draw's is, the list marks them for the library, and
+/// from there up the number of its draws so far.
+const RANGE_PASS: u32 = 1;
+const RANGE_DRAW: u32 = 2;
+const RANGE_LIVE: u32 = 4;
+const RANGE_ONE: u32 = 8;
+
 /// A list in a pass of the layer's own ([`HostList::pass_own`]): back in
 /// the pass it was in before when this is dropped.
 pub(crate) struct OwnPass<'a> {
@@ -32,7 +40,7 @@ pub(crate) struct OwnPass<'a> {
 impl Drop for OwnPass<'_> {
     fn drop(&mut self) {
         if let Some(list) = self.list {
-            list.pass(self.before);
+            list.pass_changed(self.before, false);
         }
     }
 }
@@ -131,8 +139,13 @@ impl HostList {
             crate::gpuprof::opened_again(last);
         }
         self.prof.used.store(0, Relaxed);
+        self.prof.ranges.store(0, Relaxed);
         if block != crate::gpuprof::NO_BLOCK {
             self.pass_stamp(crate::gpuprof::UNNAMED);
+            if crate::nvperf::ranges::marks() {
+                self.prof.pass.store(crate::gpuprof::UNNAMED | crate::gpuprof::RANGED, Relaxed);
+                self.pass_ranges(Some(crate::gpuprof::UNNAMED), false, false);
+            }
         }
     }
 
@@ -142,7 +155,7 @@ impl HostList {
     #[inline]
     pub(crate) fn pass(&self, id: u32) {
         if self.prof.pass.load(std::sync::atomic::Ordering::Relaxed) != id {
-            self.pass_changed(id);
+            self.pass_changed(id, true);
         }
     }
 
@@ -156,16 +169,97 @@ impl HostList {
         if self.prof.block.load(Relaxed) == crate::gpuprof::NO_BLOCK {
             return OwnPass { list: None, before: 0 };
         }
-        let before = self.prof.pass.load(Relaxed);
-        self.pass(id);
+        let before = self.prof.pass.load(Relaxed) & !crate::gpuprof::RANGED;
+        self.pass_changed(id, false);
         OwnPass { list: Some(self), before }
     }
 
-    fn pass_changed(&self, id: u32) {
+    /// The list goes on in pass `id`: another pass begins where the list
+    /// keeps a different one, and where the list marks ranges for a range
+    /// capture (`crate::nvperf::ranges`; it keeps [`crate::gpuprof::RANGED`]
+    /// in its pass then, so that every bind comes here) a range does.
+    /// `unit`: a draw, a dispatch or a copy of its own begins, not work of
+    /// the layer's in the middle of one or the rest of one after it.
+    fn pass_changed(&self, id: u32, unit: bool) {
+        use crate::gpuprof::RANGED;
         use std::sync::atomic::Ordering::Relaxed;
-        self.prof.pass.store(id, Relaxed);
-        if self.prof.block.load(Relaxed) != crate::gpuprof::NO_BLOCK {
+        let before = self.prof.pass.load(Relaxed);
+        if self.prof.block.load(Relaxed) == crate::gpuprof::NO_BLOCK {
+            self.prof.pass.store(id, Relaxed);
+            return;
+        }
+        let changed = before & !RANGED != id;
+        if changed {
             self.pass_stamp(id);
+        }
+        let marks = crate::nvperf::ranges::marks();
+        self.prof.pass.store(if marks { id | RANGED } else { id }, Relaxed);
+        if marks {
+            self.pass_ranges(Some(id), changed, unit);
+        } else if before & RANGED != 0 {
+            self.pass_ranges(None, true, false);
+        }
+    }
+
+    /// The list's ranges where it goes on in pass `to`, or with none where
+    /// it marks no more: the range of the draw before ends, and the pass's
+    /// where the pass `changed`; the pass's begins where none is open, and
+    /// a draw's, named by its number among the list's. A `unit` has the
+    /// next number; the layer's work in the middle of one, and the rest of
+    /// the one after it, the number of the one they are in, so that a draw
+    /// has the same number in every frame whatever the layer did about it.
+    ///
+    /// The list marks for the library from a pass's range to its end or
+    /// not at all ([`RANGE_LIVE`]): its marks are then as many ends as
+    /// beginnings, whenever the capture begins and ends.
+    fn pass_ranges(&self, to: Option<u32>, changed: bool, unit: bool) {
+        use crate::nvperf::ranges;
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut open = self.prof.ranges.load(Relaxed);
+        let live = open & RANGE_LIVE != 0;
+        if open & RANGE_DRAW != 0 {
+            self.range(None, live);
+            open &= !RANGE_DRAW;
+        }
+        if open & RANGE_PASS != 0 && changed {
+            self.range(None, live);
+            open &= !RANGE_PASS;
+        }
+        if let Some(pass) = to {
+            if open & RANGE_PASS == 0 {
+                open = if ranges::live() { open | RANGE_LIVE } else { open & !RANGE_LIVE };
+                self.range(Some(pass), open & RANGE_LIVE != 0);
+            }
+            if unit {
+                open += RANGE_ONE;
+            }
+            self.range(Some(ranges::DRAW | open / RANGE_ONE), open & RANGE_LIVE != 0);
+            open |= RANGE_PASS | RANGE_DRAW;
+        }
+        self.prof.ranges.store(open, Relaxed);
+    }
+
+    /// Begins the range `name` in the list, or ends the one begun last;
+    /// for the library where the list's marks are `live`.
+    fn range(&self, name: Option<u32>, live: bool) {
+        use crate::nvperf::ranges;
+        if name.is_some() {
+            ranges::begun();
+        }
+        if !live {
+            return;
+        }
+        match name {
+            Some(name) => {
+                if !self.stream.capture(|_| Command::RangePush(name)) {
+                    ranges::push(self.raw.as_raw(), name);
+                }
+            }
+            None => {
+                if !self.stream.capture(|_| Command::RangePop) {
+                    ranges::pop(self.raw.as_raw());
+                }
+            }
         }
     }
 
@@ -206,6 +300,9 @@ impl HostList {
         use std::sync::atomic::Ordering::Relaxed;
         let block = self.prof.block.swap(crate::gpuprof::NO_BLOCK, Relaxed);
         if block != crate::gpuprof::NO_BLOCK {
+            if self.prof.ranges.load(Relaxed) & (RANGE_PASS | RANGE_DRAW) != 0 {
+                self.pass_ranges(None, true, false);
+            }
             self.pass_end(block, self.prof.used.load(Relaxed));
             crate::gpuprof::waits(&self.raw, self.prof.first.load(Relaxed));
         }
