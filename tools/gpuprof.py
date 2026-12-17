@@ -420,24 +420,25 @@ def late(path):
 
 # The processor's file.
 
-SITE, THREAD, CPU_FRAME, SUMS, SPANS, CALLS, TIMES = 1, 2, 3, 4, 5, 6, 7
+SITE, THREAD, CPU_FRAME, SUMS, SPANS, CALLS, TIMES, READING = 1, 2, 3, 4, 5, 6, 7, 8
 # A call's kind.
 LISTS, SIGNAL, WAIT, PRESENT = 1, 2, 3, 4
 CALLED = ["?", "ExecuteCommandLists", "Signal", "Wait", "Present"]
 
 
 def read_cpu(path, stretch):
-    """The processor's file, of the `stretch` of the session given (None: all of it). A thread is known by its place
-    in `who`: Windows gives an ended thread's number to a new one."""
+    """The processor's file, of the `stretch` of the session given (None: all of it; the readings of the threads are
+    all kept, a thread's state at one being what the next goes by). A thread is known by its place in `who`: Windows
+    gives an ended thread's number to a new one."""
     data = opened(path)
-    if bytes(data[:8]) != b"LARPCPU1":
-        sys.exit(f"{path}: not the profiler's file of the processor")
+    if bytes(data[:8]) != b"LARPCPU2":
+        sys.exit(f"{path}: not the profiler's file of the processor (an older build's begins LARPCPU1)")
     spans = {"thread": array("I"), "site": array("B"), "core": array("B"), "start": array("Q"), "ticks": array("Q"), "what": array("Q"), "value": array("Q")}
     calls = {"kind": array("B"), "queue": array("B"), "lists": array("H"), "thread": array("I"), "start": array("Q"), "ticks": array("Q"), "fence": array("Q"), "value": array("Q")}
-    session = {"path": str(path), "sites": {}, "who": [], "frames": [], "sums": [], "spans": spans, "calls": calls, "times": []}
+    session = {"path": str(path), "sites": {}, "who": [], "frames": [], "readings": [], "sums": [], "spans": spans, "calls": calls, "times": []}
     who = session["who"]
-    # A number's thread now, the one before it, and the numbers given on since the last frame's record.
-    now, before, given_on = {}, {}, set()
+    # A number's thread now; the one that had it before, until the sampler's last line of that one; those that left.
+    now, before, gone = {}, {}, set()
 
     def thread(number):
         if number not in now:
@@ -451,26 +452,32 @@ def read_cpu(path, stretch):
         elif kind == THREAD:
             number, start = struct.unpack_from("<IQ", data, at)
             name, _, where = data[at + 12 : at + size].decode("utf-8", "replace").partition("\t")
-            known = who[now[number]] if number in now else None
+            key = now.get(number)
+            known = who[key] if key is not None and key not in gone else None
             # The same thread again, looked up or named since; else a new one with the number.
             if known and (known["where"] == "?" or (known["start"] == start and name and not known["name"])):
                 known.update(name=name, where=where, start=start)
             else:
                 if known:
-                    before[number] = now[number]
-                    given_on.add(number)
+                    before[number] = key
                 now[number] = len(who)
                 who.append({"id": number, "name": name, "where": where, "start": start})
         elif kind == CPU_FRAME:
-            head = struct.unpack_from("<IdQQfIQQQQQQH", data, at)
-            frame = dict(zip(("frame", "t_s", "end_tsc", "sampled_tsc", "frame_ms", "page_faults", "working_set", "private", "vram_budget", "vram", "shared_budget", "shared"), head))
-            threads = []
-            for number, flags, cycles, given, taken, size_given in struct.iter_unpack("<IBQIIQ", data[at + 86 : at + 86 + 29 * head[12]]):
-                key = before[number] if flags & 4 and number in given_on else thread(number)
-                threads.append((key, flags, cycles, given, taken, size_given))
-            frame["threads"] = threads
-            session["frames"].append(frame)
-            given_on.clear()
+            head = struct.unpack_from("<IdQfQQQQ", data, at)
+            session["frames"].append(dict(zip(("frame", "t_s", "end_tsc", "frame_ms", "vram_budget", "vram", "shared_budget", "shared"), head)))
+        elif kind == READING:
+            head = struct.unpack_from("<IQQIQQHH", data, at)
+            reading = dict(zip(("frame", "began_tsc", "ended_tsc", "page_faults", "working_set", "private"), head))
+            lines, heap = at + 44, at + 44 + 19 * head[6]
+            reading["threads"] = threads = []
+            for number, flags, cycles, switches, state, wait in struct.iter_unpack("<IBQIBB", data[lines:heap]):
+                key = thread(number)
+                if flags & 4:
+                    key = before.pop(number, key)
+                    gone.add(key)
+                threads.append((key, flags, cycles, switches, state, wait))
+            reading["heap"] = [(thread(number), *given) for number, *given in struct.iter_unpack("<IIIQ", data[heap : heap + 20 * head[7]])]
+            session["readings"].append(reading)
         elif kind == SUMS:
             frame, number, cycles = struct.unpack_from("<IIQ", data, at)
             session["sums"].append((frame, thread(number), cycles, list(struct.iter_unpack("<BIQQ", data[at + 16 : at + size]))))
@@ -485,8 +492,6 @@ def read_cpu(path, stretch):
         elif kind == TIMES:
             threads = [(thread(number), priority, kernel, user, cycles) for number, priority, kernel, user, cycles in struct.iter_unpack("<IiQQQ", data[at + 8 : at + size])]
             session["times"].append((struct.unpack_from("<d", data, at)[0], threads))
-    # (At the file's first frame a thread's cycles are all it ever ran: `threads_of`.)
-    session["first"] = session["frames"][0]["frame"] if session["frames"] else None
     if stretch:
         session["frames"] = [f for f in session["frames"] if stretch[0] < f["t_s"] <= stretch[1]]
         kept = {f["frame"] for f in session["frames"]}
@@ -969,43 +974,98 @@ def stats(rows, name):
 
 def threads_of(A, rows_at):
     """Every thread over the session, the most of the processor first; and into `rows_at` (the frames' rows in their
-    order) the processor's time by whose thread it was, the heap and memory."""
+    order) the processor's time by whose thread it was, the switches, the heap and memory.
+
+    The threads are read at each frame's end; what a reading has since the one before goes to the frames between
+    the two, by their lengths (one frame, unless a reading was missed). Windows counts a thread's cycles when it
+    leaves its processor: a thread found running at two readings with no switch between ran through, so it is given
+    the whole stretch ahead of its count, and that is taken off what it shows later. One that began a run before a
+    frame's end and ended it after has all of that run in the later frame."""
     cpu, time, F = A["cpu"], A["time"], A["F"]
     who, n = cpu["who"], len(F["end"])
     ms = 1e3 / time.rate
     classes = [class_of(thread) for thread in who]
-    per_thread = [[] for _ in who]
-    heap = [[0, 0, 0] for _ in who]
-    last = None
+    names = ("game", "layer", "driver", "pool", "other")
+    per_thread = [{} for _ in who]
+    # Per thread: what it had run when first read (ms), its switches, the heap's blocks given, taken back and bytes,
+    # and the readings that found it running and ready for a processor.
+    whole = [[0.0, 0.0, 0.0, 0.0, 0.0, 0, 0] for _ in who]
+    of_class = {name: [0.0] * n for name in names}
+    sums = {name: [0.0] * n for name in ("cpu_new_threads_ms", "context_switches", "heap_blocks_given", "heap_blocks_taken", "heap_bytes_given", "page_faults")}
+    # Those running at the last reading and those ready for a processor; and of a thread given a stretch ahead of
+    # its count, the cycles owed.
+    running, ready, ahead = set(), set(), {}
+    last, inside = None, 0
+    for reading in cpu["readings"]:
+        if last is not None:
+            a, b = bisect.bisect_right(F["index"], last["frame"]), bisect.bisect_right(F["index"], reading["frame"])
+            # (A second reading at one frame's end is that frame's too.)
+            a -= a == b and b > 0 and F["index"][b - 1] == reading["frame"]
+            span = sum(F["ms"][a:b])
+            shares = [(i, F["ms"][i] / span) for i in range(a, b)]
+
+            def give(key, value):
+                for i, share in shares:
+                    per_thread[key][i] = per_thread[key].get(i, 0.0) + value * share
+                    of_class[classes[key]][i] += value * share
+
+            def add(name, value):
+                for i, share in shares:
+                    sums[name][i] += value * share
+
+            ticks = reading["began_tsc"] - last["began_tsc"]
+            through = set(running)
+            for key, flags, cycles, switches, _, _ in reading["threads"]:
+                through.discard(key)
+                if flags & 1:
+                    # (All it ever ran, not this frame's.)
+                    whole[key][0] += cycles * ms * bool(shares)
+                    add("cpu_new_threads_ms", cycles * ms)
+                    continue
+                owed = ahead.pop(key, 0)
+                if cycles < owed:
+                    ahead[key] = owed - cycles
+                give(key, max(cycles - owed, 0) * ms)
+                whole[key][1] += switches * bool(shares)
+                add("context_switches", switches)
+            for key in through:
+                ahead[key] = ahead.get(key, 0) + ticks
+                give(key, ticks * ms)
+            for key, *given in reading["heap"]:
+                for k, name in enumerate(("heap_blocks_given", "heap_blocks_taken", "heap_bytes_given")):
+                    whole[key][2 + k] += given[k] * bool(shares)
+                    add(name, given[k])
+            add("page_faults", reading["page_faults"] - last["page_faults"] & 0xFFFFFFFF)
+            for i, _ in shares:
+                rows_at[i].update(working_set_mb=reading["working_set"] / 2**20, private_mb=reading["private"] / 2**20, cpu_read_over_frames=b - a)
+        for key, flags, _, _, state, _ in reading["threads"]:
+            running.discard(key)
+            ready.discard(key)
+            if not flags & 4:
+                (running if state == 2 else ready if state == 1 else set()).add(key)
+        at = F["at"].get(reading["frame"])
+        if at is not None:
+            inside += 1
+            for found, k in ((running, 5), (ready, 6)):
+                for key in found:
+                    whole[key][k] += 1
+            rows_at[at].update(
+                threads_running_at_end=len(running),
+                threads_ready_at_end=len(ready),
+                cpu_read_after_ms=(reading["began_tsc"] - cpu["frames"][at]["end_tsc"]) * ms,
+                cpu_read_took_ms=(reading["ended_tsc"] - reading["began_tsc"]) * ms,
+            )
+        last = reading
+    ran = [0] * n
+    for values in per_thread:
+        for i, v in values.items():
+            ran[i] += v > 0
     for at, frame in enumerate(cpu["frames"]):
         row = rows_at[at]
-        sums = dict.fromkeys(("game", "layer", "driver", "pool", "other"), 0.0)
-        new, ran = 0.0, 0
-        for key, flags, cycles, given, taken, size in frame["threads"]:
-            # (At the file's first frame a thread's cycles are all it ever ran.)
-            if cycles and not (flags & 1 and frame["frame"] == cpu["first"]):
-                sums[classes[key]] += cycles * ms
-                per_thread[key].append((at, cycles * ms))
-                new += cycles * ms * (flags & 1)
-                ran += 1
-            for k, v in enumerate((given, taken, size)):
-                heap[key][k] += v
-        if last is not None:
-            row["cpu_sampled_over_ms"] = (frame["sampled_tsc"] - last) * ms
-        last = frame["sampled_tsc"]
-        row.update({f"cpu_{name}_threads_ms": v for name, v in sums.items()})
-        row.update(cpu_threads_ms=sum(sums.values()), cpu_new_threads_ms=new, threads_ran=ran)
-        row.update(
-            heap_blocks_given=sum(t[3] for t in frame["threads"]),
-            heap_blocks_taken=sum(t[4] for t in frame["threads"]),
-            heap_bytes_given=sum(t[5] for t in frame["threads"]),
-            page_faults=frame["page_faults"],
-            working_set_mb=frame["working_set"] / 2**20,
-            private_mb=frame["private"] / 2**20,
-            vram_mb=frame["vram"] / 2**20,
-            vram_budget_mb=frame["vram_budget"] / 2**20,
-            shared_mb=frame["shared"] / 2**20,
-        )
+        row.update({f"cpu_{name}_threads_ms": of_class[name][at] for name in names})
+        row.update(cpu_threads_ms=sum(of_class[name][at] for name in names), threads_ran=ran[at])
+        row.update({name: values[at] for name, values in sums.items()})
+        row.update(vram_mb=frame["vram"] / 2**20, vram_budget_mb=frame["vram_budget"] / 2**20, shared_mb=frame["shared"] / 2**20)
     # What the threads that time work summed up, per thread and kind of work; and per frame the background's kinds,
     # which the frame log has no columns for.
     sites = cpu["sites"]
@@ -1028,11 +1088,12 @@ def threads_of(A, rows_at):
         for key, priority, kernel, user, _ in threads:
             times.setdefault(key, [kernel, user])[2:] = [kernel, user, priority]
     table = []
-    total = sum(v for values in per_thread for _, v in values) or 1.0
+    total = sum(sum(values.values()) + of[0] for values, of in zip(per_thread, whole)) or 1.0
     does = most_of(cpu)
     for key, thread in enumerate(who):
-        values = sorted(v for _, v in per_thread[key])
-        if not values and not any(heap[key]):
+        values = sorted(v for v in per_thread[key].values() if v > 0)
+        first, switches, given, taken, size, found_running, found_ready = whole[key]
+        if not values and not first and not given and not taken:
             continue
         # Over all the frames, those it did not run in too.
         at99 = round((n - 1) * 0.99) - (n - len(values))
@@ -1040,14 +1101,18 @@ def threads_of(A, rows_at):
             "thread": label_of(thread, does[key]),
             "class": classes[key],
             "starts_at": thread["where"],
-            "ms_per_frame": sum(values) / n,
-            "share": sum(values) / total,
+            "ms_per_frame": (sum(values) + first) / n,
+            "share": (sum(values) + first) / total,
             "p99_ms": values[at99] if at99 >= 0 else 0.0,
             "most_ms": values[-1] if values else 0.0,
             "frames_ran_in": len(values) / n,
-            "heap_blocks_given_per_frame": heap[key][0] / n,
-            "heap_blocks_taken_per_frame": heap[key][1] / n,
-            "heap_bytes_given_per_frame": heap[key][2] / n,
+            "ms_before_first_read": first,
+            "switches_per_frame": switches / n,
+            "running_at_frame_ends": found_running / max(inside, 1),
+            "ready_at_frame_ends": found_ready / max(inside, 1),
+            "heap_blocks_given_per_frame": given / n,
+            "heap_blocks_taken_per_frame": taken / n,
+            "heap_bytes_given_per_frame": size / n,
         }
         if key in times:
             k0, u0, k1, u1, priority = times[key]
@@ -1060,7 +1125,7 @@ def threads_of(A, rows_at):
     table.sort(key=lambda t: -t[0]["ms_per_frame"])
     # The busiest threads have columns of their own in the frames' table.
     for row, values in table[:12]:
-        for at, v in values:
+        for at, v in values.items():
             rows_at[at][f"cpu: {row['thread']}"] = v
     return [row for row, _ in table]
 
@@ -1175,13 +1240,22 @@ def merge(path):
     for name, of in card["idle_ms_by_gap_length"].items():
         print(f"  {name:<16} {sum(of.values()):7.3f}   " + ", ".join(f"{cause} {v:.3f}" for cause, v in sorted(of.items(), key=lambda x: -x[1])[:4]))
     if threads:
-        print(f"\n{'thread':<44} {'whose':<7} {'ms/frame':>9} {'share':>6} {'p99':>7} {'heap blocks/frame':>18}")
+        print(f"\n{'thread':<44} {'whose':<7} {'ms/frame':>9} {'share':>6} {'p99':>7} {'switches':>9} {'running':>8} {'ready':>6} {'heap blocks/frame':>18}")
         for t in threads[:24]:
-            print(f"{t['thread'][:44]:<44} {t['class']:<7} {t['ms_per_frame']:9.3f} {t['share']:6.1%} {t['p99_ms']:7.3f} {t['heap_blocks_given_per_frame']:18.1f}")
+            print(
+                f"{t['thread'][:44]:<44} {t['class']:<7} {t['ms_per_frame']:9.3f} {t['share']:6.1%} {t['p99_ms']:7.3f} {t['switches_per_frame']:9.1f}"
+                f" {t['running_at_frame_ends']:8.0%} {t['ready_at_frame_ends']:6.0%} {t['heap_blocks_given_per_frame']:18.1f}"
+            )
+        print("(switches: its context switches per frame; running, ready: the frames' ends that found it on a processor, or waiting for one)")
         by_class = {}
         for t in threads:
             by_class[t["class"]] = by_class.get(t["class"], 0.0) + t["ms_per_frame"]
         print("by whose thread, ms per frame: " + ", ".join(f"{k} {v:.2f}" for k, v in sorted(by_class.items(), key=lambda x: -x[1])))
+        print(
+            f"at a frame's end {c('threads_running_at_end')['mean']:.1f} threads ran and {c('threads_ready_at_end')['mean']:.1f} waited for a processor; "
+            f"{c('context_switches')['mean']:.0f} context switches per frame; the threads were read {c('cpu_read_after_ms')['mean']:.3f} ms after the frame's end "
+            f"(p99 {c('cpu_read_after_ms')['p99']:.3f}), which took {c('cpu_read_took_ms')['mean']:.3f} ms"
+        )
         print(
             f"heap: {c('heap_blocks_given')['mean']:.0f} blocks and {c('heap_bytes_given')['mean'] / 1024:.0f} KiB given per frame; page faults {c('page_faults')['mean']:.1f} per frame; "
             f"private {c('private_mb')['mean']:.0f} MiB, the card's memory {c('vram_mb')['mean']:.0f} of {c('vram_budget_mb')['mean']:.0f} MiB"

@@ -212,6 +212,7 @@ pub(crate) fn frame() {
     let (now, tsc) = (Instant::now(), ticks());
     LOCAL.with(|l| flush(l, tsc));
     let index = crate::prof::frame_end();
+    crate::cpuprof::frame_ended(index);
     let hud = crate::hud::shown();
     let log = LOG.get();
     if log.is_none() && !hud {

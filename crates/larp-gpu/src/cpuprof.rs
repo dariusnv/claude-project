@@ -7,16 +7,23 @@
 //! file and joins it to the others by frame and by the time-stamp counter.
 //!
 //! While the setting is off nothing here runs but one load where a call to
-//! a queue is made, where the heap gives or takes back a block, and at the
-//! waits timed for the file.
+//! a queue is made, where the heap gives or takes back a block, at the
+//! waits timed for the file and at a frame's end.
 //!
 //! What the file has:
 //!
-//! - Per frame, of every thread of the process (the title's, the layer's,
-//!   the driver's): the cycles it ran, read on the frame log's thread when
-//!   the frame's row comes, with the time-stamp counter at the reading. The
-//!   threads are looked for twice a second, with their names and where they
-//!   start; once a second their kernel and user times and priorities.
+//! - At every frame's end, of every thread of the process (the title's, the
+//!   layer's, the driver's): the cycles it ran, its context switches and
+//!   what it was doing then (running, ready for a processor, waiting and
+//!   for what kind of thing). A thread of its own reads them ([`sample`]),
+//!   woken by the frame's end and above the title's threads: the frame
+//!   log's thread, below them all, comes to a frame's row up to a second
+//!   and a half late in a busy scene. Windows counts a thread's cycles when
+//!   it leaves its processor, so one that runs through a frame's end has
+//!   its run so far in the next reading; its state and switches tell the
+//!   reader which those are. The threads are looked for twice a second,
+//!   with their names and where they start; once a second their kernel and
+//!   user times and priorities.
 //! - Per frame and thread that times work, the sums `crate::prof` keeps: per
 //!   kind of work its time, count and longest piece.
 //! - The pieces of work `crate::prof` notes while the profiler runs: every
@@ -29,25 +36,19 @@
 //!   or a wait the fence and the value. With the card's file that tells a
 //!   queue waiting for another queue's fence from a queue with nothing sent
 //!   to it.
-//! - Per frame, the process's working set, private bytes and page faults,
-//!   the card's memory, and per thread the blocks the heap gave and took
-//!   back ([`allocated`], [`freed`]).
+//! - At every frame's end, the process's working set, private bytes and
+//!   page faults and, per thread, the blocks the heap gave and took back
+//!   ([`allocated`], [`freed`]); per frame the card's memory.
 //!
-//! The file: `LARPCPU1`, then records, each a byte of kind and four of
+//! The file: `LARPCPU2`, then records, each a byte of kind and four of
 //! length, little endian:
 //!
 //! - 1, a kind of work: its number, its name.
 //! - 2, a thread: its number, where it starts, then its name, a tab and
 //!   where it starts as module and offset. Again when its name is set.
 //! - 3, a frame: its number, the seconds into the session at its end, the
-//!   time-stamp counter there and at the reading of the threads, its time,
-//!   the page faults since the frame before, the working set, the private
-//!   bytes, the card's memory (budget and use, then the shared memory's),
-//!   the count of threads that follow, each: its number, flags (1: first
-//!   seen, the cycles are all it ever ran; 2: not looked up yet, no
-//!   cycles; 4: it ended, and a thread's record that came since is the
-//!   next one's with its number), its cycles, the blocks the heap gave it
-//!   and took back from it, and the bytes given.
+//!   time-stamp counter there, its time, and the card's memory (budget and
+//!   use, then the shared memory's).
 //! - 4, a thread's sums of a frame: the frame, the thread, its cycles as it
 //!   read them itself, then per kind of work that ran: its number, count,
 //!   ticks and longest.
@@ -61,13 +62,28 @@
 //! - 7, the threads' times at so many seconds into the session, each: its
 //!   number, its priority, its kernel and user time (100 ns) and its cycles
 //!   so far.
+//! - 8, a reading of the threads: the frame whose end woke it, the
+//!   time-stamp counter at its start and at its end, the process's page
+//!   faults so far, its working set and private bytes, the count of the
+//!   threads' lines and of the heap's, then the lines. A thread's, written
+//!   when anything of it changed since the reading before: its number,
+//!   flags (1: first read, the cycles and switches are all it ever had; 4:
+//!   it left, and a thread's record that came since is the next one's with
+//!   its number), the cycles it ran and its context switches since, its
+//!   state (Windows' `KTHREAD_STATE`: 1 ready, 2 running, 5 waiting) and
+//!   what it waits for (`KWAIT_REASON`). The heap's: a thread's number
+//!   (0: threads past the places kept), the blocks given to it and taken
+//!   back from it since the reading before, and the bytes given.
 
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicPtr, AtomicU32, AtomicU64,
+    Ordering::{Relaxed, SeqCst},
+};
+use std::sync::{Mutex, mpsc};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Fence};
 use windows::core::Interface;
@@ -99,6 +115,7 @@ const SUMS: u8 = 4;
 const SPANS: u8 = 5;
 const CALLS: u8 = 6;
 const TIMES: u8 = 7;
+const SAMPLE: u8 = 8;
 
 /// Seconds between two looks for the process's threads.
 const SCAN: f64 = 0.5;
@@ -226,26 +243,46 @@ unsafe extern "system" {
 
 /// `ThreadQuerySetWin32StartAddress`.
 const START_ADDRESS: u32 = 9;
+/// `ThreadSystemThreadInformation`: a [`SystemThread`].
+const SYSTEM_THREAD: u32 = 40;
 
-/// A thread of the process as the writer knows it.
-struct Known {
-    handle: HANDLE,
-    /// Its cycles at the last frame.
-    cycles: u64,
-    /// Not in a frame's record yet.
-    first: bool,
-    /// Its record was written (1), with its name (2).
-    named: u8,
-    /// In the last look at the process's threads.
-    alive: bool,
-    /// The heap's blocks since the last frame: given, taken back, bytes.
-    heap: [u64; 3],
+/// What the system keeps of a thread (`SYSTEM_THREAD_INFORMATION`): after
+/// its times, where it starts, its numbers and its priorities, its context
+/// switches, its state and what it waits for.
+#[repr(C)]
+struct SystemThread {
+    _before: [u64; 8],
+    switches: u32,
+    state: u32,
+    wait_reason: u32,
 }
 
-impl Drop for Known {
-    fn drop(&mut self) {
-        // SAFETY: our handle, closed once.
-        unsafe { CloseHandle(self.handle) };
+/// The threads the sampler reads, each its number above the 32 bits of its
+/// handle that count; 0: none. The frame log's thread puts them there
+/// ([`Threads::scan`]).
+static WATCHED: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+
+/// The sampler's readings begun so far: a handle taken out of [`WATCHED`]
+/// is closed once two more have begun, since the one that finds it gone
+/// reads it a last time.
+static READINGS: AtomicU64 = AtomicU64::new(0);
+
+/// The frame that ended last, and the event its end wakes the sampler with
+/// (null until the sampler runs).
+static ENDED: AtomicU64 = AtomicU64::new(0);
+static WAKE: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Frame `index` ended: the sampler reads the threads. One load while the
+/// profiler does not run.
+#[inline]
+pub(crate) fn frame_ended(index: u64) {
+    if crate::gpuprof::runs() {
+        let wake = WAKE.load(Relaxed);
+        if !wake.is_null() {
+            ENDED.store(index, Relaxed);
+            // SAFETY: the sampler's event, which is never closed.
+            unsafe { windows_sys::Win32::System::Threading::SetEvent(wake) };
+        }
     }
 }
 
@@ -256,24 +293,167 @@ fn cycles_of(handle: HANDLE) -> u64 {
     cycles
 }
 
+/// A thread as the sampler saw it.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    /// Its word of [`WATCHED`].
+    watched: u64,
+    cycles: u64,
+    switches: u32,
+    state: u8,
+    wait: u8,
+}
+
+/// Its state before its cycles: a thread said to be running that left its
+/// processor since has cycles that show it.
+fn seen(watched: u64) -> Seen {
+    let handle = watched as u32 as usize as HANDLE;
+    // SAFETY: plain data the call fills in, of a thread's handle with the
+    // query right.
+    let of = unsafe {
+        let mut of: SystemThread = std::mem::zeroed();
+        NtQueryInformationThread(handle, SYSTEM_THREAD, (&raw mut of).cast(), size_of::<SystemThread>() as u32, std::ptr::null_mut());
+        of
+    };
+    Seen { watched, cycles: cycles_of(handle), switches: of.switches, state: of.state as u8, wait: of.wait_reason as u8 }
+}
+
+/// A thread's line of a reading: what it ran since `last`.
+fn line(record: &mut Vec<u8>, last: &Seen, now: &Seen, flags: u8) {
+    record.extend(((now.watched >> 32) as u32).to_le_bytes());
+    record.push(flags);
+    record.extend(now.cycles.saturating_sub(last.cycles).to_le_bytes());
+    record.extend(now.switches.wrapping_sub(last.switches).to_le_bytes());
+    record.extend([now.state, now.wait]);
+}
+
+/// The bytes of a reading before its lines.
+const HEAD: usize = 44;
+
+/// The sampler: at every frame's end ([`frame_ended`]) a reading of the
+/// threads in [`WATCHED`], of the heap's places and of the process's
+/// memory, sent as a record of the file.
+fn sample(wake: HANDLE, readings: mpsc::Sender<Vec<u8>>) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL, WaitForSingleObject,
+    };
+    // Above the title's threads: a reading is some hundred calls to the
+    // system, and one that waits for a processor is of a later moment than
+    // the frame's end.
+    // SAFETY: the current thread's own handle.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+    let mut threads = vec![Seen::default(); PLACES];
+    let mut heaps = vec![[0u64; 3]; PLACES];
+    let mut size = HEAD;
+    loop {
+        // SAFETY: our event, never closed.
+        unsafe { WaitForSingleObject(wake, INFINITE) };
+        READINGS.fetch_add(1, SeqCst);
+        let frame = ENDED.load(Relaxed);
+        let began = crate::perf::ticks();
+        let mut record = Vec::with_capacity(size);
+        record.resize(HEAD, 0);
+        let (mut ran, mut gave) = (0u16, 0u16);
+        for (place, last) in WATCHED.iter().zip(&mut threads) {
+            let watched = place.load(SeqCst);
+            let mut flags = 0;
+            if watched != last.watched {
+                if last.watched != 0 {
+                    // The thread that left the place, a last time: its
+                    // handle is open for this reading yet.
+                    line(&mut record, last, &seen(last.watched), 4);
+                    ran += 1;
+                }
+                *last = Seen { watched, ..Seen::default() };
+                flags = 1;
+            }
+            if watched != 0 {
+                let now = seen(watched);
+                if flags != 0 || now.cycles != last.cycles || now.switches != last.switches || now.state != last.state {
+                    line(&mut record, last, &now, flags);
+                    ran += 1;
+                }
+                *last = now;
+            }
+        }
+        for (heap, last) in HEAPS.iter().zip(&mut heaps) {
+            let now = [heap.given.load(Relaxed), heap.taken.load(Relaxed), heap.bytes.load(Relaxed)];
+            if now != *last {
+                record.extend(heap.thread.load(Relaxed).to_le_bytes());
+                for count in [0, 1] {
+                    record.extend((now[count].wrapping_sub(last[count]).min(u64::from(u32::MAX)) as u32).to_le_bytes());
+                }
+                record.extend(now[2].wrapping_sub(last[2]).to_le_bytes());
+                gave += 1;
+                *last = now;
+            }
+        }
+        // SAFETY: plain data the call fills in, of our own process.
+        let memory = unsafe {
+            let mut memory: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+            K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut memory).cast(), size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32);
+            memory
+        };
+        let head: [&[u8]; 8] = [
+            &(frame as u32).to_le_bytes(),
+            &began.to_le_bytes(),
+            &crate::perf::ticks().to_le_bytes(),
+            &memory.PageFaultCount.to_le_bytes(),
+            &(memory.WorkingSetSize as u64).to_le_bytes(),
+            &(memory.PrivateUsage as u64).to_le_bytes(),
+            &ran.to_le_bytes(),
+            &gave.to_le_bytes(),
+        ];
+        let mut at = 0;
+        for bytes in head {
+            record[at..at + bytes.len()].copy_from_slice(bytes);
+            at += bytes.len();
+        }
+        size = record.len();
+        if readings.send(record).is_err() {
+            return;
+        }
+    }
+}
+
+/// A thread of the process as the writer knows it.
+struct Known {
+    handle: HANDLE,
+    /// Its place in [`WATCHED`]; none while those are all taken.
+    place: Option<usize>,
+    /// Its record was written (1), with its name (2).
+    named: u8,
+    /// In the last look at the process's threads.
+    alive: bool,
+}
+
+impl Drop for Known {
+    fn drop(&mut self) {
+        // SAFETY: our handle, closed once.
+        unsafe { CloseHandle(self.handle) };
+    }
+}
+
 /// The writer of the file; on the frame log's thread.
 pub(crate) struct Threads {
     path: PathBuf,
     /// The file, made at the first frame the profiler runs in.
     out: Option<std::io::BufWriter<std::fs::File>>,
+    /// The sampler's readings, from when the file is made.
+    readings: Option<mpsc::Receiver<Vec<u8>>>,
     known: HashMap<u32, Known>,
-    /// Those that ended since the last frame's record.
-    ended: Vec<(u32, Known)>,
+    /// The places of [`WATCHED`] not taken.
+    free: Vec<usize>,
+    /// The threads that left [`WATCHED`], each with the sampler's readings
+    /// begun by then.
+    left: Vec<(u64, Known)>,
     /// Per place of [`HEAPS`], the thread missing at the last look.
     missing: Vec<u32>,
     /// Seconds into the session at the last look for threads, and at the
     /// last record of their times.
     scanned: Option<f64>,
     timed: f64,
-    /// The process's page faults at the last frame.
-    faults: Option<u32>,
-    /// What each place of [`HEAPS`] held at the last frame.
-    heaps: Vec<[u64; 3]>,
     record: Vec<u8>,
 }
 
@@ -283,18 +463,19 @@ impl Threads {
         Threads {
             path: csv.with_extension("cpu.bin"),
             out: None,
+            readings: None,
             known: HashMap::new(),
-            ended: Vec::new(),
+            free: (0..PLACES).rev().collect(),
+            left: Vec::new(),
             missing: vec![0; PLACES],
             scanned: None,
             timed: 0.0,
-            faults: None,
-            heaps: vec![[0; 3]; PLACES],
             record: Vec::new(),
         }
     }
 
     pub(crate) fn flush(&mut self) {
+        self.sampled();
         if let Some(out) = self.out.as_mut() {
             let _ = out.flush();
         }
@@ -318,25 +499,53 @@ impl Threads {
         if self.out.is_none() {
             let Ok(file) = std::fs::File::create(&self.path) else { return };
             let mut out = std::io::BufWriter::new(file);
-            let _ = out.write_all(b"LARPCPU1");
+            let _ = out.write_all(b"LARPCPU2");
             self.out = Some(out);
             for (number, name) in crate::prof::NAMES.iter().enumerate() {
                 self.record.push(number as u8);
                 self.record.extend(name.as_bytes());
                 self.put(SITE);
             }
+            // The sampler, woken by an event that resets itself.
+            // SAFETY: an event of our own, with no name.
+            let wake = unsafe { windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+            let (send, readings) = mpsc::channel();
+            let event = wake as usize;
+            let _ = std::thread::Builder::new().name("larp-threads".into()).spawn(move || sample(event as HANDLE, send));
+            self.readings = Some(readings);
+            WAKE.store(wake, Relaxed);
         }
         if self.scanned.is_none_or(|then| at - then >= SCAN) {
             self.scanned = Some(at);
             self.scan(at);
         }
-        self.frame(index, end, at, frame);
+        let card = crate::host::host().and_then(|host| host.video_memory()).unwrap_or([0; 4]);
+        self.record.extend((index as u32).to_le_bytes());
+        self.record.extend(at.to_le_bytes());
+        self.record.extend(end.to_le_bytes());
+        self.record.extend((frame as f32).to_le_bytes());
+        for bytes in card {
+            self.record.extend(bytes.to_le_bytes());
+        }
+        self.put(FRAME);
+        self.sampled();
         self.handed();
         self.calls();
     }
 
-    /// Looks for the process's threads: the new ones are opened and named,
-    /// those that ended let go, with their places in [`HEAPS`].
+    /// The sampler's readings since the last frame, a record each.
+    fn sampled(&mut self) {
+        let (Some(out), Some(readings)) = (self.out.as_mut(), self.readings.as_ref()) else { return };
+        for reading in readings.try_iter() {
+            let _ = out.write_all(&[SAMPLE]);
+            let _ = out.write_all(&(reading.len() as u32).to_le_bytes());
+            let _ = out.write_all(&reading);
+        }
+    }
+
+    /// Looks for the process's threads: the new ones are opened, named and
+    /// given to the sampler, those that ended let go, with their places in
+    /// [`HEAPS`].
     fn scan(&mut self, at: f64) {
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -347,6 +556,7 @@ impl Threads {
         for known in self.known.values_mut() {
             known.alive = false;
         }
+        let mut ended = Vec::new();
         // SAFETY: a snapshot of the system's threads, read entry by entry
         // into a structure of the size it is told, and closed; a thread of
         // this process is opened to be asked about, and one opened before
@@ -373,10 +583,12 @@ impl Threads {
                     } else {
                         let handle = OpenThread(THREAD_QUERY_INFORMATION, 0, id);
                         if !handle.is_null() {
-                            let new = Known { handle, cycles: 0, first: true, named: 0, alive: true, heap: [0; 3] };
-                            if let Some(ended) = self.known.insert(id, new) {
-                                self.ended.push((id, ended));
+                            let place = self.free.pop();
+                            if let Some(place) = place {
+                                WATCHED[place].store(u64::from(id) << 32 | u64::from(handle as usize as u32), SeqCst);
                             }
+                            let new = Known { handle, place, named: 0, alive: true };
+                            ended.extend(self.known.insert(id, new));
                         }
                     }
                 }
@@ -384,8 +596,19 @@ impl Threads {
             }
             CloseHandle(snapshot);
         }
-        // Those that ended have a last line to give (`frame`).
-        self.ended.extend(self.known.extract_if(|_, known| !known.alive));
+        // Those that ended leave [`WATCHED`]. The sampler reads each a last
+        // time when it finds it gone, which is in the reading that runs now
+        // or in the next: its handle is closed once two more have begun.
+        ended.extend(self.known.extract_if(|_, known| !known.alive).map(|(_, known)| known));
+        for known in ended {
+            if let Some(place) = known.place {
+                WATCHED[place].store(0, SeqCst);
+                self.free.push(place);
+            }
+            self.left.push((READINGS.load(SeqCst), known));
+        }
+        let readings = READINGS.load(SeqCst);
+        self.left.retain(|&(then, _)| readings < then + 2);
         // A place whose thread ended is another's to take, once the thread
         // was missing at two looks: one that began during the first look is
         // in the second.
@@ -446,79 +669,6 @@ impl Threads {
             self.record.extend(cycles_of(known.handle).to_le_bytes());
         }
         self.put(TIMES);
-    }
-
-    /// The frame's record: memory, and what each thread ran and took from
-    /// the heap since the frame before.
-    fn frame(&mut self, index: u64, end: u64, at: f64, frame: f64) {
-        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        // SAFETY: plain data the call fills in, of our own process.
-        let memory = unsafe {
-            let mut memory: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
-            K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut memory).cast(), size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32);
-            memory
-        };
-        let faults = self.faults.replace(memory.PageFaultCount).map_or(0, |last| memory.PageFaultCount.wrapping_sub(last));
-        let card = crate::host::host().and_then(|host| host.video_memory()).unwrap_or([0; 4]);
-        // The heap's blocks, to their threads; one not looked up yet (or
-        // the shared place) has a line of its own.
-        let mut others: Vec<(u32, [u64; 3])> = Vec::new();
-        for (heap, last) in HEAPS.iter().zip(&mut self.heaps) {
-            let now = [heap.given.load(Relaxed), heap.taken.load(Relaxed), heap.bytes.load(Relaxed)];
-            let since = [now[0].wrapping_sub(last[0]), now[1].wrapping_sub(last[1]), now[2].wrapping_sub(last[2])];
-            *last = now;
-            if since == [0; 3] {
-                continue;
-            }
-            let id = heap.thread.load(Relaxed);
-            match self.known.get_mut(&id) {
-                Some(known) => known.heap = since,
-                None => others.push((id, since)),
-            }
-        }
-        let sampled = crate::perf::ticks();
-        self.record.extend((index as u32).to_le_bytes());
-        self.record.extend(at.to_le_bytes());
-        self.record.extend(end.to_le_bytes());
-        self.record.extend(sampled.to_le_bytes());
-        self.record.extend((frame as f32).to_le_bytes());
-        self.record.extend(faults.to_le_bytes());
-        for bytes in [memory.WorkingSetSize as u64, memory.PrivateUsage as u64, card[0], card[1], card[2], card[3]] {
-            self.record.extend(bytes.to_le_bytes());
-        }
-        let count_at = self.record.len();
-        self.record.extend(0u16.to_le_bytes());
-        let mut count = 0u16;
-        let mut line = |record: &mut Vec<u8>, id: u32, flags: u8, cycles: u64, heap: [u64; 3]| {
-            record.extend(id.to_le_bytes());
-            record.push(flags);
-            record.extend(cycles.to_le_bytes());
-            record.extend((heap[0].min(u64::from(u32::MAX)) as u32).to_le_bytes());
-            record.extend((heap[1].min(u64::from(u32::MAX)) as u32).to_le_bytes());
-            record.extend(heap[2].to_le_bytes());
-            count = count.saturating_add(1);
-        };
-        for (&id, known) in &mut self.known {
-            let cycles = cycles_of(known.handle);
-            let ran = cycles.saturating_sub(std::mem::replace(&mut known.cycles, cycles));
-            let heap = std::mem::take(&mut known.heap);
-            let first = std::mem::take(&mut known.first);
-            if ran != 0 || heap != [0; 3] {
-                line(&mut self.record, id, u8::from(first), ran, heap);
-            }
-        }
-        for (id, known) in self.ended.drain(..) {
-            let ran = cycles_of(known.handle).saturating_sub(known.cycles);
-            if ran != 0 {
-                line(&mut self.record, id, 4 | u8::from(known.first), ran, [0; 3]);
-            }
-        }
-        for (id, heap) in others {
-            line(&mut self.record, id, 2, 0, heap);
-        }
-        self.record[count_at..count_at + 2].copy_from_slice(&count.to_le_bytes());
-        self.put(FRAME);
     }
 
     /// What the threads that time work handed over since the last frame.
