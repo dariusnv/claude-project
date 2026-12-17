@@ -1069,7 +1069,7 @@ fn make_slots(handles: Vec<u64>, make: fn(u64)) {
         }) as Box<dyn FnOnce() + Send>
     };
     // (This thread runs the first and, if no kept thread took it, the second.)
-    crate::shadow::wide_run(vec![job(), job()]);
+    crate::shadow::wide_run(crate::shadow::Work::UNPRICED, vec![job(), job()]);
 }
 
 
@@ -8197,7 +8197,7 @@ impl Host {
                     }) as Box<dyn FnOnce() + Send>
                 })
                 .collect();
-            crate::shadow::wide_run(jobs);
+            crate::shadow::wide_run(crate::shadow::Work::UNPRICED, jobs);
             for (k, slot) in slots.into_iter().enumerate() {
                 lists[slot] = out[k].lock().unwrap_or_else(|e| e.into_inner()).take();
             }
@@ -10276,6 +10276,12 @@ impl Batch {
             // A few jobs take the next copy from one count until none is
             // left, not a job (two boxes and two locks) per copy: most
             // refreshes find nothing to do and cost less than their job did.
+            let bytes = self
+                .refreshes
+                .iter()
+                .map(|r| r.to.saturating_sub(r.from) + r.exact.iter().map(|e| e.1.saturating_sub(e.0)).sum::<usize>())
+                .sum();
+            let work = crate::shadow::Work::refreshes(self.refreshes.len(), bytes);
             let refreshes: std::sync::Arc<[Mutex<Option<Gathered>>]> =
                 self.refreshes.drain(..).map(|gathered| Mutex::new(Some(gathered))).collect();
             let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -10292,7 +10298,7 @@ impl Batch {
                     }) as Box<dyn FnOnce() + Send>
                 })
                 .collect();
-            crate::shadow::wide_run(jobs);
+            crate::shadow::wide_run(work, jobs);
         } else {
             for gathered in self.refreshes.drain(..) {
                 Self::update(gathered);

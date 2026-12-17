@@ -4341,7 +4341,7 @@ impl State {
                     }) as Box<dyn FnOnce() + Send>
                 })
                 .collect();
-            crate::shadow::wide_run(jobs);
+            crate::shadow::wide_run(crate::shadow::Work::UNPRICED, jobs);
             let mut merged = Vec::with_capacity(slots.len());
             for cell in results.iter() {
                 merged.append(&mut *cell.lock().unwrap_or_else(|e| e.into_inner()));

@@ -1033,8 +1033,7 @@ fn workers() -> &'static Workers {
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
-        for i in 0..n {
+        for i in 0..wide_threads() {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
                 // (Whoever gave the jobs waits for the last of them.)
                 crate::host::frame_priority();
@@ -1062,8 +1061,62 @@ fn workers() -> &'static Workers {
 /// of them are done. A job that panics ends the run with a report
 /// (`crate::host::fail`): on a kept thread it would otherwise die silently
 /// and leave this one waiting for it forever.
-fn wide(jobs: Vec<Job>) {
-    if jobs.len() < 2 {
+/// The threads kept for [`wide`]: a quarter of the processors, 2 to 6.
+fn wide_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+}
+
+/// The price of a fan-out of [`wide`]: under this much work (nanoseconds,
+/// all threads' sum) a call runs on the calling thread. The calling thread
+/// pays some microseconds a helper woken, and a woken helper starts 4 to
+/// 21 us later; a submission's flush of four small copies woke every kept
+/// thread, and the wakes and the join cost more than the refreshes.
+const WIDE_PRICE_NS: u64 = 60_000;
+
+/// A call of [`wide`]'s work, estimated by its caller: nanoseconds, all
+/// threads' sum. The weights lean long: work wrongly run here costs the
+/// calling thread its length, work wrongly spread only the fan-out's price.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Work(u64);
+
+impl Work {
+    /// Work not priced: every helper the jobs can use is woken.
+    pub(crate) const UNPRICED: Work = Work(u64::MAX);
+
+    /// `count` items of `ns` nanoseconds and `bytes` of `ps` picoseconds.
+    fn of(count: usize, ns: u64, bytes: usize, ps: u64) -> Work {
+        Work((count as u64).saturating_mul(ns).saturating_add((bytes as u64).saturating_mul(ps) / 1000))
+    }
+
+    /// `count` copies' refreshes of `bytes` in all: about 1 us a refresh
+    /// idle, 15 while the title runs; taken as 10 us and 100 ps a byte.
+    pub(crate) fn refreshes(count: usize, bytes: usize) -> Work {
+        Work::of(count, 10_000, bytes, 100)
+    }
+
+    /// `count` pieces of memory copied or compared, `bytes` in all (10 GB/s).
+    fn bytes(count: usize, bytes: usize) -> Work {
+        Work::of(count, 10_000, bytes, 100)
+    }
+}
+
+/// The helpers a call of [`wide`] wakes for `jobs` jobs of `work`, of
+/// `threads` kept: none under [`WIDE_PRICE_NS`] (all run here); above it
+/// one for each [`WIDE_PRICE_NS`] of work, one at least, at most one fewer
+/// than the jobs (this thread takes one).
+fn wide_wakes(work: Work, jobs: usize, threads: usize) -> usize {
+    if jobs < 2 || work.0 < WIDE_PRICE_NS {
+        return 0;
+    }
+    ((work.0 / WIDE_PRICE_NS) as usize).clamp(1, (jobs - 1).min(threads))
+}
+
+/// Runs `jobs` (about `work` in all) on the kept threads and on this one,
+/// and returns when all of them are done. Fewer helpers woken only moves
+/// jobs to this thread, which takes from the queue whatever no helper took.
+fn wide(work: Work, jobs: Vec<Job>) {
+    let wake = wide_wakes(work, jobs.len(), wide_threads());
+    if wake == 0 {
         for job in jobs {
             job();
         }
@@ -1096,7 +1149,9 @@ fn wide(jobs: Vec<Job>) {
             .collect();
         queue.push(WideBatch { jobs });
     }
-    workers.more.notify_all();
+    for _ in 0..wake {
+        workers.more.notify_one();
+    }
     loop {
         let job = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1119,8 +1174,8 @@ fn wide(jobs: Vec<Job>) {
 
 /// [`wide`], for the host's own work on host copies (a submission's
 /// refreshes, the merge of what shaders wrote to card copies).
-pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
-    wide(jobs);
+pub(crate) fn wide_run(work: Work, jobs: Vec<Box<dyn FnOnce() + Send>>) {
+    wide(work, jobs);
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -1152,7 +1207,8 @@ pub(crate) fn take_snapshots() {
         }
         return;
     }
-    wide(copy_jobs(snaps));
+    let work = Work::bytes(snaps.len(), snaps.iter().map(|s| s.2).sum());
+    wide(work, copy_jobs(snaps));
 }
 
 /// Whether work of these sizes is one piece of work for [`wide`]: no more
@@ -1312,6 +1368,7 @@ fn find_pieces<T: Clone + Send + 'static>(
         }));
     };
     let count = scans.len();
+    let mut scanned = 0;
     for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
         let (mut at, mut place) = (from, 0);
         while at < to {
@@ -1326,6 +1383,7 @@ fn find_pieces<T: Clone + Send + 'static>(
             }
             group.push((data, before, start, at, next, which, place));
             bytes += next - at;
+            scanned += next - at;
             place += 1;
             at = next;
             if bytes >= WIDE_JOB {
@@ -1335,7 +1393,8 @@ fn find_pieces<T: Clone + Send + 'static>(
         }
     }
     flush(&mut group, &mut jobs);
-    wide(jobs);
+    let work = Work::bytes(count, scanned);
+    wide(work, jobs);
     let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
     found.sort_unstable_by_key(|f| (f.0, f.1));
     let mut out = vec![Vec::new(); count];
@@ -4776,3 +4835,23 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
+
+#[cfg(test)]
+mod wide_tests {
+    use super::{Work, wide_wakes};
+
+    #[test]
+    fn wide_wakes_by_work() {
+        // Four small refreshes: run here.
+        assert_eq!(wide_wakes(Work::refreshes(4, 4 * 4096), 4, 6), 0);
+        // One job: here.
+        assert_eq!(wide_wakes(Work::UNPRICED, 1, 6), 0);
+        // Unpriced: as many as the jobs can use.
+        assert_eq!(wide_wakes(Work::UNPRICED, 2, 6), 1);
+        assert_eq!(wide_wakes(Work::UNPRICED, 7, 6), 6);
+        // 16 MiB compared: about 1.7 ms, every helper the jobs can use.
+        assert_eq!(wide_wakes(Work::bytes(16, 16 << 20), 16, 6), 6);
+        // 2 MiB: two jobs, one helper.
+        assert_eq!(wide_wakes(Work::bytes(2, 2 << 20), 2, 6), 1);
+    }
+}
