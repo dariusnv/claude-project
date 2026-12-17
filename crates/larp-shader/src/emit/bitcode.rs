@@ -1221,7 +1221,9 @@ impl Module {
     /// lanes `32k..32k + 31`, the lanes host wave `k` of the group had, and each lane computes
     /// what it did. The code up to `setMeshOutputCounts` runs once, before the loop, and so do
     /// the invariant pure instructions right after the call; what the loop takes from before
-    /// the call that depends on the lane is computed again at the top of each pass.
+    /// the call that depends on the lane is computed again at the top of each pass. When every
+    /// output is written at the lane's own index, only the passes that reach the larger of the
+    /// two counts run (none for a culled meshlet): the lanes past both write nothing that counts.
     ///
     /// Refused, leaving the module as it was: LDS, memory writes, barriers, discards, quad
     /// and wave operations but `waveReadLaneFirst`, `threadId`, `threadIdInGroup` but its x,
@@ -1247,6 +1249,7 @@ impl Module {
         let mut counts: Option<(usize, usize)> = None;
         let mut tids: HashSet<u32> = HashSet::new();
         let mut first_lane = false;
+        let mut written_at: Vec<Option<V>> = Vec::new();
         for b in (0..n).filter(|&b| reached[b]) {
             for (at, &i) in self.blocks[b].body.iter().enumerate() {
                 match &self.insts[i as usize].op {
@@ -1271,6 +1274,11 @@ impl Module {
                             && !short.starts_with("storePrimitiveOutput")
                         {
                             return false;
+                        }
+                        if code == Some(169) {
+                            written_at.push(args.get(1).copied());
+                        } else if short.starts_with("storeVertexOutput") || short.starts_with("storePrimitiveOutput") {
+                            written_at.push(args.get(5).copied());
                         }
                         match code {
                             Some(95) if args.get(1).and_then(|&a| self.int_value(a)) != Some(0) => return false,
@@ -1360,11 +1368,17 @@ impl Module {
             prefix[i as usize] = true;
         }
         let call = self.blocks[cb].body[cat];
-        if let Op::Call(_, args) = &self.insts[call as usize].op
-            && args.iter().any(|&a| is_dep(a))
-        {
+        let Op::Call(_, args) = &self.insts[call as usize].op else {
+            return false;
+        };
+        if args.len() != 3 || args.iter().any(|&a| is_dep(a)) {
             return false;
         }
+        let (vertices, primitives) = (args[1], args[2]);
+        // Every output written at the lane's own index: a lane at or past both counts
+        // writes nothing that counts, so passes whose lanes all are need not run.
+        let by_lane = !written_at.is_empty()
+            && written_at.iter().all(|w| matches!(w, Some(V::Inst(j)) if tids.contains(j)));
         let writes_before = (0..self.insts.len())
             .any(|i| prefix[i] && self.class(&effects, i as u32) == opt::Effect::Writes);
         if writes_before {
@@ -1520,7 +1534,35 @@ impl Module {
                 self.blocks[top].body.push(i);
             }
         }
-        self.terminate(cb, Term::Br(header));
+        // The passes: all of them, or with outputs written by lane those that reach the
+        // larger count, none for a culled meshlet.
+        let (limit, entry) = match (by_lane, self.int_value(vertices), self.int_value(primitives)) {
+            (false, ..) => (self.i32(passes), cb),
+            (true, Some(v), Some(p)) => {
+                let lanes = (v.max(p).max(0) as u32).min(passes * 32);
+                (self.i32(lanes.div_ceil(32).max(1)), cb)
+            }
+            (true, ..) => {
+                let entry = self.new_block();
+                let more = self.cmp(cb, pred::IUGT, vertices, primitives);
+                let most = self.select(cb, more, vertices, primitives);
+                let cap = self.i32(passes * 32);
+                let under = self.cmp(cb, pred::IULT, most, cap);
+                let lanes = self.select(cb, under, most, cap);
+                let k31 = self.i32(31);
+                let up = self.bin(cb, Bin::Add, lanes, k31);
+                let k5 = self.i32(5);
+                let limit = self.bin(cb, Bin::LShr, up, k5);
+                let zero = self.i32(0);
+                let any = self.cmp(cb, pred::NE, limit, zero);
+                self.terminate(cb, Term::CondBr(any, entry, exit));
+                self.terminate(entry, Term::Br(header));
+                (limit, entry)
+            }
+        };
+        if entry == cb {
+            self.terminate(cb, Term::Br(header));
+        }
         let iter = self.phi(header, i32t);
         let five = self.i32(5);
         let base = self.bin(header, Bin::Shl, iter, five);
@@ -1542,12 +1584,11 @@ impl Module {
         self.terminate(header, Term::Br(top));
         let one = self.i32(1);
         let next = self.bin(latch, Bin::Add, iter, one);
-        let limit = self.i32(passes);
         let again = self.cmp(latch, pred::IULT, next, limit);
         self.terminate(latch, Term::CondBr(again, header, exit));
         self.terminate(exit, Term::Ret);
         let zero = self.i32(0);
-        self.set_phi(iter, vec![(zero, cb), (next, latch)]);
+        self.set_phi(iter, vec![(zero, entry), (next, latch)]);
         for b in (0..n).filter(|&b| inside[b]).chain([top]) {
             self.blocks[b].body.retain(|i| !tids.contains(i));
             let ids: Vec<u32> = self.blocks[b].phis.iter().chain(&self.blocks[b].body).copied().collect();
