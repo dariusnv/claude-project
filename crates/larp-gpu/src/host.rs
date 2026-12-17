@@ -5821,6 +5821,7 @@ impl Host {
         if count == 0 {
             crate::mips::sent(&handles);
         } else {
+            crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
             // SAFETY: closed lists and our queue.
             unsafe { crate::calls::lists_held(&self.queues[crate::queues::GRAPHICS], &lists[..count], move || crate::mips::sent(&handles)) };
         }
