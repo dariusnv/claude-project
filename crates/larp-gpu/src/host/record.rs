@@ -92,6 +92,77 @@ impl HostList {
         self.stream.close(closed)
     }
 
+    /// The list was opened: it takes a block of the pass profiler's
+    /// timestamps (`crate::gpuprof`) while that runs, and the first of them.
+    pub(super) fn pass_open(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.prof.pass.store(crate::gpuprof::UNNAMED, Relaxed);
+        let block = if crate::gpuprof::runs() { crate::gpuprof::block() } else { crate::gpuprof::NO_BLOCK };
+        self.prof.block.store(block, Relaxed);
+        self.prof.used.store(0, Relaxed);
+        if block != crate::gpuprof::NO_BLOCK {
+            self.pass_stamp(crate::gpuprof::UNNAMED);
+        }
+    }
+
+    /// What the list records from here on is of pass `id`
+    /// (`crate::gpuprof`): at a draw's or dispatch's bind, and around the
+    /// layer's own work.
+    #[inline]
+    pub(crate) fn pass(&self, id: u32) {
+        if self.prof.pass.load(std::sync::atomic::Ordering::Relaxed) != id {
+            self.pass_changed(id);
+        }
+    }
+
+    fn pass_changed(&self, id: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.prof.pass.store(id, Relaxed);
+        if self.prof.block.load(Relaxed) != crate::gpuprof::NO_BLOCK {
+            self.pass_stamp(id);
+        }
+    }
+
+    /// The card's timestamp where pass `id` begins; in another block if
+    /// only the place of this one's end is left.
+    fn pass_stamp(&self, id: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (mut block, mut used) = (self.prof.block.load(Relaxed), self.prof.used.load(Relaxed));
+        if used == crate::gpuprof::BLOCK - 1 {
+            self.pass_end(block, used);
+            block = crate::gpuprof::block();
+            used = 0;
+            self.prof.block.store(block, Relaxed);
+        }
+        self.prof.used.store(used + 1, Relaxed);
+        self.pass_query(crate::gpuprof::slot(block, used, id));
+    }
+
+    /// Ends block `block` after its `used` timestamps: the one that ends
+    /// its last pass, and the resolve of them all.
+    fn pass_end(&self, block: u32, used: u32) {
+        self.pass_query(crate::gpuprof::slot(block, used, crate::gpuprof::END));
+        if !self.stream.capture(|_| Command::Resolve(block, used + 1)) {
+            crate::gpuprof::resolve(&self.raw, block, used + 1);
+        }
+        crate::gpuprof::closed(block, used + 1);
+    }
+
+    fn pass_query(&self, slot: u32) {
+        if !self.stream.capture(|_| Command::Stamp(slot)) {
+            crate::gpuprof::stamp(&self.raw, slot);
+        }
+    }
+
+    /// The list is about to close: its block of timestamps ends.
+    pub(super) fn pass_close(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let block = self.prof.block.swap(crate::gpuprof::NO_BLOCK, Relaxed);
+        if block != crate::gpuprof::NO_BLOCK {
+            self.pass_end(block, self.prof.used.load(Relaxed));
+        }
+    }
+
     /// One `Barrier` call of `globals` and `textures` (not both empty,
     /// `crate::barriers::record`). The list keeps the textures.
     pub(crate) fn barrier_groups(&self, globals: &[crate::barriers::Global], textures: &[crate::barriers::Texture]) {

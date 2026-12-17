@@ -307,6 +307,12 @@ impl Drop for Span {
     }
 }
 
+/// The frame being drawn.
+#[inline]
+pub(crate) fn frame_now() -> u64 {
+    FRAME.load(Relaxed)
+}
+
 /// Ends a frame; returns its number.
 pub(crate) fn frame_end() -> u64 {
     FRAME.fetch_add(1, Relaxed)
@@ -694,8 +700,9 @@ impl Spikes {
 
     /// A frame of the log: frame `index`, ended at `end_tsc`, `frame` and
     /// `busy` ms long, ended `at` seconds into the session, with the
-    /// counter's ticks per ms over it.
-    pub(crate) fn row(&mut self, index: u64, end_tsc: u64, frame: f64, busy: f64, at: f64, per_ms: f64) {
+    /// counter's ticks per ms over it. Whether it is late.
+    pub(crate) fn row(&mut self, index: u64, end_tsc: u64, frame: f64, busy: f64, at: f64, per_ms: f64) -> bool {
+        let mut is_late = false;
         if self.ends.len() == 64 {
             self.ends.pop_front();
         }
@@ -705,6 +712,7 @@ impl Spikes {
             sorted.sort_by(f64::total_cmp);
             let median = sorted[15];
             if frame > median * 1.4 && frame - median > 4.0 {
+                is_late = true;
                 self.late.push_back(Late { index, at, frame, median, busy, per_ms });
             }
             self.times.pop_front();
@@ -726,6 +734,7 @@ impl Spikes {
             self.summed_at = at;
             self.write_summary(at);
         }
+        is_late
     }
 
     fn file(&mut self) -> Option<&mut std::io::BufWriter<std::fs::File>> {

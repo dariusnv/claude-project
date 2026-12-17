@@ -1675,6 +1675,9 @@ pub(crate) struct HostList {
     /// the performance panel (`crate::hud`): taken where the list is opened
     /// while the panel shows, [`crate::hud::NO_STAMP`] for none.
     stamp: std::sync::atomic::AtomicU32,
+    /// The list's block of the pass profiler's timestamps and the pass it
+    /// is in (`crate::gpuprof`).
+    prof: crate::gpuprof::OnList,
     /// Which groups of fields the recording since the last
     /// [`HostList::clear`] wrote ([`touched`] bits, [`HostList::touch`]): a
     /// clear empties those alone, and a reader of a group never written
@@ -5352,6 +5355,7 @@ impl Host {
             refresh_epoch: std::sync::atomic::AtomicU64::new(0),
             queries: crate::query::OnList::default(),
             stamp: std::sync::atomic::AtomicU32::new(crate::hud::NO_STAMP),
+            prof: crate::gpuprof::OnList::new(),
         })
     }
 
@@ -8435,6 +8439,7 @@ impl HostList {
         if stamp != crate::hud::NO_STAMP {
             crate::hud::list_closing(&self.list(), stamp);
         }
+        self.pass_close();
         // Behind the commands still to be issued (`crate::record`), by the
         // thread that issues them; the allocator takes another list only
         // once the close is made.
@@ -8489,6 +8494,7 @@ impl HostList {
         if self.title {
             self.capture_begin();
         }
+        self.pass_open();
     }
 
     /// Once the list's last submission finished, with the list closed: what

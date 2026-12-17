@@ -23,13 +23,13 @@ fn entry_name(container: &[u8]) -> Option<&str> {
 
 /// The program name embedded in a shader container, without its group or
 /// wrapper suffix.
-fn program_name(container: &[u8]) -> Option<&str> {
+pub(crate) fn program_name(container: &[u8]) -> Option<&str> {
     let name = entry_name(container)?.strip_suffix("_Wrapped")?;
     (name.len() >= 4).then_some(name)
 }
 
 /// Remove an optional eight-digit hash suffix.
-fn bare(name: &str) -> &str {
+pub(crate) fn bare(name: &str) -> &str {
     match name.rsplit_once('_') {
         Some((head, tail)) if tail.len() == 8 && tail.bytes().all(|byte| byte.is_ascii_hexdigit()) => head,
         _ => name,

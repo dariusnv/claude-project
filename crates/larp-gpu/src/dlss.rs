@@ -1263,6 +1263,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let exposure = input(list, exposure);
         // NGX records into the list itself: nothing of it is captured from
         // here on (`crate::record`).
+        list.pass(crate::gpuprof::UPSCALER);
         list.record_directly();
         let raw = list.list().as_raw();
         // The mode of the render size at hand. Not of the context's most

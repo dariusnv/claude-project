@@ -3697,6 +3697,7 @@ impl State {
             self.set_again(list);
         }
         CAST_USE.with_borrow_mut(CastUse::clear);
+        list.pass(p.pass);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         self.sync_heaps(list);

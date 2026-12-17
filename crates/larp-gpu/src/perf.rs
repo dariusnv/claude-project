@@ -304,6 +304,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
     };
     println!("perf           frame log: {}", path.display());
     let mut spikes = crate::prof::Spikes::new(path.with_extension("spikes.txt"));
+    let mut passes = crate::gpuprof::Passes::new(path);
     let mut out = std::io::BufWriter::new(file);
     let layer: Vec<String> = LAYER.iter().map(|(_, name)| format!("{name}_ms")).collect();
     let _ = writeln!(out, "frame,t_s,frame_ms,pace_ms,busy_ms,cpu_ms,{},{}", layer.join(","), COUNTED_NAMES.join(","));
@@ -318,6 +319,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let _ = out.flush();
                 spikes.flush();
+                passes.flush();
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -329,7 +331,8 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
         let busy = (frame - work[Work::Pace as usize]).max(0.0);
         let cpu = row.cycles as f64 / per_ms;
         let at = row.end - began;
-        spikes.row(row.index, row.end_tsc, frame, busy, at.as_secs_f64(), per_ms);
+        let late = spikes.row(row.index, row.end_tsc, frame, busy, at.as_secs_f64(), per_ms);
+        passes.row(row.index, at.as_secs_f64(), frame, late);
         let _ = write!(out, "{},{:.3},{frame:.3},{:.3},{busy:.3},{cpu:.3}", session.len() + 1, at.as_secs_f64(), work[Work::Pace as usize]);
         for (w, _) in LAYER {
             let _ = write!(out, ",{:.3}", work[w as usize]);
@@ -360,6 +363,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
         if flushed.elapsed() >= Duration::from_secs(1) {
             let _ = out.flush();
             spikes.flush();
+            passes.flush();
             flushed = Instant::now();
         }
     }

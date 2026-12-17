@@ -187,6 +187,11 @@ impl Translated {
 }
 
 impl Shader {
+    /// The name of its program, as the title's container has it (`crate::cullfirst`).
+    pub(crate) fn program(&self) -> Option<&str> {
+        crate::cullfirst::program_name(&self.container).map(crate::cullfirst::bare)
+    }
+
     /// Whether its code can store anything a later pass, a later frame or
     /// the title's CPU may read: a store or atomic to a buffer, to title
     /// memory by address, or to a texture through unordered access

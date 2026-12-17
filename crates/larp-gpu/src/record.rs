@@ -77,6 +77,10 @@ pub(crate) enum Command {
     DepthBounds(f32, f32),
     /// One `Barrier` call: the global barriers and the texture barriers.
     Barriers(Span, Span),
+    /// The card's timestamp into a slot of the pass profiler's
+    /// (`crate::gpuprof`), and the resolve of a block's first so many.
+    Stamp(u32),
+    Resolve(u32, u32),
 }
 
 /// Captured commands and the data they name.
@@ -202,6 +206,8 @@ impl Sink for Card {
                         chunk.items::<crate::barriers::Global>(globals),
                         chunk.items::<crate::barriers::Texture>(textures),
                     ),
+                    Command::Stamp(slot) => crate::gpuprof::stamp(l, slot),
+                    Command::Resolve(block, used) => crate::gpuprof::resolve(l, block, used),
                 }
             }
         }

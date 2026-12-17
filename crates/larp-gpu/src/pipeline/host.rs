@@ -592,6 +592,13 @@ pub(crate) struct HostPipeline {
     pub(crate) wait_after: Option<crate::barriers::Wait>,
     /// A first `SetPipelineState` of it has returned ([`HostPipeline::first_bind`]).
     pub(crate) first_bind: AtomicBool,
+    /// Its pass, for the pass profiler (`crate::gpuprof::pass_of`).
+    pub(crate) pass: u32,
+}
+
+/// The pass of a pipeline of `shaders`.
+fn pass(shaders: &[Arc<Shader>]) -> u32 {
+    crate::gpuprof::pass_of(shaders.iter().map(|s| (s.stage, s.program(), s.hash.as_str())))
 }
 
 /// Locks for [`HostPipeline::first_bind`], by the pipeline's address.
@@ -955,6 +962,7 @@ impl HostPipeline {
                 group,
                 wait_after,
                 first_bind: AtomicBool::new(false),
+                pass: pass(shaders),
             });
         }
         let Some(g) = g else {
@@ -996,6 +1004,7 @@ impl HostPipeline {
                 group: None,
                 wait_after: None,
                 first_bind: AtomicBool::new(false),
+                pass: pass(shaders),
             });
         }
 
@@ -1121,6 +1130,7 @@ impl HostPipeline {
             group: None,
             wait_after: None,
             first_bind: AtomicBool::new(false),
+                pass: pass(shaders),
         })
     }
 }

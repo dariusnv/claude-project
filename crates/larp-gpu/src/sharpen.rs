@@ -343,6 +343,7 @@ pub(crate) fn record(list: &HostList, output: *mut c_void, hdr: bool) -> bool {
     if strength <= 0.0 {
         return false;
     }
+    list.pass(crate::gpuprof::SHARPEN);
     // SAFETY: a live host resource, borrowed for the call.
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else {
         return false;

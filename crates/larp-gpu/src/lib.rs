@@ -51,6 +51,7 @@ pub mod hud;
 mod finals;
 mod fillclose;
 mod formatviews;
+pub mod gpuprof;
 mod halves;
 mod heappass;
 mod host;
