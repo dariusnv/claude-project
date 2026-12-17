@@ -4,7 +4,14 @@
   .cpu.bin   the threads' time, work and waits, the calls to the queues, the heap and memory (crates/larp-gpu/src/cpuprof.rs)
   .hw.bin    the card's counters (crates/larp-gpu/src/nvperf.rs)
 
-A session is given as any of its files, or as what their names begin with.
+A session is given as any of its files, or as what their names begin with. After an @ it is cut to a stretch of
+itself, and the files written carry the stretch in their names:
+
+  <session>@<from s>+<seconds>   the seconds into the session, as the frame log counts them
+  <session>@flight               the flight the benchmark recorded beside the session (its scenario.jsonl, whose
+                                 times are the performance counter's; @flight2 is a track's second flight)
+
+A session of a flight is mostly the load and the menus, so its means say little uncut.
 
   python -I tools/gpuprof.py merge <session>
       Everything per frame in one table, <session>.frames.csv: the frame log's row; the card's busy and idle time, the
@@ -87,9 +94,33 @@ ENDINGS = (".gpu.bin", ".cpu.bin", ".hw.bin", ".spikes.txt", ".frames.csv", ".th
 
 
 def base_of(path):
-    """What the names of a session's files begin with, from any of them."""
-    path = str(path)
+    """What the names of a session's files begin with, from any of them (without the stretch it is cut to)."""
+    path = str(path).partition("@")[0]
     return next((path[: -len(e)] for e in ENDINGS if path.endswith(e)), path)
+
+
+def out_of(path):
+    """What the names of the files written for a session begin with: the session's, and the stretch it is cut to."""
+    cut = str(path).partition("@")[2]
+    return base_of(path) + ("." + cut.replace("+", "-") if cut else "")
+
+
+def stretch_of(path, gpu):
+    """The stretch the session at `path` is cut to, as seconds into it (from, to); None for the whole of it. `gpu`: its
+    passes' file read, for the clocks: the benchmark's times are the performance counter's."""
+    cut = str(path).partition("@")[2]
+    if not cut:
+        return None
+    if not cut.startswith("flight"):
+        start, _, length = cut.partition("+")
+        return float(start), float(start) + float(length)
+    with open(Path(base_of(path)).parent / "scenario.jsonl", encoding="utf-8") as f:
+        events = [json.loads(line) for line in f if line.strip()]
+    # A flight: from its phase's beginning to the finish that follows.
+    begin = [e for e in events if e["event"] == "phase" and e["name"] == "flight"][int(cut[6:] or 1) - 1]
+    end = next(e for e in events[events.index(begin) :] if e["event"] == "finish")
+    time = Time(gpu["clocks"], gpu["frequency"], [(f["end_tsc"], f["t_s"]) for f in gpu["frames"]])
+    return tuple(time.seconds(time.counter(e["qpc_ticks"] * gpu["clocks"][0]["per_second"] / e["qpc_hz"])) for e in (begin, end))
 
 
 def opened(path):
@@ -111,8 +142,9 @@ def records(data, at):
 
 
 def read(path):
-    """The passes' file: its names, frames, seconds, late frames and clocks. The blocks stay in the file (`blocks`)."""
-    path = base_of(path) + ".gpu.bin"
+    """The passes' file: its names, frames, seconds, late frames and clocks, of the stretch the session is cut to
+    (`stretch_of`). The blocks stay in the file (`blocks`)."""
+    given, path = path, base_of(path) + ".gpu.bin"
     data = opened(path)
     magic = bytes(data[:8])
     if magic not in (b"LARPGPU1", b"LARPGPU2"):
@@ -149,6 +181,15 @@ def read(path):
     # the next one is all the card's clock ever ran: its frame's lists and one of its passes have that in their sums.
     # No list runs longer than the session: such times are left out, and counted.
     limit = (session["frames"][-1]["t_s"] + 60.0) * 1e3 if session["frames"] else math.inf
+    # The stretch the session is cut to: its frames, the seconds wholly in it (a second's record is of the frames
+    # written in the second before it) and its late frames.
+    session["stretch"] = stretch = stretch_of(given, session)
+    if stretch:
+        inside = lambda t: stretch[0] < t <= stretch[1]
+        session["frames"] = [f for f in session["frames"] if inside(f["t_s"])]
+        session["seconds"] = [s for s in session["seconds"] if inside(s["t_s"] - 1.0) and inside(s["t_s"])]
+        kept = {f["frame"] for f in session["frames"]}
+        session["late"] = [l for l in session["late"] if l["frame"] in kept]
     left_out = {"frames": 0, "passes_in_a_second": 0, "passes_in_a_late_frame": 0}
     for f in session["frames"]:
         if f["gpu_whole_ms"] > limit:
@@ -277,7 +318,7 @@ def print_passes(rows):
 
 def summary(path):
     session = read(path)
-    base = base_of(path)
+    base = out_of(path)
     rows, frames = passes_of(session)
     card = card_of(session)
     by_kind, by_kind_p50 = {}, {}
@@ -348,7 +389,7 @@ def compare(base_path, new_path):
     rows = passes_compared(passes_of(base)[0], passes_of(new)[0])
     card = {"base": card_of(base), "new": card_of(new)}
     out = {"base": base["path"], "new": new["path"], "card": card, "passes": rows, "left_out": {"base": base["left_out"], "new": new["left_out"]}}
-    Path(base_of(new_path) + ".gpu.compare.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
+    Path(out_of(new_path) + ".gpu.compare.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
     for which, session in (("base", base), ("new", new)):
         if left_out_of(session):
             print(f"{which}: {left_out_of(session)}")
@@ -385,9 +426,9 @@ LISTS, SIGNAL, WAIT, PRESENT = 1, 2, 3, 4
 CALLED = ["?", "ExecuteCommandLists", "Signal", "Wait", "Present"]
 
 
-def read_cpu(path):
-    """The processor's file. A thread is known by its place in `who`: Windows gives an ended thread's number to a new
-    one."""
+def read_cpu(path, stretch):
+    """The processor's file, of the `stretch` of the session given (None: all of it). A thread is known by its place
+    in `who`: Windows gives an ended thread's number to a new one."""
     data = opened(path)
     if bytes(data[:8]) != b"LARPCPU1":
         sys.exit(f"{path}: not the profiler's file of the processor")
@@ -444,6 +485,13 @@ def read_cpu(path):
         elif kind == TIMES:
             threads = [(thread(number), priority, kernel, user, cycles) for number, priority, kernel, user, cycles in struct.iter_unpack("<IiQQQ", data[at + 8 : at + size])]
             session["times"].append((struct.unpack_from("<d", data, at)[0], threads))
+    # (At the file's first frame a thread's cycles are all it ever ran: `threads_of`.)
+    session["first"] = session["frames"][0]["frame"] if session["frames"] else None
+    if stretch:
+        session["frames"] = [f for f in session["frames"] if stretch[0] < f["t_s"] <= stretch[1]]
+        kept = {f["frame"] for f in session["frames"]}
+        session["sums"] = [of for of in session["sums"] if of[0] in kept]
+        session["times"] = [of for of in session["times"] if stretch[0] <= of[0] <= stretch[1]]
     return session
 
 
@@ -519,7 +567,8 @@ class Time:
             self.rate = (middles[-1][0] - middles[0][0]) * per_second / (middles[-1][1] - middles[0][1])
         else:
             self.rate = (frames[-1][0] - frames[0][0]) / (frames[-1][1] - frames[0][1])
-        counter = Line([(q, t) for t, q in middles], self.rate / per_second)
+        # The performance counter to the time-stamp counter.
+        self.counter = counter = Line([(q, t) for t, q in middles], self.rate / per_second)
         # Per queue, its timestamps to seconds; and how far its clock ran from its stated rate between two readings,
         # parts in a million (the readings' own error is in it).
         self.queues, self.drift = {}, {}
@@ -828,10 +877,17 @@ def idle_of(L, F, state, release):
     idle = {cause: [0.0] * n for cause in CAUSES}
     by_length = {cause: [0.0] * len(LENGTH_NAMES) for cause in CAUSES}
     by_queue, longest = {}, []
+    # (The frames may be a stretch of the session: a gap counts as far as it lies in them.)
+    lo, hi = (F["start"][0], F["end"][-1]) if n else (0.0, 0.0)
     for (_, g0, _), (g1, _, i) in zip(main, main[1:]):
+        if g1 <= lo or g0 >= hi:
+            continue
         reached, by = release(i) if release else (-1.0, 0)
         split, length = {}, bisect.bisect_left(LENGTHS, g1 - g0)
         for a, b, cause in why(g0, g1, L["sent"][i], reached, state):
+            a, b = max(a, lo), min(b, hi)
+            if b <= a:
+                continue
             split[cause] = split.get(cause, 0.0) + b - a
             by_length[cause][length] += b - a
             for k, o in spread(F, a, b):
@@ -854,8 +910,8 @@ def analysed(path):
     base = base_of(path)
     if not Path(base + ".gpu.bin").exists():
         sys.exit(f"{base}.gpu.bin is not there: the profiler did not run in that session")
-    gpu = read(base)
-    cpu = read_cpu(base + ".cpu.bin") if Path(base + ".cpu.bin").exists() else None
+    gpu = read(path)
+    cpu = read_cpu(base + ".cpu.bin", gpu["stretch"]) if Path(base + ".cpu.bin").exists() else None
     rows = cpu["frames"] if cpu and cpu["frames"] else gpu["frames"]
     time = Time(gpu["clocks"], gpu["frequency"], [(f["end_tsc"], f["t_s"]) for f in rows])
     F = frames_of(rows, time)
@@ -865,7 +921,7 @@ def analysed(path):
         state = state_of(cpu, time)
         release, of_calls = queues_of(cpu, L, time)
         cover.update(of_calls)
-    return {"base": base, "gpu": gpu, "cpu": cpu, "rows": rows, "time": time, "F": F, "L": L, "work": work, "cover": cover, "state": state, "release": release, "card": idle_of(L, F, state, release)}
+    return {"base": base, "out": out_of(path), "gpu": gpu, "cpu": cpu, "rows": rows, "time": time, "F": F, "L": L, "work": work, "cover": cover, "state": state, "release": release, "card": idle_of(L, F, state, release)}
 
 
 def log_of(base, rows):
@@ -927,7 +983,7 @@ def threads_of(A, rows_at):
         new, ran = 0.0, 0
         for key, flags, cycles, given, taken, size in frame["threads"]:
             # (At the file's first frame a thread's cycles are all it ever ran.)
-            if cycles and not (flags & 1 and at == 0):
+            if cycles and not (flags & 1 and frame["frame"] == cpu["first"]):
                 sums[classes[key]] += cycles * ms
                 per_thread[key].append((at, cycles * ms))
                 new += cycles * ms * (flags & 1)
@@ -1045,7 +1101,7 @@ def merged(path):
     threads = threads_of(A, rows) if cpu else []
     units = {}
     if Path(base + ".hw.bin").exists():
-        hw = read_counters(base)
+        hw = read_counters(base, gpu["stretch"])
         units, head = counters_summary(hw)
         frames = [{"frame": index, "t_s": F["end"][at], "frame_ms": F["ms"][at]} for at, index in enumerate(F["index"])]
         for row, of_frame in zip(rows, per_frame(hw, head, frames)):
@@ -1056,9 +1112,12 @@ def merged(path):
     idle = {cause: mean(f"idle_{cause}_ms") for cause in CAUSES}
     whole = sum(idle.values()) or 1.0
     with_card = max(columns.get("gpu_busy_ms", {}).get("frames", 0), 1)
-    waits = [max(L["start"][i] - L["sent"][i], 0.0) * 1e3 for i in range(len(L["sent"])) if L["sent"][i] >= 0 and L["queue"][i] != 3]
+    lo, hi = (F["start"][0], F["end"][-1]) if n else (0.0, 0.0)
+    waits = [max(L["start"][i] - L["sent"][i], 0.0) * 1e3 for i in range(len(L["sent"])) if L["sent"][i] >= 0 and L["queue"][i] != 3 and lo <= L["start"][i] <= hi]
     summary = {
         "session": base,
+        "stretch_s": gpu["stretch"],
+        "out": A["out"],
         "frames": n,
         "seconds": F["end"][-1] - F["start"][0] if n else 0.0,
         "card": {
@@ -1094,7 +1153,7 @@ def merged(path):
 
 def merge(path):
     rows, summary, threads, gaps = merged(path)
-    base, card = summary["session"], summary["card"]
+    base, card = summary["out"], summary["card"]
     write_csv(base + ".frames.csv", rows)
     write_csv(base + ".threads.csv", threads)
     write_csv(base + ".gaps.csv", gaps)
@@ -1161,7 +1220,7 @@ def diff(base_path, new_path):
         print()
     passes = passes_compared(a["passes"], b["passes"])
     print_compared(passes)
-    Path(b["session"] + ".diff.json").write_text(json.dumps({"base": a["session"], "new": b["session"], "per_frame": rows, "card": {"base": a["card"], "new": b["card"]}, "threads": threads, "passes": passes}, indent=1), encoding="utf-8")
+    Path(b["out"] + ".diff.json").write_text(json.dumps({"base": a["session"], "new": b["session"], "per_frame": rows, "card": {"base": a["card"], "new": b["card"]}, "threads": threads, "passes": passes}, indent=1), encoding="utf-8")
 
 
 def trace(path, start, seconds):
@@ -1217,7 +1276,7 @@ def trace(path, start, seconds):
         does = most_of(cpu)
         for thread in seen:
             name(2, thread + 1, label_of(who[thread], does[thread]))
-    out = A["base"] + ".trace.json"
+    out = A["out"] + ".trace.json"
     Path(out).write_text(json.dumps({"traceEvents": events, "displayTimeUnit": "ms"}), encoding="utf-8")
     print(f"{out}: {len(events)} events from {t0:.3f} s to {t1:.3f} s; open it at ui.perfetto.dev")
 
@@ -1243,8 +1302,9 @@ WORK = {
 }
 
 
-def read_counters(path):
-    """The session's samples per turn: (start, end, values) on the card's clock (ns)."""
+def read_counters(path, stretch):
+    """The session's samples per turn, of the `stretch` of it given (None: all of it): (start, end, values) on the
+    card's clock (ns)."""
     path = base_of(path) + ".hw.bin"
     data = Path(path).read_bytes()
     if data[:8] != b"LARPHW01":
@@ -1275,7 +1335,16 @@ def read_counters(path):
             record = layouts[turn].unpack_from(data, at)
             session["samples"][turn].append((record[1], record[2], record[3:]))
         at += size
+    if stretch and session["clock"]:
+        # (The first record of the clock places the card's clock in the session's seconds.)
+        at_s, card_ns = session["clock"][0]
+        session["samples"] = [[v for v in samples if stretch[0] < at_s + (v[1] - card_ns) / 1e9 <= stretch[1]] for samples in session["samples"]]
     return session
+
+
+def counters_of(path):
+    """The counters of the session at `path`, of the stretch it is cut to (the passes' file's clocks place it)."""
+    return read_counters(path, read(path)["stretch"] if "@" in str(path) else None)
 
 
 def values_of(session):
@@ -1343,7 +1412,7 @@ def per_frame(session, head, frames):
 
 
 def counters(path):
-    session = read_counters(path)
+    session = counters_of(path)
     out, head = counters_summary(session)
     rows = values_of(session)
     print(f"{out['samples']} samples of the headline every {out['interval_ms']:g} ms; {len(rows)} of {out['values']} values read over {out['turns']} turns\n")
@@ -1353,22 +1422,22 @@ def counters(path):
     print("\n(percent of the unit's peak; under 60% everywhere means the card waited or its work was badly shaped)\n")
     for what, mean in out["work"].items():
         print(f"{what:<44} {mean:6.1f}%")
-    base = base_of(path)
+    base = out_of(path)
     write_csv(base + ".hw.values.csv", sorted(rows, key=lambda r: r["value"]))
     Path(base + ".hw.summary.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
     # The headline per frame, where the passes' file gives the frames.
-    if Path(base + ".gpu.bin").exists():
-        write_csv(base + ".hw.frames.csv", [row for row in per_frame(session, head, read(base)["frames"]) if row])
+    if Path(base_of(path) + ".gpu.bin").exists():
+        write_csv(base + ".hw.frames.csv", [row for row in per_frame(session, head, read(path)["frames"]) if row])
 
 
 def counters_compare(base_path, new_path):
-    base, new = ({r["value"]: r for r in values_of(read_counters(p))} for p in (base_path, new_path))
+    base, new = ({r["value"]: r for r in values_of(counters_of(p))} for p in (base_path, new_path))
     rows = [{"value": v, "base": base[v]["mean"], "new": new[v]["mean"], "delta": new[v]["mean"] - base[v]["mean"]} for v in base if v in new]
     shares = sorted((r for r in rows if r["value"].endswith(PEAK) or r["value"].endswith(".ratio")), key=lambda r: -abs(r["delta"]))
     print(f"{'value (percent of peak, or a ratio)':<84} {'base':>9} {'new':>9} {'delta':>9}")
     for r in shares[:60]:
         print(f"{r['value'][:84]:<84} {r['base']:9.3f} {r['new']:9.3f} {r['delta']:+9.3f}")
-    Path(base_of(new_path) + ".hw.compare.json").write_text(json.dumps({"base": str(base_path), "new": str(new_path), "values": rows}, indent=1), encoding="utf-8")
+    Path(out_of(new_path) + ".hw.compare.json").write_text(json.dumps({"base": str(base_path), "new": str(new_path), "values": rows}, indent=1), encoding="utf-8")
 
 
 # A range capture (crates/larp-gpu/src/nvperf/ranges.rs). How near its peak a unit ran in a range are its values
