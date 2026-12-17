@@ -25,6 +25,7 @@ This fork of larp is cut down to one supported setup. Keep it that way unless th
 - No game files, binaries (`.exe`, `.dll`, `.pdb`) or NVIDIA/Microsoft SDK files in the repository.
 - **No spin-waits, polling loops, extra normal-priority threads or per-frame bookkeeping** unless an interleaved A/B shows it helps. A 50 µs spin before the title's waits and Kelvaroq's kept command lists each cost more CPU than they saved (about 28 ms of process CPU per frame together) and were reverted (9347ec7, 81d78a0).
 - **No first-person camera and no field-of-view options** (owner's decision); they were taken out of a port on purpose.
+- **No "prepare for the worst" code.** Other forks guard for thousands of GPUs; this fork runs on one, and the owner reports problems when they have them. No guards, bounds checks, retries, crash or device-removal handling, diagnostics or safety nets for problems never seen on this PC. Code earns its place by cutting CPU, stalls, hitches or memory in normal play, or by fixing something the owner sees.
 - **No new F10 options without asking the owner.** Ported fixes and features take fixed values instead.
 
 ## Porting from other forks
