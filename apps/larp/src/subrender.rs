@@ -1,4 +1,5 @@
-//! More recording threads than the title's build has: eight.
+//! More recording threads than the title's build has, up to eight; it runs
+//! with [`RECORDING_THREADS`].
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -58,6 +59,15 @@ use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
+
+/// The recording threads the title runs with: the build's five. With the
+/// arrays moved and the phases ordered heaviest first all the same, five
+/// recorded a frame faster than eight on the heavy GPU track, and the
+/// layer's CPU time fell (one flight each against eight: five -0.39 ms mean
+/// frame time [-0.68, -0.14], -3.5 ms layer CPU, 2.8 fewer hitches per
+/// thousand frames; six -0.23 ms; seven +0.01 ms). Eight at most: a
+/// recording thread's context takes a bit of a byte.
+const RECORDING_THREADS: usize = 5;
 
 struct Live {
     table: &'static Subrender,
@@ -778,7 +788,7 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// Gives the title in the image at `base` up to eight recording threads,
+/// Gives the title in the image at `base` [`RECORDING_THREADS`] recording threads,
 /// if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
 /// instructions would keep an address this aims elsewhere) and before the
@@ -787,7 +797,7 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// An error is a title that must not run: its arrays are moved and some of
 /// the code that goes with them is patched and some is not (`place` stops
 /// at the first step that fails, and its steps cannot be taken back), so
-/// part of the title would index the arrays for eight threads and part for
+/// part of the title would index the arrays for more threads and part for
 /// five. A build without a table, an unknown TLS index and arrays that
 /// could not be moved leave the title whole with its five threads, and are
 /// no error.
@@ -795,8 +805,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
     let Some(s) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
         return Ok(());
     };
-    // Eight at most: a recording thread's context takes a bit of a byte.
-    let threads = (BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8);
+    let threads = (BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(RECORDING_THREADS);
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
