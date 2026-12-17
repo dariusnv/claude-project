@@ -130,6 +130,10 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Of a buffer object's copy placed in card memory the CPU maps
+    /// (`crate::ownedslab`'s mapped pools): where the CPU maps it, and the
+    /// marks a close's write in place is decided by ([`in_place`]).
+    direct: Option<Direct>,
     /// Of a buffer object's copy: `buffer` is a piece of a heap of ours
     /// (`crate::heaps`), which holds what the buffer before it held, not
     /// zeros: its first upload writes it to its end
@@ -328,7 +332,7 @@ fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, bool, Option<crate::
     };
     let mut slab = None;
     let placed = crate::ownedslab::place(size, crate::ownedslab::CopyKind::CardSide).and_then(|(heap, offset, place)| {
-        let buffer = host.uav_buffer_from(&heap, offset, size).filter(|b| crate::ownedslab::hold(b, &heap))?;
+        let buffer = host.uav_buffer_from(&heap.heap, offset, size).filter(|b| heap.hold(b))?;
         slab = Some(place);
         Some(buffer)
     });
@@ -1851,6 +1855,7 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            direct: None,
             unzeroed: false,
             readback: None,
             held: Default::default(),
@@ -1896,8 +1901,7 @@ impl Shadow {
         // committed buffer is.
         let mut slab = None;
         let placed = crate::ownedslab::place(size, crate::ownedslab::CopyKind::Owned).and_then(|(heap, offset, place)| {
-            let buffer =
-                host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::ownedslab::hold(buffer, &heap))?;
+            let buffer = host()?.owned_title_buffer(size, Some((&heap.heap, offset))).filter(|buffer| heap.hold(buffer))?;
             slab = Some(place);
             Some(buffer)
         });
@@ -2060,15 +2064,22 @@ impl Shadow {
     /// first submission that can name it, writes the buffer to its end
     /// ([`Shadow::first_upload`]): every byte of it reads as the committed
     /// one's did. With no piece free it is committed, as before.
+    ///
+    /// Placed, it is in card memory the CPU maps (`crate::ownedslab`), and
+    /// a close of a write lock writes it there in place where that is as
+    /// safe as the queued upload ([`in_place`]). Committed or in a piece it
+    /// is uploaded through the copy queue, as before.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>, piece: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
         let mut slab = None;
+        let mut direct = None;
         let placed = if crate::ahead::running() {
             crate::ownedslab::place(size, crate::ownedslab::CopyKind::Uploaded).and_then(|(heap, offset, place)| {
-                let buffer = host.uav_buffer_from(&heap, offset, size).filter(|b| crate::ownedslab::hold(b, &heap))?;
+                let buffer = host.uav_buffer_from(&heap.heap, offset, size).filter(|b| heap.hold(b))?;
                 slab = Some(place);
+                direct = heap.mapped(offset).map(Direct::new);
                 Some(buffer)
             })
         } else {
@@ -2087,6 +2098,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.direct = direct;
         shadow.unzeroed = unzeroed;
         shadow.slab = slab;
         Some(shadow)
@@ -3973,6 +3985,35 @@ fn owned_upload(shadow: &Arc<Shadow>) {
         Some(parts) => parts.iter().map(|part| part.1).sum(),
         None => shadow.len,
     };
+    // A buffer object's copy in card memory the CPU maps: written there
+    // now, where nothing queued or in flight is in the way.
+    if let Some(direct) = &shadow.direct
+        && in_place(direct)
+    {
+        match &parts {
+            Some(parts) => {
+                let bytes = last.bytes.as_deref().unwrap_or_default();
+                for &(at, n) in parts {
+                    let part = &bytes[at as usize..(at + n) as usize];
+                    // SAFETY: the copy is mapped whole at `map` (its size on
+                    // 64 KiB); written only under its upload lock, held.
+                    unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), (direct.map + at as usize) as *mut u8, part.len()) };
+                }
+            }
+            None => {
+                // SAFETY: as above; title memory is read into it, nothing read back.
+                let into = unsafe { std::slice::from_raw_parts_mut(direct.map as *mut u8, shadow.len as usize) };
+                if !crate::host::read_title(shadow.start as *const u8, into) {
+                    into.fill(0);
+                }
+            }
+        }
+        // SAFETY: a plain store fence: the write-combined stores reach the
+        // card before the close returns, so before any submission the title
+        // makes after it.
+        unsafe { core::arch::x86_64::_mm_sfence() };
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4005,6 +4046,66 @@ fn owned_upload(shadow: &Arc<Shadow>) {
     }
 }
 
+/// A buffer object's copy in card memory the CPU maps
+/// (`Shadow::uploaded_copy`): a close of a write lock on the object writes
+/// its bytes there in place, on the closing thread, instead of queueing an
+/// upload for the copy queue that every submission then waits for
+/// ([`in_place`]).
+struct Direct {
+    /// Where the CPU maps the copy's buffer (write-combined: written, never read).
+    map: usize,
+    /// The newest submission whose take of the uploads ([`owned_sends`])
+    /// took an upload of the copy ([`PENDING`] while one waits for a take),
+    /// and the first submission that can see the copy's newest write in place.
+    marks: [AtomicU64; 2],
+}
+
+impl Direct {
+    fn new(map: *mut u8) -> Direct {
+        Direct { map: map as usize, marks: [AtomicU64::new(0), AtomicU64::new(0)] }
+    }
+}
+
+/// A [`Direct`] copy's first mark while an upload of it waits for a take.
+const PENDING: u64 = u64::MAX;
+
+/// The newest host submission past its take of the uploads ([`cut`]): a
+/// write in place from here on is first seen by the next one.
+static CUT: AtomicU64 = AtomicU64::new(0);
+
+/// Host submission `number` is past the point where it takes the uploads
+/// ([`owned_sends`]), whether it took any or not (`Host::submit`, and the
+/// layer's own submissions, which take none).
+pub(crate) fn cut(number: u64) {
+    CUT.fetch_max(number, Ordering::Relaxed);
+}
+
+/// Whether a write in place is as safe as the queued upload it replaces,
+/// for a copy whose marks are `copy` and `direct` ([`Direct::marks`]), with
+/// submissions up to `cut` past their take and up to `finished` done: the
+/// newest queued upload of the copy has run (else it would overwrite the
+/// newer bytes), and no submission on the card is the first to see the
+/// copy's newest write in place.
+fn may_write(copy: u64, direct: u64, finished: u64, cut: u64) -> bool {
+    copy <= finished && !(direct > finished && direct <= cut)
+}
+
+/// A close's upload of the copy of `direct` may be written in place
+/// ([`may_write`]): if so its second mark is set, all under
+/// [`OWNED_SENDS`], so in order with the uploads queued and taken around it.
+/// The caller then writes the bytes with [`OWNED_SENDS`] let go and the
+/// copy's upload lock held.
+fn in_place(direct: &Direct) -> bool {
+    let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    let cut = CUT.load(Ordering::Relaxed);
+    let marks = (direct.marks[0].load(Ordering::Relaxed), direct.marks[1].load(Ordering::Relaxed));
+    if !may_write(marks.0, marks.1, crate::host::finished(), cut) {
+        return false;
+    }
+    direct.marks[1].fetch_max(cut + 1, Ordering::Relaxed);
+    true
+}
+
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
 /// did not go up (counted; said once).
 fn no_upload(shadow: &Shadow) {
@@ -4034,6 +4135,9 @@ fn owned_upload_held(
 /// Queues `send` for the next submission ([`owned_sends`]), `sends` being
 /// [`OWNED_SENDS`] held.
 fn queue_send(mut sends: std::sync::MutexGuard<'static, Sends>, send: OwnedSend) {
+    if let Some(direct) = &send.copy.direct {
+        direct.marks[0].store(PENDING, Ordering::Relaxed);
+    }
     sends.sends.push(send);
     OWNED_WAITING.store(true, Ordering::Release);
 }
@@ -4102,6 +4206,9 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
         s.staging.taken(send.arena, number);
+        if let Some(direct) = &send.copy.direct {
+            direct.marks[0].store(number, Ordering::Relaxed);
+        }
     }
     sends
 }
@@ -4596,7 +4703,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let host = host()?;
     let mut slab = None;
     let placed = crate::ownedslab::place(size, crate::ownedslab::CopyKind::Mirrored).and_then(|(heap, offset, place)| {
-        let made = host.shared_buffer_from(&heap, offset, size).filter(|(b, _)| crate::ownedslab::hold(b, &heap))?;
+        let made = host.shared_buffer_from(&heap.heap, offset, size).filter(|(b, _)| heap.hold(b))?;
         slab = Some(place);
         Some(made)
     });

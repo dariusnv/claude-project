@@ -25,7 +25,11 @@
 //! submission; at each close of a write lock on it (`tex_unlock` at entry,
 //! mode other than read), seen opened or not, the parts of it the title
 //! changed since its last upload go up again (`crate::shadow::changed`; the
-//! whole object at the first close). Nothing asks the write watch,
+//! whole object at the first close): written in place into the copy, which
+//! lies in card memory the CPU maps, where no queued upload of it is still
+//! to run and no submission on the card is the first to see its last such
+//! write (`crate::shadow`'s `in_place`), else through the copy queue
+//! ahead of the next submission. Nothing asks the write watch,
 //! refreshes, snapshots or writes back for it. Its range is not the GPU's: title memory stays the
 //! truth, for the title and for the layer's own readers of it. A list
 //! that reads it while a write lock on it is open is noted

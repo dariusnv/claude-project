@@ -29,17 +29,21 @@ pub(crate) enum Job {
     SharedCopiesHeap = 2,
     /// The next heap for their mirrored copies over 1 MiB (`crate::ownedslab`), in the PC's memory.
     SharedLargeCopiesHeap = 3,
+    /// The next heap for buffer objects' copies, in card memory the CPU maps (`crate::ownedslab`).
+    MappedCopiesHeap = 4,
+    /// The next heap for buffer objects' copies over 1 MiB, in card memory the CPU maps (`crate::ownedslab`).
+    MappedLargeCopiesHeap = 5,
     /// The next upload arena of `crate::texevents`, placed in an upload heap there is.
-    Arena = 4,
+    Arena = 6,
     /// A heap of upload memory of `crate::heaps`, made ahead.
-    UploadHeap = 5,
+    UploadHeap = 7,
     /// A heap of the card's memory of `crate::heaps`, made ahead: recording threads wait for it.
-    CardHeap = 6,
+    CardHeap = 8,
     /// The next heap of the streamed textures' pools (`crate::texheap`): the thread that places a
     /// texture waits for it.
-    TextureHeap = 7,
+    TextureHeap = 9,
     /// An emptied buffer heap released (`crate::heaps`), one a pass.
-    Release = 8,
+    Release = 10,
 }
 
 /// What a job did.
@@ -65,11 +69,13 @@ const OVERDUE_MS: u64 = 250;
 /// The jobs and what runs them, in priority order: copies first (title
 /// threads wait for them), then the storage workers' upload memory, the
 /// recording threads' heap in the card's memory and the textures', then releases.
-const JOBS: [(Job, fn() -> Step); 9] = [
+const JOBS: [(Job, fn() -> Step); 11] = [
     (Job::CopiesHeap, crate::ownedslab::make_ahead),
     (Job::LargeCopiesHeap, crate::ownedslab::make_large_ahead),
     (Job::SharedCopiesHeap, crate::ownedslab::make_shared_ahead),
     (Job::SharedLargeCopiesHeap, crate::ownedslab::make_shared_large_ahead),
+    (Job::MappedCopiesHeap, crate::ownedslab::make_mapped_ahead),
+    (Job::MappedLargeCopiesHeap, crate::ownedslab::make_mapped_large_ahead),
     (Job::Arena, crate::texevents::make_ahead),
     (Job::UploadHeap, crate::heaps::make_upload_ahead),
     (Job::CardHeap, crate::heaps::make_card_ahead),
@@ -137,6 +143,8 @@ fn start() {
     want(Job::LargeCopiesHeap);
     want(Job::SharedCopiesHeap);
     want(Job::SharedLargeCopiesHeap);
+    want(Job::MappedCopiesHeap);
+    want(Job::MappedLargeCopiesHeap);
 }
 
 /// What runs next.

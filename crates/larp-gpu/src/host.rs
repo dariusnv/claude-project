@@ -5426,6 +5426,9 @@ impl Host {
     /// copies (`crate::shadow::owned_sends`, `crate::wcheap`,
     /// `crate::bufobj`).
     ///
+    /// (A buffer object's close whose copy lies in card memory the CPU maps
+    /// is written into it in place where that is safe, with no upload:
+    /// `crate::shadow`'s `in_place`.)
     /// Buffer objects' and taken buffers' go to the copy queue
     /// ([`Host::copy_send`]), in the order they were taken, and order
     /// neither host queue: every host submission from this one on goes
@@ -7751,6 +7754,8 @@ impl Host {
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let number = active.advance_started();
+        // It takes no uploads: past that point at once (`crate::shadow::cut`).
+        crate::shadow::cut(number);
         self.object_send(number);
         let from = submitted[crate::queues::GRAPHICS];
         let mut touch = Touch { from, ..Touch::default() };
@@ -8184,6 +8189,9 @@ impl Host {
         // textures' lists are recorded, and the lists of this submission
         // wait the less behind it ([`Host::behind_copies`]).
         let readbacks = self.small_and_heap_send(this_submission);
+        // Past its take of the uploads: a buffer object's write in place from
+        // here on is first seen by the next submission (`crate::shadow::cut`).
+        crate::shadow::cut(this_submission);
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with texture/sparse/card_before/Touch::of prep work.

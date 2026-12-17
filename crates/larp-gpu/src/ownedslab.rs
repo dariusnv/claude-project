@@ -58,13 +58,24 @@
 //! A mirrored copy over [`LARGEST`], up to 32 MiB, was still committed: those
 //! are placed in a second pool of the PC's memory ([`Pool::SharedLarge`]) of
 //! the larger heaps' shape ([`LARGE`]), under the same rules.
+//!
+//! **Buffer objects' copies in card memory the CPU maps.** A buffer
+//! object's copy (`Shadow::uploaded_copy`) is placed in pools of their own
+//! ([`Pool::MappedCard`], [`Pool::MappedCardLarge`]) of the same shapes,
+//! whose heaps are GPU upload heaps (the card's memory, mapped through
+//! Resizable BAR): a buffer over the whole heap is mapped once when the heap
+//! is made ([`Slab::span`]), and a close of a write lock on the object
+//! writes its bytes there in place (`crate::shadow`'s `in_place`) instead of
+//! through the copy queue. A copy placed there holds the mapped buffer,
+//! which holds the heap.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_L0, ID3D12Heap,
+    D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_MEMORY_POOL_L0, D3D12_RANGE,
+    ID3D12Heap, ID3D12Resource,
 };
 
 /// The bytes of a heap.
@@ -123,8 +134,14 @@ enum Pool {
     /// The PC's memory as [`Pool::Shared`]'s, in larger heaps ([`LARGE`]):
     /// title buffers' mirrored copies over [`LARGEST`].
     SharedLarge = 3,
+    /// The card's memory that the CPU maps (GPU upload heaps): buffer
+    /// objects' copies of [`LARGEST`] or less.
+    MappedCard = 4,
+    /// As [`Pool::MappedCard`], in larger heaps ([`LARGE`]): buffer objects'
+    /// copies over [`LARGEST`].
+    MappedCardLarge = 5,
 }
-const POOLS: usize = 4;
+const POOLS: usize = 6;
 
 impl Pool {
     /// The pool a copy of `size` bytes of `kind` is placed in.
@@ -133,15 +150,16 @@ impl Pool {
             CopyKind::Mirrored if size <= LARGEST => Pool::Shared,
             CopyKind::Mirrored => Pool::SharedLarge,
             CopyKind::Owned => Pool::Card,
-            CopyKind::Uploaded if size <= LARGEST => Pool::Card,
-            CopyKind::Uploaded | CopyKind::CardSide => Pool::CardLarge,
+            CopyKind::Uploaded if size <= LARGEST => Pool::MappedCard,
+            CopyKind::Uploaded => Pool::MappedCardLarge,
+            CopyKind::CardSide => Pool::CardLarge,
         }
     }
 
     fn shape(self) -> Shape {
         match self {
-            Pool::Card | Pool::Shared => SMALL,
-            Pool::CardLarge | Pool::SharedLarge => LARGE,
+            Pool::Card | Pool::Shared | Pool::MappedCard => SMALL,
+            Pool::CardLarge | Pool::SharedLarge | Pool::MappedCardLarge => LARGE,
         }
     }
 
@@ -154,7 +172,7 @@ impl Pool {
         &COUNTS[self as usize]
     }
 
-    fn slabs(self) -> std::sync::MutexGuard<'static, Slabs<ID3D12Heap>> {
+    fn slabs(self) -> std::sync::MutexGuard<'static, Slabs<Slab>> {
         SLABS[self as usize].lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -165,7 +183,39 @@ impl Pool {
             Pool::Shared => crate::ahead::Job::SharedCopiesHeap,
             Pool::CardLarge => crate::ahead::Job::LargeCopiesHeap,
             Pool::SharedLarge => crate::ahead::Job::SharedLargeCopiesHeap,
+            Pool::MappedCard => crate::ahead::Job::MappedCopiesHeap,
+            Pool::MappedCardLarge => crate::ahead::Job::MappedLargeCopiesHeap,
         }
+    }
+}
+
+/// A heap copies are placed in.
+#[derive(Clone)]
+pub(crate) struct Slab {
+    pub(crate) heap: ID3D12Heap,
+    /// Of a heap in card memory the CPU maps ([`Pool::MappedCard`],
+    /// [`Pool::MappedCardLarge`]): a buffer over the whole heap, mapped for
+    /// its life, and where the CPU maps the heap's first byte
+    /// (write-combined: written, never read).
+    pub(crate) span: Option<(ID3D12Resource, usize)>,
+}
+
+impl Slab {
+    /// `resource`, placed in this heap, holds it (through the mapped buffer
+    /// over it, where there is one, so the mapping lasts as long) until the
+    /// host destroys it. `false` where it cannot be made to: the caller lets
+    /// the resource go and makes the copy on its own.
+    pub(crate) fn hold(&self, resource: &ID3D12Resource) -> bool {
+        match &self.span {
+            // SAFETY: a plain call on a live object, as in [`hold`].
+            Some((span, _)) => unsafe { resource.SetPrivateDataInterface(&KEY, span) }.is_ok(),
+            None => hold(resource, &self.heap),
+        }
+    }
+
+    /// Where the CPU maps byte `offset` of the heap, if it is mapped.
+    pub(crate) fn mapped(&self, offset: u64) -> Option<*mut u8> {
+        self.span.as_ref().map(|&(_, base)| (base + offset as usize) as *mut u8)
     }
 }
 
@@ -405,11 +455,13 @@ impl<H: Clone> Slabs<H> {
 }
 
 /// By [`Pool`].
-static SLABS: [Mutex<Slabs<ID3D12Heap>>; POOLS] = [
+static SLABS: [Mutex<Slabs<Slab>>; POOLS] = [
     Mutex::new(Slabs::new(&COUNTS[Pool::Card as usize], SMALL)),
     Mutex::new(Slabs::new(&COUNTS[Pool::Shared as usize], SMALL)),
     Mutex::new(Slabs::new(&COUNTS[Pool::CardLarge as usize], LARGE)),
     Mutex::new(Slabs::new(&COUNTS[Pool::SharedLarge as usize], LARGE)),
+    Mutex::new(Slabs::new(&COUNTS[Pool::MappedCard as usize], SMALL)),
+    Mutex::new(Slabs::new(&COUNTS[Pool::MappedCardLarge as usize], LARGE)),
 ];
 
 /// A heap and an offset in it, never placed before, for a buffer of
@@ -419,7 +471,7 @@ static SLABS: [Mutex<Slabs<ID3D12Heap>>; POOLS] = [
 /// Only an owned copy's heap is ever made on the thread that places it (with
 /// no thread of `crate::ahead`, as before it): without that thread the
 /// copies of the other kinds are committed.
-pub(crate) fn place(size: u64, kind: CopyKind) -> Option<(ID3D12Heap, u64, Placed)> {
+pub(crate) fn place(size: u64, kind: CopyKind) -> Option<(Slab, u64, Placed)> {
     let ahead = crate::ahead::running();
     if !ahead && kind != CopyKind::Owned {
         return None;
@@ -504,6 +556,18 @@ pub(crate) fn make_shared_large_ahead() -> crate::ahead::Step {
     make_ahead_in(Pool::SharedLarge)
 }
 
+/// `crate::ahead`'s job `MappedCopiesHeap`: the next heap for buffer
+/// objects' copies, in card memory the CPU maps.
+pub(crate) fn make_mapped_ahead() -> crate::ahead::Step {
+    make_ahead_in(Pool::MappedCard)
+}
+
+/// `crate::ahead`'s job `MappedLargeCopiesHeap`: the next heap for buffer
+/// objects' copies over [`LARGEST`], in card memory the CPU maps.
+pub(crate) fn make_mapped_large_ahead() -> crate::ahead::Step {
+    make_ahead_in(Pool::MappedCardLarge)
+}
+
 /// The next heap of `pool`, made ahead and installed as `next`, if one is
 /// still wanted and may be made.
 ///
@@ -569,11 +633,17 @@ fn make_ahead_in(pool: Pool) -> crate::ahead::Step {
 /// A heap of `pool`, made zeroed (no flag asks the host to leave it as it
 /// was), in the memory and at the residency priority of the committed
 /// buffers its copies were (`Host::uav_buffer`, `Host::shared_buffer`).
-fn make(pool: Pool) -> Option<ID3D12Heap> {
+/// Of a pool in card memory the CPU maps, with the buffer over it mapped
+/// ([`Slab::span`]).
+fn make(pool: Pool) -> Option<Slab> {
     let host = crate::host::host()?;
     let (properties, priority) = match pool {
         Pool::Card | Pool::CardLarge => (
             D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            crate::residency::Priority::Elevated,
+        ),
+        Pool::MappedCard | Pool::MappedCardLarge => (
+            D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
             crate::residency::Priority::Elevated,
         ),
         Pool::Shared | Pool::SharedLarge => (
@@ -597,7 +667,17 @@ fn make(pool: Pool) -> Option<ID3D12Heap> {
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
     let heap = made.ok().and(heap)?;
     crate::residency::set_heap(&host.device, &heap, priority);
-    Some(heap)
+    if !matches!(pool, Pool::MappedCard | Pool::MappedCardLarge) {
+        return Some(Slab { heap, span: None });
+    }
+    let span = host.uav_buffer_from(&heap, 0, pool.shape().heap)?;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: a buffer over a heap the CPU maps, mapped for its life; nothing read.
+    let mapped = unsafe { span.Map(0, Some(&D3D12_RANGE::default()), Some(&mut data)) };
+    if mapped.is_err() || data.is_null() {
+        return None;
+    }
+    Some(Slab { heap, span: Some((span, data as usize)) })
 }
 
 /// The private data under which a placed copy holds its heap ([`hold`]).
