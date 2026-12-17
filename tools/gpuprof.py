@@ -1,4 +1,5 @@
-"""Reads the pass profiler's files (perf-<date>-<time>.gpu.bin, crates/larp-gpu/src/gpuprof.rs).
+"""Reads the profiler's files: the passes' (perf-<date>-<time>.gpu.bin, crates/larp-gpu/src/gpuprof.rs) and the
+card's counters' (perf-<date>-<time>.hw.bin, crates/larp-gpu/src/nvperf.rs).
 
   python -I tools/gpuprof.py summary <session.gpu.bin>
       The session's passes by the card's time, and the card's busy and idle time per frame.
@@ -7,6 +8,12 @@
       Pass by pass, where the card's time changed between two sessions. Writes <new>.gpu.compare.json.
   python -I tools/gpuprof.py late <session.gpu.bin>
       The late frames: which passes took more than their session mean.
+  python -I tools/gpuprof.py counters <session.hw.bin>
+      The card's units by how near their peak they ran (the unit nearest it limits the card), what the card
+      worked on, and every value sampled. Writes <session>.hw.values.csv and <session>.hw.summary.json, and,
+      where the session's .gpu.bin is beside it, <session>.hw.frames.csv: the headline per frame.
+  python -I tools/gpuprof.py counters-compare <base.hw.bin> <new.hw.bin>
+      Value by value, where the card's counters changed between two sessions. Writes <new>.hw.compare.json.
 
 Times are ms. A pass's time per frame is its time over all the session's frames, the ones it did not run in too.
 """
@@ -204,8 +211,150 @@ def late(path):
                 print(f"    {name[:56]:<56} {ms:7.2f} ms ({delta:+.2f} over its mean)")
 
 
+# The card's units, and the values of the first turn that say how near its peak each ran: the largest of a unit's
+# is the unit's (NVIDIA's "peak performance percentage" method; the lists follow the SDK's Top-Level Triage).
+PEAK = ".avg.pct_of_peak_sustained_elapsed"
+UNITS = {
+    "shader cores (SM)": ["sm__inst_executed_realtime", "sm__inst_executed_pipe_aluheavy_realtime", "sm__inst_executed_pipe_fma_realtime", "sm__pipe_fma_cycles_active_realtime", "sm__inst_executed_pipe_fmaheavy_realtime", "sm__inst_executed_pipe_xu_realtime"],
+    "texture units and L1 (L1TEX)": ["l1tex__data_pipe_tex_wavefronts", "l1tex__data_pipe_lsu_wavefronts", "l1tex__f_wavefronts_realtime"],
+    "L2 cache (LTS)": ["lts__t_sectors_realtime"],
+    "video memory (DRAM)": ["dram__bytes"],
+    "PCIe": ["pcie__throughput"],
+    "ray tracing cores (RTCORE)": ["rtcore__cycles_executed"],
+    "raster and output": ["raster__throughput_realtime", "prop__throughput", "zrop__throughput", "crop__throughput"],
+}
+WORK = {
+    "drawing (3D)": "fe__cycles_active_queue_sync_subchannel_3d",
+    "compute, the drawing queue's": "gr__compute_cycles_active_queue_sync",
+    "compute, the other queue's": "gr__compute_cycles_active_queue_async",
+    "copies": "gpu__engine_cycles_active_any_syncce",
+    "front end waiting for the pipeline to drain": "fe__cycles_stalled_cmd_wfi_queue_sync",
+}
+
+
+def read_counters(path):
+    """The session's samples per turn: (start, end, values) on the card's clock (ns)."""
+    data = Path(path).read_bytes()
+    if data[:8] != b"LARPHW01":
+        sys.exit(f"{path}: not a counters file")
+    interval, count = struct.unpack_from("<II", data, 8)
+    at, names = 16, []
+    for _ in range(count):
+        (size,) = struct.unpack_from("<H", data, at)
+        names.append(data[at + 2 : at + 2 + size].decode("utf-8", "replace"))
+        at += 2 + size
+    (count,) = struct.unpack_from("<I", data, at)
+    at, turns = at + 4, []
+    for _ in range(count):
+        (size,) = struct.unpack_from("<I", data, at)
+        turns.append(struct.unpack_from(f"<{size}I", data, at + 4))
+        at += 4 + 4 * size
+    layouts = [struct.Struct(f"<HQQ{len(t)}f") for t in turns]
+    session = {"path": str(path), "interval_ns": interval, "names": names, "turns": turns, "clock": [], "samples": [[] for _ in turns]}
+    while at + 5 <= len(data):
+        kind, size = struct.unpack_from("<BI", data, at)
+        at += 5
+        if at + size > len(data):
+            break  # the session ended in the middle of a record
+        if kind == 1:
+            session["clock"].append(struct.unpack_from("<dQ", data, at))
+        elif kind == 2:
+            (turn,) = struct.unpack_from("<H", data, at)
+            record = layouts[turn].unpack_from(data, at)
+            session["samples"][turn].append((record[1], record[2], record[3:]))
+        at += size
+    return session
+
+
+def values_of(session):
+    """Every value over the session: the samples it was in, its mean, 95th percentile and most."""
+    rows = []
+    for turn, numbers in enumerate(session["turns"]):
+        samples = session["samples"][turn]
+        for place, number in enumerate(numbers):
+            column = [v[2][place] for v in samples if not math.isnan(v[2][place])]
+            if column:
+                rows.append({"value": session["names"][number], "turn": turn, "samples": len(column), "mean": sum(column) / len(column), "p95": percentile(column, 0.95), "max": max(column)})
+    return rows
+
+
+def headline_of(session):
+    """Per sample of the first turn: how near its peak each unit ran, and what the card worked on (percent)."""
+    place = {session["names"][number]: at for at, number in enumerate(session["turns"][0])}
+    units = {unit: [place[m + PEAK] for m in members if m + PEAK in place] for unit, members in UNITS.items()}
+    work = {what: place[m + PEAK] for what, m in WORK.items() if m + PEAK in place}
+    hit = place.get("lts__average_t_sector_hit_rate_realtime.ratio")
+    rows = []
+    for start, end, v in session["samples"][0]:
+        row = {"start": start, "end": end}
+        row.update({unit: max((v[at] for at in ats), default=0.0) for unit, ats in units.items()})
+        row["limiter"] = max(units, key=lambda unit: row[unit])
+        row.update({what: v[at] for what, at in work.items()})
+        row["L2 hit rate"] = 100.0 * v[hit] if hit is not None else math.nan
+        rows.append(row)
+    return rows
+
+
+def counters_summary(session):
+    head = headline_of(session)
+    n = max(len(head), 1)
+    out = {"samples": len(head), "interval_ms": session["interval_ns"] / 1e6, "turns": len(session["turns"]), "values": len(session["names"]), "units": {}, "work": {}}
+    for unit in UNITS:
+        column = [r[unit] for r in head]
+        out["units"][unit] = {"mean_pct_of_peak": sum(column) / n, "p95_pct_of_peak": percentile(column, 0.95), "limits_in_share_of_samples": sum(r["limiter"] == unit for r in head) / n}
+    for what in list(WORK) + ["L2 hit rate"]:
+        column = [r[what] for r in head if what in r and not math.isnan(r[what])]
+        out["work"][what] = sum(column) / max(len(column), 1)
+    return out, head
+
+
+def counters(path):
+    session = read_counters(path)
+    out, head = counters_summary(session)
+    rows = values_of(session)
+    print(f"{out['samples']} samples of the headline every {out['interval_ms']:g} ms; {len(rows)} of {out['values']} values read over {out['turns']} turns\n")
+    print(f"{'unit':<32} {'mean':>7} {'p95':>7}   limits the card in")
+    for unit, u in sorted(out["units"].items(), key=lambda x: -x[1]["mean_pct_of_peak"]):
+        print(f"{unit:<32} {u['mean_pct_of_peak']:6.1f}% {u['p95_pct_of_peak']:6.1f}%   {100 * u['limits_in_share_of_samples']:5.1f}% of samples")
+    print("\n(percent of the unit's peak; under 60% everywhere means the card waited or its work was badly shaped)\n")
+    for what, mean in out["work"].items():
+        print(f"{what:<44} {mean:6.1f}%")
+    base = str(path)[: -len(".hw.bin")] if str(path).endswith(".hw.bin") else str(path)
+    write_csv(base + ".hw.values.csv", sorted(rows, key=lambda r: r["value"]))
+    Path(base + ".hw.summary.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
+    # The headline per frame, where the passes' file gives the frames and the clock records place them.
+    if Path(base + ".gpu.bin").exists() and session["clock"] and head:
+        frames = read(base + ".gpu.bin")["frames"]
+        at_s, card_ns = session["clock"][0]
+        keys = [k for k in head[0] if k not in ("start", "end", "limiter")]
+        per_frame, sample = [], 0
+        for f in frames:
+            begin, end = f["t_s"] - f["frame_ms"] / 1e3, f["t_s"]
+            inside = []
+            while sample < len(head) and at_s + (head[sample]["end"] - card_ns) / 1e9 <= end:
+                if at_s + (head[sample]["end"] - card_ns) / 1e9 > begin:
+                    inside.append(head[sample])
+                sample += 1
+            row = {"frame": f["frame"], "t_s": f["t_s"], "frame_ms": f["frame_ms"], "samples": len(inside)}
+            row.update({k: (sum(r[k] for r in inside) / len(inside) if inside else "") for k in keys})
+            row["limiter"] = max(UNITS, key=lambda unit: row[unit]) if inside else ""
+            per_frame.append(row)
+        write_csv(base + ".hw.frames.csv", per_frame)
+
+
+def counters_compare(base_path, new_path):
+    base, new = ({r["value"]: r for r in values_of(read_counters(p))} for p in (base_path, new_path))
+    rows = [{"value": v, "base": base[v]["mean"], "new": new[v]["mean"], "delta": new[v]["mean"] - base[v]["mean"]} for v in base if v in new]
+    shares = sorted((r for r in rows if r["value"].endswith(PEAK) or r["value"].endswith(".ratio")), key=lambda r: -abs(r["delta"]))
+    print(f"{'value (percent of peak, or a ratio)':<84} {'base':>9} {'new':>9} {'delta':>9}")
+    for r in shares[:60]:
+        print(f"{r['value'][:84]:<84} {r['base']:9.3f} {r['new']:9.3f} {r['delta']:+9.3f}")
+    out = str(new_path)[: -len(".hw.bin")] if str(new_path).endswith(".hw.bin") else str(new_path)
+    Path(out + ".hw.compare.json").write_text(json.dumps({"base": str(base_path), "new": str(new_path), "values": rows}, indent=1), encoding="utf-8")
+
+
 if __name__ == "__main__":
-    commands = {"summary": (summary, 1), "compare": (compare, 2), "late": (late, 1)}
+    commands = {"summary": (summary, 1), "compare": (compare, 2), "late": (late, 1), "counters": (counters, 1), "counters-compare": (counters_compare, 2)}
     if len(sys.argv) < 2 or sys.argv[1] not in commands or len(sys.argv) != 2 + commands[sys.argv[1]][1]:
         sys.exit(__doc__)
     commands[sys.argv[1]][0](*sys.argv[2:])
