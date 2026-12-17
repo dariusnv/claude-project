@@ -364,6 +364,24 @@ fn uav_fenced_barriers(
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    EARLY_OFF.set(false);
+    let out = lower_once(parts);
+    // A mesh program the early output stores keep from translating goes without them.
+    if out.is_err() && parts.native.stage == HwStage::Ms {
+        EARLY_OFF.set(true);
+        let again = lower_once(parts);
+        EARLY_OFF.set(false);
+        return again;
+    }
+    out
+}
+
+thread_local! {
+    /// [`Lower::plan_early_outputs`] plans nothing ([`lower`]'s second try).
+    static EARLY_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn lower_once(parts: &Parts) -> Result<Lowered, ShaderError> {
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
@@ -780,6 +798,36 @@ struct MeshCone {
     leaves: Vec<Value>,
 }
 
+/// One output store of an export ([`Lower::export_stores`]).
+#[derive(Debug, Clone, Copy)]
+struct OutStore {
+    /// Output element and its column.
+    id: usize,
+    col: u8,
+    value: Value,
+    /// Which half of an f16 pair (16-bit outputs), else `None`.
+    half: Option<bool>,
+    /// The export's channel.
+    ch: u8,
+}
+
+/// Mesh output channels stored where their values are made ([`Lower::plan_early_outputs`]).
+#[derive(Debug, Default)]
+struct EarlyOutputs {
+    /// Per making point `(block, instruction)` (instruction [`EARLY_ENTRY`]: the program's
+    /// start): the (export site, channel, value) stored there.
+    at: HashMap<(usize, usize), Vec<(Site, u8, Value)>>,
+    /// Per export site: the channels it no longer stores.
+    moved: HashMap<Site, u8>,
+    /// Making points met inside a span: stored when it closes.
+    waiting: Vec<(usize, usize)>,
+    /// A store at a span's close that failed.
+    failed: Option<Why>,
+}
+
+/// [`EarlyOutputs::at`]: the program's start.
+const EARLY_ENTRY: usize = usize::MAX;
+
 /// Verified deferred `SetMeshOutputCounts` plan for a mesh shader (M1).
 #[derive(Debug, Clone)]
 struct MeshAllocPlan {
@@ -888,6 +936,8 @@ struct Lower<'a> {
     mesh_alloc: Option<MeshAllocPlan>,
     /// Mesh: dynamic `(out_v, out_p)` passed to `setMeshOutputCounts`, dominating all exports.
     mesh_counts: Option<(V, V)>,
+    /// Mesh: output channels stored where their values are made.
+    early: EarlyOutputs,
     /// `v_mbcnt_lo_u32_b32(-1, 0)` results, and whether their mask was all lanes as a
     /// constant: a `v_mbcnt_hi_u32_b32(-1, ...)` of one is the lane itself.
     mbcnt_lo_all: HashMap<V, bool>,
@@ -5805,6 +5855,7 @@ impl<'a> Lower<'a> {
             flat: None,
             mesh_alloc,
             mesh_counts: None,
+            early: EarlyOutputs::default(),
             mbcnt_lo_all: HashMap::new(),
             no_barrier,
             half_outputs: &fixed.half_outputs,
@@ -6494,6 +6545,7 @@ impl<'a> Lower<'a> {
                 self.mesh_prologue(mesh);
                 self.block[order[0]] = Some(self.cur);
             }
+            self.early = self.plan_early_outputs(&order);
         }
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
@@ -6540,6 +6592,9 @@ impl<'a> Lower<'a> {
                     self.lds_meeting();
                 }
             }
+            if b == 0 {
+                self.early_after(0, EARLY_ENTRY)?;
+            }
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
@@ -6555,6 +6610,7 @@ impl<'a> Lower<'a> {
                         .map_err(|w| unsupported(offset, w))?;
                 }
                 self.inst(b, i)?;
+                self.early_after(b, i)?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.close_span();
@@ -6568,6 +6624,9 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             self.close_span();
+            if let Some(why) = self.early.failed.take() {
+                return Err(unsupported(0, why));
+            }
             if self
                 .mesh_alloc
                 .as_ref()
@@ -8890,6 +8949,11 @@ impl<'a> Lower<'a> {
             self.vals.insert(v, val);
             // (a float made of it inside the span is not there on the other way)
             self.floats.remove(&v);
+        }
+        for at in std::mem::take(&mut self.early.waiting) {
+            if let Err(why) = self.early_stores_at(at) {
+                self.early.failed.get_or_insert(why);
+            }
         }
     }
 
@@ -17302,10 +17366,48 @@ impl<'a> Lower<'a> {
         if mesh && e.target == Target::Primitive {
             return self.emit_indices(e, guard);
         }
-        // (output element, channel) per exported channel
-        let mut stores = Vec::new();
+        let mut stores = self.export_stores(e)?;
+        // (channels already stored where their values were made, [`Self::plan_early_outputs`])
+        let early = self.early.moved.get(&(b, i)).copied().unwrap_or(0);
+        stores.retain(|s| early >> s.ch & 1 == 0);
+        // A mesh lane writes its own vertex or primitive, where it exports.
+        let at = if mesh {
+            // (the lane's index is made before the guard's blocks)
+            self.mesh_thread();
+            let limit = self.s.mesh.map_or(0, |m| m.max_vertices);
+            let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
+            if limit > 0 && threads > limit {
+                return Err("more mesh lanes than vertices");
+            }
+            // With the program's own counts ([`Self::emit_mesh_alloc`]), the lanes past
+            // its vertex count write nothing.
+            let guard = match self.mesh_counts {
+                Some((out_v, _)) => {
+                    let flat = self.mesh_thread();
+                    let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, out_v);
+                    match guard {
+                        Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                        None => Some(in_bounds),
+                    }
+                }
+                None => guard,
+            };
+            self.begin_guarded(guard)
+        } else {
+            None
+        };
+        self.store_outputs(stores, mesh)?;
+        self.end_guarded(at, &[]);
+        Ok(())
+    }
+
+    /// The stores export `e` makes: (output element, column, value, which half of an f16
+    /// pair, channel) per exported channel.
+    fn export_stores(&self, e: &Export) -> Result<Vec<OutStore>, Why> {
         let outputs = &self.s.outputs;
         let by_kind = |kind: u8| outputs.iter().position(|o| o.kind == kind);
+        // (output element, channel) per exported channel
+        let mut stores: Vec<OutStore> = Vec::new();
         // 16-bit vertex outputs: the halves each dword carries, as (output
         // element, channel, high half) per channel.
         let halves = match e.target {
@@ -17337,7 +17439,7 @@ impl<'a> Lower<'a> {
                     });
                     if let Some(id) = found {
                         let col = src.expect("found").1 - outputs[id].col;
-                        stores.push((id, col, value, Some(high)));
+                        stores.push(OutStore { id, col, value, half: Some(high), ch });
                     }
                 }
             }
@@ -17399,40 +17501,20 @@ impl<'a> Lower<'a> {
                 Target::Primitive => return Err("a primitive export"),
             };
             if let Some((id, col)) = found {
-                stores.push((id, col, value, None));
+                stores.push(OutStore { id, col, value, half: None, ch });
             }
         }
-        if stores.iter().any(|s| s.3.is_none() && self.s.outputs[s.0].half) {
+        if stores.iter().any(|s| s.half.is_none() && self.s.outputs[s.id].half) {
             return Err("a 16-bit output the stage data does not mark");
         }
-        // A mesh lane writes its own vertex or primitive, where it exports.
-        let at = if mesh {
-            // (the lane's index is made before the guard's blocks)
-            self.mesh_thread();
-            let limit = self.s.mesh.map_or(0, |m| m.max_vertices);
-            let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            if limit > 0 && threads > limit {
-                return Err("more mesh lanes than vertices");
-            }
-            // With the program's own counts ([`Self::emit_mesh_alloc`]), the lanes past
-            // its vertex count write nothing.
-            let guard = match self.mesh_counts {
-                Some((out_v, _)) => {
-                    let flat = self.mesh_thread();
-                    let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, out_v);
-                    match guard {
-                        Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
-                        None => Some(in_bounds),
-                    }
-                }
-                None => guard,
-            };
-            self.begin_guarded(guard)
-        } else {
-            None
-        };
+        Ok(stores)
+    }
+
+    /// Emits `stores` ([`Self::export_stores`]) in the current block, a mesh lane's at its
+    /// own vertex.
+    fn store_outputs(&mut self, stores: Vec<OutStore>, mesh: bool) -> Result<(), Why> {
         let (name, opcode) = if mesh { ("storeVertexOutput", 171) } else { ("storeOutput", 5) };
-        for (id, col, value, half) in stores {
+        for OutStore { id, col, value, half, .. } in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
                 // An f16 half, declared a 32-bit float on the host.
@@ -17491,7 +17573,192 @@ impl<'a> Lower<'a> {
                 &args,
             );
         }
-        self.end_guarded(at, &[]);
+        Ok(())
+    }
+
+    /// Mesh: the output channels to store where their values are made rather than at the
+    /// export, so the values need not stay live to the end of the program (after Kelvaroq's
+    /// `early_outputs.rs`). A channel goes when its output column has no other writer, and
+    /// every value that reaches the export through joins is made at a known point (or is
+    /// a program input) that comes before the export, outside a wave section, in a block
+    /// the program translates, and after the output counts. Each making point stores its
+    /// value; on every way to the export the last one is the exported value. No exports
+    /// of f16 pairs or compressed ones.
+    fn plan_early_outputs(&self, order: &[usize]) -> EarlyOutputs {
+        let none = EarlyOutputs::default();
+        let Some(mesh) = self.s.mesh else { return none };
+        if EARLY_OFF.get() {
+            return none;
+        }
+        let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
+        if mesh.max_vertices > 0 && threads > mesh.max_vertices {
+            return none;
+        }
+        let p = self.x.p;
+        let mut sites: Vec<Site> = self.exports.keys().copied().collect();
+        sites.sort_unstable();
+        let mut stores: Vec<(Site, Vec<OutStore>)> = Vec::new();
+        let mut writers: HashMap<(usize, u8), u32> = HashMap::new();
+        for &site in &sites {
+            let e = self.exports[&site];
+            if self.block[site.0].is_none() || e.target == Target::Primitive {
+                continue;
+            }
+            if e.compressed {
+                return none;
+            }
+            let Ok(list) = self.export_stores(e) else {
+                return none;
+            };
+            for st in &list {
+                *writers.entry((st.id, st.col)).or_default() += 1;
+            }
+            let halves = matches!(e.target, Target::Param { row, .. } if self.half_outputs.contains_key(&row));
+            if !halves && matches!(e.target, Target::Param { .. } | Target::Position(_)) {
+                stores.push((site, list));
+            }
+        }
+        let mut made: HashMap<Value, (usize, usize)> = HashMap::new();
+        for (b, blk) in p.blocks.iter().enumerate() {
+            for (i, inst) in blk.insts.iter().enumerate() {
+                for &(_, w) in &inst.writes {
+                    made.insert(w, (b, i));
+                }
+            }
+        }
+        let inputs: HashSet<Value> = p.inputs.iter().map(|i| i.1).collect();
+        // After the counts: with the program's own counts, in the block that sets them at or
+        // past that point, or in one it dominates.
+        let mut index = vec![usize::MAX; p.blocks.len()];
+        for (n, &b) in order.iter().enumerate() {
+            index[b] = n;
+        }
+        let idom = crate::ir::idoms(&p.blocks, order, &index);
+        let dominates = |a: usize, mut b: usize| loop {
+            if b == a {
+                return true;
+            }
+            if idom[b] == b || idom[b] == usize::MAX {
+                return false;
+            }
+            b = idom[b];
+        };
+        let after_counts = |(b, i): (usize, usize)| match self.mesh_alloc.as_ref().map(|plan| plan.alloc_at) {
+            None => true,
+            Some(_) if i == EARLY_ENTRY => false,
+            Some((ab, Some(ai))) => (b == ab && i >= ai) || (b != ab && dominates(ab, b)),
+            Some((ab, None)) => b != ab && dominates(ab, b),
+        };
+        let mut plan = EarlyOutputs::default();
+        for (site, list) in &stores {
+            let e = self.exports[site];
+            let (eb, ei) = *site;
+            let mut later = vec![false; p.blocks.len()];
+            let mut work: Vec<usize> = p.blocks[eb].exit.successors().to_vec();
+            while let Some(x) = work.pop() {
+                if !std::mem::replace(&mut later[x], true) {
+                    work.extend(p.blocks[x].exit.successors());
+                }
+            }
+            let before = |&(b, i): &(usize, usize)| i == EARLY_ENTRY || !later[b] && (b != eb || i < ei);
+            for ch in 0..4u8 {
+                let Some(v) = e.values[usize::from(ch)] else { continue };
+                let mut places = list.iter().filter(|st| st.ch == ch).peekable();
+                if places.peek().is_none() || places.any(|st| writers[&(st.id, st.col)] != 1) {
+                    continue;
+                }
+                let Some(makings) = self.makings(v, &made, &inputs) else { continue };
+                if makings.is_empty()
+                    || makings.iter().any(|&(at, w)| {
+                        !before(&at)
+                            || self.bad.contains_key(&w)
+                            || self.block[at.0].is_none()
+                            || self.in_section(at)
+                            || !after_counts(at)
+                    })
+                {
+                    continue;
+                }
+                for (at, w) in makings {
+                    plan.at.entry(at).or_default().push((*site, ch, w));
+                }
+                *plan.moved.entry(*site).or_default() |= 1 << ch;
+            }
+        }
+        plan
+    }
+
+    /// The values that reach `v` through joins, each with where it is made, or `None` if
+    /// one is made nowhere known.
+    fn makings(
+        &self,
+        v: Value,
+        made: &HashMap<Value, (usize, usize)>,
+        inputs: &HashSet<Value>,
+    ) -> Option<Vec<((usize, usize), Value)>> {
+        let p = self.x.p;
+        let (mut work, mut seen, mut out) = (vec![v], HashSet::new(), Vec::new());
+        while let Some(x) = work.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if let Some(&(b, k)) = self.phi_at.get(&x) {
+                work.extend(p.blocks[b].phis[k].args.iter().copied());
+            } else if let Some(&at) = made.get(&x) {
+                out.push((at, x));
+            } else if inputs.contains(&x) {
+                out.push(((0, EARLY_ENTRY), x));
+            } else {
+                return None;
+            }
+        }
+        out.sort_unstable_by_key(|&((b, i), _)| (b, i));
+        Some(out)
+    }
+
+    /// Whether instruction `i` of block `b` is inside a wave section (after its start).
+    fn in_section(&self, (b, i): (usize, usize)) -> bool {
+        i != EARLY_ENTRY && self.sections.get(&b).is_some_and(|of| of.iter().any(|(&start, s)| start < i && i < s.end))
+    }
+
+    /// After instruction `i` of block `b` (or the program's start): the early output
+    /// stores made there, or once the open span closes.
+    fn early_after(&mut self, b: usize, i: usize) -> Result<(), Stop> {
+        if !self.early.at.contains_key(&(b, i)) {
+            return Ok(());
+        }
+        if self.span.is_some() {
+            self.early.waiting.push((b, i));
+            return Ok(());
+        }
+        self.early_stores_at((b, i)).map_err(|why| unsupported(0, why))
+    }
+
+    /// The early output stores of making point `at`, under the vertex count when the
+    /// program sets its own.
+    fn early_stores_at(&mut self, at: (usize, usize)) -> Result<(), Why> {
+        let Some(list) = self.early.at.get(&at).cloned() else {
+            return Ok(());
+        };
+        let mut stores = Vec::new();
+        for (site, ch, value) in list {
+            let e = self.exports[&site];
+            for st in self.export_stores(e)? {
+                if st.ch == ch {
+                    stores.push(OutStore { value, ..st });
+                }
+            }
+        }
+        let guard = match self.mesh_counts {
+            Some((out_v, _)) => {
+                let flat = self.mesh_thread();
+                Some(self.s.m.cmp(self.cur, pred::IULT, flat, out_v))
+            }
+            None => None,
+        };
+        let g = self.begin_guarded(guard);
+        self.store_outputs(stores, true)?;
+        self.end_guarded(g, &[]);
         Ok(())
     }
 
