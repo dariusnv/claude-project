@@ -137,10 +137,6 @@ impl<H> Heap<H> {
 struct Pool<H = ID3D12Heap> {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap<H>>>,
-    /// When the host last refused a heap of this kind: none more is made
-    /// until [`REFUSE_COOLDOWN`] has passed or a heap of the kind was
-    /// released ([`put_back`]).
-    refused_at: Option<std::time::Instant>,
     /// Upload memory's: the most heaps in use at once of late.
     most: Most,
 }
@@ -176,15 +172,7 @@ impl Most {
     }
 }
 
-/// How long a kind's heaps are not tried again after the host refused one.
-const REFUSE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
-
 impl<H> Pool<H> {
-    /// Whether the host refused a heap of this kind within [`REFUSE_COOLDOWN`].
-    fn refused(&self) -> bool {
-        self.refused_at.is_some_and(|at| at.elapsed() < REFUSE_COOLDOWN)
-    }
-
     /// The heaps that hold a piece.
     fn busy(&self) -> usize {
         self.heaps.iter().flatten().filter(|h| !h.empty()).count()
@@ -204,13 +192,13 @@ impl<H> Pool<H> {
 
 impl<H> Default for Pool<H> {
     fn default() -> Self {
-        Self { heaps: Vec::new(), refused_at: None, most: Most::new() }
+        Self { heaps: Vec::new(), most: Most::new() }
     }
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool<ID3D12Heap> {}
 
-static POOLS: [Mutex<Pool>; 4] = [const { Mutex::new(Pool { heaps: Vec::new(), refused_at: None, most: Most::new() }) }; 4];
+static POOLS: [Mutex<Pool>; 4] = [const { Mutex::new(Pool { heaps: Vec::new(), most: Most::new() }) }; 4];
 
 /// Serializes slow-path `CreateHeap(128 MiB)` per heap kind so concurrent
 /// callers that miss the fast path wait and re-check the newly installed
@@ -258,10 +246,8 @@ fn pool(kind: usize) -> std::sync::MutexGuard<'static, Pool> {
     POOLS[kind].lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A heap of `kind` made; `None` where the host refuses. With
-/// `latch`, the kind is committed for a while ([`refuse`]); a heap made ahead does not latch: its
-/// failure stops nothing but itself.
-fn create(device: &ID3D12Device, kind: Kind, latch: bool) -> Option<ID3D12Heap> {
+/// A heap of `kind` made; `None` where the host refuses.
+fn create(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
@@ -291,24 +277,13 @@ fn create(device: &ID3D12Device, kind: Kind, latch: bool) -> Option<ID3D12Heap> 
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
-        refuse(&mut pool(kind as usize), latch);
-        return None;
-    };
+    let heap = made.ok().and(heap)?;
     crate::residency::set_heap(
         device,
         &heap,
         if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     Some(heap)
-}
-
-/// A heap of `kind` the host refused to make: with `latch`, the kind is committed for
-/// [`REFUSE_COOLDOWN`] or until one of its heaps is released; without, nothing.
-fn refuse(pool: &mut Pool, latch: bool) {
-    if latch {
-        pool.refused_at = Some(std::time::Instant::now());
-    }
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
@@ -331,7 +306,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64, may_make: bool) -> Option<(
             took(kind, &mut pool);
             return Some(hit);
         }
-        if pool.refused() || !may_make {
+        if !may_make {
             return None;
         }
     }
@@ -342,11 +317,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64, may_make: bool) -> Option<(
             took(kind, &mut pool);
             return Some(hit);
         }
-        if pool.refused() || !may_make {
+        if !may_make {
             return None;
         }
     }
-    let heap = create(device, kind, true)?;
+    let heap = create(device, kind)?;
     let mut free = BTreeMap::new();
     if HEAP > len {
         free.insert(len, HEAP - len);
@@ -405,21 +380,21 @@ fn reserve_ahead(kind: Kind, pool: &Pool) {
         Kind::Card => crate::ahead::Job::CardHeap,
         _ => return,
     };
-    if pool.refused() || has_room(pool) {
+    if has_room(pool) {
         return;
     }
     crate::ahead::want(job);
 }
 
 /// `crate::ahead`'s job: a heap of the card's memory made ahead and installed empty, if still
-/// needed: none while a heap has a piece of `MOST` bytes free (one was given back meanwhile) or
-/// the kind is refused. While the card's use with one more heap would pass the layer's target
+/// needed: none while a heap has a piece of `MOST` bytes free (one was given back meanwhile).
+/// While the card's use with one more heap would pass the layer's target
 /// it waits (the buffer that finds no room makes the heap itself, as before). A failed make
-/// backs off, with no latch on the kind. So at most one heap is made that no buffer has asked
+/// backs off. So at most one heap is made that no buffer has asked
 /// for yet: 128 MiB of the card's memory, the kind's empty spare (module comment).
 pub(crate) fn make_card_ahead() -> crate::ahead::Step {
     use crate::ahead::Step;
-    let needed = |pool: &Pool| !pool.refused() && !has_room(pool);
+    let needed = |pool: &Pool| !has_room(pool);
     if !needed(&pool(Kind::Card as usize)) {
         return Step::Done;
     }
@@ -427,7 +402,7 @@ pub(crate) fn make_card_ahead() -> crate::ahead::Step {
     if crate::cardmem::figures().is_some_and(|f| f.used.saturating_add(HEAP) > f.target()) {
         return Step::Later;
     }
-    let made = crate::host::host().and_then(|host| create(&host.device, Kind::Card, false));
+    let made = crate::host::host().and_then(|host| create(&host.device, Kind::Card));
     let Some(heap) = made else { return Step::Failed };
     let surplus = {
         let mut pool = pool(Kind::Card as usize);
@@ -448,7 +423,7 @@ pub(crate) fn make_card_ahead() -> crate::ahead::Step {
 enum UploadNeed {
     /// A heap has an arena's room already (one was given back meanwhile).
     Room,
-    /// At [`AHEAD_MOST`], or the kind refused: none is made ahead.
+    /// At [`AHEAD_MOST`]: none is made ahead.
     None,
     /// One is to be made.
     Make,
@@ -457,14 +432,14 @@ enum UploadNeed {
 /// `crate::ahead`'s job: a heap of upload memory made ahead and installed empty, if still needed.
 /// An arena waiting for room (`crate::texevents`) is asked for again once there is room, and let
 /// go where none will be made; under the host's RAM floor it waits, and the next sample that
-/// finds RAM again asks again. A failed make backs off, with no latch on the kind.
+/// finds RAM again asks again. A failed make backs off.
 pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
     use crate::ahead::Step;
     let need = {
         let pool = pool(Kind::Upload as usize);
         if has_room(&pool) {
             UploadNeed::Room
-        } else if pool.refused() || pool.heaps.iter().flatten().count() >= AHEAD_MOST {
+        } else if pool.heaps.iter().flatten().count() >= AHEAD_MOST {
             UploadNeed::None
         } else {
             UploadNeed::Make
@@ -487,7 +462,7 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
     // A make that fails lets a waiting arena go (the job's retries are capped): the next
     // three-quarters cut then asks for the arena itself again, not this job, as it does while one
     // waits.
-    let made = crate::host::host().and_then(|host| create(&host.device, Kind::Upload, false));
+    let made = crate::host::host().and_then(|host| create(&host.device, Kind::Upload));
     let Some(heap) = made else {
         crate::texevents::upload_room_dropped();
         return Step::Failed;
@@ -591,10 +566,9 @@ pub(crate) fn release_one() -> crate::ahead::Step {
 /// submits ([`trim_idle`], from `host::sweep`) and whichever destroys a buffer ([`put_back`]): so
 /// the heap is handed to the thread of memory made ahead ([`hand_or_release`]; vodka v0.7.3
 /// `8ae22b02`, which hands every kind's heaps to a thread of their own, where only upload
-/// memory's were). `short`: the host refused a heap of the kind of late (or the card is over its
-/// target and the heap is card memory), so the memory is given
-/// back before the caller returns, as before, and the make allowed again finds it; upload
-/// memory's are handed over all the same, as they were.
+/// memory's were). `short`: the card is over its target and the heap is card memory, so the
+/// memory is given back before the caller returns, as before; upload memory's are handed over
+/// all the same, as they were.
 fn release(kind: usize, heap: ID3D12Heap, short: bool) {
     if short && kind != Kind::Upload as usize {
         drop(heap);
@@ -770,10 +744,7 @@ pub(crate) fn trim_idle() {
             }
             // Over the card's target, card memory comes back before the caller returns too
             // (vodka 8ae22b02 does not defer then either).
-            let short = pool.refused() || (kind == Kind::Card as usize && card_over);
-            if kind == Kind::Card as usize && !released.is_empty() {
-                pool.refused_at = None;
-            }
+            let short = kind == Kind::Card as usize && card_over;
             (released, short)
         };
         for h in released {
@@ -787,21 +758,11 @@ pub(crate) fn trim_idle() {
 /// `put_back` or periodic [`trim_idle`]); a `Kind::Card` heap it leaves empty
 /// beyond [`CARD_EMPTY_MOST`] empty ones is released at once.
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
-    let (released, short) = {
-        let mut pool = pool(kind);
-        let released = put_back_locked(&mut pool, kind, heap, at, len, std::time::Instant::now);
-        // Memory given back to the host: a heap of the kind may be made again at once.
-        let short = pool.refused();
-        if !released.is_empty() {
-            pool.refused_at = None;
-        }
-        (released, short)
-    };
-    // Over the card's target, card memory comes back before the caller returns too.
-    let short = short
-        || (kind == Kind::Card as usize
-            && !released.is_empty()
-            && crate::cardmem::figures().is_some_and(|f| f.used > f.target()));
+    let released = put_back_locked(&mut pool(kind), kind, heap, at, len, std::time::Instant::now);
+    // Over the card's target, card memory comes back before the caller returns.
+    let short = kind == Kind::Card as usize
+        && !released.is_empty()
+        && crate::cardmem::figures().is_some_and(|f| f.used > f.target());
     // Released outside the lock (the host's release of the heap waits in the
     // driver), by the thread of memory made ahead where it runs.
     for h in released {

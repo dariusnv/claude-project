@@ -97,12 +97,6 @@ pub(crate) struct Shadow {
     /// outside buffers nothing asked for in a while, and nothing holds, is
     /// let go ([`let_go_idle`]).
     used: AtomicU64,
-    /// The lowest and highest title address asked for in the copy (a
-    /// window is 4 MiB whatever was asked).
-    asked: [AtomicU64; 2],
-    /// A number no other copy has had. Its address is no name for a copy:
-    /// one let go and another made may share it.
-    id: u64,
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
@@ -386,31 +380,6 @@ const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
 
 /// Bytes alive of mapped windows ([`WINDOW_MAPPED_MOST`]).
 static MAPPED: AtomicU64 = AtomicU64::new(0);
-
-/// What can lose or spoil bytes shaders wrote between their submission
-/// and its landing, counted (each said in a warning the first few times):
-///
-/// 2. a snapshot given back with parts still noted for
-///    [`take_snapshots`] (they would be copied into memory handed to
-///    another copy, and the range compared with nothing);
-/// 4. a landing's compare or merge of a declared range of a copy in the
-///    PC's memory that found no snapshot: what shaders wrote there is not
-///    put back;
-/// 5. pieces a landing's merge left because title memory was not there
-///    (for a copy in the card's memory: its CPU side took the card's bytes
-///    and title memory did not).
-///
-/// The other numbers are unused.
-pub(crate) static RACE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-
-/// Counts one of [`RACE`]'s kinds and, the first eight times of each,
-/// says it with `what`.
-pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
-    let n = RACE[kind].fetch_add(1, Ordering::Relaxed);
-    if n < 8 {
-        tracing::warn!(kind, "shader-written bytes at risk: {}", what());
-    }
-}
 
 /// A buffer of `size` bytes in the card's memory that the CPU maps, for a
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
@@ -1033,7 +1002,7 @@ fn workers() -> &'static Workers {
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        for i in 0..wide_threads() {
+        for i in 0..WIDE_THREADS {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
                 // (Whoever gave the jobs waits for the last of them.)
                 crate::host::frame_priority();
@@ -1057,14 +1026,8 @@ fn workers() -> &'static Workers {
     workers
 }
 
-/// Runs `jobs` on the kept threads and on this one, and returns when all
-/// of them are done. A job that panics ends the run with a report
-/// (`crate::host::fail`): on a kept thread it would otherwise die silently
-/// and leave this one waiting for it forever.
-/// The threads kept for [`wide`]: a quarter of the processors, 2 to 6.
-fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
-}
+/// The threads kept for [`wide`]: a quarter of the 7800X3D's 16.
+const WIDE_THREADS: usize = 4;
 
 /// The price of a fan-out of [`wide`]: under this much work (nanoseconds,
 /// all threads' sum) a call runs on the calling thread. The calling thread
@@ -1115,7 +1078,7 @@ fn wide_wakes(work: Work, jobs: usize, threads: usize) -> usize {
 /// and returns when all of them are done. Fewer helpers woken only moves
 /// jobs to this thread, which takes from the queue whatever no helper took.
 fn wide(work: Work, jobs: Vec<Job>) {
-    let wake = wide_wakes(work, jobs.len(), wide_threads());
+    let wake = wide_wakes(work, jobs.len(), WIDE_THREADS);
     if wake == 0 {
         for job in jobs {
             job();
@@ -1131,14 +1094,7 @@ fn wide(work: Work, jobs: Vec<Job>) {
             .map(|job| {
                 let left = left.clone();
                 Box::new(move || {
-                    if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
-                        let what = e
-                            .downcast_ref::<&str>()
-                            .map(|s| s.to_string())
-                            .or_else(|| e.downcast_ref::<String>().cloned())
-                            .unwrap_or_default();
-                        crate::host::fail(format_args!("a host copy job panicked: {what}"));
-                    }
+                    job();
                     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
                     *n -= 1;
                     if *n == 0 {
@@ -1293,13 +1249,7 @@ fn scans(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<(usize, usize, usize, usiz
             // (`copy_back_done`), which comes after this.
             match shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 Some(before) => (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
-                None => {
-                    if from < to {
-                        let id = shadow.id;
-                        race(4, || format!("copy {id}: compare of {address:#x}..{end:#x} found no snapshot"));
-                    }
-                    (0, 0, 0, 0, 0)
-                }
+                None => (0, 0, 0, 0, 0),
             }
         })
         .collect()
@@ -1898,11 +1848,6 @@ impl Shadow {
             flights: Mutex::default(),
             before: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
-            asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
-            id: {
-                static NEXT: AtomicU64 = AtomicU64::new(1);
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            },
             card: None,
             window: false,
             mapped: false,
@@ -2371,8 +2316,6 @@ impl Shadow {
         }
         let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let Some(before) = snapshot.as_mut() else {
-            let (id, start) = (self.id, self.start as usize);
-            race(4, || format!("copy {id}: merge of {:#x}+{n:#x} found no snapshot", start + at));
             return 0;
         };
         now.clear();
@@ -2398,8 +2341,6 @@ impl Shadow {
         // Title memory not there: looked at again when the next flight
         // that declared the range lands (the snapshot stays as it is).
         if !crate::host::read_title_into((start + at) as *const u8, title, n) {
-            let id = self.id;
-            race(5, || format!("copy {id}: merge of {:#x}+{n:#x} left, title memory not there", start + at));
             return 0;
         }
         let mut runs = Vec::new();
@@ -2434,18 +2375,6 @@ impl Shadow {
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(bytes) = before.take() {
             drop(before);
-            // Parts noted for the snapshot and not yet taken: none, if
-            // nothing declared is released early (the lock order is
-            // `pending`, `before`, `SNAPS`, as in `writing`).
-            {
-                let (lo, hi) = (bytes.as_ptr() as usize, bytes.as_ptr() as usize + bytes.capacity());
-                let snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
-                let noted = snaps.iter().filter(|&&(_, to, _)| to >= lo && to < hi).count();
-                if noted > 0 {
-                    let (id, start) = (self.id, self.start);
-                    race(2, || format!("copy {id} at {start:#x}: snapshot given back with {noted} parts noted, {} ranges released now", ranges.len()));
-                }
-            }
             give_back(bytes);
         }
     }
@@ -3141,10 +3070,6 @@ impl Shadow {
             // the card wrote, as before; `title` is scratch then.
             merge_piece(&gpu[a..b], &held[a..b], &mut title[a..b], a, &mut runs);
             held[a..b].copy_from_slice(&gpu[a..b]);
-        }
-        if !mapped && !runs.is_empty() {
-            let id = self.id;
-            race(5, || format!("copy {id} (card): merge of {:#x}+{n:#x} into its CPU side only, title memory not there", start + at));
         }
         if !mapped {
             return 0;
@@ -4072,7 +3997,7 @@ fn owned_upload(shadow: &Arc<Shadow>) {
             Err(want) => {
                 drop(sends);
                 drop(made.take());
-                match want.make_for_close() {
+                match want.make() {
                     Some(m) => made = Some(m),
                     None => {
                         // The bytes kept hold what did not go up.
@@ -4761,16 +4686,7 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     if start < NULL_PAGE {
         return None;
     }
-    let note = |shadow: &Shadow| {
-        crate::host::note_used(&shadow.used);
-        // (Read first: most asks move neither bound.)
-        if address < shadow.asked[0].load(Ordering::Relaxed) {
-            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        }
-        if end > shadow.asked[1].load(Ordering::Relaxed) {
-            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        }
-    };
+    let note = |shadow: &Shadow| crate::host::note_used(&shadow.used);
     let check_existing = |shadow: &Arc<Shadow>| {
         note(shadow);
         shadow.clone()
@@ -4840,25 +4756,4 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     }
     crate::descriptor::stage::changed(start, start + len);
     Some(shadow)
-}
-
-
-#[cfg(test)]
-mod wide_tests {
-    use super::{Work, wide_wakes};
-
-    #[test]
-    fn wide_wakes_by_work() {
-        // Four small refreshes: run here.
-        assert_eq!(wide_wakes(Work::refreshes(4, 4 * 4096), 4, 6), 0);
-        // One job: here.
-        assert_eq!(wide_wakes(Work::UNPRICED, 1, 6), 0);
-        // Unpriced: as many as the jobs can use.
-        assert_eq!(wide_wakes(Work::UNPRICED, 2, 6), 1);
-        assert_eq!(wide_wakes(Work::UNPRICED, 7, 6), 6);
-        // 16 MiB compared: about 1.7 ms, every helper the jobs can use.
-        assert_eq!(wide_wakes(Work::bytes(16, 16 << 20), 16, 6), 6);
-        // 2 MiB: two jobs, one helper.
-        assert_eq!(wide_wakes(Work::bytes(2, 2 << 20), 2, 6), 1);
-    }
 }

@@ -311,17 +311,6 @@ impl Want {
         let (buffer, data) = host.upload_buffer(bytes)?;
         Some(Made { buffer, data, own: self.own, len: bytes })
     }
-
-    /// [`Want::make`], and where an arena cannot be made, a buffer of the
-    /// piece's own size: what a close's bytes must reach the copy through
-    /// (without one the copy keeps stale bytes).
-    pub(crate) fn make_for_close(self) -> Option<Made> {
-        if self.own {
-            return self.make();
-        }
-        let len = self.len;
-        self.make().or_else(|| Want { len, own: true }.make())
-    }
 }
 
 /// Upload memory made for a [`Want`], for [`Staging::cut_with`].

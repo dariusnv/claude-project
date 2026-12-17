@@ -48,11 +48,6 @@
 //! the hold over. So no record is ever written in a slot whose hold stands,
 //! and one clock, this module's, ends both.
 //!
-//! The pool has no count of its own and `desc_view_pool_alloc` returns 0
-//! from an empty list, untested by its callers. More than [`LIMIT`] slots
-//! waiting is taken as a fault of this module's: the oldest are pushed
-//! early, their holds ended first all the same.
-//!
 //! What the push calls is the title's function as it was, which is a
 //! compare-and-exchange loop on the pool's globals and may run on any
 //! thread. So [`send`] hands a large batch, holds and pushes, to a thread of
@@ -66,10 +61,6 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering::{Acquire, 
 /// Frames the submit thread must have begun since a free before its stamp
 /// is taken (module comment).
 const FRAMES: u64 = 3;
-
-/// Slots waiting at most. The pool holds 327,680; a driven run frees up to
-/// some 2,800 a frame.
-const LIMIT: usize = 65_536;
 
 /// Ready slots from which [`send`] hands the batch to [`returner`]'s thread.
 const AWAY: usize = 64;
@@ -105,7 +96,7 @@ impl Queue {
     }
 
     /// Stamps newly eligible entries starting at `self.stamped` and drains all
-    /// entries whose wait is over (or that exceed `LIMIT`).
+    /// entries whose wait is over.
     fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> Vec<u64> {
         if self.entries.is_empty() {
             return Vec::new();
@@ -121,16 +112,12 @@ impl Queue {
         }
         let mut ready = Vec::new();
         while let Some(w) = self.entries.front() {
-            let over = self.entries.len() > LIMIT;
-            if !over && (w.stamp == 0 || finished < w.stamp) {
+            if w.stamp == 0 || finished < w.stamp {
                 break;
             }
-            let was_stamped = w.stamp != 0;
             ready.push(w.slot);
             self.entries.pop_front();
-            if was_stamped {
-                self.stamped -= 1;
-            }
+            self.stamped -= 1;
         }
         ready
     }
