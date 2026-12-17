@@ -1512,6 +1512,7 @@ unsafe fn make_neutral_texture(device: &ID3D12Device, queue: &ID3D12CommandQueue
         list.ResourceBarrier(&[transition(&made, D3D12_RESOURCE_STATE_COPY_DEST, READ)]);
         list.Close()?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        crate::residency::gate(&queue);
         queue.ExecuteCommandLists(&[Some(list.cast()?)]);
         queue.Signal(&fence, 1)?;
         // (No event: returns once the fence is reached.)
@@ -5523,6 +5524,7 @@ impl Host {
                             emit_run(&list, r_idx);
                         }
                         list.Close()?;
+                        crate::residency::gate(&self.copy_queue);
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })()
@@ -5547,6 +5549,7 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     emit_run(&list, r_idx);
                     list.Close()?;
+                    crate::residency::gate(&self.copy_queue);
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()
@@ -5633,6 +5636,7 @@ impl Host {
         }
         if count != 0 {
             // SAFETY: closed lists and our queue.
+            crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
             unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&lists[..count]) };
         }
         // A loaded handle's upload is on the queue ahead of anything sent
@@ -6002,6 +6006,7 @@ impl Host {
                 crate::barriers::record_textures(&list, &back);
                 (|| -> windows::core::Result<()> {
                     list.Close()?;
+                    crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()?;
@@ -6300,6 +6305,7 @@ impl Host {
         };
         if !sent.is_empty() {
             // SAFETY: closed lists of our own and our queue.
+            crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
             unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(sent) };
         }
         // The copies' buffers live until the flight lands.
@@ -6533,6 +6539,7 @@ impl Host {
                 }
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
+                crate::residency::gate(&graphics);
                 graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
                 graphics.Signal(fence, sent)?;
                 fence.SetEventOnCompletion(sent, event)?;
@@ -6674,6 +6681,7 @@ impl Host {
                     crate::queues::GRAPHICS,
                     self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
                 );
+                crate::residency::gate(&graphics);
                 graphics.ExecuteCommandLists(&lists);
                 graphics.Signal(&fence, sent)?;
                 {
@@ -7057,6 +7065,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
@@ -7134,6 +7143,7 @@ impl Host {
         // the signal is sent.)
         if !lists.is_empty() {
             // SAFETY: closed lists and our queue.
+            crate::residency::gate(&self.queues[queue]);
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
         }
         self.signal(submitted, queue)
@@ -7158,6 +7168,7 @@ impl Host {
         let mut start = 0;
         for &end in ends {
             // SAFETY: closed lists and our queue.
+            crate::residency::gate(&self.queues[queue]);
             unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
             marks.push(self.signal(submitted, queue)?);
             start = end;

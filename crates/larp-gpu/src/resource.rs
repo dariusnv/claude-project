@@ -1954,7 +1954,10 @@ fn host_texture(
         Flags: plain.Flags,
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
-    let make = |casts: &[u32]| {
+    // One shaders only read is made not resident and paged in the background
+    // (`crate::residency::enqueue`), else as before.
+    let mut heap_flags = crate::residency::texture_heap_flags(&host.device, d.flags);
+    let make = |casts: &[u32], heap_flags: D3D12_HEAP_FLAGS| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
@@ -1964,7 +1967,7 @@ fn host_texture(
         let made = unsafe {
             device.CreateCommittedResource3(
                 &heap,
-                D3D12_HEAP_FLAG_NONE,
+                heap_flags,
                 &desc1,
                 D3D12_BARRIER_LAYOUT(state as i32),
                 clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
@@ -1975,10 +1978,18 @@ fn host_texture(
         };
         made.map(|()| texture)
     };
-    let mut made = make(&casts);
+    let mut made = make(&casts, heap_flags);
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
         casts.clear();
-        made = make(&casts);
+        made = make(&casts, heap_flags);
+    }
+    if heap_flags != D3D12_HEAP_FLAG_NONE
+        && let Ok(Some(t)) = &made
+        && !crate::residency::enqueue(&host.device, t)
+    {
+        drop(made);
+        heap_flags = D3D12_HEAP_FLAG_NONE;
+        made = make(&casts, heap_flags);
     }
     match made {
         Ok(Some(t)) => {
