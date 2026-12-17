@@ -441,20 +441,36 @@ DRIVER = ("nv", "d3d1", "dxgi", "dxcore", "dcomp", "igd", "amd", "ati")
 
 
 def class_of(thread):
-    """Whose thread: the layer's (its threads are named `larp-`), the driver's and Direct3D's, the system's pool's, the
-    game's (started by the layer's own code for the title, or at an address of no module: the title's), or another's."""
+    """Whose thread: the game's (started at an address of the title's image, which the loader makes as
+    larp-image-<hash>.dll, and its main thread, which the loader names), the layer's (started in larp.exe: the ones
+    it names `larp-`, and those that do the console's own work for the title, the audio decoders and the storage's),
+    the driver's and Direct3D's, the system's pool's, or another's."""
     module = thread["where"].split("+")[0].lower()
-    if thread["name"].startswith("larp-"):
+    if module.startswith("larp-image-") or thread["name"] == "title-main":
+        return "game"
+    if module.endswith(".exe"):
         return "layer"
     if module.startswith(DRIVER):
         return "driver"
-    if module == "ntdll.dll":
-        return "pool"
-    return "game" if module.endswith(".exe") or module.startswith("0x") else "other"
+    return "pool" if module == "ntdll.dll" else "other"
 
 
-def label_of(thread):
-    return f"{thread['name'] or thread['where']} [{thread['id']}]"
+def most_of(cpu):
+    """Per thread, the timed work it spent the most time at ("" where it did none)."""
+    ticks = [{} for _ in cpu["who"]]
+    for _, key, _, of_sites in cpu["sums"]:
+        for site, _, t, _ in of_sites:
+            ticks[key][site] = ticks[key].get(site, 0) + t
+    return [cpu["sites"].get(max(t, key=t.get), "") if t else "" for t in ticks]
+
+
+def label_of(thread, most):
+    """A thread's name, else where it starts; the title's threads have no names and all start at one address, so
+    they are told apart by the work they were timed at most (`most_of`)."""
+    name = thread["name"] or thread["where"]
+    if not thread["name"] and thread["where"].lower().startswith("larp-image-"):
+        name = f"title ({most or 'none of the timed work'})"
+    return f"{name} [{thread['id']}]"
 
 
 # The clocks.
@@ -946,6 +962,7 @@ def threads_of(A, rows_at):
             times.setdefault(key, [kernel, user])[2:] = [kernel, user, priority]
     table = []
     total = sum(v for values in per_thread for _, v in values) or 1.0
+    does = most_of(cpu)
     for key, thread in enumerate(who):
         values = sorted(v for _, v in per_thread[key])
         if not values and not any(heap[key]):
@@ -953,7 +970,7 @@ def threads_of(A, rows_at):
         # Over all the frames, those it did not run in too.
         at99 = round((n - 1) * 0.99) - (n - len(values))
         row = {
-            "thread": label_of(thread),
+            "thread": label_of(thread, does[key]),
             "class": classes[key],
             "starts_at": thread["where"],
             "ms_per_frame": sum(values) / n,
@@ -1186,8 +1203,9 @@ def trace(path, start, seconds):
             if b > t0 and a < t1:
                 seen.add(thread)
                 piece(2, thread + 1, CALLED[kind], a, b, queue=QUEUES[queue], lists=lists, **({"fence": f"{fence:#x}", "value": value} if fence else {}))
+        does = most_of(cpu)
         for thread in seen:
-            name(2, thread + 1, label_of(who[thread]))
+            name(2, thread + 1, label_of(who[thread], does[thread]))
     out = A["base"] + ".trace.json"
     Path(out).write_text(json.dumps({"traceEvents": events, "displayTimeUnit": "ms"}), encoding="utf-8")
     print(f"{out}: {len(events)} events from {t0:.3f} s to {t1:.3f} s; open it at ui.perfetto.dev")
