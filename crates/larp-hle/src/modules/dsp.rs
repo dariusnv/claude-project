@@ -51,8 +51,9 @@ const BLOCK_SIZE: usize = 1024;
 /// them waits for one.
 const IN_FLIGHT_MOST: usize = 2;
 
-/// The threads that convolve: one for every 8 logical processors, at most 2.
-static POOL: offload::Pool = offload::Pool::new("DSP convolver", 8, 2);
+/// The threads that convolve (what one for every 8 of this PC's 16 logical
+/// processors, at most 2, gave).
+static POOL: offload::Pool = offload::Pool::new("DSP convolver", 2);
 
 pub struct Dsp {
     max_streams: u32,
@@ -239,7 +240,7 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     let stream = unsafe { Box::from_raw(stream) };
     // Its queued blocks write into the title's buffers and its status
     // block: all done before either goes.
-    stream.lane.jobs.wait_below(0, "a DSP stream's deactivation");
+    stream.lane.jobs.wait_below(0);
     // SAFETY: the connection outlives its streams.
     let dsp = unsafe { &*stream.dsp };
     *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
@@ -271,11 +272,10 @@ pub extern "system" fn XDspSubmitCommand(
     let input = (!command.input.is_null() && lane.offload)
         .then(|| unsafe { std::slice::from_raw_parts(command.input, BLOCK_SIZE) });
     if lane.offload {
-        lane.jobs.wait_below(IN_FLIGHT_MOST, "a DSP submit");
+        lane.jobs.wait_below(IN_FLIGHT_MOST);
         let block = Block { ticket: next, input: input.map(Into::into), output: command.output as usize, gains: command.gains };
-        if lane.jobs.push(block) && !POOL.schedule(lane.clone()) {
-            // No thread of ours: computed here, as it always was.
-            while offload::Lane::run_one(&**lane) {}
+        if lane.jobs.push(block) {
+            POOL.schedule(lane.clone());
         }
     } else {
         lane.compute(None, command.output, command.gains);

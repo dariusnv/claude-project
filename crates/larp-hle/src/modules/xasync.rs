@@ -138,27 +138,6 @@ impl QueueAccounting {
         Some(WorkGuard(Arc::clone(self)))
     }
 
-    fn wait_delay(&self, deadline: Instant) -> bool {
-        let mut term = lock(&self.term);
-        while !term.terminated {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
-            };
-            if remaining.is_zero() {
-                return false;
-            }
-            let (guard, result) = self
-                .term_cv
-                .wait_timeout(term, remaining)
-                .unwrap_or_else(|e| e.into_inner());
-            term = guard;
-            if result.timed_out() {
-                return term.terminated;
-            }
-        }
-        true
-    }
-
     fn take_ready_termination_callbacks(
         self: &Arc<Self>,
         term: &mut TermState,
@@ -274,33 +253,34 @@ struct Port {
     mode: Mode,
     tasks: Mutex<VecDeque<ScheduledTask>>,
     ready: Condvar,
+    /// The queues using the port ([`Queue::new`], [`Queue`]'s drop).
+    queues: AtomicUsize,
 }
 
 impl Port {
     fn new(mode: Mode) -> Arc<Port> {
-        let port = Arc::new(Port {
+        Arc::new(Port {
             mode,
             tasks: Mutex::default(),
             ready: Condvar::new(),
-        });
-        if mode == Mode::Serialized {
-            // The worker ends once it holds the last reference (every queue
-            // using the port is closed) and nothing is left to run.
-            let worker = port.clone();
-            std::thread::spawn(move || {
-                loop {
-                    match worker.take(1000, || false) {
-                        Some(task) => {
-                            let canceled = task.is_canceled();
-                            task.run(canceled);
-                        }
-                        None if Arc::strong_count(&worker) == 1 => break,
-                        None => {}
-                    }
-                }
-            });
+            queues: AtomicUsize::new(0),
+        })
+    }
+
+    /// A serialized port's worker, started with its first queue: it ends once
+    /// every queue using the port is closed and nothing is left to run.
+    fn work(self: Arc<Port>) {
+        loop {
+            let tasks = lock(&self.tasks);
+            let mut tasks = self
+                .ready
+                .wait_while(tasks, |t| t.is_empty() && self.queues.load(Ordering::Acquire) != 0)
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(task) = tasks.pop_front() else { break };
+            drop(tasks);
+            let canceled = task.is_canceled();
+            task.run(canceled);
         }
-        port
     }
 
     fn submit(&self, task: ScheduledTask) -> Result<(), ScheduledTask> {
@@ -437,6 +417,12 @@ pub struct Queue {
 
 impl Queue {
     fn new(ports: [Arc<Port>; 2]) -> Arc<Queue> {
+        for port in &ports {
+            if port.queues.fetch_add(1, Ordering::AcqRel) == 0 && port.mode == Mode::Serialized {
+                let worker = port.clone();
+                std::thread::spawn(move || worker.work());
+            }
+        }
         Arc::new(Queue {
             ports,
             monitors: Mutex::default(),
@@ -463,15 +449,8 @@ impl Queue {
                 return E_ABORT;
             }
         } else {
-            let queue = self.clone();
             let deadline = Instant::now() + Duration::from_millis(delay_ms.into());
-            std::thread::spawn(move || {
-                if queue.accounting.wait_delay(deadline) {
-                    scheduled.run(true);
-                } else if let Err(scheduled) = queue.deliver(port, scheduled) {
-                    scheduled.run(true);
-                }
-            });
+            TIMER.add(deadline, self.clone(), port, scheduled);
         }
         S_OK
     }
@@ -504,7 +483,74 @@ impl Queue {
         if uses_pool {
             pending.extend(POOL.drain_for(&self.accounting));
         }
+        pending.extend(TIMER.drain_for(&self.accounting));
         pending
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        for port in &self.ports {
+            if port.queues.fetch_sub(1, Ordering::AcqRel) == 1 {
+                // Under the lock: the worker sees the count or the wake.
+                drop(lock(&port.tasks));
+                port.ready.notify_all();
+            }
+        }
+    }
+}
+
+/// Delayed submissions: one thread, started with the first, delivers each
+/// at its deadline. A queue's terminate takes its own out
+/// ([`Queue::drain_pending_tasks`]).
+struct Timer {
+    /// By deadline, then order of submission.
+    due: Mutex<std::collections::BTreeMap<(Instant, u64), (Arc<Queue>, u32, ScheduledTask)>>,
+    ready: Condvar,
+    next: AtomicU64,
+    started: std::sync::Once,
+}
+
+static TIMER: Timer = Timer {
+    due: Mutex::new(std::collections::BTreeMap::new()),
+    ready: Condvar::new(),
+    next: AtomicU64::new(0),
+    started: std::sync::Once::new(),
+};
+
+impl Timer {
+    fn add(&'static self, deadline: Instant, queue: Arc<Queue>, port: u32, task: ScheduledTask) {
+        self.started.call_once(|| {
+            std::thread::spawn(|| TIMER.run());
+        });
+        let order = self.next.fetch_add(1, Ordering::Relaxed);
+        lock(&self.due).insert((deadline, order), (queue, port, task));
+        self.ready.notify_one();
+    }
+
+    fn run(&self) {
+        loop {
+            let mut due = lock(&self.due);
+            let (queue, port, task) = loop {
+                let now = Instant::now();
+                let wait = match due.first_entry() {
+                    Some(first) if first.key().0 <= now => break first.remove(),
+                    Some(first) => first.key().0 - now,
+                    None => Duration::MAX,
+                };
+                due = self.ready.wait_timeout(due, wait).unwrap_or_else(|e| e.into_inner()).0;
+            };
+            drop(due);
+            if let Err(task) = queue.deliver(port, task) {
+                task.run(true);
+            }
+        }
+    }
+
+    fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
+        let mut due = lock(&self.due);
+        let keys: Vec<_> = due.iter().filter(|(_, (_, _, task))| task.belongs_to(accounting)).map(|(&key, _)| key).collect();
+        keys.into_iter().filter_map(|key| due.remove(&key)).map(|(_, _, task)| task).collect()
     }
 }
 

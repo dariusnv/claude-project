@@ -15,8 +15,7 @@
 //! (`super::realtime`).
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -77,69 +76,41 @@ impl<J> Jobs<J> {
         more
     }
 
-    /// Waits until fewer than `most` commands are in flight (none, for 0),
-    /// saying so once if that takes 5 s.
-    pub(super) fn wait_below(&self, most: usize, what: &str) {
-        let mut s = lock(&self.state);
-        let full = |s: &JobsState<J>| if most == 0 { s.in_flight > 0 } else { s.in_flight >= most };
-        let begun = Instant::now();
-        let mut warned = false;
-        while full(&s) {
-            s = self.done.wait_timeout(s, Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner()).0;
-            if !warned && begun.elapsed() >= Duration::from_secs(5) {
-                warned = true;
-                tracing::error!(in_flight = s.in_flight, "audio offload: {what} still waits after 5 s");
-            }
-        }
+    /// Waits until fewer than `most` commands are in flight (none, for 0).
+    pub(super) fn wait_below(&self, most: usize) {
+        let s = lock(&self.state);
+        let full = |s: &mut JobsState<J>| if most == 0 { s.in_flight > 0 } else { s.in_flight >= most };
+        drop(self.done.wait_while(s, full).unwrap_or_else(|e| e.into_inner()));
     }
 }
 
-/// The threads that run streams' commands: one for every `per` logical
-/// processors, at most `most`, started with the first stream.
+/// The threads that run streams' commands, `threads` of them, started with
+/// the first stream.
 pub(super) struct Pool {
     name: &'static str,
-    per: usize,
-    most: usize,
+    threads: usize,
     ready: Mutex<VecDeque<Arc<dyn Lane>>>,
     wake: Condvar,
-    started: OnceLock<usize>,
+    started: Once,
 }
 
 impl Pool {
-    pub(super) const fn new(name: &'static str, per: usize, most: usize) -> Self {
-        Self { name, per, most, ready: Mutex::new(VecDeque::new()), wake: Condvar::new(), started: OnceLock::new() }
+    pub(super) const fn new(name: &'static str, threads: usize) -> Self {
+        Self { name, threads, ready: Mutex::new(VecDeque::new()), wake: Condvar::new(), started: Once::new() }
     }
 
-    /// Has a thread run `lane`'s commands; false if the pool has no thread
-    /// (said in the log), and the caller runs them itself.
-    pub(super) fn schedule(&'static self, lane: Arc<dyn Lane>) -> bool {
-        if self.start() == 0 {
-            return false;
-        }
+    /// Has a thread run `lane`'s commands.
+    pub(super) fn schedule(&'static self, lane: Arc<dyn Lane>) {
+        self.started.call_once(|| {
+            for i in 0..self.threads {
+                std::thread::Builder::new()
+                    .name(format!("larp {} {i}", self.name))
+                    .spawn(move || self.work())
+                    .expect("audio offload: a pool thread");
+            }
+        });
         lock(&self.ready).push_back(lane);
         self.wake.notify_one();
-        true
-    }
-
-    fn start(&'static self) -> usize {
-        *self.started.get_or_init(|| {
-            let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
-            let threads = (logical / self.per.max(1)).clamp(1, self.most.max(1));
-            let mut started = 0;
-            for i in 0..threads {
-                let spawned = std::thread::Builder::new()
-                    .name(format!("larp {} {i}", self.name))
-                    .spawn(move || self.work());
-                match spawned {
-                    Ok(_) => started += 1,
-                    Err(e) => tracing::warn!(pool = self.name, "audio offload: a thread not started ({e})"),
-                }
-            }
-            if started == 0 {
-                tracing::error!(pool = self.name, "audio offload: no thread; its work stays on the title's threads");
-            }
-            started
-        })
     }
 
     fn work(&'static self) {

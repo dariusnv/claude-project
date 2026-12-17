@@ -1243,12 +1243,10 @@ mod host {
 
     /// Asking XInput about an empty slot is slow (up to 67 ms),
     /// so a thread of its own does it ([`empty_slots`]); the poll thread asks
-    /// only about slots with a pad. Rechecks every 1 s when no pad is
-    /// connected (or right after disconnect), and every 5 s once a pad is
-    /// connected so a pad plugged into another slot is still found while
-    /// cutting steady-state empty-slot driver probes by 80%.
+    /// only about slots with a pad. Rechecks every 1 s while no pad is
+    /// connected; while one is (this setup has one pad) it waits until the
+    /// pad is gone ([`pad`] wakes it).
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
-    const EMPTY_SLOT_IDLE_RECHECK: Duration = Duration::from_secs(5);
     /// Per host slot: a pad was there when it was last asked about.
     static CONNECTED: [AtomicBool; PADS] = [const { AtomicBool::new(false) }; PADS];
     static EMPTY_THREAD: OnceLock<Thread> = OnceLock::new();
@@ -1309,12 +1307,11 @@ mod host {
             empty_slots();
             let handle = std::thread::spawn(|| {
                 loop {
-                    let wait = if CONNECTED.iter().any(|c| c.load(Ordering::Relaxed)) {
-                        EMPTY_SLOT_IDLE_RECHECK
+                    if CONNECTED.iter().any(|c| c.load(Ordering::Relaxed)) {
+                        std::thread::park();
                     } else {
-                        EMPTY_SLOT_RECHECK
-                    };
-                    std::thread::park_timeout(wait);
+                        std::thread::park_timeout(EMPTY_SLOT_RECHECK);
+                    }
                     empty_slots();
                 }
             });

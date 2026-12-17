@@ -219,9 +219,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The threads that run the streams' commands: one for every 4 logical
-/// processors, at most 4.
-static POOL: offload::Pool = offload::Pool::new("Opus decoder", 4, 4);
+/// The threads that run the streams' commands (what one for every 4 of this
+/// PC's 16 logical processors, at most 4, gave).
+static POOL: offload::Pool = offload::Pool::new("Opus decoder", 4);
 
 pub extern "system" fn XApuConnect(
     input: *const ConnectInput,
@@ -320,7 +320,7 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
     // Queued commands read and write the connection's memory and set its
     // event: all done before either goes.
     for lane in &connection.lanes {
-        lane.jobs.wait_below(0, "an audio decoder connection's close");
+        lane.jobs.wait_below(0);
     }
     if connection.shared.event != 0 {
         // SAFETY: our event.
@@ -388,10 +388,8 @@ pub extern "system" fn XApuEnqueueCommand(
     // of their places.
     let schedule = lane.jobs.push(Job { ordinal, command: read, result });
     drop(results);
-    if schedule && !POOL.schedule(lane.clone()) {
-        // No thread of ours: run here, as it always was.
-        super::audio::flush_denormals();
-        while offload::Lane::run_one(&**lane) {}
+    if schedule {
+        POOL.schedule(lane.clone());
     }
     S_OK
 }
