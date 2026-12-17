@@ -17742,6 +17742,7 @@ impl<'a> Lower<'a> {
         };
         let limit = self.s.m.i32(limit);
         let over = self.s.m.cmp(c, p, next, limit);
+        self.s.m.mark_loop_limit_guard(over);
         self.counters
             .get_mut(&to)
             .expect("header")

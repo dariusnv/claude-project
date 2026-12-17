@@ -180,6 +180,8 @@ pub(crate) enum Cast {
 pub(crate) mod pred {
     // FALSE and TRUE are not emitted: WARP removes its device on them (and
     // DXC folds them away), so constant compares lower as constants.
+    /// Matched by the optimizer only (`opt::bounded_loops`), never emitted.
+    pub const FALSE: u8 = 0;
     pub const OEQ: u8 = 1;
     pub const OGT: u8 = 2;
     pub const OGE: u8 = 3;
@@ -310,9 +312,22 @@ pub(crate) struct Module {
     /// Each node by its content: two nodes with the same content are one.
     md_ids: FxHashMap<MdDef, Md>,
     named: Vec<(String, Vec<Md>)>,
+    /// The compares of the iteration limit (`lower::LOOP_LIMIT`), which
+    /// `opt::bounded_loops` may take off a loop whose own exit comes first.
+    loop_limit_guards: Vec<u32>,
+    /// Whether the module is a pixel program (helper lanes: `opt::bounded_loops` proves no
+    /// first-lane loop bound there).
+    pub(crate) pixel: bool,
 }
 
 impl Module {
+    /// Notes `v` as the compare of an iteration limit (see `loop_limit_guards`).
+    pub(crate) fn mark_loop_limit_guard(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.loop_limit_guards.push(i);
+        }
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);

@@ -88,6 +88,7 @@
 use std::hash::{Hash, Hasher};
 
 mod bitcode_passes;
+mod bounded_loops;
 mod flow;
 mod guarded_facts;
 mod table;
@@ -653,6 +654,11 @@ impl Module {
             post |= self.retype_float_joins();
             post |= self.retype_half_joins();
             if post {
+                self.rounds(passes);
+            }
+            // Loops whose own exit comes before the iteration limit lose its counter
+            // ([`bounded_loops`]); the rounds and `drop_dead` take what is left of it.
+            if self.strip_bounded_loop_guards() {
                 self.rounds(passes);
             }
         }
