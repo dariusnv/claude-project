@@ -710,6 +710,11 @@ impl Read {
         };
         let before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
         let after = after_side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
+        // A range whose first mip is ALL_SUBRESOURCES and whose mip count is 0 names every
+        // subresource, whatever its slice and plane fields hold (D3D12's enhanced barriers
+        // ignore them then). Taken as [`WHOLE`], so the twin copies and their proofs see the
+        // whole texture: compared field by field, a stencil plane's twin was not copied.
+        let sub = if r.sub[0] == ALL_SUBRESOURCES && r.sub[1] == 0 { WHOLE } else { r.sub };
         // An entry that leaves the texture in the host layout it has and discards nothing
         // changes no layout: its sync and access are all it states. Not one of a depth
         // texture the title writes as unordered access (the copies to and from its twin
@@ -737,9 +742,9 @@ impl Read {
             // neither side is copied into the other.
             if r.flags & FLAG_DISCARD != 0 {
             } else if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin, r.sub));
+                self.twins.push((true, at, twin, sub));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub));
+                self.twins.push((false, at, twin, sub));
             }
         }
         // A discard the layer zeroes behind the call: the clear is one of the uses the entry
@@ -764,7 +769,7 @@ impl Read {
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource: host,
-            sub: r.sub,
+            sub,
             flags: r.flags,
         });
         self.says.push((at, written_layout(r.layout[1])));
