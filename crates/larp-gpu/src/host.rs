@@ -4472,13 +4472,13 @@ fn plan_card_order(runs: &[&HostList]) {
                     }
                     // One list does the card copies: the source is read
                     // there, each destination written, none both.
-                    let tos: Vec<usize> = std::iter::once(key(&dest)).chain(extra.iter().map(|e| key(&e.0))).collect();
-                    if tos.iter().any(|&to| to == key(&source) || reads.contains(&to)) || writes.contains(&key(&source)) {
+                    let from = key(&source);
+                    let tos = || std::iter::once(key(&dest)).chain(extra.iter().map(|e| key(&e.0)));
+                    if writes.contains(&from) || tos().any(|to| to == from || reads.contains(&to)) {
                         return Err("its copies meet another card copy of the list");
                     }
-                    for &to in &tos {
-                        take(&mut reads, &mut writes, &[key(&source)], to);
-                    }
+                    reads.push(from);
+                    writes.extend(tos());
                     Ok(Planned::Copy(source, dest, src, len, extra))
                 })();
                 if let Ok(p) = why {
