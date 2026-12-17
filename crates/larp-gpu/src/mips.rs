@@ -1521,10 +1521,6 @@ struct Store {
     /// The free space that look asks of the host textures' heaps, which
     /// every keep of the frame holds to; none: no budget, nothing is kept.
     asked: Option<u64>,
-    /// While the system's commit is short (`crate::commit::level`): the level seen, and the
-    /// most bytes kept under it (half of what was kept when it was first seen tight; none at
-    /// critical).
-    pressed: (u8, u64),
 }
 
 impl Default for Store {
@@ -1537,7 +1533,6 @@ impl Default for Store {
             going: VecDeque::new(),
             looked: None,
             asked: None,
-            pressed: (crate::commit::NORMAL, u64::MAX),
         }
     }
 }
@@ -1665,31 +1660,8 @@ impl Store {
     }
 
     fn trim_at(&mut self, frame: u64) {
-        let level = crate::commit::level();
-        if level != self.pressed.0 {
-            self.pressed = (
-                level,
-                match level {
-                    crate::commit::NORMAL => u64::MAX,
-                    // (From critical down to tight: what tight had, which is nothing more
-                    // than is kept now.)
-                    crate::commit::TIGHT => self.kept_bytes() / 2,
-                    _ => 0,
-                },
-            );
-        }
         if self.kept.is_empty() {
             return;
-        }
-        if level != crate::commit::NORMAL {
-            let mut kept = self.kept_bytes();
-            while kept > self.pressed.1 {
-                let Some(bytes) = self.drop_oldest(frame) else { break };
-                kept = kept.saturating_sub(bytes);
-            }
-            if self.kept.is_empty() {
-                return;
-            }
         }
         // The card's look, not the frame alone: through a load the frame stands still while
         // the card is looked at again every 50 ms, and a limit of the frame's first look (0,
@@ -1737,11 +1709,6 @@ impl Store {
         }
     }
 
-    /// The bytes of the kept side (a walk of it: asked only while commit is short).
-    fn kept_bytes(&self) -> u64 {
-        self.kept.values().filter_map(|name| self.by_name.get(name)).map(|s| s.bytes).sum()
-    }
-
     /// Every kept texture leaves the store, and the card is looked at again
     /// at the next keep or submission.
     fn empty(&mut self, frame: u64) {
@@ -1778,33 +1745,6 @@ pub(crate) fn submission() {
     };
     LAST_TRIM_FRAME.store(frame, std::sync::atomic::Ordering::Relaxed);
     g.get_or_insert_with(Mips::default).store.trim();
-}
-
-/// A commit the system refused for its limit (`crate::commit::give_back`):
-/// every kept texture leaves the store, whatever room the card has. Their
-/// memory is the card's, and it carries commit. Left to the next refusal
-/// while a title thread or the texture pool holds the handles' lock.
-pub(crate) fn give_back() {
-    let frame = crate::frame::current();
-    let mut g = match MIPS.try_lock() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return,
-    };
-    g.get_or_insert_with(Mips::default).store.empty(frame);
-}
-
-/// The system's commit became shorter (`crate::commit::sampled`): the kept side is held to
-/// the new level now, not at the next keep. Left to the next keep while a title thread or the
-/// texture pool holds the handles' lock.
-pub(crate) fn commit_pressed() {
-    let frame = crate::frame::current();
-    let mut g = match MIPS.try_lock() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return,
-    };
-    g.get_or_insert_with(Mips::default).store.trim_at(frame);
 }
 
 /// The title's frame reset begins (`crate::dlss::resetting`): it makes its

@@ -24,7 +24,6 @@ mod ahead;
 mod heaps;
 mod sparse;
 pub mod cardmem;
-pub mod commit;
 mod bgidle;
 mod bufahead;
 mod ownedslab;

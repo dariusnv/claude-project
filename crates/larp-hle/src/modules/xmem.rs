@@ -153,7 +153,7 @@ pub extern "system" fn XMemVirtualAlloc(
             },
             constrained.into(),
         );
-        if at.is_null() { Err(larp_gpu::commit::last_code()) } else { Ok(at) }
+        if at.is_null() { Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)) } else { Ok(at) }
     };
     // 32-bit memory comes out of the run held for it since the start
     // (`low_hold`): a placeholder is handed over as it is, anything else is
@@ -169,10 +169,7 @@ pub extern "system" fn XMemVirtualAlloc(
         at = held as *mut c_void;
     }
     if at.is_null() {
-        // A commit the system refuses for its limit is asked again after the
-        // layer gave memory back (`larp_gpu::commit`).
-        let placed = if kind & MEM_COMMIT != 0 { larp_gpu::commit::for_title("XMemVirtualAlloc", size as u64, place) } else { place() };
-        match placed {
+        match place() {
             Ok(placed) => at = placed,
             Err(code) => {
                 let error = std::io::Error::from_raw_os_error(code);

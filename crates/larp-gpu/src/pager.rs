@@ -589,17 +589,11 @@ impl State {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let (at, len) = (self.address(page), pages as usize * PAGE);
         // SAFETY: inside the arena's reservation, which is ours.
-        let mut done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
-        if done.is_null() && crate::commit::spent_code(crate::commit::last_code()) {
-            // The system's commit limit: the layer gives back what it may
-            // do without, and the commit is asked once more.
-            crate::commit::short(crate::commit::ARENA_WAIT);
-            // SAFETY: as above.
-            done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
-        }
+        let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
         if done.is_null() {
             let error = std::io::Error::last_os_error();
-            if crate::commit::spent_code(error.raw_os_error().unwrap_or(0)) {
+            // ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY.
+            if matches!(error.raw_os_error(), Some(1455 | 8 | 14)) {
                 self.commit_limit = true;
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {

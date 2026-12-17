@@ -54,8 +54,7 @@
 //! as `Host::shared_buffer`'s, made zeroed, a range never placed twice, with
 //! counts and a bound of their own (the heaps kept within twice the copies
 //! alive and [`SLACK`]) and their next heap made ahead. Their heaps take none
-//! of the card's budget; none is made below the host's RAM floor
-//! (`crate::ahead::ram_ok`), where each copy is committed, as before.
+//! of the card's budget.
 //! A mirrored copy over [`LARGEST`], up to 32 MiB, was still committed: those
 //! are placed in a second pool of the PC's memory ([`Pool::SharedLarge`]) of
 //! the larger heaps' shape ([`LARGE`]), under the same rules.
@@ -146,8 +145,7 @@ impl Pool {
         }
     }
 
-    /// Whether its heaps are in the PC's memory: none of the card's budget,
-    /// and none made below the host's RAM floor.
+    /// Whether its heaps are in the PC's memory: none of the card's budget.
     fn in_pc_memory(self) -> bool {
         matches!(self, Pool::Shared | Pool::SharedLarge)
     }
@@ -515,18 +513,13 @@ pub(crate) fn make_shared_large_ahead() -> crate::ahead::Step {
 /// ask is let go. After an owned copy's miss, only the bound of the heaps
 /// kept applies, as before.
 ///
-/// In the PC's memory: the bound of the heaps kept, and none below the
-/// host's RAM floor (the ask is let go: the copies are committed, as before,
-/// and the next miss asks again).
+/// In the PC's memory: the bound of the heaps kept.
 fn make_ahead_in(pool: Pool) -> crate::ahead::Step {
     use crate::ahead::Step;
     use crate::cardmem::Reserve;
     let heap_bytes = pool.shape().heap;
     let Some(reason) = pool.slabs().wanted() else { return Step::Done };
     let reservation = if pool.in_pc_memory() {
-        if !crate::ahead::ram_ok() {
-            return Step::Done;
-        }
         None
     } else if reason == Reason::OwnedMiss {
         None

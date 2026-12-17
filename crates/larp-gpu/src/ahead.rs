@@ -15,7 +15,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed}};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed}};
 use std::time::{Duration, Instant};
 
 /// The jobs, in priority order (their numbers are their places in [`JOBS`]).
@@ -41,14 +41,6 @@ pub(crate) enum Job {
     TextureHeap = 7,
     /// An emptied buffer heap released (`crate::heaps`), one a pass.
     Release = 8,
-    /// Sample the host's RAM state (and trim kept upload heaps below its floor).
-    Stats = 9,
-    /// The card's memory as every program uses it and the PC's memory the system moved the
-    /// process's to (`crate::cardmem::second`): once a second.
-    CardRoom = 10,
-    /// What the layer may do without goes back to the system, after a commit the system refused
-    /// for its limit (`crate::commit::give_back`).
-    GiveBack = 11,
 }
 
 /// What a job did.
@@ -75,8 +67,8 @@ const OVERDUE_MS: u64 = 250;
 
 /// The jobs and what runs them, in priority order: copies first (title
 /// threads wait for them), then the storage workers' upload memory, the
-/// recording threads' heap in the card's memory and the textures', then releases and figures.
-const JOBS: [(Job, fn() -> Step); 12] = [
+/// recording threads' heap in the card's memory and the textures', then releases.
+const JOBS: [(Job, fn() -> Step); 9] = [
     (Job::CopiesHeap, crate::ownedslab::make_ahead),
     (Job::LargeCopiesHeap, crate::ownedslab::make_large_ahead),
     (Job::SharedCopiesHeap, crate::ownedslab::make_shared_ahead),
@@ -86,9 +78,6 @@ const JOBS: [(Job, fn() -> Step); 12] = [
     (Job::CardHeap, crate::heaps::make_card_ahead),
     (Job::TextureHeap, crate::texheap::make_ahead),
     (Job::Release, crate::heaps::release_one),
-    (Job::Stats, sample),
-    (Job::CardRoom, crate::cardmem::second),
-    (Job::GiveBack, crate::commit::give_back),
 ];
 const N: usize = JOBS.len();
 
@@ -144,10 +133,8 @@ pub(crate) fn start_once() {
 
 /// Starts the thread (once, [`start_once`]).
 fn start() {
-    sample_ram();
     let _ = now_ms();
     WORKER.get_or_init(|| std::thread::Builder::new().name("larp-gpu-ahead".into()).spawn(run).ok().map(|h| h.thread().clone()));
-    want(Job::Stats);
     // The first heaps for copies, before the first burst of them.
     want(Job::CopiesHeap);
     want(Job::LargeCopiesHeap);
@@ -265,56 +252,4 @@ fn run() {
 
 /// How many times in a row a failed job is tried again with no new ask.
 const RETRIES: u32 = 3;
-
-// ---- The host's RAM, sampled off the lock-holding threads.
-
-/// Whether the host's free RAM is above its floor (`crate::host::host_ram_ok_for`)
-/// at the last sample: no until the first.
-static RAM_OK: AtomicBool = AtomicBool::new(false);
-
-/// Last sampled available physical RAM in bytes (`u64::MAX` = not sampled or unknown).
-static AVAIL_PHYS: AtomicU64 = AtomicU64::new(u64::MAX);
-
-/// [`RAM_OK`]: for decisions made under a lock, where the system call is
-/// not made.
-pub(crate) fn ram_ok() -> bool {
-    RAM_OK.load(Relaxed)
-}
-
-/// Last sampled available physical RAM in bytes, read off the lock-holding
-/// and frame-submitting threads (`None` before the first sample or if the
-/// OS query failed).
-pub(crate) fn available_ram() -> Option<u64> {
-    let v = AVAIL_PHYS.load(Relaxed);
-    (v != u64::MAX).then_some(v)
-}
-
-/// Samples the RAM state; returns whether it went from not ok to ok.
-fn sample_ram() -> bool {
-    let measured = crate::host::available_ram_and_commit();
-    let phys = measured.map(|(p, _)| p);
-    let commit = measured.map(|(_, c)| c);
-    AVAIL_PHYS.store(phys.unwrap_or(u64::MAX), Relaxed);
-    crate::commit::sampled(commit);
-    let ok = crate::host::host_ram_ok_for(phys);
-    !RAM_OK.swap(ok, Relaxed) && ok
-}
-
-/// `Job::Stats`: the host's RAM state, read here so that no thread holding
-/// a lock makes the system call.
-fn sample() -> Step {
-    // RAM found again: an arena waiting for an upload heap the floor held back asks again.
-    if sample_ram() && crate::texevents::arena_waiting() {
-        want(Job::UploadHeap);
-    }
-    // Below the floor: kept empty upload heaps go, one a pass.
-    let trimmed = !ram_ok() && crate::heaps::trim_one();
-    if trimmed { Step::More } else { Step::Done }
-}
-
-/// Asks the worker for its next sample (the RAM floor, kept upload heaps
-/// trimmed below it): every few seconds, from the frame meter.
-pub(crate) fn sample_soon() {
-    want(Job::Stats);
-}
 

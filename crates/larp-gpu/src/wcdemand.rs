@@ -163,27 +163,15 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     }
 }
 
-/// How often a commit the system refused for its commit limit is asked again, each time after
-/// the layer gave back what it may do without (`crate::commit::short`).
-const COMMIT_RETRIES: u32 = 3;
-
 /// `VirtualAlloc(MEM_COMMIT)` of `bytes` at `from`; null with the system's last error set where
-/// it was refused, at the commit limit after [`COMMIT_RETRIES`] more asks (larpcity #6784).
+/// it was refused.
 ///
 /// # Safety
 /// Pages strictly inside the heap's reservation.
 unsafe fn commit_pages(from: usize, bytes: usize, protect: u32) -> *mut std::ffi::c_void {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, VirtualAlloc};
-    let mut asked = 0;
-    loop {
-        // SAFETY: the caller's.
-        let done = unsafe { VirtualAlloc(from as *const _, bytes, MEM_COMMIT, protect) };
-        if !done.is_null() || asked == COMMIT_RETRIES || !crate::commit::spent_code(crate::commit::last_code()) {
-            return done;
-        }
-        asked += 1;
-        crate::commit::short(crate::commit::ARENA_WAIT);
-    }
+    // SAFETY: the caller's.
+    unsafe { VirtualAlloc(from as *const _, bytes, MEM_COMMIT, protect) }
 }
 
 /// Installs the handler for an access of an uncommitted chunk of the heap

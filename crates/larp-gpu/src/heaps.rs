@@ -46,8 +46,7 @@
 //! Upload memory keeps more than the one spare: as many heaps as held a piece
 //! at once in the last [`MOST_HELD`] to twice that ([`Most`]), so a burst of
 //! uploads that comes again (streaming after a turn of the camera or a zoom)
-//! finds the heaps of the last one. The host's RAM floor still takes them
-//! ([`trim_one`]). A heap that goes, of any kind, is released by
+//! finds the heaps of the last one. A heap that goes, of any kind, is released by
 //! `crate::ahead`'s thread, not by the thread that found it empty (the one
 //! that submits, or one that destroys a buffer): at most [`HANDED_MOST`]
 //! wait for it, and one beyond them is released where it was found
@@ -431,8 +430,7 @@ enum UploadNeed {
 
 /// `crate::ahead`'s job: a heap of upload memory made ahead and installed empty, if still needed.
 /// An arena waiting for room (`crate::texevents`) is asked for again once there is room, and let
-/// go where none will be made; under the host's RAM floor it waits, and the next sample that
-/// finds RAM again asks again. A failed make backs off.
+/// go where none will be made. A failed make backs off, with no latch on the kind.
 pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
     use crate::ahead::Step;
     let need = {
@@ -455,9 +453,6 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
             return Step::Done;
         }
         UploadNeed::Make => {}
-    }
-    if !crate::ahead::ram_ok() {
-        return Step::Done;
     }
     // A make that fails lets a waiting arena go (the job's retries are capped): the next
     // three-quarters cut then asks for the arena itself again, not this job, as it does while one
@@ -575,20 +570,6 @@ fn release(kind: usize, heap: ID3D12Heap, short: bool) {
     } else {
         hand_or_release(heap);
     }
-}
-
-/// Under the host's RAM floor: one empty upload heap beyond the kind's one spare is taken out and
-/// released (handed over); `true` if one was, so the caller goes on next pass.
-pub(crate) fn trim_one() -> bool {
-    let taken = {
-        let mut pool = pool(Kind::Upload as usize);
-        let empty: Vec<usize> =
-            pool.heaps.iter().enumerate().filter(|(_, h)| h.as_ref().is_some_and(Heap::empty)).map(|(i, _)| i).collect();
-        if empty.len() > 1 { pool.heaps[empty[0]].take() } else { None }
-    };
-    let Some(h) = taken else { return false };
-    hand_or_release(h.heap);
-    true
 }
 
 /// Indices of extra empty system-memory heaps whose idle hold has expired,

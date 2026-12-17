@@ -310,13 +310,6 @@ fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, bool, Option<crate::
     if !host.card_ready() {
         return None;
     }
-    // Below the host RAM floor (Kelvaroq 0091/0099, ported) a new card
-    // copy is not made either: the copy stays on the host. Uploads that
-    // return host memory are never gated on this. Read from `ahead`'s
-    // off-thread sample so card creation makes no kernel syscall.
-    if !crate::host::host_ram_ok_for(crate::ahead::available_ram()) {
-        return None;
-    }
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
     if !crate::cardmem::may_place(size) {
@@ -1560,17 +1553,18 @@ fn batch_shadow_chunks<T>(
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    // How long a loose shadow in the PC's memory may stand idle.
+    const RAM_IDLE_MS: u64 = 5_000;
     if LOOSE_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(crate::ahead::available_ram());
     // With the card's memory at its target, a window whose copy is in
     // it goes after the shortest wait, whatever the PC's memory says.
     let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-    let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
+    let vram_idle_ms = if vram_tight { 2_000 } else { RAM_IDLE_MS };
     let idle = |s: &Arc<Shadow>| {
         // A window of memory the GPU owns holds its bytes alone: kept.
-        let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
+        let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { RAM_IDLE_MS };
         !s.owned
             && Arc::strong_count(s) == 1
             && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)

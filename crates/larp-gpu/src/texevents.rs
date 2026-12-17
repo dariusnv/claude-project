@@ -1454,11 +1454,6 @@ pub(crate) fn upload_room_dropped() {
     ARENA_WAITING.store(false, Relaxed);
 }
 
-/// Whether an arena waits for an upload heap (for the RAM sample that finds RAM again).
-pub(crate) fn arena_waiting() -> bool {
-    ARENA_WAITING.load(Relaxed)
-}
-
 /// `crate::ahead`'s job: the next upload arena, placed in an upload heap there is, put in
 /// [`NEXT`]. With no room, it asks for a heap (made ahead, with its own back-off) and waits for it;
 /// it never makes one itself, nor commits. A placement or mapping the host refuses backs off.

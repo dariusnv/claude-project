@@ -890,18 +890,8 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM and commit headroom on the host in
-/// bytes, from one `GlobalMemoryStatusEx`. The headroom is the memory the
-/// system could still hand out before the commit limit — RAM plus the
-/// pagefile — is reached (`ullAvailPageFile`): the other half for a caller
-/// that must not push a host into the pagefile, since free physical RAM
-/// alone says nothing about the commit charge already standing against it.
-pub(crate) fn available_ram_and_commit() -> Option<(u64, u64)> {
-    ram_and_commit().map(|(_, available, commit)| (available, commit))
-}
-
 /// Installed physical RAM, available physical RAM and commit headroom
-/// ([`available_ram_and_commit`]) on the host in bytes, from one
+/// (`ullAvailPageFile`) on the host in bytes, from one
 /// `GlobalMemoryStatusEx`.
 pub(crate) fn ram_and_commit() -> Option<(u64, u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -911,50 +901,6 @@ pub(crate) fn ram_and_commit() -> Option<(u64, u64, u64)> {
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
     ok.then_some((m.ullTotalPhys, m.ullAvailPhys, m.ullAvailPageFile))
-}
-
-/// Effective idle timeout (in milliseconds) for system-RAM caches (loose
-/// shadows), scaled down
-/// when free physical RAM is low. Never returns less than 2,000 ms. On a PC
-/// of 32 GiB of RAM or less they go in half the time (5 s, 3 s; GimzzyLarp
-/// V5's memory saver, on there by default up to 32 GiB).
-pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
-    const GIB: u64 = 1024 * 1024 * 1024;
-    static SAVER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let saver = *SAVER.get_or_init(|| {
-        let mut kib = 0u64;
-        // SAFETY: one u64 is written to a local.
-        let ok = unsafe { windows_sys::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory(&mut kib) };
-        ok != 0 && kib <= 32 * 1024 * 1024
-    });
-    let (normal_ms, moderate_ms): (u64, u64) = if saver { (5_000, 3_000) } else { (10_000, 5_000) };
-    const HIGH_MS: u64 = 2_000;
-    let Some(avail) = avail_phys else {
-        return normal_ms;
-    };
-    if avail < 2 * GIB {
-        HIGH_MS
-    } else if avail < 4 * GIB {
-        moderate_ms
-    } else {
-        normal_ms
-    }
-}
-
-/// The least free physical RAM, in MiB, for making new host copies (the
-/// owner's machine has 32 GiB). Ported from Kelvaroq's 0091 host RAM floor:
-/// a run there died `E_OUTOFMEMORY` with commit still showing 1,682 MB free
-/// but only 147 MB of RAM resident — commit charge is not the resource that
-/// ran out.
-const HOST_RAM_FLOOR_MB: u64 = 768;
-
-/// Whether new host copies may be made with `avail` bytes of free
-/// physical RAM: always when RAM could not be asked (an unanswerable host
-/// counts as room, as in Kelvaroq's gate). Consulted only where a copy is
-/// *optional* (a card-side shadow copy, or cold PSO eviction): paths that
-/// return host memory (uploads) are never gated on it.
-pub(crate) fn host_ram_ok_for(avail: Option<u64>) -> bool {
-    avail.map_or(true, |a| (a >> 20) >= HOST_RAM_FLOOR_MB)
 }
 
 /// How many references are held on a host object (its COM count): ours
@@ -10659,8 +10605,6 @@ struct Presenter {
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
-    /// When the memory worker was last asked for its figures.
-    sampled: std::time::Instant,
 }
 
 /// Computes the swap-chain back buffer's end-of-present transitions around
@@ -10881,12 +10825,6 @@ impl Host {
             let frame = crate::reflex::present_start();
             let _ = p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
             crate::reflex::present_end(frame);
-            let now = std::time::Instant::now();
-            if now.saturating_duration_since(p.sampled) >= std::time::Duration::from_secs(5) {
-                p.sampled = now;
-                // The memory worker's figures, sampled off this thread.
-                crate::ahead::sample_soon();
-            }
             Some(())
         }
     }
@@ -10912,12 +10850,6 @@ impl Host {
         };
         if !crate::dlssfg::present(self, &p.swap_chain, shown, over, [width, height], format, whole) {
             return false;
-        }
-        let now = std::time::Instant::now();
-        if now.saturating_duration_since(p.sampled) >= std::time::Duration::from_secs(5) {
-            p.sampled = now;
-            // The memory worker's figures, sampled off this thread.
-            crate::ahead::sample_soon();
         }
         true
     }
@@ -10984,7 +10916,6 @@ impl Host {
                 copy,
                 ahead: Vec::new(),
                 hwnd,
-                sampled: std::time::Instant::now(),
             })
         }
     }
