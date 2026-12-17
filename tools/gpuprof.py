@@ -1,51 +1,124 @@
-"""Reads the profiler's files: the passes' (perf-<date>-<time>.gpu.bin, crates/larp-gpu/src/gpuprof.rs) and the
-card's counters' (perf-<date>-<time>.hw.bin, crates/larp-gpu/src/nvperf.rs).
+"""Reads the profiler's files. They lie beside the frame log (perf-<date>-<time>.csv) under its name:
 
-  python -I tools/gpuprof.py summary <session.gpu.bin>
-      The session's passes by the card's time, and the card's busy and idle time per frame.
-      Writes <session>.gpu.frames.csv, <session>.gpu.passes.csv and <session>.gpu.summary.json beside it.
-  python -I tools/gpuprof.py compare <base.gpu.bin> <new.gpu.bin>
+  .gpu.bin   the passes' times on the card, list by list (crates/larp-gpu/src/gpuprof.rs)
+  .cpu.bin   the threads' time, work and waits, the calls to the queues, the heap and memory (crates/larp-gpu/src/cpuprof.rs)
+  .hw.bin    the card's counters (crates/larp-gpu/src/nvperf.rs)
+
+A session is given as any of its files, or as what their names begin with.
+
+  python -I tools/gpuprof.py merge <session>
+      Everything per frame in one table, <session>.frames.csv: the frame log's row; the card's busy and idle time, the
+      idle time by what the card waited for; the card's time by whose work it was (the game's, the layer's) and by
+      queue; the processor's time by thread; the heap and memory; the card's units. <session>.summary.json sums it
+      up, <session>.threads.csv has every thread, <session>.gaps.csv the longest idle gaps.
+  python -I tools/gpuprof.py diff <base session> <new session>
+      Two sessions' summaries number by number, their passes and their threads. Writes <new>.diff.json.
+  python -I tools/gpuprof.py trace <session> <from s> <seconds>
+      That stretch as a trace for ui.perfetto.dev: each queue's lists and passes, the idle gaps and why, the threads'
+      work and waits, the calls to the queues, the frames. Writes <session>.trace.json.
+  python -I tools/gpuprof.py summary <session>
+      The session's passes by the card's time, and the card's time per frame as the lists were recorded.
+      Writes <session>.gpu.frames.csv, <session>.gpu.passes.csv and <session>.gpu.summary.json.
+  python -I tools/gpuprof.py compare <base session> <new session>
       Pass by pass, where the card's time changed between two sessions. Writes <new>.gpu.compare.json.
-  python -I tools/gpuprof.py late <session.gpu.bin>
+  python -I tools/gpuprof.py late <session>
       The late frames: which passes took more than their session mean.
-  python -I tools/gpuprof.py counters <session.hw.bin>
+  python -I tools/gpuprof.py counters <session>
       The card's units by how near their peak they ran (the unit nearest it limits the card), what the card
-      worked on, and every value sampled. Writes <session>.hw.values.csv and <session>.hw.summary.json, and,
-      where the session's .gpu.bin is beside it, <session>.hw.frames.csv: the headline per frame.
-  python -I tools/gpuprof.py counters-compare <base.hw.bin> <new.hw.bin>
+      worked on, and every value sampled. Writes <session>.hw.values.csv, <session>.hw.summary.json and
+      <session>.hw.frames.csv: the headline per frame.
+  python -I tools/gpuprof.py counters-compare <base session> <new session>
       Value by value, where the card's counters changed between two sessions. Writes <new>.hw.compare.json.
 
 Times are ms. A pass's time per frame is its time over all the session's frames, the ones it did not run in too.
+
+The card is busy from a list's first timestamp to its last, on the graphics or the compute queue (the copy queue's
+lists are counted apart). An idle gap is the time between two such stretches, and is the next list's to explain:
+
+  up to the moment the list went to its queue, the card waited for the processor, and what for is read off the
+  threads at that time, the first of these that some thread was in:
+    present      the swap chain's Present
+    cpu_submit   a submission on its way (the layer's)
+    cpu_stall    a wait for a pipeline to be compiled
+    pace         the title's sleep on its frame clock: the frame-rate cap
+    cpu_wait     a wait for the card (a fence): the thread not yet woken, or the fence another queue's
+    cpu_layer    the layer's other work on the way to a queue
+    cpu_other    none of them: the game's own work (and the layer's pieces under 25 microseconds)
+  from then to the list's start the list waited in its queue:
+    queue_wait   for a fence another queue signals, until that queue reached the signal
+    start        for the driver and Windows to start it
+  unknown        the list's call to its queue was not seen
 """
 
+import bisect
 import csv
+import heapq
 import json
 import math
+import mmap
 import struct
 import sys
+from array import array
 from pathlib import Path
 
-NAME, FRAME, SECOND, LATE = 1, 2, 3, 4
+NAME, FRAME, SECOND, LATE, BACK, CLOCKS = 1, 2, 3, 4, 5, 6
+# The queues as the files number them, plus one.
+QUEUES = ["unknown", "graphics", "compute", "copy"]
+# Who recorded a list: the title (0), the layer with passes in it, the layer timed whole.
+TITLE = 0
+WHOSE = ("the title", "the layer", "the layer")
+KINDS = ["game", "layer", "unnamed"]
+ENDINGS = (".gpu.bin", ".cpu.bin", ".hw.bin", ".spikes.txt", ".frames.csv", ".threads.csv", ".gaps.csv", ".summary.json", ".csv")
 
 
-def read(path):
-    data = Path(path).read_bytes()
-    if data[:8] != b"LARPGPU1":
-        sys.exit(f"{path}: not a pass profiler file")
-    session = {"path": str(path), "frequency": struct.unpack_from("<Q", data, 8)[0], "names": {}, "frames": [], "seconds": [], "late": []}
-    at = 16
+def base_of(path):
+    """What the names of a session's files begin with, from any of them."""
+    path = str(path)
+    return next((path[: -len(e)] for e in ENDINGS if path.endswith(e)), path)
+
+
+def opened(path):
+    """A file's bytes, mapped: a session's run to hundreds of megabytes."""
+    with open(path, "rb") as f:
+        return mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) if f.seek(0, 2) else b""
+
+
+def records(data, at):
+    """The records from `at`: each one's kind, where its body begins and its length. A session cut short ends in half a
+    record."""
     while at + 5 <= len(data):
         kind, size = struct.unpack_from("<BI", data, at)
         at += 5
-        body = data[at : at + size]
-        if len(body) < size:
-            break  # the session ended in the middle of a record
+        if at + size > len(data):
+            return
+        yield kind, at, size
         at += size
+
+
+def read(path):
+    """The passes' file: its names, frames, seconds, late frames and clocks. The blocks stay in the file (`blocks`)."""
+    path = base_of(path) + ".gpu.bin"
+    data = opened(path)
+    magic = bytes(data[:8])
+    if magic not in (b"LARPGPU1", b"LARPGPU2"):
+        sys.exit(f"{path}: not a pass profiler file")
+    old = magic == b"LARPGPU1"
+    frequency = [struct.unpack_from("<Q", data, 8)[0], 0, 0] if old else list(struct.unpack_from("<3Q", data, 8))
+    session = {"path": path, "data": data, "frequency": frequency, "names": {}, "frames": [], "seconds": [], "late": [], "clocks": [], "back": []}
+    for kind, at, size in records(data, 16 if old else 32):
+        if kind == BACK:
+            session["back"].append((at, size))
+            continue
+        body = data[at : at + size]
         if kind == NAME:
             session["names"][struct.unpack_from("<I", body)[0]] = body[4:].decode("utf-8", "replace")
         elif kind == FRAME:
-            index, t, frame, whole, ran, total, lists, lost = struct.unpack("<IdffffHH", body)
-            session["frames"].append({"frame": index, "t_s": t, "frame_ms": frame, "gpu_whole_ms": whole, "gpu_ran_ms": ran, "gpu_sum_ms": total, "lists": lists, "lost": lost})
+            if old:
+                index, t, frame, whole, ran, total, lists, lost = struct.unpack("<IdffffHH", body)
+                end = 0
+            else:
+                index, t, end, frame, whole, ran, total, lists, lost = struct.unpack("<IdQffffHH", body)
+            session["frames"].append({"frame": index, "t_s": t, "end_tsc": end, "frame_ms": frame, "gpu_whole_ms": whole, "gpu_ran_ms": ran, "gpu_sum_ms": total, "lists": lists, "lost": lost})
         elif kind == SECOND:
             t, frames = struct.unpack_from("<dI", body)
             passes = {p: (f, r, ms, most) for p, f, r, ms, most in struct.iter_unpack("<IIIff", body[12:])}
@@ -53,6 +126,10 @@ def read(path):
         elif kind == LATE:
             passes = {p: (r, ms) for p, r, ms in struct.iter_unpack("<IIf", body[4:])}
             session["late"].append({"frame": struct.unpack_from("<I", body)[0], "passes": passes})
+        elif kind == CLOCKS:
+            before, counter, after, per_second = struct.unpack_from("<4Q", body)
+            queues = {q: (card, processor) for q, card, processor in struct.iter_unpack("<BQQ", body[32:])}
+            session["clocks"].append({"before": before, "qpc": counter, "after": after, "per_second": per_second, "queues": queues})
     return session
 
 
@@ -106,7 +183,7 @@ def passes_of(session):
 
 
 def card_of(session):
-    """The card's time per frame over the session."""
+    """The card's time per frame over the session, each frame's lists as they were recorded."""
     f = session["frames"]
     n = max(len(f), 1)
     mean = lambda key: sum(x[key] for x in f) / n
@@ -127,42 +204,43 @@ def card_of(session):
 
 def write_csv(path, rows):
     if rows:
+        names = list(dict.fromkeys(name for row in rows for name in row))
         with open(path, "w", newline="", encoding="utf-8") as out:
-            writer = csv.DictWriter(out, fieldnames=list(rows[0]))
+            writer = csv.DictWriter(out, fieldnames=names, restval="")
             writer.writeheader()
             writer.writerows(rows)
 
 
-def beside(path, ending):
-    path = str(path)
-    return (path[: -len(".gpu.bin")] if path.endswith(".gpu.bin") else path) + ending
-
-
-def summary(path):
-    session = read(path)
-    rows, frames = passes_of(session)
-    card = card_of(session)
-    by_kind = {}
-    for r in rows:
-        by_kind[r["kind"]] = by_kind.get(r["kind"], 0.0) + r["ms_per_frame"]
-    frames_csv = [dict(x, gpu_idle_ms=x["gpu_whole_ms"] - x["gpu_ran_ms"], gpu_overlap_ms=x["gpu_sum_ms"] - x["gpu_ran_ms"]) for x in session["frames"]]
-    write_csv(beside(path, ".gpu.frames.csv"), frames_csv)
-    write_csv(beside(path, ".gpu.passes.csv"), rows)
-    Path(beside(path, ".gpu.summary.json")).write_text(json.dumps({"card": card, "by_kind_ms_per_frame": by_kind, "passes": rows, "late_frames": len(session["late"])}, indent=1), encoding="utf-8")
-    print(f"{path}: {card['frames']} frames, {frames} in whole seconds, {len(rows)} passes, {len(session['late'])} late frames")
-    print(
-        f"per frame: frame {card['frame_ms']:.2f} ms; card ran lists {card['gpu_ran_ms']:.2f} ms ({card['gpu_ran_share_of_frame']:.0%} of the frame), "
-        f"idle between a frame's lists {card['gpu_idle_in_frame_ms']:.2f} ms (p99 {card['gpu_idle_in_frame_p99_ms']:.2f}), two queues at once {card['gpu_two_queues_at_once_ms']:.2f} ms"
-    )
-    print("by whose work, ms per frame: " + ", ".join(f"{k} {v:.2f}" for k, v in sorted(by_kind.items())))
+def print_passes(rows):
     print(f"{'pass':<56} {'ms/frame':>9} {'share':>6} {'p99 s':>7} {'most':>7} {'ranges':>7}")
     total = sum(r["ms_per_frame"] for r in rows) or 1.0
     for r in rows[:40]:
         print(f"{r['pass'][:56]:<56} {r['ms_per_frame']:9.3f} {r['ms_per_frame'] / total:6.1%} {r['p99_second']:7.3f} {r['most_in_a_frame_ms']:7.3f} {r['ranges_per_frame']:7.1f}")
 
 
-def compare(base_path, new_path):
-    (base, _), (new, _) = passes_of(read(base_path)), passes_of(read(new_path))
+def summary(path):
+    session = read(path)
+    base = base_of(path)
+    rows, frames = passes_of(session)
+    card = card_of(session)
+    by_kind = {}
+    for r in rows:
+        by_kind[r["kind"]] = by_kind.get(r["kind"], 0.0) + r["ms_per_frame"]
+    frames_csv = [dict(x, gpu_idle_ms=x["gpu_whole_ms"] - x["gpu_ran_ms"], gpu_overlap_ms=x["gpu_sum_ms"] - x["gpu_ran_ms"]) for x in session["frames"]]
+    write_csv(base + ".gpu.frames.csv", frames_csv)
+    write_csv(base + ".gpu.passes.csv", rows)
+    Path(base + ".gpu.summary.json").write_text(json.dumps({"card": card, "by_kind_ms_per_frame": by_kind, "passes": rows, "late_frames": len(session["late"])}, indent=1), encoding="utf-8")
+    print(f"{session['path']}: {card['frames']} frames, {frames} in whole seconds, {len(rows)} passes, {len(session['late'])} late frames")
+    print(
+        f"per frame: frame {card['frame_ms']:.2f} ms; card ran lists {card['gpu_ran_ms']:.2f} ms ({card['gpu_ran_share_of_frame']:.0%} of the frame), "
+        f"idle between a frame's lists {card['gpu_idle_in_frame_ms']:.2f} ms (p99 {card['gpu_idle_in_frame_p99_ms']:.2f}), two queues at once {card['gpu_two_queues_at_once_ms']:.2f} ms"
+    )
+    print("by whose work, ms per frame: " + ", ".join(f"{k} {v:.2f}" for k, v in sorted(by_kind.items())))
+    print_passes(rows)
+
+
+def passes_compared(base, new):
+    """Two sessions' passes (`passes_of`) pass by pass, the largest change first."""
     base, new = {r["pass"]: r for r in base}, {r["pass"]: r for r in new}
     rows = []
     for name in sorted(set(base) | set(new)):
@@ -184,10 +262,10 @@ def compare(base_path, new_path):
             }
         )
     rows.sort(key=lambda r: -abs(r["delta_ms"]))
-    card = {"base": card_of(read(base_path)), "new": card_of(read(new_path))}
-    Path(beside(new_path, ".gpu.compare.json")).write_text(json.dumps({"base": str(base_path), "new": str(new_path), "card": card, "passes": rows}, indent=1), encoding="utf-8")
-    for key in ("frame_ms", "gpu_ran_ms", "gpu_idle_in_frame_ms", "gpu_two_queues_at_once_ms"):
-        print(f"{key:<28} {card['base'][key]:8.3f} -> {card['new'][key]:8.3f}  ({card['new'][key] - card['base'][key]:+.3f})")
+    return rows
+
+
+def print_compared(rows):
     print(f"total of passes              {sum(r['base_ms'] for r in rows):8.3f} -> {sum(r['new_ms'] for r in rows):8.3f}")
     print(f"{'pass':<56} {'base':>8} {'new':>8} {'delta':>8} {'%':>7} {'t':>6}  ranges")
     for r in rows[:40]:
@@ -195,6 +273,16 @@ def compare(base_path, new_path):
         t = f"{r['t']:+.1f}" if r["t"] is not None else "-"
         print(f"{r['pass'][:56]:<56} {r['base_ms']:8.3f} {r['new_ms']:8.3f} {r['delta_ms']:+8.3f} {pct:>7} {t:>6}  {r['ranges_base']:.1f} -> {r['ranges_new']:.1f}")
     print("(|t| under 3 is within the sessions' own second-to-second spread; play differs between sessions, so read shares and repeat)")
+
+
+def compare(base_path, new_path):
+    base, new = read(base_path), read(new_path)
+    rows = passes_compared(passes_of(base)[0], passes_of(new)[0])
+    card = {"base": card_of(base), "new": card_of(new)}
+    Path(base_of(new_path) + ".gpu.compare.json").write_text(json.dumps({"base": base["path"], "new": new["path"], "card": card, "passes": rows}, indent=1), encoding="utf-8")
+    for key in ("frame_ms", "gpu_ran_ms", "gpu_idle_in_frame_ms", "gpu_two_queues_at_once_ms"):
+        print(f"{key:<28} {card['base'][key]:8.3f} -> {card['new'][key]:8.3f}  ({card['new'][key] - card['base'][key]:+.3f})")
+    print_compared(rows)
 
 
 def late(path):
@@ -209,6 +297,821 @@ def late(path):
         for delta, name, ms in over[:6]:
             if delta > 0.05:
                 print(f"    {name[:56]:<56} {ms:7.2f} ms ({delta:+.2f} over its mean)")
+
+
+# The processor's file.
+
+SITE, THREAD, CPU_FRAME, SUMS, SPANS, CALLS, TIMES = 1, 2, 3, 4, 5, 6, 7
+# A call's kind.
+LISTS, SIGNAL, WAIT, PRESENT = 1, 2, 3, 4
+CALLED = ["?", "ExecuteCommandLists", "Signal", "Wait", "Present"]
+
+
+def read_cpu(path):
+    """The processor's file. A thread is known by its place in `who`: Windows gives an ended thread's number to a new
+    one."""
+    data = opened(path)
+    if bytes(data[:8]) != b"LARPCPU1":
+        sys.exit(f"{path}: not the profiler's file of the processor")
+    spans = {"thread": array("I"), "site": array("B"), "core": array("B"), "start": array("Q"), "ticks": array("Q"), "what": array("Q"), "value": array("Q")}
+    calls = {"kind": array("B"), "queue": array("B"), "lists": array("H"), "thread": array("I"), "start": array("Q"), "ticks": array("Q"), "fence": array("Q"), "value": array("Q")}
+    session = {"path": str(path), "sites": {}, "who": [], "frames": [], "sums": [], "spans": spans, "calls": calls, "times": []}
+    who = session["who"]
+    # A number's thread now, the one before it, and the numbers given on since the last frame's record.
+    now, before, given_on = {}, {}, set()
+
+    def thread(number):
+        if number not in now:
+            now[number] = len(who)
+            who.append({"id": number, "name": "", "where": "?", "start": 0})
+        return now[number]
+
+    for kind, at, size in records(data, 8):
+        if kind == SITE:
+            session["sites"][data[at]] = data[at + 1 : at + size].decode("utf-8", "replace")
+        elif kind == THREAD:
+            number, start = struct.unpack_from("<IQ", data, at)
+            name, _, where = data[at + 12 : at + size].decode("utf-8", "replace").partition("\t")
+            known = who[now[number]] if number in now else None
+            # The same thread again, looked up or named since; else a new one with the number.
+            if known and (known["where"] == "?" or (known["start"] == start and name and not known["name"])):
+                known.update(name=name, where=where, start=start)
+            else:
+                if known:
+                    before[number] = now[number]
+                    given_on.add(number)
+                now[number] = len(who)
+                who.append({"id": number, "name": name, "where": where, "start": start})
+        elif kind == CPU_FRAME:
+            head = struct.unpack_from("<IdQQfIQQQQQQH", data, at)
+            frame = dict(zip(("frame", "t_s", "end_tsc", "sampled_tsc", "frame_ms", "page_faults", "working_set", "private", "vram_budget", "vram", "shared_budget", "shared"), head))
+            threads = []
+            for number, flags, cycles, given, taken, size_given in struct.iter_unpack("<IBQIIQ", data[at + 86 : at + 86 + 29 * head[12]]):
+                key = before[number] if flags & 4 and number in given_on else thread(number)
+                threads.append((key, flags, cycles, given, taken, size_given))
+            frame["threads"] = threads
+            session["frames"].append(frame)
+            given_on.clear()
+        elif kind == SUMS:
+            frame, number, cycles = struct.unpack_from("<IIQ", data, at)
+            session["sums"].append((frame, thread(number), cycles, list(struct.iter_unpack("<BIQQ", data[at + 16 : at + size]))))
+        elif kind == SPANS:
+            for number, site, core, start, ticks, what, value in struct.iter_unpack("<IBBxxQQQQ", data[at : at + size]):
+                for column, v in zip(spans.values(), (thread(number), site, core, start, ticks, what, value)):
+                    column.append(v)
+        elif kind == CALLS:
+            for what, queue, lists, number, start, ticks, fence, value in struct.iter_unpack("<BBHIQQQQ", data[at : at + size]):
+                for column, v in zip(calls.values(), (what, queue, lists, thread(number), start, ticks, fence, value)):
+                    column.append(v)
+        elif kind == TIMES:
+            threads = [(thread(number), priority, kernel, user, cycles) for number, priority, kernel, user, cycles in struct.iter_unpack("<IiQQQ", data[at + 8 : at + size])]
+            session["times"].append((struct.unpack_from("<d", data, at)[0], threads))
+    return session
+
+
+# What starts a thread says whose it is, where it has no name of the layer's.
+DRIVER = ("nv", "d3d1", "dxgi", "dxcore", "dcomp", "igd", "amd", "ati")
+
+
+def class_of(thread):
+    """Whose thread: the layer's (its threads are named `larp-`), the driver's and Direct3D's, the system's pool's, the
+    game's (started by the layer's own code for the title, or at an address of no module: the title's), or another's."""
+    module = thread["where"].split("+")[0].lower()
+    if thread["name"].startswith("larp-"):
+        return "layer"
+    if module.startswith(DRIVER):
+        return "driver"
+    if module == "ntdll.dll":
+        return "pool"
+    return "game" if module.endswith(".exe") or module.startswith("0x") else "other"
+
+
+def label_of(thread):
+    return f"{thread['name'] or thread['where']} [{thread['id']}]"
+
+
+# The clocks.
+
+
+class Line:
+    """One clock against another, from pairs of readings: straight between two pairs, and past the ends as the nearest two
+    run (with one pair alone, at `slope`)."""
+
+    def __init__(self, pairs, slope):
+        self.xs, self.ys = [], []
+        for x, y in sorted(pairs):
+            if not self.xs or x > self.xs[-1]:
+                self.xs.append(x)
+                self.ys.append(y)
+        self.slopes = [(y1 - y0) / (x1 - x0) for x0, x1, y0, y1 in zip(self.xs, self.xs[1:], self.ys, self.ys[1:])] or [slope]
+
+    def __call__(self, x):
+        i = min(max(bisect.bisect_right(self.xs, x) - 1, 0), len(self.slopes) - 1)
+        return self.ys[i] + (x - self.xs[i]) * self.slopes[i]
+
+
+class Time:
+    """The session's clocks brought to one: seconds into the session, as the frame log counts them. `frames`: the
+    time-stamp counter and the seconds at frames' ends."""
+
+    def __init__(self, clocks, frequency, frames):
+        if len(frames) < 2 or not clocks:
+            sys.exit("too short a session: no two frames, or no reading of the clocks (an older build's file has none)")
+        middles = [((c["before"] + c["after"]) / 2, c["qpc"]) for c in clocks]
+        per_second = clocks[0]["per_second"]
+        self.tsc0, self.s0 = frames[0]
+        # The time-stamp counter's ticks in a second.
+        if middles[-1][1] > middles[0][1]:
+            self.rate = (middles[-1][0] - middles[0][0]) * per_second / (middles[-1][1] - middles[0][1])
+        else:
+            self.rate = (frames[-1][0] - frames[0][0]) / (frames[-1][1] - frames[0][1])
+        counter = Line([(q, t) for t, q in middles], self.rate / per_second)
+        # Per queue, its timestamps to seconds; and how far its clock ran from its stated rate between two readings,
+        # parts in a million (the readings' own error is in it).
+        self.queues, self.drift = {}, {}
+        for q in range(3):
+            pairs = [c["queues"][q] for c in clocks if q in c["queues"]]
+            if pairs and frequency[q]:
+                line = Line([(card, self.seconds(counter(processor))) for card, processor in pairs], 1 / frequency[q])
+                self.queues[q + 1] = line
+                self.drift[QUEUES[q + 1]] = max(abs(s * frequency[q] - 1) for s in line.slopes) * 1e6
+        # A list whose queue is not known ran on the graphics queue or the compute queue, whose clocks are one.
+        if 1 in self.queues:
+            self.queues[0] = self.queues[1]
+
+    def seconds(self, tsc):
+        return self.s0 + (tsc - self.tsc0) / self.rate
+
+
+def frames_of(rows, time):
+    """The frames as stretches of the session: each from the end of the one before to its own."""
+    F = {"index": [], "start": [], "end": [], "ms": [], "at": {}}
+    for r in rows:
+        end = time.seconds(r["end_tsc"])
+        follows = F["index"] and F["index"][-1] == r["frame"] - 1
+        F["start"].append(F["end"][-1] if follows else end - r["frame_ms"] / 1e3)
+        F["end"].append(end)
+        F["at"][r["frame"]] = len(F["index"])
+        F["index"].append(r["frame"])
+        F["ms"].append(r["frame_ms"])
+    return F
+
+
+def spread(F, t0, t1):
+    """The frames a stretch falls in, with the seconds of it in each."""
+    out = []
+    i = bisect.bisect_right(F["end"], t0)
+    while i < len(F["end"]) and F["start"][i] < t1:
+        o = min(t1, F["end"][i]) - max(t0, F["start"][i])
+        if o > 0:
+            out.append((i, o))
+        i += 1
+    return out
+
+
+# The card's lists.
+
+
+def blocks(gpu, time):
+    """The blocks that came back, each: its number, its list's first block, the frame it was opened in, who recorded it,
+    its queue, when its list went there (the time-stamp counter), its first timestamp in seconds (None: of a queue
+    without a clock), a tick in seconds, and where its ranges lie in the file and how many."""
+    data, frequency = gpu["data"], gpu["frequency"]
+    for at, size in gpu["back"]:
+        stop = at + size
+        while at + 32 <= stop:
+            number, first, frame, who, queue, ranges, sent, start = struct.unpack_from("<IIIBBBxQQ", data, at)
+            line = time.queues.get(queue)
+            yield number, first, frame, who, queue, sent, line and line(start), 1 / (frequency[max(queue, 1) - 1] or 1), at + 32, ranges
+            at += 32 + 8 * ranges
+
+
+def lists_of(gpu, time, F):
+    """The lists the blocks make, each the stretch of the session it ran over on its queue, with when it went there; and
+    per frame the seconds the card worked by whose work it was (the copy queue's lists apart, in their own stretches)."""
+    data = gpu["data"]
+    kinds = {p: KINDS.index(kind_of(name)) for p, name in gpu["names"].items()}
+    n, starts, ends = len(F["end"]), F["start"], F["end"]
+    work = [[0.0] * n for _ in KINDS]
+    L = {"queue": array("B"), "who": array("B"), "frame": array("I"), "sent": array("d"), "start": array("d"), "end": array("d"), "ranges": array("I")}
+    lists, cover = {}, {"blocks": 0, "blocks_of_a_queue_without_a_clock": 0}
+    for number, first, frame, who, queue, sent, t0, per_tick, at, ranges in blocks(gpu, time):
+        cover["blocks"] += 1
+        if t0 is None:
+            cover["blocks_of_a_queue_without_a_clock"] += 1
+            continue
+        sums = [0, 0, 0]
+        if who == TITLE:
+            for p, ticks in struct.iter_unpack("<II", data[at : at + 8 * ranges]):
+                sums[kinds.get(p, 0)] += ticks
+        else:
+            # A list of the layer's own: all of it is the layer's.
+            sums[1] = sum(ticks for _, ticks in struct.iter_unpack("<II", data[at : at + 8 * ranges]))
+        total = sum(sums)
+        t1 = t0 + total * per_tick
+        if queue != 3 and total:
+            i = bisect.bisect_right(ends, t0)
+            if i < n and starts[i] <= t0 and t1 <= ends[i]:
+                for k in range(3):
+                    work[k][i] += sums[k] * per_tick
+            else:
+                for i, o in spread(F, t0, t1):
+                    for k in range(3):
+                        work[k][i] += sums[k] * per_tick * o / (t1 - t0)
+        i = lists.get(first)
+        if i is None:
+            lists[first] = len(L["start"])
+            for column, v in zip(L.values(), (queue, who, frame, time.seconds(sent) if sent else -1.0, t0, t1, ranges)):
+                column.append(v)
+            # (A list's blocks come back within a few frames of one another.)
+            if len(lists) > 1 << 18:
+                lists = {f: i for f, i in lists.items() if number - f < 1 << 17}
+        else:
+            L["start"][i] = min(L["start"][i], t0)
+            L["end"][i] = max(L["end"][i], t1)
+            L["ranges"][i] += ranges
+    cover["lists"] = len(L["start"])
+    cover["lists_of_a_queue_not_known"] = sum(q == 0 for q in L["queue"])
+    return L, work, cover
+
+
+def stretches(L, queues):
+    """The stretches the card ran lists of `queues` over, in time's order, each with the list it began with."""
+    out = []
+    for i in sorted((i for i in range(len(L["start"])) if L["queue"][i] in queues), key=L["start"].__getitem__):
+        s, e = L["start"][i], L["end"][i]
+        if out and s <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e, i])
+    return out
+
+
+def together(pieces):
+    """Stretches as the starts and the ends of what they cover."""
+    starts, ends = [], []
+    for s, e in sorted(pieces):
+        if ends and s <= ends[-1]:
+            ends[-1] = max(ends[-1], e)
+        elif e > s:
+            starts.append(s)
+            ends.append(e)
+    return starts, ends
+
+
+def cut(pieces, starts, ends):
+    """`pieces` (stretches in order, apart) against the stretches `together` gave: what of them lies inside those, and
+    what outside."""
+    inside, outside = [], []
+    for a, b in pieces:
+        i = bisect.bisect_right(ends, a)
+        while i < len(starts) and starts[i] < b:
+            s, e = max(starts[i], a), min(ends[i], b)
+            if s > a:
+                outside.append((a, s))
+            inside.append((s, e))
+            a = e
+            i += 1
+        if a < b:
+            outside.append((a, b))
+    return inside, outside
+
+
+# What the processor was at.
+
+# What a kind of work is to the card's wait, where it is on the way to a queue (the rest is in the background).
+IN = {"submit": "cpu_submit", "stall": "cpu_stall", "pace": "pace", "wait": "cpu_wait", "card-wait": "cpu_wait", "fence-wait": "cpu_wait"}
+IN.update({site: "cpu_layer" for site in ("draw", "state", "copy", "list", "present", "translate", "wide", "relay", "land")})
+# The first of these that some thread was in is what the card waited for.
+ORDER = ["present", "cpu_submit", "cpu_stall", "pace", "cpu_wait", "cpu_layer"]
+CAUSES = ["pace", "present", "cpu_submit", "cpu_stall", "cpu_wait", "cpu_layer", "cpu_other", "queue_wait", "start", "unknown"]
+ROLLED = {
+    "the frame-rate cap and the present": ("pace", "present"),
+    "the processor, late with the next list": ("cpu_submit", "cpu_stall", "cpu_wait", "cpu_layer", "cpu_other"),
+    "the queue: another queue's fence, the list's start": ("queue_wait", "start"),
+    "not known": ("unknown",),
+}
+# Idle gaps by length, seconds: up to each of these, and longer.
+LENGTHS = [50e-6, 200e-6, 1e-3, 4e-3]
+LENGTH_NAMES = ["under 0.05 ms", "0.05 to 0.2 ms", "0.2 to 1 ms", "1 to 4 ms", "over 4 ms"]
+
+
+def innermost(spans):
+    """A thread's pieces of work (start, end, site), which lie inside one another, as stretches of the innermost."""
+    out, inside, at = [], [], 0
+    for start, end, site in sorted(spans, key=lambda s: (s[0], -s[1])):
+        while inside and inside[-1][0] <= start:
+            e, s = inside.pop()
+            if e > at:
+                out.append((at, e, s))
+                at = e
+        if inside:
+            if start > at:
+                out.append((at, start, inside[-1][1]))
+            end = min(end, inside[-1][0])
+        at = start
+        inside.append((end, site))
+    while inside:
+        e, s = inside.pop()
+        if e > at:
+            out.append((at, e, s))
+            at = e
+    return out
+
+
+def state_of(cpu, time):
+    """Per cause of `ORDER`, the stretches some thread was in it (`together`)."""
+    spans, calls, sites = cpu["spans"], cpu["calls"], cpu["sites"]
+    by_thread = {}
+    for thread, site, start, ticks in zip(spans["thread"], spans["site"], spans["start"], spans["ticks"]):
+        by_thread.setdefault(thread, []).append((start, start + ticks, site))
+    pieces = {cause: [] for cause in ORDER}
+    for of_thread in by_thread.values():
+        for start, end, site in innermost(of_thread):
+            cause = IN.get(sites.get(site))
+            if cause:
+                pieces[cause].append((time.seconds(start), time.seconds(end)))
+    for kind, start, ticks in zip(calls["kind"], calls["start"], calls["ticks"]):
+        if kind == PRESENT:
+            pieces["present"].append((time.seconds(start), time.seconds(start + ticks)))
+    return {cause: together(pieces[cause]) for cause in ORDER}
+
+
+def queues_of(cpu, L, time):
+    """What the calls to the queues say of a list's wait in its queue: `release(i)` gives when the fences list `i` was
+    sent behind were reached and the queue that signalled the last of them (below zero: none is known); `cover` counts
+    the calls whose lists have no timestamps."""
+    calls = cpu["calls"]
+    # Per queue, its lists' times of going there in order, and the latest end among the lists up to each: a signal on
+    # a queue is reached when the lists sent before it are done.
+    sent, done = {}, {}
+    for q in (1, 2, 3):
+        of_queue = sorted((L["sent"][i], L["end"][i]) for i in range(len(L["sent"])) if L["queue"][i] == q and L["sent"][i] >= 0)
+        sent[q] = [s for s, _ in of_queue]
+        done[q], latest = [], -math.inf
+        for _, end in of_queue:
+            latest = max(latest, end)
+            done[q].append(latest)
+    signals, called, waits = {}, {q: [] for q in (1, 2, 3)}, {q: [] for q in (1, 2, 3)}
+    cover = {"calls_with_lists": 0, "calls_with_lists_without_timestamps": 0, "lists_sent": 0, "lists_sent_without_timestamps": 0, "waits_of_a_queue": 0, "waits_for_a_signal_not_seen": 0}
+    rows = sorted(zip(calls["start"], calls["kind"], calls["queue"], calls["lists"], calls["fence"], calls["value"]))
+    for start, kind, queue, lists, fence, value in rows:
+        t = time.seconds(start)
+        if kind == SIGNAL:
+            k = bisect.bisect_right(sent[queue], t) - 1 if queue in sent else -1
+            signals.setdefault(fence, []).append((value, max(t, done[queue][k]) if k >= 0 else t, queue))
+        elif kind == LISTS and queue in called:
+            called[queue].append(t)
+            # (A list is told the time just before its call is made.)
+            with_stamps = bisect.bisect_right(sent[queue], t) - bisect.bisect_left(sent[queue], t - 5e-6)
+            cover["calls_with_lists"] += 1
+            cover["calls_with_lists_without_timestamps"] += with_stamps == 0
+            cover["lists_sent"] += lists
+            cover["lists_sent_without_timestamps"] += max(lists - with_stamps, 0)
+    for of_fence in signals.values():
+        of_fence.sort()
+    for start, kind, queue, lists, fence, value in rows:
+        if kind == WAIT and queue in waits:
+            of_fence = signals.get(fence, [])
+            k = bisect.bisect_left(of_fence, (value,))
+            cover["waits_of_a_queue"] += 1
+            cover["waits_for_a_signal_not_seen"] += k == len(of_fence)
+            if k < len(of_fence):
+                waits[queue].append((time.seconds(start), of_fence[k][1], of_fence[k][2]))
+    waited = {q: [w[0] for w in waits[q]] for q in waits}
+
+    def release(i):
+        queue, at = L["queue"][i], L["sent"][i]
+        if queue not in called or at < 0:
+            return -1.0, 0
+        k = bisect.bisect_left(called[queue], at) - 1
+        last = called[queue][k] if k >= 0 else -math.inf
+        behind = waits[queue][bisect.bisect_right(waited[queue], last) : bisect.bisect_left(waited[queue], at)]
+        return max(((reached, by) for _, reached, by in behind), default=(-1.0, 0))
+
+    return release, cover
+
+
+def why(g0, g1, sent, reached, state):
+    """An idle gap's time by cause, as (from, to, cause): the gap ends with a list that went to its queue at `sent`
+    (below zero: not known) behind fences reached at `reached`."""
+    if sent < 0:
+        return [(g0, g1, "unknown")]
+    at = min(max(sent, g0), g1)
+    out, left = [], [(g0, at)] if at > g0 else []
+    for cause in ORDER:
+        if left and cause in state:
+            inside, left = cut(left, *state[cause])
+            out += [(a, b, cause) for a, b in inside]
+    out += [(a, b, "cpu_other") for a, b in left]
+    if g1 > at:
+        go = min(max(reached, at), g1)
+        if go > at:
+            out.append((at, go, "queue_wait"))
+        if g1 > go:
+            out.append((go, g1, "start"))
+    return out
+
+
+def idle_of(L, F, state, release):
+    """The card's busy seconds per frame (the graphics and the compute queue's lists) and its gaps per frame; its idle
+    seconds per frame by cause, by gap length and cause, and by the queue a fence was waited for; the longest gaps;
+    and where the session's lists begin and end."""
+    n = len(F["end"])
+    main = stretches(L, (0, 1, 2))
+    busy, gaps = [0.0] * n, [0] * n
+    for s, e, _ in main:
+        for i, o in spread(F, s, e):
+            busy[i] += o
+    idle = {cause: [0.0] * n for cause in CAUSES}
+    by_length = {cause: [0.0] * len(LENGTH_NAMES) for cause in CAUSES}
+    by_queue, longest = {}, []
+    for (_, g0, _), (g1, _, i) in zip(main, main[1:]):
+        reached, by = release(i) if release else (-1.0, 0)
+        split, length = {}, bisect.bisect_left(LENGTHS, g1 - g0)
+        for a, b, cause in why(g0, g1, L["sent"][i], reached, state):
+            split[cause] = split.get(cause, 0.0) + b - a
+            by_length[cause][length] += b - a
+            for k, o in spread(F, a, b):
+                idle[cause][k] += o
+        if "queue_wait" in split:
+            by_queue[QUEUES[by]] = by_queue.get(QUEUES[by], 0.0) + split["queue_wait"]
+        k = bisect.bisect_right(F["end"], g0)
+        if k < n and F["start"][k] <= g0:
+            gaps[k] += 1
+        if len(longest) < 2000:
+            heapq.heappush(longest, (g1 - g0, g0, i, split))
+        elif g1 - g0 > longest[0][0]:
+            heapq.heapreplace(longest, (g1 - g0, g0, i, split))
+    edges = (main[0][0], main[-1][1]) if main else (0.0, 0.0)
+    return {"busy": busy, "gaps": gaps, "idle": idle, "by_length": by_length, "by_queue": by_queue, "longest": sorted(longest, reverse=True), "edges": edges}
+
+
+def analysed(path):
+    """A session's files read and brought to one clock: the frames, the lists, the idle gaps, the threads."""
+    base = base_of(path)
+    if not Path(base + ".gpu.bin").exists():
+        sys.exit(f"{base}.gpu.bin is not there: the profiler did not run in that session")
+    gpu = read(base)
+    cpu = read_cpu(base + ".cpu.bin") if Path(base + ".cpu.bin").exists() else None
+    rows = cpu["frames"] if cpu and cpu["frames"] else gpu["frames"]
+    time = Time(gpu["clocks"], gpu["frequency"], [(f["end_tsc"], f["t_s"]) for f in rows])
+    F = frames_of(rows, time)
+    L, work, cover = lists_of(gpu, time, F)
+    state, release = {}, None
+    if cpu:
+        state = state_of(cpu, time)
+        release, of_calls = queues_of(cpu, L, time)
+        cover.update(of_calls)
+    return {"base": base, "gpu": gpu, "cpu": cpu, "rows": rows, "time": time, "F": F, "L": L, "work": work, "cover": cover, "state": state, "release": release, "card": idle_of(L, F, state, release)}
+
+
+def log_of(base, rows):
+    """The frame log's rows by the profiler's number of their frames: the log counts its rows from one, the profiler the
+    frames from the title's first. A frame's seconds and time, which both have, tell how far the two are apart."""
+    if not Path(base + ".csv").exists():
+        return {}
+    with open(base + ".csv", newline="", encoding="utf-8") as f:
+        log = list(csv.DictReader(f))
+    seconds = [float(r["t_s"]) for r in log]
+    for row in rows[:64]:
+        k = bisect.bisect_left(seconds, row["t_s"] - 0.00051)
+        while k < len(log) and seconds[k] <= row["t_s"] + 0.00051:
+            if abs(float(log[k]["frame_ms"]) - row["frame_ms"]) <= 0.00051:
+                return {int(r["frame"]) + row["frame"] - int(log[k]["frame"]): r for r in log}
+            k += 1
+    return {}
+
+
+def number(text):
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def stats(rows, name):
+    """A column over the frames that have it: its mean, the standard error of that from the means of whole seconds
+    (frames next to one another are alike), and where its frames lie."""
+    values, seconds = [], {}
+    for row in rows:
+        v = row.get(name)
+        if isinstance(v, (int, float)):
+            values.append(v)
+            second = seconds.setdefault(int(row["t_s"]), [0.0, 0])
+            second[0] += v
+            second[1] += 1
+    if not values:
+        return None
+    means = [total / count for total, count in seconds.values()]
+    centre = sum(means) / len(means)
+    se = math.sqrt(sum((m - centre) ** 2 for m in means) / max(len(means) - 1, 1) / len(means))
+    return {"mean": sum(values) / len(values), "se": se, "p50": percentile(values, 0.5), "p95": percentile(values, 0.95), "p99": percentile(values, 0.99), "max": max(values), "frames": len(values)}
+
+
+def threads_of(A, rows_at):
+    """Every thread over the session, the most of the processor first; and into `rows_at` (the frames' rows in their
+    order) the processor's time by whose thread it was, the heap and memory."""
+    cpu, time, F = A["cpu"], A["time"], A["F"]
+    who, n = cpu["who"], len(F["end"])
+    ms = 1e3 / time.rate
+    classes = [class_of(thread) for thread in who]
+    per_thread = [[] for _ in who]
+    heap = [[0, 0, 0] for _ in who]
+    last = None
+    for at, frame in enumerate(cpu["frames"]):
+        row = rows_at[at]
+        sums = dict.fromkeys(("game", "layer", "driver", "pool", "other"), 0.0)
+        new, ran = 0.0, 0
+        for key, flags, cycles, given, taken, size in frame["threads"]:
+            # (At the file's first frame a thread's cycles are all it ever ran.)
+            if cycles and not (flags & 1 and at == 0):
+                sums[classes[key]] += cycles * ms
+                per_thread[key].append((at, cycles * ms))
+                new += cycles * ms * (flags & 1)
+                ran += 1
+            for k, v in enumerate((given, taken, size)):
+                heap[key][k] += v
+        if last is not None:
+            row["cpu_sampled_over_ms"] = (frame["sampled_tsc"] - last) * ms
+        last = frame["sampled_tsc"]
+        row.update({f"cpu_{name}_threads_ms": v for name, v in sums.items()})
+        row.update(cpu_threads_ms=sum(sums.values()), cpu_new_threads_ms=new, threads_ran=ran)
+        row.update(
+            heap_blocks_given=sum(t[3] for t in frame["threads"]),
+            heap_blocks_taken=sum(t[4] for t in frame["threads"]),
+            heap_bytes_given=sum(t[5] for t in frame["threads"]),
+            page_faults=frame["page_faults"],
+            working_set_mb=frame["working_set"] / 2**20,
+            private_mb=frame["private"] / 2**20,
+            vram_mb=frame["vram"] / 2**20,
+            vram_budget_mb=frame["vram_budget"] / 2**20,
+            shared_mb=frame["shared"] / 2**20,
+        )
+    # What the threads that time work summed up, per thread and kind of work; and per frame the background's kinds,
+    # which the frame log has no columns for.
+    sites = cpu["sites"]
+    logged = {"draw", "state", "copy", "list", "submit", "present", "stall", "translate", "wait", "pace"}
+    timed = [{} for _ in who]
+    for frame, key, _, of_sites in cpu["sums"]:
+        at = F["at"].get(frame)
+        for site, count, ticks, most in of_sites:
+            name = sites.get(site, f"site {site}")
+            sum_ = timed[key].setdefault(name, [0, 0, 0])
+            sum_[0] += count
+            sum_[1] += ticks
+            sum_[2] = max(sum_[2], most)
+            if at is not None and name not in logged:
+                column = f"{name.replace('-', '_')}_ms"
+                rows_at[at][column] = rows_at[at].get(column, 0.0) + ticks * ms
+    # Kernel and user time and the priority, from the first and the last reading of each thread's times.
+    times = {}
+    for _, threads in cpu["times"]:
+        for key, priority, kernel, user, _ in threads:
+            times.setdefault(key, [kernel, user])[2:] = [kernel, user, priority]
+    table = []
+    total = sum(v for values in per_thread for _, v in values) or 1.0
+    for key, thread in enumerate(who):
+        values = sorted(v for _, v in per_thread[key])
+        if not values and not any(heap[key]):
+            continue
+        # Over all the frames, those it did not run in too.
+        at99 = round((n - 1) * 0.99) - (n - len(values))
+        row = {
+            "thread": label_of(thread),
+            "class": classes[key],
+            "starts_at": thread["where"],
+            "ms_per_frame": sum(values) / n,
+            "share": sum(values) / total,
+            "p99_ms": values[at99] if at99 >= 0 else 0.0,
+            "most_ms": values[-1] if values else 0.0,
+            "frames_ran_in": len(values) / n,
+            "heap_blocks_given_per_frame": heap[key][0] / n,
+            "heap_blocks_taken_per_frame": heap[key][1] / n,
+            "heap_bytes_given_per_frame": heap[key][2] / n,
+        }
+        if key in times:
+            k0, u0, k1, u1, priority = times[key]
+            row.update(priority=priority, kernel_share=(k1 - k0) / (k1 - k0 + u1 - u0) if k1 - k0 + u1 - u0 else 0.0)
+        for name, (count, ticks, most) in timed[key].items():
+            row[f"{name}_ms_per_frame"] = ticks * ms / n
+            row[f"{name}_per_frame"] = count / n
+            row[f"{name}_longest_ms"] = most * ms
+        table.append((row, per_thread[key]))
+    table.sort(key=lambda t: -t[0]["ms_per_frame"])
+    # The busiest threads have columns of their own in the frames' table.
+    for row, values in table[:12]:
+        for at, v in values:
+            rows_at[at][f"cpu: {row['thread']}"] = v
+    return [row for row, _ in table]
+
+
+def merged(path):
+    """A session as `merge` writes it: the frames' rows, the summary, the threads and the longest gaps."""
+    A = analysed(path)
+    base, gpu, cpu, time, F, L, card = A["base"], A["gpu"], A["cpu"], A["time"], A["F"], A["L"], A["card"]
+    n = len(F["end"])
+    log = log_of(base, A["rows"])
+    recorded = {f["frame"]: f for f in gpu["frames"]}
+    queues = {queue: [0.0] * n for queue in (1, 2, 3)}
+    for queue, busy in queues.items():
+        for s, e, _ in stretches(L, (queue,)):
+            for i, o in spread(F, s, e):
+                busy[i] += o
+    started = [0] * n
+    for s in L["start"]:
+        i = bisect.bisect_right(F["end"], s)
+        if i < n and F["start"][i] <= s:
+            started[i] += 1
+    rows = []
+    for at, index in enumerate(F["index"]):
+        row = {"frame": "", "index": index, "t_s": round(F["end"][at], 6), "frame_ms": F["ms"][at]}
+        for name, text in log.get(index, {}).items():
+            if name not in ("t_s", "frame_ms"):
+                row[name] = int(text) if name == "frame" else number(text)
+        of_card = {"gpu_busy_ms": card["busy"][at] * 1e3, "gpu_idle_ms": max(F["ms"][at] - card["busy"][at] * 1e3, 0.0), "gpu_idle_gaps": card["gaps"][at]}
+        of_card.update({f"idle_{cause}_ms": card["idle"][cause][at] * 1e3 for cause in CAUSES})
+        of_card.update({f"gpu_{QUEUES[queue]}_queue_ms": busy[at] * 1e3 for queue, busy in queues.items()})
+        of_card.update({f"gpu_{kind}_ms": A["work"][k][at] * 1e3 for k, kind in enumerate(KINDS)})
+        of_card["gpu_lists_started"] = started[at]
+        # (Where the session's lists reach: a frame before the first or after the last has no card's time.)
+        row.update(of_card if card["edges"][0] <= F["start"][at] and F["end"][at] <= card["edges"][1] else dict.fromkeys(of_card, ""))
+        if index in recorded:
+            row.update(gpu_recorded_ms=recorded[index]["gpu_ran_ms"], gpu_recorded_lists=recorded[index]["lists"], gpu_blocks_lost=recorded[index]["lost"])
+        rows.append(row)
+    threads = threads_of(A, rows) if cpu else []
+    units = {}
+    if Path(base + ".hw.bin").exists():
+        hw = read_counters(base)
+        units, head = counters_summary(hw)
+        frames = [{"frame": index, "t_s": F["end"][at], "frame_ms": F["ms"][at]} for at, index in enumerate(F["index"])]
+        for row, of_frame in zip(rows, per_frame(hw, head, frames)):
+            row.update({f"hw: {name}": v for name, v in of_frame.items() if name not in ("frame", "t_s", "frame_ms") and v != ""})
+    # The summary.
+    columns = {name: s for name in dict.fromkeys(name for row in rows for name in row) if name not in ("frame", "index", "t_s") and (s := stats(rows, name))}
+    mean = lambda name: columns[name]["mean"] if name in columns else 0.0
+    idle = {cause: mean(f"idle_{cause}_ms") for cause in CAUSES}
+    whole = sum(idle.values()) or 1.0
+    with_card = max(columns.get("gpu_busy_ms", {}).get("frames", 0), 1)
+    waits = [max(L["start"][i] - L["sent"][i], 0.0) * 1e3 for i in range(len(L["sent"])) if L["sent"][i] >= 0 and L["queue"][i] != 3]
+    summary = {
+        "session": base,
+        "frames": n,
+        "seconds": F["end"][-1] - F["start"][0] if n else 0.0,
+        "card": {
+            "busy_ms": mean("gpu_busy_ms"),
+            "idle_ms": mean("gpu_idle_ms"),
+            "busy_share_of_frame": mean("gpu_busy_ms") / max(mean("frame_ms"), 1e-9),
+            "idle_gaps_per_frame": mean("gpu_idle_gaps"),
+            "idle_ms_by_cause": idle,
+            "idle_share_by_cause": {cause: v / whole for cause, v in idle.items()},
+            "idle_ms_rolled_up": {name: sum(idle[c] for c in causes) for name, causes in ROLLED.items()},
+            "idle_ms_by_gap_length": {LENGTH_NAMES[k]: {cause: of[k] * 1e3 / with_card for cause, of in card["by_length"].items() if of[k]} for k in range(len(LENGTH_NAMES))},
+            "idle_ms_behind_a_fence_of": {queue: v * 1e3 / with_card for queue, v in card["by_queue"].items()},
+            "work_ms_by_whose": {kind: mean(f"gpu_{kind}_ms") for kind in KINDS},
+            "queue_ms": {QUEUES[queue]: mean(f"gpu_{QUEUES[queue]}_queue_ms") for queue in queues},
+            "list_from_its_call_to_its_start_ms": {"p50": percentile(waits, 0.5), "p95": percentile(waits, 0.95), "p99": percentile(waits, 0.99)},
+        },
+        "units": units,
+        "columns": columns,
+        "passes": passes_of(gpu)[0],
+        "threads": threads,
+        "cover": dict(A["cover"], blocks_lost=sum(f["lost"] for f in gpu["frames"]), clock_drift_ppm=time.drift, tsc_per_second=time.rate),
+    }
+    gaps = []
+    for length, g0, i, split in card["longest"]:
+        at = bisect.bisect_right(F["end"], g0)
+        gap = {"t_s": round(g0, 6), "ms": length * 1e3, "index": F["index"][at] if at < n else "", "ended_by_a_list_of": WHOSE[L["who"][i]], "on_queue": QUEUES[L["queue"][i]]}
+        gap["its_call_before_its_start_ms"] = (g0 + length - L["sent"][i]) * 1e3 if L["sent"][i] >= 0 else ""
+        gap.update({f"{cause}_ms": split.get(cause, 0.0) * 1e3 for cause in CAUSES})
+        gaps.append(gap)
+    return rows, summary, threads, gaps
+
+
+def merge(path):
+    rows, summary, threads, gaps = merged(path)
+    base, card = summary["session"], summary["card"]
+    write_csv(base + ".frames.csv", rows)
+    write_csv(base + ".threads.csv", threads)
+    write_csv(base + ".gaps.csv", gaps)
+    Path(base + ".summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
+    c = lambda name: summary["columns"].get(name, {"mean": 0.0, "p99": 0.0})
+    print(f"{base}: {summary['frames']} frames over {summary['seconds']:.1f} s; frame {c('frame_ms')['mean']:.2f} ms (p99 {c('frame_ms')['p99']:.2f})")
+    print(f"\nthe card per frame: busy {card['busy_ms']:.2f} ms ({card['busy_share_of_frame']:.0%} of the frame), idle {card['idle_ms']:.2f} ms in {card['idle_gaps_per_frame']:.1f} gaps")
+    print("  queues: " + ", ".join(f"{queue} {v:.2f} ms" for queue, v in card["queue_ms"].items()) + "; whose work: " + ", ".join(f"{kind} {v:.2f} ms" for kind, v in card["work_ms_by_whose"].items()))
+    print("  a list from its call to its start: " + ", ".join(f"{p} {v:.3f} ms" for p, v in card["list_from_its_call_to_its_start_ms"].items()))
+    print("\nwhat the card waited for, ms per frame:")
+    for name, causes in ROLLED.items():
+        print(f"  {name:<52} {card['idle_ms_rolled_up'][name]:7.3f}")
+        for cause in causes:
+            if card["idle_ms_by_cause"][cause] >= 0.0005:
+                print(f"      {cause:<48} {card['idle_ms_by_cause'][cause]:7.3f}  {card['idle_share_by_cause'][cause]:6.1%}")
+    for queue, v in card["idle_ms_behind_a_fence_of"].items():
+        print(f"  (queue_wait behind a fence the {queue} queue signals: {v:.3f})")
+    print("\nidle time by the gap's length, ms per frame:")
+    for name, of in card["idle_ms_by_gap_length"].items():
+        print(f"  {name:<16} {sum(of.values()):7.3f}   " + ", ".join(f"{cause} {v:.3f}" for cause, v in sorted(of.items(), key=lambda x: -x[1])[:4]))
+    if threads:
+        print(f"\n{'thread':<44} {'whose':<7} {'ms/frame':>9} {'share':>6} {'p99':>7} {'heap blocks/frame':>18}")
+        for t in threads[:24]:
+            print(f"{t['thread'][:44]:<44} {t['class']:<7} {t['ms_per_frame']:9.3f} {t['share']:6.1%} {t['p99_ms']:7.3f} {t['heap_blocks_given_per_frame']:18.1f}")
+        by_class = {}
+        for t in threads:
+            by_class[t["class"]] = by_class.get(t["class"], 0.0) + t["ms_per_frame"]
+        print("by whose thread, ms per frame: " + ", ".join(f"{k} {v:.2f}" for k, v in sorted(by_class.items(), key=lambda x: -x[1])))
+        print(
+            f"heap: {c('heap_blocks_given')['mean']:.0f} blocks and {c('heap_bytes_given')['mean'] / 1024:.0f} KiB given per frame; page faults {c('page_faults')['mean']:.1f} per frame; "
+            f"private {c('private_mb')['mean']:.0f} MiB, the card's memory {c('vram_mb')['mean']:.0f} of {c('vram_budget_mb')['mean']:.0f} MiB"
+        )
+    print("\ncover: " + ", ".join(f"{k.replace('_', ' ')} {round(v, 1) if isinstance(v, float) else v}" for k, v in summary["cover"].items() if not isinstance(v, dict)))
+    print("clocks: the queues' timestamps against their stated rate, parts in a million: " + ", ".join(f"{q} {v:.1f}" for q, v in summary["cover"]["clock_drift_ppm"].items()))
+    print()
+    print_passes(summary["passes"])
+
+
+def diff(base_path, new_path):
+    (_, a, _, _), (_, b, _, _) = merged(base_path), merged(new_path)
+    rows = []
+    for name, x in a["columns"].items():
+        y = b["columns"].get(name)
+        if y:
+            se = math.sqrt(x["se"] ** 2 + y["se"] ** 2)
+            rows.append({"column": name, "base": x["mean"], "new": y["mean"], "delta": y["mean"] - x["mean"], "t": (y["mean"] - x["mean"]) / se if se > 0 else None, "base_p99": x["p99"], "new_p99": y["p99"]})
+    print(f"{'per frame':<44} {'base':>10} {'new':>10} {'delta':>10} {'%':>7} {'t':>6} {'p99 base':>10} {'p99 new':>10}")
+    for r in rows:
+        pct = f"{r['delta'] / r['base'] * 100:+.1f}" if r["base"] else "-"
+        t = f"{r['t']:+.1f}" if r["t"] is not None else "-"
+        print(f"{r['column'][:44]:<44} {r['base']:10.3f} {r['new']:10.3f} {r['delta']:+10.3f} {pct:>7} {t:>6} {r['base_p99']:10.3f} {r['new_p99']:10.3f}")
+    print("(t: the change against the spread of both sessions' whole seconds; under 3 it is within that spread)\n")
+    # The threads by name: their numbers differ from session to session.
+    by_name = lambda summary: {name: sum(t["ms_per_frame"] for t in summary["threads"] if t["thread"].rsplit(" [", 1)[0] == name) for name in {t["thread"].rsplit(" [", 1)[0] for t in summary["threads"]}}
+    ta, tb = by_name(a), by_name(b)
+    threads = sorted(({"thread": name, "base_ms": ta.get(name, 0.0), "new_ms": tb.get(name, 0.0), "delta_ms": tb.get(name, 0.0) - ta.get(name, 0.0)} for name in set(ta) | set(tb)), key=lambda r: -abs(r["delta_ms"]))
+    if threads:
+        print(f"{'thread':<56} {'base':>8} {'new':>8} {'delta':>8}")
+        for r in threads[:24]:
+            print(f"{r['thread'][:56]:<56} {r['base_ms']:8.3f} {r['new_ms']:8.3f} {r['delta_ms']:+8.3f}")
+        print()
+    passes = passes_compared(a["passes"], b["passes"])
+    print_compared(passes)
+    Path(b["session"] + ".diff.json").write_text(json.dumps({"base": a["session"], "new": b["session"], "per_frame": rows, "card": {"base": a["card"], "new": b["card"]}, "threads": threads, "passes": passes}, indent=1), encoding="utf-8")
+
+
+def trace(path, start, seconds):
+    """A stretch of the session as trace events (Chrome's format, which ui.perfetto.dev reads): microseconds."""
+    A = analysed(path)
+    gpu, cpu, time, F, L = A["gpu"], A["cpu"], A["time"], A["F"], A["L"]
+    t0, t1 = float(start), float(start) + float(seconds)
+    events = []
+    name = lambda pid, tid, text: events.append({"name": "thread_name", "ph": "M", "pid": pid, "tid": tid, "args": {"name": text}})
+    piece = lambda pid, tid, text, a, b, **args: events.append({"name": text, "ph": "X", "pid": pid, "tid": tid, "ts": a * 1e6, "dur": max(b - a, 0.0) * 1e6, "args": args})
+    for pid, text in ((1, "the card"), (2, "the processor"), (3, "frames")):
+        events.append({"name": "process_name", "ph": "M", "pid": pid, "args": {"name": text}})
+    for queue in (1, 2, 3):
+        name(1, queue, f"{QUEUES[queue]} queue")
+    name(1, 9, "idle: what the card waited for")
+    name(3, 1, "frames")
+    for at, index in enumerate(F["index"]):
+        if F["end"][at] > t0 and F["start"][at] < t1:
+            piece(3, 1, f"frame {index}", F["start"][at], F["end"][at], ms=F["ms"][at])
+    # The lists, and inside them their passes.
+    for i in range(len(L["start"])):
+        if L["end"][i] > t0 and L["start"][i] < t1:
+            sent = (L["start"][i] - L["sent"][i]) * 1e3 if L["sent"][i] >= 0 else None
+            piece(1, L["queue"][i] or 1, f"{WHOSE[L['who'][i]]}'s list", L["start"][i], L["end"][i], opened_in_frame=L["frame"][i], from_its_call_to_its_start_ms=sent, ranges=L["ranges"][i])
+    for _, _, _, _, queue, _, at, per_tick, where, ranges in blocks(gpu, time):
+        # (A block's ranges are over in a second.)
+        if at is None or at > t1 or at + 1.0 < t0:
+            continue
+        for p, ticks in struct.iter_unpack("<II", gpu["data"][where : where + 8 * ranges]):
+            if at + ticks * per_tick > t0 and at < t1:
+                piece(1, queue or 1, gpu["names"].get(p, f"#{p}"), at, at + ticks * per_tick)
+            at += ticks * per_tick
+    main = stretches(L, (0, 1, 2))
+    for (_, g0, _), (g1, _, i) in zip(main, main[1:]):
+        if g1 > t0 and g0 < t1:
+            reached, _ = A["release"](i) if A["release"] else (-1.0, 0)
+            for a, b, cause in why(g0, g1, L["sent"][i], reached, A["state"]):
+                piece(1, 9, cause, a, b)
+    if cpu:
+        spans, calls, who = cpu["spans"], cpu["calls"], cpu["who"]
+        seen = set()
+        for thread, site, core, at, ticks, what, value in zip(*spans.values()):
+            a, b = time.seconds(at), time.seconds(at + ticks)
+            if b > t0 and a < t1:
+                seen.add(thread)
+                about = {1: "submissions sent ahead, to land", 2: f"the card: the fence of queue {what >> 8 & 0xff} to reach {value}", 3: f"the title's fence {what >> 8:#x} to reach {value}"}.get(what & 0xff)
+                piece(2, thread + 1, cpu["sites"].get(site, f"site {site}"), a, b, processor=core, **({"waited_for": about} if about else {}))
+        for kind, queue, lists, thread, at, ticks, fence, value in zip(*calls.values()):
+            a, b = time.seconds(at), time.seconds(at + ticks)
+            if b > t0 and a < t1:
+                seen.add(thread)
+                piece(2, thread + 1, CALLED[kind], a, b, queue=QUEUES[queue], lists=lists, **({"fence": f"{fence:#x}", "value": value} if fence else {}))
+        for thread in seen:
+            name(2, thread + 1, label_of(who[thread]))
+    out = A["base"] + ".trace.json"
+    Path(out).write_text(json.dumps({"traceEvents": events, "displayTimeUnit": "ms"}), encoding="utf-8")
+    print(f"{out}: {len(events)} events from {t0:.3f} s to {t1:.3f} s; open it at ui.perfetto.dev")
 
 
 # The card's units, and the values of the first turn that say how near its peak each ran: the largest of a unit's
@@ -234,6 +1137,7 @@ WORK = {
 
 def read_counters(path):
     """The session's samples per turn: (start, end, values) on the card's clock (ns)."""
+    path = base_of(path) + ".hw.bin"
     data = Path(path).read_bytes()
     if data[:8] != b"LARPHW01":
         sys.exit(f"{path}: not a counters file")
@@ -308,6 +1212,28 @@ def counters_summary(session):
     return out, head
 
 
+def per_frame(session, head, frames):
+    """The headline per frame (of each its number, the seconds at its end and its time): the clock's records place the
+    samples."""
+    if not session["clock"] or not head:
+        return [{} for _ in frames]
+    at_s, card_ns = session["clock"][0]
+    keys = [k for k in head[0] if k not in ("start", "end", "limiter")]
+    rows, sample = [], 0
+    for f in frames:
+        begin, end = f["t_s"] - f["frame_ms"] / 1e3, f["t_s"]
+        inside = []
+        while sample < len(head) and at_s + (head[sample]["end"] - card_ns) / 1e9 <= end:
+            if at_s + (head[sample]["end"] - card_ns) / 1e9 > begin:
+                inside.append(head[sample])
+            sample += 1
+        row = {"frame": f["frame"], "t_s": f["t_s"], "frame_ms": f["frame_ms"], "samples": len(inside)}
+        row.update({k: (sum(r[k] for r in inside) / len(inside) if inside else "") for k in keys})
+        row["limiter"] = max(UNITS, key=lambda unit: row[unit]) if inside else ""
+        rows.append(row)
+    return rows
+
+
 def counters(path):
     session = read_counters(path)
     out, head = counters_summary(session)
@@ -319,27 +1245,12 @@ def counters(path):
     print("\n(percent of the unit's peak; under 60% everywhere means the card waited or its work was badly shaped)\n")
     for what, mean in out["work"].items():
         print(f"{what:<44} {mean:6.1f}%")
-    base = str(path)[: -len(".hw.bin")] if str(path).endswith(".hw.bin") else str(path)
+    base = base_of(path)
     write_csv(base + ".hw.values.csv", sorted(rows, key=lambda r: r["value"]))
     Path(base + ".hw.summary.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
-    # The headline per frame, where the passes' file gives the frames and the clock records place them.
-    if Path(base + ".gpu.bin").exists() and session["clock"] and head:
-        frames = read(base + ".gpu.bin")["frames"]
-        at_s, card_ns = session["clock"][0]
-        keys = [k for k in head[0] if k not in ("start", "end", "limiter")]
-        per_frame, sample = [], 0
-        for f in frames:
-            begin, end = f["t_s"] - f["frame_ms"] / 1e3, f["t_s"]
-            inside = []
-            while sample < len(head) and at_s + (head[sample]["end"] - card_ns) / 1e9 <= end:
-                if at_s + (head[sample]["end"] - card_ns) / 1e9 > begin:
-                    inside.append(head[sample])
-                sample += 1
-            row = {"frame": f["frame"], "t_s": f["t_s"], "frame_ms": f["frame_ms"], "samples": len(inside)}
-            row.update({k: (sum(r[k] for r in inside) / len(inside) if inside else "") for k in keys})
-            row["limiter"] = max(UNITS, key=lambda unit: row[unit]) if inside else ""
-            per_frame.append(row)
-        write_csv(base + ".hw.frames.csv", per_frame)
+    # The headline per frame, where the passes' file gives the frames.
+    if Path(base + ".gpu.bin").exists():
+        write_csv(base + ".hw.frames.csv", [row for row in per_frame(session, head, read(base)["frames"]) if row])
 
 
 def counters_compare(base_path, new_path):
@@ -349,12 +1260,20 @@ def counters_compare(base_path, new_path):
     print(f"{'value (percent of peak, or a ratio)':<84} {'base':>9} {'new':>9} {'delta':>9}")
     for r in shares[:60]:
         print(f"{r['value'][:84]:<84} {r['base']:9.3f} {r['new']:9.3f} {r['delta']:+9.3f}")
-    out = str(new_path)[: -len(".hw.bin")] if str(new_path).endswith(".hw.bin") else str(new_path)
-    Path(out + ".hw.compare.json").write_text(json.dumps({"base": str(base_path), "new": str(new_path), "values": rows}, indent=1), encoding="utf-8")
+    Path(base_of(new_path) + ".hw.compare.json").write_text(json.dumps({"base": str(base_path), "new": str(new_path), "values": rows}, indent=1), encoding="utf-8")
 
 
 if __name__ == "__main__":
-    commands = {"summary": (summary, 1), "compare": (compare, 2), "late": (late, 1), "counters": (counters, 1), "counters-compare": (counters_compare, 2)}
+    commands = {
+        "merge": (merge, 1),
+        "diff": (diff, 2),
+        "trace": (trace, 3),
+        "summary": (summary, 1),
+        "compare": (compare, 2),
+        "late": (late, 1),
+        "counters": (counters, 1),
+        "counters-compare": (counters_compare, 2),
+    }
     if len(sys.argv) < 2 or sys.argv[1] not in commands or len(sys.argv) != 2 + commands[sys.argv[1]][1]:
         sys.exit(__doc__)
     commands[sys.argv[1]][0](*sys.argv[2:])
