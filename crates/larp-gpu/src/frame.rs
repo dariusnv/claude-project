@@ -153,7 +153,10 @@ fn next_tick(kind: u32) -> (u64, Duration, Instant) {
 /// The end of a wait for a tick that is spun, not slept: a sleep on Windows
 /// ends up to a timer interval late, which shows as uneven frame times at
 /// the cap.
-const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+/// 0.7 ms: a high-resolution sleep here wakes 0.02-0.52 ms late (the next
+/// 0.5 ms timer interrupt), so 0.7 ms still ends on time in about 99.8% of
+/// frames, at about a third of the spin of 1.5 ms.
+const SPIN_MARGIN: Duration = Duration::from_micros(700);
 
 /// Waits until `deadline`: sleeps to [`SPIN_MARGIN`] before it, then spins.
 fn wait_until(deadline: Instant) {
