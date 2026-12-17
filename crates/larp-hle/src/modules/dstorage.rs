@@ -1370,16 +1370,20 @@ struct Scratch {
 
 impl Scratch {
     fn take(len: usize) -> Scratch {
-        let kept = SCRATCH.try_with(|kept| {
+        let bytes = Scratch::kept(len).unwrap_or_else(|| vec![0; len]);
+        Scratch { bytes, len }
+    }
+
+    /// A buffer of at least `len` bytes this thread kept, if it has one.
+    fn kept(len: usize) -> Option<Vec<u8>> {
+        SCRATCH.try_with(|kept| {
             // The shorter of those long enough: the longer stays for a longer ask.
             let mut kept = kept.borrow_mut();
             let i = (0..2).filter(|&i| kept[i].len() >= len).min_by_key(|&i| kept[i].len())?;
             Some(std::mem::take(&mut kept[i]))
-        });
-        match kept {
-            Ok(Some(bytes)) => Scratch { bytes, len },
-            _ => Scratch { bytes: vec![0; len], len },
-        }
+        })
+        .ok()
+        .flatten()
     }
 }
 
@@ -1434,8 +1438,23 @@ impl std::ops::Deref for Source {
 fn unpacked_source(request: &Request, bc: u8) -> Result<Source, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = Scratch::take(request.intermediate_size as usize);
-        packed.len = inflate(&source, &mut packed).map_err(|hr| fail(request, hr))?;
+        let len = request.intermediate_size as usize;
+        let packed = match Scratch::kept(len) {
+            Some(bytes) => {
+                let mut packed = Scratch { bytes, len };
+                packed.len = inflate(&source, &mut packed).map_err(|hr| fail(request, hr))?;
+                packed
+            }
+            // No kept buffer is long enough: a new one, inflated into without zeroing it first.
+            None => {
+                let mut bytes = Vec::with_capacity(len);
+                let n = inflate_uninit(&source, &mut bytes.spare_capacity_mut()[..len])
+                    .map_err(|hr| fail(request, hr))?;
+                // SAFETY: the inflate succeeded, so it wrote these first `n` bytes.
+                unsafe { bytes.set_len(n) };
+                Scratch { bytes, len: n }
+            }
+        };
         return Ok(Source::Ours(packed));
     }
     Ok(source)
@@ -1458,6 +1477,12 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
 /// (one a thread), with its Adler-32 check; a stream that does not fit `out`
 /// or is not whole fails.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    // SAFETY: MaybeUninit<u8> has u8's layout, and the inflate only writes bytes, so `out` stays initialized.
+    inflate_uninit(source, unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len()) })
+}
+
+/// [`inflate`] into storage that need not be initialized: an `Ok(n)` says the first `n` bytes are written.
+fn inflate_uninit(source: &[u8], out: &mut [std::mem::MaybeUninit<u8>]) -> Result<usize, HRESULT> {
     thread_local! {
         static DECOMPRESSOR: std::cell::RefCell<Option<larp_deflate::Decompressor>> = const { std::cell::RefCell::new(None) };
     }
@@ -1466,7 +1491,7 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             *d = larp_deflate::Decompressor::new();
         }
         let d = d.as_mut().ok_or(E_OUTOFMEMORY)?;
-        d.zlib(source, out).map_err(|_| INVALID_DATA)
+        d.zlib_uninit(source, out).map_err(|_| INVALID_DATA)
     })
 }
 
