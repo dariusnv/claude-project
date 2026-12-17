@@ -26,8 +26,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Rel
 
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, VirtualAlloc};
 
-/// The host's page.
-const PAGE: usize = 4096;
 /// Commit granularity and fault window: 64 KiB.
 const CHUNK_SHIFT: usize = 16;
 const WINDOW: usize = 1 << CHUNK_SHIFT;
@@ -133,45 +131,35 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     let clamped_end = at.saturating_add(len).min(end);
     let first = (at - base) >> CHUNK_SHIFT;
     let last = (clamped_end - 1 - base) >> CHUNK_SHIFT;
-    if last < MAX_CHUNKS {
-        if all_committed(first, last) {
-            return;
-        }
-        let protect = PROTECT.load(Relaxed) as u32;
-        let mut c = first;
-        while c <= last {
-            while c <= last && is_committed(c) {
-                c += 1;
-            }
-            if c > last {
-                break;
-            }
-            let run_start = c;
-            while c <= last && !is_committed(c) {
-                c += 1;
-            }
-            let run_last = c - 1;
-            let from = base + (run_start << CHUNK_SHIFT);
-            let to = (base + (c << CHUNK_SHIFT)).min(end);
-            // SAFETY: pages strictly inside the heap's reservation; committing
-            // an already-committed page is an idempotent no-op.
-            let done = unsafe { commit_pages(from, to - from, protect) };
-            if done.is_null() {
-                let error = std::io::Error::last_os_error();
-                tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
-            } else {
-                mark_committed(run_start, run_last);
-            }
-        }
+    debug_assert!(last < MAX_CHUNKS);
+    if all_committed(first, last) {
         return;
     }
-    let from = (at & !(PAGE - 1)).max(base);
-    let to = clamped_end.next_multiple_of(PAGE).min(end);
-    // SAFETY: pages strictly inside the heap's reservation.
-    let done = unsafe { commit_pages(from, to - from, PROTECT.load(Relaxed) as u32) };
-    if done.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
+    let protect = PROTECT.load(Relaxed) as u32;
+    let mut c = first;
+    while c <= last {
+        while c <= last && is_committed(c) {
+            c += 1;
+        }
+        if c > last {
+            break;
+        }
+        let run_start = c;
+        while c <= last && !is_committed(c) {
+            c += 1;
+        }
+        let run_last = c - 1;
+        let from = base + (run_start << CHUNK_SHIFT);
+        let to = (base + (c << CHUNK_SHIFT)).min(end);
+        // SAFETY: pages strictly inside the heap's reservation; committing
+        // an already-committed page is an idempotent no-op.
+        let done = unsafe { commit_pages(from, to - from, protect) };
+        if done.is_null() {
+            let error = std::io::Error::last_os_error();
+            tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
+        } else {
+            mark_committed(run_start, run_last);
+        }
     }
 }
 

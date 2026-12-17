@@ -323,22 +323,6 @@ impl OwnedIndex {
             .next_back()
             .is_some_and(|(_, v)| end <= v.0 && v.1 == Owner::Taken)
     }
-
-    fn taken_meeting(&self, at: usize, len: usize) -> Vec<usize> {
-        let end = at.saturating_add(len.max(1));
-        if let Some(snap) = self.fast.snapshot() {
-            if snap.taken_count == 0 || !(snap.taken_min < end && at < snap.taken_max) {
-                return Vec::new();
-            }
-            if snap.taken_count == 1 {
-                return vec![snap.taken_min];
-            }
-        }
-        meeting(&self.read().map, at, end)
-            .filter(|r| r.2 == Owner::Taken)
-            .map(|r| r.0)
-            .collect()
-    }
 }
 
 /// The ranges the GPU owns, by start: (end, who made it the GPU's). They do
@@ -734,11 +718,6 @@ pub(crate) fn clamp_outside_taken(address: usize, end: usize, start: usize, len:
 #[inline]
 pub(crate) fn in_taken(at: usize, len: usize) -> bool {
     OWNED.in_taken(at, len)
-}
-
-/// The starts of the taken buffers sharing a byte with `[at, at + len)`.
-pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
-    OWNED.taken_meeting(at, len)
 }
 
 /// The buffer at `[start, start + len)` of the write-combined heap is the

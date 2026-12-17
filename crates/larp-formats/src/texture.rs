@@ -1354,9 +1354,9 @@ fn detile_strip_4x16<const BLOCK_LINES: usize>(
     let mask = BLOCK_LINES - 1;
     let n = col_strips.len();
     let strip_bytes = n * 16;
-    assert!(tile64.len() == BLOCK_LINES);
-    assert!(row_pitch >= strip_bytes);
-    assert!(
+    debug_assert!(tile64.len() == BLOCK_LINES);
+    debug_assert!(row_pitch >= strip_bytes);
+    debug_assert!(
         row_pitch
             .checked_mul(3)
             .and_then(|o| o.checked_add(strip_bytes))
@@ -1426,8 +1426,8 @@ fn tile_strip_4x16<const BLOCK_LINES: usize>(
     let mask = BLOCK_LINES - 1;
     let n = col_strips.len();
     let strip_bytes = n * 16;
-    assert!(tile64.len() == BLOCK_LINES);
-    assert!(
+    debug_assert!(tile64.len() == BLOCK_LINES);
+    debug_assert!(
         row_pitch
             .checked_mul(3)
             .and_then(|o| o.checked_add(strip_bytes))
@@ -1547,9 +1547,9 @@ fn detile_strip_2x16<const BLOCK_CHUNKS: usize>(
     let mask = BLOCK_CHUNKS - 1;
     let n = col_strips.len();
     let strip_bytes = n * 16;
-    assert!(tile32.len() == BLOCK_CHUNKS);
-    assert!(row_pitch >= strip_bytes);
-    assert!(
+    debug_assert!(tile32.len() == BLOCK_CHUNKS);
+    debug_assert!(row_pitch >= strip_bytes);
+    debug_assert!(
         row_pitch
             .checked_add(strip_bytes)
             .is_some_and(|need| dst.len() >= need)
@@ -1608,8 +1608,8 @@ fn tile_strip_2x16<const BLOCK_CHUNKS: usize>(
     let mask = BLOCK_CHUNKS - 1;
     let n = col_strips.len();
     let strip_bytes = n * 16;
-    assert!(tile32.len() == BLOCK_CHUNKS);
-    assert!(
+    debug_assert!(tile32.len() == BLOCK_CHUNKS);
+    debug_assert!(
         row_pitch
             .checked_add(strip_bytes)
             .is_some_and(|need| src.len() >= need)

@@ -1945,7 +1945,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     // reserve is given back at every end of the job — its thread's, the
     // send's failure, and the refusals below.
     let detile_possible = hosted.is_some() && !bytes.is_empty();
-    let cap = if detile_possible { staged_cap() } else { 0 };
+    let cap = if detile_possible { STAGED_BUDGET_MAX } else { 0 };
     let staged = detile_possible.then(|| STAGED.fetch_add(bytes.len(), Relaxed)).unwrap_or(0);
     let defer = detile_possible && staged_fits(staged, bytes.len(), cap);
     if detile_possible && !defer {
@@ -2094,34 +2094,12 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
 /// placing thread takes its own back wherever it does the detile itself.
 static STAGED: AtomicUsize = AtomicUsize::new(0);
 
-/// The staged-snapshot budget's ceiling, as `texevents` `BOUND` is for its
-/// own queue's uploads.
+/// The staged-snapshot budget, as `texevents` `BOUND` is for its own
+/// queue's uploads.
 const STAGED_BUDGET_MAX: usize = 256 << 20;
 
-/// The share of the memory the host still has free that the snapshots may
-/// take: an eighth of the lesser of the free physical RAM and the commit
-/// headroom, so the cap is bound by what was measured, all the way to
-/// zero (a 4 GiB machine with 1 GiB free stages 128 MiB; with 64 MiB
-/// free, 8; with none, nothing defers), and a texture bigger than the
-/// cap's room detiles on the placing thread whole ([`staged_fits`]).
-const STAGED_BUDGET_SHARE: u64 = 8;
-
-/// The staged budget now: an eighth of the lesser of the host's available
-/// physical RAM and its commit headroom, read lock-free from `ahead`'s
-/// off-thread sample (`crate::ahead::available_ram_and_commit`, refreshed
-/// on `larp-gpu-ahead` every few seconds so texture-placing threads make
-/// no `GlobalMemoryStatusEx` syscall), under the ceiling
-/// [`STAGED_BUDGET_MAX`]. Where no sample is available yet or the probe
-/// failed, the budget is zero — the detile stays on the placing thread.
-fn staged_cap() -> usize {
-    let measured = crate::ahead::available_ram_and_commit().map_or(0, |(phys, commit)| phys.min(commit));
-    usize::try_from(measured / STAGED_BUDGET_SHARE)
-        .unwrap_or(STAGED_BUDGET_MAX)
-        .min(STAGED_BUDGET_MAX)
-}
-
 /// Whether `add` staged bytes fit (`staged`: the total staged now, `cap`:
-/// [`staged_cap`] at the caller). A pure read: the taking back of an
+/// [`STAGED_BUDGET_MAX`] at the caller). A pure read: the taking back of an
 /// over-budget reserve is the caller's.
 fn staged_fits(staged: usize, add: usize, cap: usize) -> bool {
     staged.saturating_add(add) <= cap

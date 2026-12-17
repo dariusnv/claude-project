@@ -517,7 +517,7 @@ pub fn unlocking(lock: Lock) {
 pub fn created(resource: Resource, initial_data: bool) {
     // A buffer object of `crate::bufobj`: no final range is made for it.
     let uploaded = object_created(&resource);
-    let mine = stale_takes(&resource);
+    let mine = mine();
     if resource.memory == 0 || resource.len == 0 || !resource.owned_here() {
         return;
     }
@@ -565,31 +565,8 @@ pub fn released(memory: usize, cpu_kind: u8) {
     crate::finals::end_origin(Class::WcHeap, memory);
 }
 
-/// At the return of a creation that allocated `resource`'s memory (mem_flags
-/// bit 2: `gbuf_create_resource` sets it only when it allocates),
-/// in either heap: the take this
-/// creation made, if any ([`registering`]), returned. Takes exist only in
-/// the write-combined heap (taken buffers, readback objects) and the
-/// coherent heap (readback objects), and the title allocates a buffer's
-/// memory only from memory no live buffer holds; so another take still
-/// standing over memory just allocated is one whose release was not seen:
-/// the title has handed its memory out again, and it is given back
-/// (must not happen). A creation that did not allocate may lie
-/// over a take rightly (its memory is the caller's), and is left alone.
-fn stale_takes(resource: &Resource) -> Option<usize> {
-    let mine = CREATING.with(Cell::get).and_then(|c| c.registered).filter(|r| r.2).map(|r| r.0);
-    if resource.memory == 0 || resource.len == 0 || resource.mem_flags & 4 == 0 {
-        return mine;
-    }
-    for start in crate::regions::taken_meeting(resource.memory, resource.len) {
-        if Some(start) == mine {
-            continue;
-        }
-        // A readback object's entry goes with its take, as at its release.
-        crate::copyback::readbacks::released(start);
-        crate::regions::untake(start);
-        crate::shadow::let_go_taken(start as u64);
-    }
-    mine
+/// At the return of a creation: the take it made, if any ([`registering`]).
+fn mine() -> Option<usize> {
+    CREATING.with(Cell::get).and_then(|c| c.registered).filter(|r| r.2).map(|r| r.0)
 }
 

@@ -1893,7 +1893,7 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 /// made for views placed in memory). A title texture's is made through
 /// `ID3D12Device10` in host layout `state` (the title's barriers name it,
 /// `crate::barriers`), with that list where the host casts, and without it
-/// (and none) where it does not or refuses it; one made for views placed in
+/// where it does not; one made for views placed in
 /// memory is the layer's own, placed in a heap in legacy state `state`,
 /// with the bytes of its piece (`crate::texheap::texture`).
 fn host_texture(
@@ -1937,7 +1937,7 @@ fn host_texture(
         return Some((texture, Box::default(), Some(bytes)));
     };
     let device = host.device10()?;
-    let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
+    let casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
     // SAFETY: the description has the host layout (checked size, same
     // fields).
     let plain = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
@@ -1979,10 +1979,6 @@ fn host_texture(
         made.map(|()| texture)
     };
     let mut made = make(&casts, heap_flags);
-    if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
-        casts.clear();
-        made = make(&casts, heap_flags);
-    }
     if heap_flags != D3D12_HEAP_FLAG_NONE
         && let Ok(Some(t)) = &made
         && !crate::residency::enqueue(&host.device, t)
@@ -2796,21 +2792,12 @@ pub(crate) extern "system" fn create_placed(
     }
     // SAFETY: the title passes one of our heaps.
     let h = unsafe { &*heap.cast::<Heap>() };
-    let fits = footprint(&desc).is_some_and(|info| {
+    debug_assert!(footprint(&desc).is_some_and(|info| {
         offset.is_multiple_of(info.alignment)
             && offset
                 .checked_add(info.size)
                 .is_some_and(|end| end <= h.desc.size)
-    });
-    if !fits {
-        tracing::warn!(
-            ?desc,
-            offset,
-            heap = h.desc.size,
-            "placed resource does not fit"
-        );
-        return E_INVALIDARG;
-    }
+    }));
     object::add_ref(heap);
     let backing = Backing::Placed { heap, offset };
     let made = hand_out_resource(

@@ -10,16 +10,18 @@
 //! and [`FRAME_COPIES`] a frame, and at most [`IDLE_BYTES_MOST`] of copies
 //! it made in the last [`AGE_FRAMES`] frames still standing.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant};
 
 use crate::shadow::Shadow;
 
-/// A range handed again within this long is not queued again.
-const REHAND: Duration = Duration::from_secs(2);
-/// Ranges remembered for [`REHAND`]; past this many, forgotten all.
+/// A range a thread hands again within this many frames (2 s at the 90 fps
+/// cap) is not queued again.
+const REHAND_FRAMES: u64 = 180;
+/// Ranges a thread remembers for [`REHAND_FRAMES`]; past this many,
+/// forgotten all.
 const MOST_NOTED: usize = 32_768;
 /// Ranges waiting; past this many, a range handed is dropped.
 const MOST_QUEUED: usize = 4_096;
@@ -32,8 +34,10 @@ const IDLE_BYTES_MOST: u64 = 128 << 20;
 /// Frames after which a copy made here no longer counts.
 const AGE_FRAMES: u64 = 300;
 
-/// The ranges handed lately: start, end and when.
-static NOTED: Mutex<Option<HashMap<u64, (u64, Instant)>>> = Mutex::new(None);
+thread_local! {
+    /// The ranges this thread handed lately: start, end and frame.
+    static NOTED: RefCell<HashMap<u64, (u64, u64)>> = RefCell::new(HashMap::new());
+}
 static QUEUE: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
 static WAKE: Condvar = Condvar::new();
 
@@ -47,18 +51,20 @@ pub(crate) fn written(address: u64, len: u64) {
     if address == 0 || len == 0 {
         return;
     }
-    let now = Instant::now();
-    {
-        let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-        let noted = noted.get_or_insert_with(HashMap::new);
-        let end = address.saturating_add(len);
-        if noted.get(&address).is_some_and(|&(e, at)| e == end && now.saturating_duration_since(at) < REHAND) {
-            return;
+    let frame = crate::frame::current();
+    let end = address.saturating_add(len);
+    let fresh = NOTED.with_borrow_mut(|noted| {
+        if noted.get(&address).is_some_and(|&(e, at)| e == end && frame.saturating_sub(at) < REHAND_FRAMES) {
+            return false;
         }
         if noted.len() >= MOST_NOTED {
             noted.clear();
         }
-        noted.insert(address, (end, now));
+        noted.insert(address, (end, frame));
+        true
+    });
+    if !fresh {
+        return;
     }
     start_worker();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
