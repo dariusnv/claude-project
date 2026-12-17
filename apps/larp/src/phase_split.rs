@@ -21,7 +21,8 @@
 //!   function's first marker call ([`route`]) a later part jumps to where it
 //!   starts, after the state the skipped code would have set for the thread
 //!   is set ([`bind_part`]); at the call where its part ends, a part jumps
-//!   to the function's end.
+//!   to the function's end. Each lights' part records with a viewport of
+//!   its own ([`own_viewport`]).
 //! - The third lights' part waits at its history call for the second to
 //!   pass its marker, and the water's second part waits for the first to
 //!   start; the title's own record keeps the wait on what the phase draws.
@@ -51,6 +52,12 @@ const RELEASE: usize = 0x04EA_5B20;
 const A2_START: usize = 0x015B_5120;
 /// The pointer to the lights' state the function reads its shadow flag from.
 const LIGHT_STATE: usize = 0x08FD_C570;
+/// The call in the lights' prologue that makes the phase's viewport
+/// (`this+0x780`) the thread's, and the function it calls.
+const VIEWPORT_SITE: usize = 0x015B_4B3A;
+const SET_VIEWPORT: usize = 0x0500_3EE0;
+/// The size of the title's viewport.
+const VIEWPORT_SIZE: usize = 0x730;
 /// In the list `frame_run_render_phases` is given: its ring of 128 phase
 /// records, the ring's three counters (written last, taken last, count),
 /// and the pointer to a dword per phase number.
@@ -119,6 +126,17 @@ fn extra_address(i: usize) -> usize {
 fn is_extra(addr: usize) -> bool {
     (0..4).any(|i| extra_address(i) == addr)
 }
+
+/// A viewport of each lights' part's own ([`own_viewport`]), on cache
+/// lines of its own.
+#[repr(C, align(64))]
+struct Viewport(UnsafeCell<[u8; VIEWPORT_SIZE]>);
+
+// SAFETY: each is written only by the thread recording its part, and a
+// frame's parts have all ended before the next frame's begin.
+unsafe impl Sync for Viewport {}
+
+static VIEWPORTS: [Viewport; 4] = [const { Viewport(UnsafeCell::new([0; VIEWPORT_SIZE])) }; 4];
 
 const CAP: usize = 128;
 const MAX_PHASES: usize = 121;
@@ -428,9 +446,10 @@ unsafe extern "C" {
     fn larp_light_lock();
     fn larp_water_begin();
     fn larp_water_6d();
+    fn larp_light_viewport();
 }
 
-/// Places the release's detour and the eight calls inside the two phases,
+/// Places the release's detour and the nine calls inside the two phases,
 /// for the image at `base` whose `frame_run_render_phases` is at `runner`;
 /// nothing for another build. An error leaves the title's code patched in
 /// part: the caller stops the start. Call before the title runs.
@@ -446,6 +465,7 @@ pub fn place(
     IMAGE.store(base, Ordering::Release);
     detour("the phase record's release", RELEASE, free_phase as *const () as usize, &RELEASE_ORIGINAL)?;
     for (site, target, hook) in [
+        (VIEWPORT_SITE, SET_VIEWPORT, larp_light_viewport as *const ()),
         (0x015B_4B71, MARKER, larp_light_begin as *const ()),
         (A2_START, DEPTH, larp_light_depth as *const ()),
         (0x015B_58AE, MARKER, past_46 as *const ()),
@@ -600,6 +620,29 @@ unsafe fn bind_part(base: usize, part: Part, object: usize) {
     }
 }
 
+/// At the lights' prologue's call that makes the phase's viewport the
+/// thread's (`0x15B4B3A`): a part takes a copy of its own, made now, and
+/// its thread uses that. The function was written for one thread: its
+/// code changes the viewport in place as it goes (world matrices through
+/// `0x4E3D5C0`, the jitter taken out and put back with the projection made
+/// again through `0x146C320`, clip planes through `0x20CF4A0`) while it
+/// reads and uploads it, so four parts on one viewport changed each
+/// other's matrices halfway. 0: the phase is whole, it keeps the phase's.
+extern "C" fn own_viewport(shared: usize) -> usize {
+    let i = match PART.get() {
+        Part::A1 => 0,
+        Part::A2 => 1,
+        Part::B => 2,
+        Part::C => 3,
+        _ => return 0,
+    };
+    let own = VIEWPORTS[i].0.get() as usize;
+    // SAFETY: the phase's viewport, which no part changes (each changes
+    // its own), and this part's, which only this thread uses.
+    unsafe { std::ptr::copy_nonoverlapping(shared as *const u8, own as *mut u8, VIEWPORT_SIZE) };
+    own
+}
+
 /// In place of the lights' marker call their second part ends its wait at.
 extern "system" fn past_46(ctx: usize, id: u32) -> u64 {
     if PART.get() == Part::A2 {
@@ -727,6 +770,25 @@ std::arch::global_asm!(
     phase_call larp_light_lock, 3, {lock_rt}
     phase_call larp_water_begin, 4, {marker}
     phase_call larp_water_6d, 5, {marker}
+
+    // The viewport's setter takes rcx only. The caller also keeps the
+    // viewport at its [rsp+0x98] (ours +0xA0, past the return address)
+    // and passes it on later: a part's own goes there too.
+    .globl larp_light_viewport
+larp_light_viewport:
+    push rcx
+    sub rsp, 0x20
+    call {own_viewport}
+    add rsp, 0x20
+    pop rcx
+    test rax, rax
+    jz 1f
+    mov rcx, rax
+    mov [rsp + 0xA0], rax
+1:
+    mov rax, [rip + {image}]
+    add rax, {set_viewport}
+    jmp rax
     "#,
-    route = sym route, image = sym IMAGE, a2_shadows = sym A2_SHADOWS, a2_start = const A2_START, marker = const MARKER, depth = const DEPTH, lock_rt = const LOCK_RT,
+    route = sym route, own_viewport = sym own_viewport, set_viewport = const SET_VIEWPORT, image = sym IMAGE, a2_shadows = sym A2_SHADOWS, a2_start = const A2_START, marker = const MARKER, depth = const DEPTH, lock_rt = const LOCK_RT,
 );
