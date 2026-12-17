@@ -20,7 +20,8 @@
 //!   host structure's (a pass of ours; an instance naming no host structure gets mask 0 and no
 //!   structure, and is counted). An update needs the structure it updates; without one it is
 //!   a full build. Its scratch is the range of the title's scratch buffer the call
-//!   names ([`title_scratch`]);
+//!   names ([`title_scratch`]), or, for a bottom level's update made a full build that needs
+//!   more, bounded scratch of the layer's own;
 //! - **rehydrate**: a full build from the call's geometry descriptions (the build does not
 //!   read the dehydrated bytes), with
 //!   scratch of the layer's own (the title gives a rehydrate none); a large one whose inputs
@@ -3160,9 +3161,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     // The builds.
     let mut descs = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
-    // offset in it, for a rehydrate), and the bytes the build needs of it.
+    // offset in it, for a rehydrate or a bottom-level update made a full build), and the bytes
+    // the build needs of it.
     let mut scratch_at: Vec<Result<(u64, u64), (u64, u64)>> = Vec::new();
     let mut scratch_len = 0u64;
+    // The bytes of it given to bottom-level updates made full builds.
+    let mut rebuild_len = 0u64;
     // The bytes each build may write at its destination.
     let mut sizes: Vec<u64> = Vec::new();
     // The bottom levels' copies to write (job, range).
@@ -3333,9 +3337,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                 }
             }
             let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
+            // A bottom level's update the layer makes a full build (no structure to update, or
+            // one that takes none) needs the full build's scratch, more than the title gave it:
+            // the layer's own, at most [`REBUILD_MOST`] a build and [`REBUILD_CALL`] a call.
+            // Refused, its object lost its ray-traced shadow at every update the title sent.
+            let rebuilt = !job.top && job.flags & 0x20 != 0 && !updating;
+            let own_len = need.max(1).next_multiple_of(256);
+            let own = rebuilt && own_len <= REBUILD_MOST && rebuild_len + own_len <= REBUILD_CALL;
             match job.scratch {
-                // (an update the layer makes a full build needs the full build's scratch, more
-                // than the title gave it)
+                Some((_, range)) if need > range && own => {
+                    let len = own_len;
+                    rebuild_len += len;
+                    scratch_at.push(Err((scratch_len, len)));
+                    scratch_len += len;
+                }
                 Some((_, range)) if need > range => {
                     _ended = refused(m, job.dest);
                     continue;
@@ -3550,6 +3565,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     drop(jobs);
     passes
 }
+
+/// The layer's scratch a bottom-level update made a full build takes at most ([`record_jobs`]),
+/// and all such builds of one call together.
+const REBUILD_MOST: u64 = 16 << 20;
+const REBUILD_CALL: u64 = 64 << 20;
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
