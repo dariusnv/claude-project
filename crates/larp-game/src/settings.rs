@@ -88,8 +88,9 @@ pub enum Target {
     /// (`larp_gpu::density`): a scale.
     CrowdDensity,
     TrafficDensity,
-    /// The pass profiler (`larp_gpu::gpuprof`): 0 off, 1 the card's time
-    /// per pass is written beside the frame log.
+    /// The profiler (`larp_gpu::gpuprof`, `larp_gpu::nvperf`): 0 off, 1 the
+    /// card's time per pass and its counters are written beside the frame
+    /// log.
     GpuProfiler,
 }
 
@@ -107,7 +108,8 @@ impl Target {
             Target::RayReconstructionPreset => Some("auto"),
             Target::TextureBias => Some("game"),
             Target::ReactiveMask | Target::RayReconstruction | Target::Vignette | Target::DepthOfField | Target::HeatHaze | Target::AimVignette | Target::FilmGrain
-            | Target::LensFlare | Target::WeatherFix | Target::RainFix | Target::SkipIntro | Target::GpuProfiler => Some("on"),
+            | Target::LensFlare | Target::WeatherFix | Target::RainFix | Target::SkipIntro => Some("on"),
+            Target::GpuProfiler => Some("off"),
         }
     }
 
@@ -587,8 +589,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "gpu_profiler",
         page: Page::Picture,
-        label: "GPU pass profiler",
-        about: "Writes what each of the game's passes cost on the card, frame by frame, beside the frame log (perf-*.gpu.bin; tools/gpuprof.py reads it and compares two sessions). It costs one timestamp of the card's where a list's pass changes. Applies to the lists opened from then on.",
+        label: "GPU profiler",
+        about: "For a session that is to be looked into, not for play: it costs frame time. Writes what each of the game's passes cost on the card, frame by frame (perf-*.gpu.bin), and, where NVIDIA's Nsight Perf library is in nvperf\\ beside larp.exe, every counter of the card's the library samples, a thousand times a second (perf-*.hw.bin, some gigabytes an hour); tools/gpuprof.py reads both and compares two sessions. Off, none of it runs. The passes apply to the lists opened from then on, the counters from the next start.",
         target: Target::GpuProfiler,
         choices: SWITCH,
         when: When::Now,

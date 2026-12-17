@@ -199,7 +199,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::WeatherFix => crate::weather::set(value != Some(0.0)),
         Target::RainFix => crate::rain::set(value != Some(0.0)),
         Target::SkipIntro => SKIP_INTRO_OFF.store(value == Some(0.0), Ordering::Relaxed),
-        Target::GpuProfiler => larp_gpu::gpuprof::ask(value != Some(0.0)),
+        Target::GpuProfiler => larp_gpu::gpuprof::ask(value == Some(1.0)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
