@@ -99,9 +99,9 @@ pub(crate) fn alias(at: usize) -> Option<usize> {
 /// Called by the front end's detour of
 /// `xmem_pager_writeback_ranges_if_unaliased_q`, on the thread whose place
 /// constructors ran.
-pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
+pub fn placed(windows: Windows, chunks: impl Iterator<Item = (usize, usize)>) {
     note_windows(windows);
-    for &(title, size) in chunks {
+    for (title, size) in chunks {
         let start = windows.bound(title);
         let Some(end) = start.checked_add(size) else { continue };
         crate::finals::make(Class::Streamed, start, end, title);

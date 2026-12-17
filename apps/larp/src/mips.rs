@@ -461,9 +461,6 @@ fn unreached(address: u64, what: &str) -> ! {
     std::process::abort()
 }
 
-/// The size each small whole handle was counted at.
-static SMALL: LazyLock<Mutex<HashMap<u64, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
 /// The title's test at a release: a rounded size that is not a multiple
 /// of 64 KiB is a small range (`(u16)size != 0`).
 fn small(size: u32) -> bool {
@@ -508,7 +505,6 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
 fn hand_out_whole(t: &At, texinfo: usize, class: Class, first: u32, size: u32, hash: u64, counter: &mut i32) -> u64 {
     let handle = hand_out(t, Kind::Whole, texinfo, class, first, size, hash);
     if small(size) {
-        SMALL.lock().unwrap_or_else(|e| e.into_inner()).insert(handle, size);
         *counter = counter.wrapping_add(size as i32);
     }
     handle
@@ -521,8 +517,7 @@ fn release_whole(handle: u64, size: u32) -> Option<u32> {
     if !layer::is_handle(handle) {
         return None;
     }
-    let counted = SMALL.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
-    layer::release(handle);
+    let counted = layer::release(handle).map(|s| s as u32).filter(|&s| small(s));
     counted.or_else(|| small(size).then_some(size))
 }
 
@@ -1713,7 +1708,7 @@ extern "system" fn release(texture: u64) -> u64 {
         if layer::is_loaded(memory) {
             layer::field_names(memory, false);
             RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner()).remove(&memory);
-            VIEW_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(handle, _), _| handle != memory);
+            VIEW_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).remove(&memory);
             ROWS_MEMORY.write().unwrap_or_else(|e| e.into_inner()).remove(&memory);
         }
     }
@@ -1965,8 +1960,9 @@ static VIEW_IMAGES: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
 
 /// The layout object and texels' address [`loaded_view`] gave for a loaded
 /// handle's level, from its first fill to the texture's release
-/// ([`release`]): a refill of a view gets the same ones.
-static VIEW_LEVELS: LazyLock<Mutex<HashMap<(u64, u32), (usize, u64)>>> = LazyLock::new(Default::default);
+/// ([`release`]): a refill of a view gets the same ones. By handle, then
+/// level.
+static VIEW_LEVELS: LazyLock<Mutex<HashMap<u64, Vec<(u32, usize, u64)>>>> = LazyLock::new(Default::default);
 
 /// The fill of view `index` (`larp_game::mips::Mips::fills`), the
 /// title's lines: once (the view's address 0 until then), the texture
@@ -2050,8 +2046,13 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
         } else {
             0
         };
-        if let Some(&kept) = VIEW_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).get(&(handle, level)) {
-            return kept;
+        if let Some(&(_, layout, texels)) = VIEW_LEVELS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle)
+            .and_then(|levels| levels.iter().find(|&&(l, _, _)| l == level))
+        {
+            return (layout, texels);
         }
         // The description block as `xmem_readback_item_alloc_dest_q` makes
         // one: 14 bytes of the description, the CPU kind, level, slice 0,
@@ -2070,7 +2071,7 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
         lay_out(&image, l.measures(), plain.as_mut_ptr(), plain.len());
         let texels = plain.as_ptr() as u64;
         VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner()).push(plain);
-        VIEW_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).insert((handle, level), (layout, texels));
+        VIEW_LEVELS.lock().unwrap_or_else(|e| e.into_inner()).entry(handle).or_default().push((level, layout, texels));
         (layout, texels)
     }
 }

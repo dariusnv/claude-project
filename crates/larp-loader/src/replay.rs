@@ -217,12 +217,8 @@ std::arch::global_asm!(
         .seh_proc larp_replay_thunk
     larp_replay_thunk:
         mov rax, gs:[0x58]
-        test rax, rax
-        jz 5f
         add rax, [rip + {tls_slot}]
         mov rax, [rax]
-        test rax, rax
-        jz 5f
         add rax, [rip + {flag_at}]
         cmp byte ptr [rax], 0
         jne 5f

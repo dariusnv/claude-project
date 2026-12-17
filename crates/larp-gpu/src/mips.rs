@@ -747,17 +747,16 @@ pub fn reads_pending(handle: u64) -> bool {
 }
 
 /// The handle is the title's no longer. Its texture is freed when no
-/// submission in flight can read it and no slot shows it.
-pub fn release(handle: u64) {
+/// submission in flight can read it and no slot shows it. Returns the size
+/// its range was handed out at (none for a handle not known).
+pub fn release(handle: u64) -> Option<u64> {
     with_mips(|m| {
-        if mip_record(m, handle).is_none() {
-            return;
-        }
-        if let Some(r) = record_in(&mut m.slots, handle) {
-            let_go(&mut m.store, r);
-        }
+        let r = record_in(&mut m.slots, handle).filter(|r| r.loaded.is_none())?;
+        let size = r.range.size;
+        let_go(&mut m.store, r);
         free(m, handle);
-    });
+        Some(size)
+    })
 }
 
 /// The store's textures `r` uses (its found changes', the one it shows) are

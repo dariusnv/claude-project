@@ -288,144 +288,6 @@ unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize
     }
 }
 
-static POOL_WALK: std::sync::OnceLock<(larp_game::hooks::PoolWalk, usize)> = std::sync::OnceLock::new();
-static FIT_FROM_HEAD: AtomicUsize = AtomicUsize::new(0);
-static FIT_FROM_TAIL: AtomicUsize = AtomicUsize::new(0);
-/// Allocations refused by `pool_fit`; the first 16 and then every 1024th
-/// are logged.
-static POOL_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-type FitFn = unsafe extern "system" fn(usize, usize) -> usize;
-
-/// Whether the title's walk of the pool's free blocks for `size` would not
-/// end, or would end at a block it cannot unlink; logged if so.
-///
-/// # Safety
-/// The offsets are those of the image mapped at `image`.
-unsafe fn pool_walk_broken(
-    s: &larp_game::hooks::PoolWalk,
-    image: usize,
-    direction: larp_game::free_list::Direction,
-    size: u32,
-) -> bool {
-    use larp_game::free_list::{self, Direction, NODE_BYTES, Node, SIZE_AT, Walk};
-    // SAFETY: the pool's globals, per the table; the node array holds
-    // `count` nodes and `walk` reads none outside it.
-    let (walk, head, sentinel, count, blocks) = unsafe {
-        let nodes = ((image + s.nodes) as *const usize).read_volatile();
-        if nodes == 0 {
-            return false;
-        }
-        let count = ((image + s.count) as *const u32).read_volatile();
-        let head = ((image + s.head) as *const u16).read_volatile();
-        let sentinel = ((image + s.sentinel) as *const u16).read_volatile();
-        let node = |i: u16| {
-            let at = nodes + usize::from(i) * NODE_BYTES;
-            Node {
-                links: (at as *const [u16; 4]).read_unaligned(),
-                size: ((at + SIZE_AT) as *const u32).read_unaligned(),
-            }
-        };
-        (
-            free_list::walk(head, sentinel, count, size, direction, node),
-            head,
-            sentinel,
-            count,
-            ((image + s.blocks) as *const u32).read_volatile(),
-        )
-    };
-    let why = match walk {
-        Walk::Ends(_) => return false,
-        Walk::Outside { from, link } => {
-            format!("would never end: node {from:#x} links to node {link:#x}, outside the array")
-        }
-        Walk::Endless { steps, last } if sentinel > 0x7FFF || head > 0x7FFF => format!(
-            "would never end: no block large enough and no end after {steps} nodes, the last \
-             {last:#x}; an end node past 0x7fff, which the title's comparison never sees"
-        ),
-        Walk::Endless { steps, last } => format!(
-            "would never end: no block large enough and no end after {steps} nodes, the last \
-             {last:#x}; a cycle in the list"
-        ),
-        Walk::Broken { node, link } => format!(
-            "found node {node:#x}, whose link {link:#x} it would write through outside the \
-             array: a block already taken out of the list, still reached from a neighbour"
-        ),
-    };
-    let n = POOL_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
-    if n <= 16 || n.is_multiple_of(1024) {
-        let side = match direction {
-            Direction::FromHead => "from the head",
-            Direction::FromTail => "from the end node",
-        };
-        tracing::warn!(
-            "pool walk: the title's walk {side} of a pool's free blocks for a block of {size} \
-             {why} (head {head:#x}, end node {sentinel:#x}, {count} nodes, {blocks} blocks): the \
-             allocation is refused, as for a full pool (refusal {n})"
-        );
-    }
-    true
-}
-
-fn pool_fit(
-    direction: larp_game::free_list::Direction,
-    original: &AtomicUsize,
-    node: usize,
-    size: usize,
-) -> usize {
-    // SAFETY: stored by the detour before this can run; the table and base
-    // are those of the running image.
-    unsafe {
-        if let Some((s, image)) = POOL_WALK.get()
-            && pool_walk_broken(s, *image, direction, size as u32)
-        {
-            return 0;
-        }
-        std::mem::transmute::<usize, FitFn>(original.load(Ordering::Acquire))(node, size)
-    }
-}
-
-extern "system" fn fit_from_head(node: usize, size: usize) -> usize {
-    pool_fit(larp_game::free_list::Direction::FromHead, &FIT_FROM_HEAD, node, size)
-}
-
-extern "system" fn fit_from_tail(node: usize, size: usize) -> usize {
-    pool_fit(larp_game::free_list::Direction::FromTail, &FIT_FROM_TAIL, node, size)
-}
-
-/// Checks each walk of the range allocator's free blocks before the title
-/// makes it, in the image at `base`, if it is a build we have the two fit
-/// searches for (`larp_game::hooks::PoolWalk`, `larp_game::free_list`): a
-/// walk that would not end is answered as a full pool is, with zero.
-/// `range_allocator` closes the race known to break the list; this is for a
-/// list broken any other way. Call before the title runs.
-///
-/// Ported from Kelvaroq 0.3.1-test.46 (`apps/kelvaroq-engine/src/hooks/pool_walk.rs`,
-/// GPL-3.0-or-later).
-pub fn pool_walk(blake3_hex: &str, base: usize) {
-    const WITHOUT: &str =
-        "a broken list of free blocks spins a task worker until the title's watchdog stops the game";
-    let Some(s) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.pool_walk.as_ref()) else {
-        return;
-    };
-    let _ = POOL_WALK.set((*s, base));
-    for (f, hook, original) in [
-        (&s.from_head, fit_from_head as *const () as usize, &FIT_FROM_HEAD),
-        (&s.from_tail, fit_from_tail as *const () as usize, &FIT_FROM_TAIL),
-    ] {
-        // SAFETY: the table is for this exact image (its hash), mapped at
-        // `base`; the entry bytes are whole instructions with no
-        // rip-relative operand and no branch into them, and no title code
-        // runs yet.
-        if let Err(e) = unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-            tracing::warn!(
-                "hook: a pool's free block walk at title+{:#x} not placed: {e}; {WITHOUT}",
-                f.rva
-            );
-        }
-    }
-}
-
 /// The title's pool-size lookup, and the hash of the batch contexts' pool
 /// (`larp_game::hooks::JobPool`).
 static JOB_POOL_LOOKUP: AtomicUsize = AtomicUsize::new(0);
@@ -734,10 +596,7 @@ unsafe extern "C" fn record_set_pusher_entry(regs: *mut larp_loader::callhook::R
     }
     // SAFETY: `larp_loader::callhook` passes a valid pointer to the saved registers.
     let c = unsafe { (*regs).rcx };
-    if c == 0 || c & 7 != 0 || c >= 1 << 47 {
-        return;
-    }
-    // SAFETY: `c` is an aligned non-null user-mode record-set pointer (`used` is u16 at +0x26).
+    // SAFETY: `c` is the title's record set (`used` is u16 at +0x26).
     let used = unsafe { ((c + 0x26) as *const u16).read_volatile() };
     if u32::from(used) + RECORD_SET_PUSH_BYTES <= RECORD_SET_NEAR {
         return;
@@ -833,9 +692,8 @@ unsafe fn physical_chunks(map: *const u8) -> impl Iterator<Item = (usize, usize)
 /// address or its loop's counter).
 extern "system" fn chunks_placed(map: *const u8) {
     // SAFETY: the map the title passed, alive for this call.
-    let chunks: Vec<(usize, usize)> =
-        unsafe { physical_chunks(map) }.filter(|&(address, size)| address != 0 && size != 0).collect();
-    larp_hle::streamed::placed(pager_windows(), &chunks);
+    let chunks = unsafe { physical_chunks(map) }.filter(|&(address, size)| address != 0 && size != 0);
+    larp_hle::streamed::placed(pager_windows(), chunks);
 }
 
 /// In place of `xmem_stream_free_single_chunk_q(address, size,
@@ -1437,15 +1295,11 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     result
 }
 
-/// `desc_rings_create` as it was, whether it is detoured, whether it has
-/// returned, and whether a bind gave up waiting for it.
+/// `desc_rings_create` as it was, whether it is detoured, and whether it
+/// has returned.
 static RINGS_CREATE: AtomicUsize = AtomicUsize::new(0);
 static RINGS_HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static RINGS_MADE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static RINGS_GAVE_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// How long a block's first bind waits for the descriptor rings.
-const RINGS_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// In place of `desc_rings_create(settings, a, b)`: the function, and then
 /// the rings are there for the binds that wait for them.
@@ -1467,27 +1321,14 @@ pub fn rings_made() {
 
 /// A block's first bind in a frame rewrites its table into the descriptor
 /// rings: it waits here until the title's renderer start-up has made them,
-/// as the console's order has it. After the start-up this is one load. If
-/// the rings are not there within [`RINGS_WAIT_LIMIT`], the bind goes on as
-/// the title has it, and no later bind waits.
+/// as the console's order has it. After the start-up this is one load.
 fn wait_for_rings() {
-    if RINGS_MADE.load(Ordering::Acquire) || !RINGS_HOOKED.load(Ordering::Acquire) || RINGS_GAVE_UP.load(Ordering::Relaxed) {
+    if RINGS_MADE.load(Ordering::Acquire) || !RINGS_HOOKED.load(Ordering::Acquire) {
         return;
     }
-    let since = std::time::Instant::now();
     let mut pause = std::time::Duration::from_micros(50);
     while !RINGS_MADE.load(Ordering::Acquire) {
-        let waited = since.elapsed();
-        if waited >= RINGS_WAIT_LIMIT {
-            RINGS_GAVE_UP.store(true, Ordering::Relaxed);
-            tracing::warn!(
-                "global tables: a frame's first bind went on without the descriptor rings after {} ms: they may \
-                 still be empty",
-                waited.as_millis()
-            );
-            return;
-        }
-        std::thread::sleep(pause.min(RINGS_WAIT_LIMIT - waited));
+        std::thread::sleep(pause);
         pause = (pause * 2).min(std::time::Duration::from_millis(2));
     }
 }

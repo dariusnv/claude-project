@@ -6,7 +6,6 @@
 //! with a range is its own.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
@@ -330,14 +329,10 @@ impl LastKeptSlot {
     }
 }
 
-/// 64 cache-line-aligned slots (4 KiB): covers far more than the title's
-/// ~9-12 graphics contexts without ever touching the overflow mutex.
+/// 64 cache-line-aligned slots (4 KiB): far more than the title's ~9-12
+/// graphics contexts.
 const LAST_KEPT_SLOTS: usize = 64;
 static LAST_KEPT_FAST: [LastKeptSlot; LAST_KEPT_SLOTS] = [const { LastKeptSlot::new() }; LAST_KEPT_SLOTS];
-
-/// Cold overflow for [`LAST_KEPT_FAST`] if more than 64 distinct `cmdbuf`
-/// addresses ever appear in a run.
-static LAST_KEPT_OVERFLOW: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
 
 fn last_kept_slot(cmdbuf: usize) -> Option<&'static LastKeptSlot> {
     if cmdbuf == 0 {
@@ -565,26 +560,19 @@ fn keep_note(cmdbuf: usize) -> KeepNote {
 unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Held {
     // SAFETY: by the contract.
     let now = unsafe { kept(t, image, keeping.cmdbuf) };
-    if let Some(slot) = last_kept_slot(keeping.cmdbuf) {
-        let prev_mem = slot.memory.load(Ordering::Acquire);
-        let prev_cur = slot.cursor.load(Ordering::Acquire);
-        let Some(now) = now else {
-            slot.memory.store(0, Ordering::Release);
-            slot.cursor.store(0, Ordering::Release);
-            return Held::default();
-        };
-        slot.cursor.store(now.cursor, Ordering::Release);
-        slot.memory.store(now.memory, Ordering::Release);
-        let before = (prev_mem != 0).then_some((prev_mem, prev_cur));
-        return Held { kept: now.memory, left: before.filter(|b| b.0 != now.memory) };
-    }
-    let mut last = LAST_KEPT_OVERFLOW.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(slot) = last_kept_slot(keeping.cmdbuf) else {
+        return Held { kept: now.map_or(0, |n| n.memory), left: None };
+    };
+    let prev_mem = slot.memory.load(Ordering::Acquire);
+    let prev_cur = slot.cursor.load(Ordering::Acquire);
     let Some(now) = now else {
-        last.remove(&keeping.cmdbuf);
+        slot.memory.store(0, Ordering::Release);
+        slot.cursor.store(0, Ordering::Release);
         return Held::default();
     };
-    let before = last.insert(keeping.cmdbuf, (now.memory, now.cursor));
-    drop(last);
+    slot.cursor.store(now.cursor, Ordering::Release);
+    slot.memory.store(now.memory, Ordering::Release);
+    let before = (prev_mem != 0).then_some((prev_mem, prev_cur));
     Held { kept: now.memory, left: before.filter(|b| b.0 != now.memory) }
 }
 
