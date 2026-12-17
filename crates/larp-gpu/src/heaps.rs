@@ -907,6 +907,22 @@ pub(crate) fn buffer_existing(
     place(device, kind, size, state, flags, false)
 }
 
+/// The state a placed buffer of a heap of `kind` is made in, whatever
+/// state its maker asked for (`requested`): by D3D12's rules, a buffer of a
+/// default or custom heap starts in COMMON (an acceleration structure on
+/// the card in its own state), one of an upload heap in GENERIC_READ, of a
+/// read-back heap in COPY_DEST. A buffer's first use promotes it from
+/// COMMON; another state passed was against the rules, which the debug
+/// layer reports and a stricter runtime may refuse.
+fn placed_buffer_state(kind: Kind, requested: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_STATES {
+    match kind {
+        Kind::Upload => D3D12_RESOURCE_STATE_GENERIC_READ,
+        Kind::ReadBack => D3D12_RESOURCE_STATE_COPY_DEST,
+        Kind::Card if requested == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE => requested,
+        Kind::Card | Kind::Shared => D3D12_RESOURCE_STATE_COMMON,
+    }
+}
+
 fn place(
     device: &ID3D12Device,
     kind: Kind,
@@ -921,6 +937,7 @@ fn place(
     }
     let Some((heap, number, at)) = take(device, kind, len, may_make) else { return Existing::NoRoom };
     let desc = crate::host::buffer_desc(size.max(1), flags);
+    let state = placed_buffer_state(kind, state);
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
@@ -999,3 +1016,18 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, len: u64) -> Option<Tiles
     Some(Tiles { heap, number, at, len, kind })
 }
 
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_placed_buffer_starts_in_the_state_its_heap_requires() {
+        use super::{Kind, placed_buffer_state};
+        use windows::Win32::Graphics::Direct3D12::*;
+        let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let structure = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+        assert_eq!(placed_buffer_state(Kind::Card, uav), D3D12_RESOURCE_STATE_COMMON);
+        assert_eq!(placed_buffer_state(Kind::Card, structure), structure);
+        assert_eq!(placed_buffer_state(Kind::Shared, uav), D3D12_RESOURCE_STATE_COMMON);
+        assert_eq!(placed_buffer_state(Kind::Upload, D3D12_RESOURCE_STATE_COMMON), D3D12_RESOURCE_STATE_GENERIC_READ);
+        assert_eq!(placed_buffer_state(Kind::ReadBack, D3D12_RESOURCE_STATE_COMMON), D3D12_RESOURCE_STATE_COPY_DEST);
+    }
+}
