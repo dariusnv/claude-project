@@ -43,7 +43,7 @@ use clap::{Parser, Subcommand};
 /// is checked while the allocator runs or collects, so idle time alone
 /// does not promise the memory back.
 #[global_allocator]
-static HEAP: larp_hle::oom::AskAgain<mimalloc::MiMalloc> = larp_hle::oom::AskAgain(mimalloc::MiMalloc);
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 // mimalloc's own functions, from the library the `mimalloc` crate links
 // (libmimalloc-sys 0.1.49, mimalloc 3.3.2).

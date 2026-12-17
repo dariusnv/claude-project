@@ -1743,10 +1743,6 @@ pub(crate) struct HostList {
     /// clear empties those alone, and a reader of a group never written
     /// takes no lock ([`HostList::may_hold`]).
     touched: std::sync::atomic::AtomicU16,
-    /// The list did not close for want of memory ([`HostList::close`]):
-    /// what it recorded is lost, and its submission leaves it out
-    /// ([`HostList::given_up`]). Until it is cleared.
-    given_up: std::sync::atomic::AtomicBool,
     /// The bytes of ray-tracing structures the list's commands read and
     /// write (`crate::rt`), for the order between the host queues
     /// ([`Touch`]).
@@ -5155,14 +5151,10 @@ fn relay_worker() {
             }
             Err((queue, target)) => {
                 // SAFETY: the flight's queue's fence and this thread's event.
-                let waited = unsafe {
-                    host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
-                    })
-                };
-                if waited.is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                if let Err(e) = unsafe { host.fences[queue].SetEventOnCompletion(target, event) } {
+                    fail(format_args!("the thread that lands submissions sent ahead could not wait for the card ({e})"));
                 }
+                wait_card(event);
             }
         }
     }
@@ -5398,7 +5390,6 @@ impl Host {
             named: Mutex::default(),
             read_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; READ_LATELY],
             touched: std::sync::atomic::AtomicU16::new(0),
-            given_up: std::sync::atomic::AtomicBool::new(false),
             structures: Mutex::default(),
             traced_lately: std::sync::atomic::AtomicU64::new(0),
             heap_passes: Mutex::default(),
@@ -6728,7 +6719,7 @@ impl Host {
                 crate::calls::lists(graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
                 crate::calls::signal(graphics, fence, sent, "a mip level's read back could not be signalled")?;
                 fence.SetEventOnCompletion(sent, event)?;
-                wait_card(event, "a mip level read back");
+                wait_card(event);
                 Ok(())
             })()
         };
@@ -6877,7 +6868,7 @@ impl Host {
                 let after = *order;
                 drop(order);
                 fence.SetEventOnCompletion(sent, event)?;
-                wait_card(event, "the relay's fetch");
+                wait_card(event);
                 Ok(after)
             })()
         };
@@ -7071,19 +7062,6 @@ impl Host {
                 })
                 .collect();
             if !flights.is_empty() {
-                // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-                    // A removed device's fences read as reached, so these are
-                    // every flight the line held, the ones the card finished
-                    // before the fault among them: which one it stood in is
-                    // not known here, so all are named.
-                    let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
-                    fail(format_args!(
-                        "host GPU device removed after {} submissions sent ahead of {} lists",
-                        flights.len(),
-                        runs.len(),
-                    ));
-                }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
                 let mut back: Vec<Declared> = Vec::new();
@@ -7254,7 +7232,7 @@ impl Host {
                     crate::calls::lists(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
-                    wait_card(self.event, "a submission waited for at once");
+                    wait_card(self.event);
                     Ok(())
                 })()
             };
@@ -8141,12 +8119,8 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                // (A list that did not close for want of memory is left out:
-                // its draws are lost, the lists behind it run as recorded.)
-                if !list.given_up() {
-                    // Base interface via Deref (one AddRef), avoiding COM QueryInterface.
-                    lists.push(Some(ID3D12CommandList::clone(&list.list())));
-                }
+                // Base interface via Deref (one AddRef), avoiding COM QueryInterface.
+                lists.push(Some(ID3D12CommandList::clone(&list.list())));
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -8385,10 +8359,6 @@ impl Host {
         }
         keep_submit_vecs((lists, ends, groups_of));
         FINISHED.store(this_submission, Ordering::SeqCst);
-        // SAFETY: a plain query.
-        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-            fail(format_args!("host GPU device removed after a submission of {} lists", runs.len()));
-        }
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
@@ -8517,30 +8487,6 @@ impl Host {
     }
 }
 
-/// Whether a list's failed close is one the run goes on from: the driver
-/// had no memory for it (`E_OUTOFMEMORY`) and the device is still there.
-/// The list is then given up, and the layer is asked to give memory back
-/// (emptied heaps released, kept upload heaps trimmed). Any other failed
-/// close is a command the driver refused, which ends the run.
-fn close_refused(e: &windows::core::Error) -> bool {
-    static GIVEN_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    // SAFETY: a call on the live device.
-    let removed = host().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err());
-    if removed || e.code() != windows::Win32::Foundation::E_OUTOFMEMORY {
-        return false;
-    }
-    crate::ahead::want_now(crate::ahead::Job::Release);
-    crate::ahead::want_now(crate::ahead::Job::Stats);
-    let n = GIVEN_UP.fetch_add(1, Ordering::Relaxed) + 1;
-    if n.is_power_of_two() {
-        tracing::warn!(
-            "a host command list did not close for want of memory ({e}): given up ({n} so far), its draws are \
-             lost for this frame and the run goes on"
-        );
-    }
-    true
-}
-
 impl HostList {
     pub(crate) fn close(&self) {
         // Before anything the close itself records.
@@ -8581,20 +8527,9 @@ impl HostList {
         self.closed_side(LEASE_LIST);
     }
 
-    /// The list's close failed: given up if the driver had no memory for
-    /// it, else the run ends.
+    /// The list's close failed: the run ends.
     fn close_failed(&self, e: &windows::core::Error) {
-        if !close_refused(e) {
-            fail(format_args!("a host command list did not close ({e}): a command recorded into it was invalid"));
-        }
-        self.given_up.store(true, Ordering::Relaxed);
-    }
-
-    /// Whether the list did not close for want of memory: it is not to be
-    /// run. (A close handed to the stream has been made first.)
-    fn given_up(&self) -> bool {
-        self.settle_recording();
-        self.given_up.load(Ordering::Relaxed)
+        fail(format_args!("a host command list did not close ({e})"));
     }
 
     /// Opens the list for recording on one of this thread's allocators,
@@ -8708,9 +8643,9 @@ impl HostList {
     }
 
     /// Whether a submission that takes the list runs what it holds: not
-    /// one given back, submitted again with no reset, or given up.
+    /// one given back or submitted again with no reset.
     pub(crate) fn fresh(&self) -> bool {
-        !self.released() && !self.repeat().again && !self.given_up()
+        !self.released() && !self.repeat().again
     }
 
     /// A command of the list reads `len` bytes of ray-tracing structures
@@ -8810,7 +8745,6 @@ impl HostList {
             self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.has_away.store(false, Ordering::Relaxed);
-        self.given_up.store(false, Ordering::Relaxed);
         self.has_open_uses.store(false, Ordering::Relaxed);
         self.has_ends_at_write.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
@@ -10407,63 +10341,10 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize, in_place: bool) {
     });
 }
 
-/// Maximum time [`wait_card`] waits for a GPU fence before treating it as a
-/// hung card or unsignaled fence and ending the run.
-const CARD_WAIT_TIMEOUT_SECS: u32 = 60;
-
-#[derive(Debug, PartialEq, Eq)]
-enum CardWaitOutcome {
-    Signaled,
-    DeviceRemoved,
-    TimedOut,
-}
-
-/// Polls `wait_slice` in bounded 1-second slices (up to `max_slices`), checking
-/// `is_device_removed` after each timed-out slice so a removed or hung GPU
-/// never deadlocks a release build in `WaitForSingleObject(..., INFINITE)`.
-fn wait_card_bounded(
-    max_slices: u32,
-    mut wait_slice: impl FnMut(u32) -> bool,
-    mut is_device_removed: impl FnMut() -> bool,
-) -> CardWaitOutcome {
-    for slice in 0..max_slices {
-        if wait_slice(slice) {
-            return CardWaitOutcome::Signaled;
-        }
-        if is_device_removed() {
-            return CardWaitOutcome::DeviceRemoved;
-        }
-    }
-    CardWaitOutcome::TimedOut
-}
-
-/// Waits for `event`, which the card sets at a fence value. Polls in 1-second
-/// slices (up to [`CARD_WAIT_TIMEOUT_SECS`]) so GPU device removal is
-/// detected promptly and never hangs indefinitely on
-/// `INFINITE`.
-fn wait_card(event: HANDLE, what: &'static str) {
-    let outcome = wait_card_bounded(
-        CARD_WAIT_TIMEOUT_SECS,
-        |_| {
-            // SAFETY: an event of ours.
-            (unsafe { WaitForSingleObject(event, 1_000) }) != windows::Win32::Foundation::WAIT_TIMEOUT
-        },
-        || {
-            // SAFETY: a plain query.
-            host().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err())
-        },
-    );
-    match outcome {
-        CardWaitOutcome::Signaled => {}
-        CardWaitOutcome::DeviceRemoved => {
-            fail(format_args!("host GPU device removed while {what} waited for the card"));
-        }
-        CardWaitOutcome::TimedOut => {
-            fail(format_args!(
-                "card wait timed out after {CARD_WAIT_TIMEOUT_SECS} s while {what} waited for the card"
-            ));
-        }
-    }
+/// Waits for `event`, which the card sets at a fence value.
+fn wait_card(event: HANDLE) {
+    // SAFETY: an event of ours.
+    unsafe { WaitForSingleObject(event, INFINITE) };
 }
 
 /// Reads title memory at `src` into `dst`; false if a page of it is not
