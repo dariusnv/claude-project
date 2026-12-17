@@ -738,39 +738,41 @@ thread_local! {
 /// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
 /// only for a shape that has none yet.
 fn shape_number(shape: Shape) -> Option<u32> {
-    shape_number_hashed(shape, shape_hash(&shape))
+    let h = shape_hash(&shape);
+    shape_found(&shape, h).or_else(|| shape_numbered(shape, h))
 }
 
-/// The number the thread's own list holds for `shape` (hash `h`).
-fn shape_kept(shape: &Shape, h: u64) -> Option<u32> {
-    SHAPE_NUMBERS.with_borrow(|kept| match kept.get(h as usize % SHAPE_NUMBERS_KEPT) {
+/// The number `shape` (hash `h`) has already: from the thread's own list,
+/// else from [`SHAPE_INDEX`] (then kept in the thread's list too).
+fn shape_found(shape: &Shape, h: u64) -> Option<u32> {
+    let at = h as usize % SHAPE_NUMBERS_KEPT;
+    if let Some(n) = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
         Some(Some((s, n))) if s == shape => Some(*n),
         _ => None,
-    })
+    }) {
+        return Some(n);
+    }
+    let n = shape_indexed(shape, h).ok()?;
+    shape_keep(*shape, at, n);
+    Some(n)
 }
 
-/// [`shape_number`] of `shape`, whose hash is `h`.
-fn shape_number_hashed(shape: Shape, h: u64) -> Option<u32> {
-    let at = h as usize % SHAPE_NUMBERS_KEPT;
-    let known = shape_kept(&shape, h);
-    if known.is_some() {
-        return known;
-    }
-    let n = match shape_indexed(&shape, h) {
-        Ok(n) => {
-            n
-        }
-        Err(_) => {
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
-        }
-    };
+/// A new number for `shape` (hash `h`), under [`VIEWS`]' lock, kept in the
+/// thread's list.
+fn shape_numbered(shape: Shape, h: u64) -> Option<u32> {
+    let n = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?;
+    shape_keep(shape, h as usize % SHAPE_NUMBERS_KEPT, n);
+    Some(n)
+}
+
+/// Keeps `n`, the number of `shape`, at place `at` of the thread's list.
+fn shape_keep(shape: Shape, at: usize, n: u32) {
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
         if kept.is_empty() {
             kept.resize(SHAPE_NUMBERS_KEPT, None);
         }
         kept[at] = Some((shape, n));
     });
-    Some(n)
 }
 
 /// The two record words of the 62 bits `payload` of kind `kind`.
@@ -873,15 +875,16 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
 /// number and the address.
 fn named_words(view: &View, shape: Shape, address: u64) -> Option<[u32; 2]> {
     let h = shape_hash(&shape);
-    if shape_kept(&shape, h).is_none()
-        && shape_indexed(&shape, h).is_err()
-        && stage::per_frame(view)
+    if let Some(n) = shape_found(&shape, h) {
+        return Some(placed_words(n, address));
+    }
+    if stage::per_frame(view)
         && !setnames::recurring(h)
         && let Some(name) = setnames::name(view)
     {
         return Some(placed_words(setnames::FRAMED_SHAPE, name));
     }
-    shape_number_hashed(shape, h).map(|n| placed_words(n, address))
+    shape_numbered(shape, h).map(|n| placed_words(n, address))
 }
 
 /// Whether the record words `i`, `generation` name a view by the ring of

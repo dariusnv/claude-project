@@ -1271,7 +1271,7 @@ enum Source {
     Own(usize),
 }
 
-/// The staged slots (`crate::descriptor::stage::numbered`) a draw state's
+/// The staged slots (`crate::descriptor::stage::numbered_in`) a draw state's
 /// tables named in its host list, a bit each: named (the state's lists
 /// named the slot since it was made live, [`State::live`]), and made
 /// readable with nothing left to do at a later use in the list
@@ -4993,7 +4993,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         heap: &crate::descriptor::Heap,
         heap_key: usize,
-        staged_here: bool,
+        staged_here: Option<(u32, u32)>,
         (table, first, described): (u64, u32, Described),
         now: Counts,
         reads: Reads<'_>,
@@ -5225,7 +5225,7 @@ impl State {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
             worked += 1;
-            if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
+            if let Some(lasts) = state.read_entry(list, staged_here, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.lasts |= lasts_bit(built.entries[i]);
                 built.owed -= 1;
@@ -5316,6 +5316,7 @@ impl State {
     fn read_entry(
         &mut self,
         list: &HostList,
+        staged_here: Option<(u32, u32)>,
         title: Option<u32>,
         word: u32,
         handle: u64,
@@ -5329,7 +5330,8 @@ impl State {
         if let Some(r) = slot.staged()
             && let Some(q) = stage::quick(&r)
             && q.index == word
-            && let Some(n) = stage::numbered(word)
+            && let Some((base, slots)) = staged_here
+            && let Some(n) = stage::numbered_in(base, slots, word)
         {
             if self.seen.named.test(n)
                 && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
@@ -5492,7 +5494,7 @@ impl State {
         list: &HostList,
         host: &crate::descriptor::host::HostHeap,
         heap_key: usize,
-        staged_here: bool,
+        staged_here: Option<(u32, u32)>,
         slot: Option<crate::descriptor::Slot>,
         kind: ResourceType,
         read: bool,
@@ -5507,11 +5509,12 @@ impl State {
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         };
         let record = slot.staged();
-        let quick = if staged_here && let Some(r) = &record { stage::quick(r) } else { None };
+        let quick = if staged_here.is_some() && let Some(r) = &record { stage::quick(r) } else { None };
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if let Some(q) = quick
-            && let Some(n) = stage::numbered(q.index)
+            && let Some((base, slots)) = staged_here
+            && let Some(n) = stage::numbered_in(base, slots, q.index)
             && self.seen.named.test(n)
         {
             let ready = self.seen.ready(list, n, kind, q.texture);
@@ -5525,11 +5528,11 @@ impl State {
         let after = |view: &View, staged: Option<&stage::Taken>| {
             if read { readable(list, kind, view, staged) } else { None }
         };
-        let view = match record {
-            Some(r) if staged_here => match stage::take(&r, quick.as_ref()) {
+        let view = match (record, staged_here) {
+            (Some(r), Some((base, slots))) => match stage::take(&r, quick.as_ref()) {
                 Got::Staged(taken) => {
                     let index = taken.index();
-                    let n = stage::numbered(index);
+                    let n = stage::numbered_in(base, slots, index);
                     match n {
                         Some(n) if self.seen.named.test(n) => {},
                         _ => {

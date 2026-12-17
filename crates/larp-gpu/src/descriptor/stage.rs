@@ -237,9 +237,11 @@ pub(crate) fn use_region(
     });
 }
 
-/// Whether `heap` is the view heap that holds the staged views.
-pub(crate) fn region_in(heap: &ID3D12DescriptorHeap) -> bool {
-    REGION.get().is_some_and(|r| windows::core::Interface::as_raw(&r._heap) == windows::core::Interface::as_raw(heap))
+/// The staged slots' first slot and count, if `heap` is the view heap that
+/// holds them: a bind takes them once for [`numbered_in`].
+pub(crate) fn region_in(heap: &ID3D12DescriptorHeap) -> Option<(u32, u32)> {
+    let r = REGION.get()?;
+    (windows::core::Interface::as_raw(&r._heap) == windows::core::Interface::as_raw(heap)).then_some((r.base, r.slots))
 }
 
 fn heap() -> Option<&'static Heap> {
@@ -247,10 +249,11 @@ fn heap() -> Option<&'static Heap> {
 }
 
 /// The staging slot heap slot `index` is, numbered from 0 (`crate::draw`'s
-/// bits per slot); none outside the region.
-pub(crate) fn numbered(index: u32) -> Option<usize> {
-    let heap = heap()?;
-    index.checked_sub(heap.base).filter(|&n| n < heap.slots).map(|n| n as usize)
+/// bits per slot), in the region of `slots` slots from `base`
+/// ([`region_in`]); none outside it.
+#[inline]
+pub(crate) fn numbered_in(base: u32, slots: u32, index: u32) -> Option<usize> {
+    index.checked_sub(base).filter(|&n| n < slots).map(|n| n as usize)
 }
 
 /// Where staging slot `slot` is.
