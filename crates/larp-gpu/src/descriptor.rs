@@ -1725,11 +1725,16 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 fn event_record(handle: u64, view: View) {
     let [i, generation] = words_for(&view);
     let carried = stage::carry(&view, i, generation);
-    apart_from_makings(handle, || {
+    let in_shader_heap = apart_from_makings(handle, || {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
         write_words(handle, i, generation, Some(carried));
     });
-    crate::texevents::slot_written(handle);
+    // Only a slot of a shader-visible heap has a host slot for the drain to
+    // make; a record written in another heap reaches one by the title's
+    // copy, which makes the copy's destination.
+    if in_shader_heap {
+        crate::texevents::slot_written(handle);
+    }
 }
 
 /// Runs `f`, a write at `handle`, while no making of the slot's host slot
@@ -1737,25 +1742,29 @@ fn event_record(handle: u64, view: View) {
 /// (`host::HostHeap::apart`), or, before the host heap is made, under the
 /// lock its making replays the slots written by then under ([`Heap::host`]).
 /// `f` may take the texture registry's lock (after those, as every making
-/// does) and no lock of this module's.
-fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
+/// does) and no lock of this module's. Whether `handle` is a slot of a
+/// shader-visible heap (one whose host heap is not made yet too).
+fn apart_from_makings(handle: u64, f: impl FnOnce()) -> bool {
     let Some((heap, index)) = shader_slot(handle) else {
-        return f();
+        f();
+        return false;
     };
     if let Some(host) = heap.host.get() {
-        return match host {
+        match host {
             Some(host) => host.apart(index, f),
             None => f(),
-        };
+        }
+        return true;
     }
     let pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         Some(Some(host)) => {
             drop(pending);
-            host.apart(index, f)
+            host.apart(index, f);
         }
         _ => f(),
     }
+    true
 }
 
 pub(crate) extern "system" fn create_placed_uav(
