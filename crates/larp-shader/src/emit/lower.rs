@@ -8126,18 +8126,15 @@ impl<'a> Lower<'a> {
 
     /// The product of sources 0 and 1 of the legacy multiplies (`v_mul_legacy_f32`,
     /// `v_mac_legacy_f32`, `v_mad_legacy_f32`), `a` and `b` as [`Self::fsrc`] reads them,
-    /// as a plain product. Not exact: the console's rule gives +0 whenever a source is
-    /// ±0 (a denormal too, where the compare flushes), so `0 × ±Inf` and `0 × NaN`
-    /// become NaN here and `-0` products keep their sign. The owner chose it on
-    /// 2026-12-12 for its GPU time (about 0.8 ms a frame).
-    ///
-    /// The programs of `by_hash::SOUND_LEGACY_MULS` get the console's product: +0 where a
-    /// factor that is not a normal constant equals 0. A value times itself needs no test
-    /// (where it is 0 its square is +0 too).
+    /// with the console's rule: +0 where a factor that is not a normal constant equals 0,
+    /// so `0 × ±Inf` and `0 × NaN` stay 0. A plain product (2ae5d66, about 0.8 ms a
+    /// frame) turned them into NaN, which hid the player's skinned body from ray-traced
+    /// reflections and left black or white squares in the water. A value times itself
+    /// needs no test (where it is 0 its square is +0 too).
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
-        if a == b || !super::by_hash::sound_legacy_muls() {
+        if a == b {
             return m;
         }
         let zero = self.s.m.f32(0);
