@@ -13,29 +13,28 @@
 //! * while the game runs, the file of that folder the driver has mapped
 //!   into this process is found and its name kept in the cache folder
 //!   ([`learn`]);
-//! * at a start, before the device is made, a known file over this PC's
-//!   threshold is set aside (renamed `.old`; the driver makes a new one),
-//!   and one set aside seven days or longer ago is deleted ([`at_start`]).
+//! * at a start, before the device is made, a known file over
+//!   [`THRESHOLD`] is deleted (the driver makes a new one) ([`at_start`]).
 //!
 //! Only files known by their exact names from an earlier run are touched.
 //!
 //! From fablinoo/kelvaroq@0.3.1-test.46,
-//! `launcher/src/launcher/DriverCache.cs` (threshold, set aside, delete
-//! later) and `engine/crates/kelvaroq-hle/src/settings/driver_cache.rs`
-//! (the mapped files of the process). Its launcher also sets the file aside
+//! `launcher/src/launcher/DriverCache.cs` (threshold; it sets the file
+//! aside for a week before deleting it) and
+//! `engine/crates/kelvaroq-hle/src/settings/driver_cache.rs` (the mapped
+//! files of the process). Its launcher also sets the file aside
 //! whenever its shader cache changed with a version. That is not done here:
 //! our builds change far more often, and the driver's cache is what makes
 //! the pipelines of a new build compile quickly where their shaders did not
 //! change.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-/// The note's file in the cache folder: lines `known <name>` and
-/// `aside <name> <seconds since 1970>`.
+/// The note's file in the cache folder: lines `known <name>`.
 const NOTE: &str = "driver-cache.txt";
-/// How long a file set aside is kept.
-const KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 3600);
+/// The size a cache file may have (Kelvaroq's figure for 32 GiB of memory).
+const THRESHOLD: u64 = 16 << 30;
 /// The most names kept.
 const KNOWN_MOST: usize = 16;
 /// When, after the start, the mapped files are looked at: once the menu
@@ -43,10 +42,9 @@ const KNOWN_MOST: usize = 16;
 /// more for a slow first start.
 const LOOKS: [Duration; 2] = [Duration::from_secs(120), Duration::from_secs(600)];
 
-#[derive(Default, PartialEq, Clone)]
+#[derive(Default)]
 struct Note {
     known: Vec<String>,
-    aside: Vec<(String, u64)>,
 }
 
 impl Note {
@@ -54,14 +52,10 @@ impl Note {
         let mut note = Note::default();
         for line in std::fs::read_to_string(path).unwrap_or_default().lines() {
             let words: Vec<&str> = line.split_whitespace().collect();
-            match words[..] {
-                ["known", name] if ours(name) => note.known.push(name.to_owned()),
-                ["aside", name, at] if set_aside_name(name) => {
-                    if let Ok(at) = at.parse() {
-                        note.aside.push((name.to_owned(), at));
-                    }
-                }
-                _ => {}
+            if let ["known", name] = words[..]
+                && ours(name)
+            {
+                note.known.push(name.to_owned());
             }
         }
         note
@@ -71,9 +65,6 @@ impl Note {
         let mut text = String::new();
         for name in &self.known {
             text += &format!("known {name}\n");
-        }
-        for (name, at) in &self.aside {
-            text += &format!("aside {name} {at}\n");
         }
         if let Err(error) = std::fs::write(path, text) {
             tracing::warn!(%error, "driver cache: the note of its file was not written");
@@ -88,79 +79,25 @@ fn ours(name: &str) -> bool {
     })
 }
 
-/// Whether `name` is one a cache file is set aside under: its own, `.old`
-/// and a number from 2 to 99 or none.
-fn set_aside_name(name: &str) -> bool {
-    name.split_once(".old").is_some_and(|(file, number)| {
-        ours(file) && (number.is_empty() || number.parse::<u32>().is_ok_and(|n| (2..100).contains(&n) && !number.starts_with('0')))
-    })
-}
-
 fn folder() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("NVIDIA").join("DXCache"))
 }
 
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
-}
-
-/// The size a cache file may have on this PC: 8 GiB with 16 GiB of memory
-/// or less, 16 GiB up to 32 GiB, 32 GiB beyond.
-fn threshold() -> u64 {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let ram = if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { m.ullTotalPhys } else { 0 };
-    let gib = (ram + (1 << 29)) >> 30;
-    (if gib <= 16 { 8 } else if gib <= 32 { 16 } else { 32 }) << 30
-}
-
-/// Before the device is made: deletes what was set aside long enough ago
-/// and sets aside a known file over the threshold, then has a thread learn
-/// this run's file. `cache_dir` holds the note.
+/// Before the device is made: deletes a known file over [`THRESHOLD`],
+/// then has a thread learn this run's file. `cache_dir` holds the note.
 pub fn at_start(cache_dir: &Path) {
     let path = cache_dir.join(NOTE);
     let Some(folder) = folder() else { return };
-    let before = Note::read(&path);
-    let mut note = before.clone();
-    let now = now();
-    note.aside.retain(|(name, at)| {
-        if now.saturating_sub(*at) < KEPT_FOR.as_secs() {
-            return true;
-        }
-        match std::fs::remove_file(folder.join(name)) {
-            Ok(()) => {
-                tracing::info!(file = %name, "driver cache: deleted, set aside a week ago");
-                false
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => {
-                tracing::warn!(file = %name, %error, "driver cache: a file set aside was not deleted");
-                true
-            }
-        }
-    });
-    let threshold = threshold();
-    for name in &note.known {
+    for name in &Note::read(&path).known {
         let from = folder.join(name);
         let bytes = std::fs::metadata(&from).map_or(0, |m| m.len());
-        if bytes <= threshold {
+        if bytes <= THRESHOLD {
             continue;
         }
-        let free = (1..100).map(|n| format!("{name}.old{}", if n == 1 { String::new() } else { n.to_string() })).find(|to| !folder.join(to).exists());
-        let Some(to) = free else { continue };
-        match std::fs::rename(&from, folder.join(&to)) {
-            Ok(()) => {
-                tracing::warn!(file = %name, gib = bytes >> 30, kept_as = %to, "driver cache: over this PC's threshold, set aside; the driver makes a new one and compiles again what our own cache does not hold");
-                note.aside.push((to, now));
-            }
-            Err(error) => tracing::warn!(file = %name, %error, "driver cache: over this PC's threshold, but not set aside"),
+        match std::fs::remove_file(&from) {
+            Ok(()) => tracing::warn!(file = %name, gib = bytes >> 30, "driver cache: over its threshold, deleted; the driver makes a new one and compiles again what our own cache does not hold"),
+            Err(error) => tracing::warn!(file = %name, %error, "driver cache: over its threshold, but not deleted"),
         }
-    }
-    if note != before {
-        note.write(&path);
     }
     let spawned = std::thread::Builder::new().name("larp-driver-cache-file".into()).spawn(move || learn(&path, &folder));
     if let Err(error) = spawned {

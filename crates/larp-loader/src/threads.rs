@@ -6,9 +6,8 @@
 //! callbacks, then a DLL's `DllMain`.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use crate::{DLL_PROCESS_DETACH, LoadedImage};
 
@@ -68,10 +67,6 @@ unsafe extern "C" {
 /// Set once the process is ending: no more thread notices.
 static EXITING: AtomicBool = AtomicBool::new(false);
 
-/// How long title images may take to detach before the process ends anyway
-/// (a thread ended while holding a lock their detach code wants).
-const DETACH_DEADLINE: Duration = Duration::from_secs(5);
-
 /// Process exit (the CRT's `exit`, which titles call), in `ExitProcess`'s
 /// order: the title's exit functions have run; every other thread ends
 /// (title threads and ours); every attached image gets
@@ -89,38 +84,10 @@ extern "C" fn detach_all() {
     let (dlls, exes): (Vec<_>, Vec<_>) =
         attached.into_iter().rev().partition(|i| i.info().is_dll());
     EXITING.store(true, Ordering::SeqCst);
-    // As on Windows, a lock a thread held when it ended stays taken; detach
-    // code that waits for one would hang the exit. The watchdog runs before
-    // the other threads end: a thread that ends can hold the heap lock or
-    // the loader lock, and a new thread needs both to start. After the
-    // deadline it only ends the process; it does not log, because logging
-    // needs the heap and the log writer's lock.
-    // Its thread id, set when it runs its own code; 0 until then.
-    static WATCHDOG: AtomicU32 = AtomicU32::new(0);
-    drop(std::thread::spawn(|| {
-        // SAFETY: a plain query of the calling thread.
-        let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-        WATCHDOG.store(id, Ordering::SeqCst);
-        std::thread::sleep(DETACH_DEADLINE);
-        end_process();
-    }));
-    // Its start (loader notices, Rust's thread set-up) is done only when
-    // it runs its own code. The loader notices need the loader lock. This
-    // thread can hold it, or a thread that waits for this thread can hold
-    // it. Then the watchdog does not start, so this wait has the same
-    // deadline.
-    let waiting = Instant::now();
-    let watchdog = loop {
-        match WATCHDOG.load(Ordering::SeqCst) {
-            0 if waiting.elapsed() >= DETACH_DEADLINE => end_process(),
-            0 => std::thread::yield_now(),
-            id => break id,
-        }
-    };
     // The log's queued lines are written while its writer still runs; the
     // writer is left alone: ended in a write it would keep stderr's lock.
     larp_core::logging::shutdown();
-    end_other_threads(&[watchdog, larp_core::logging::writer_thread()]);
+    end_other_threads(&[larp_core::logging::writer_thread()]);
     for image in dlls.iter().chain(&exes) {
         // SAFETY: attached images are bound. A non-null third argument
         // tells the entry points the process is ending.
@@ -132,19 +99,6 @@ extern "C" fn detach_all() {
             )
         };
     }
-}
-
-/// Ends this process when the title images do not detach in time. It does
-/// not use the heap or any lock: a thread that ended can hold them.
-fn end_process() {
-    larp_core::logging::shutdown();
-    // SAFETY: ends this process, which is exiting anyway.
-    unsafe {
-        windows_sys::Win32::System::Threading::TerminateProcess(
-            windows_sys::Win32::System::Threading::GetCurrentProcess(),
-            1,
-        )
-    };
 }
 
 /// Ends every thread of the process but this one and those in `keep` (and
@@ -245,7 +199,7 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
         return;
     }
     if EXITING.load(Ordering::SeqCst) {
-        return; // our exit watchdog, or threads ending with the process
+        return; // threads ending with the process
     }
     // A snapshot: title code run from here may take the list's lock
     // (`DisableThreadLibraryCalls`).

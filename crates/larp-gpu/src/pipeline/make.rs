@@ -1194,7 +1194,6 @@ fn note_hold_ended() {
     // counts (`K32GetPerformanceInfo`) takes milliseconds on a busy PC.
     WORLD_LOAD_CAP.store(world_load_cap(crate::host::ram_and_commit()), Ordering::Relaxed);
     HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
-    crate::drivercache::trim_after_menu(|| WAITING.load(Ordering::Relaxed) != 0);
 }
 
 /// Whether a creation now falls in the world's load: the hold is over, the

@@ -48,9 +48,8 @@
 //! one of the layer's own ("larp..."). The driver compiler's unnamed
 //! threads keep their priority and are never held: such a thread may also
 //! serve the title's own pipeline creation. They are looked for once the
-//! host device is made, then again at 2, 5, 10, 20, 30, 45, 60, 90 s and
-//! 2, 3, 4, 5, 7, 10 minutes ([`PASSES_S`]): the threads start when the
-//! runtime first needs them, and it may make more later. Idle priority
+//! host device is made, then again at 2, 5, 10, 20 and 30 s ([`PASSES_S`]):
+//! the threads start when the runtime first needs them. Idle priority
 //! stays for when they run: Windows still runs a thread starved for some
 //! seconds (its balance set manager boosts it).
 //!
@@ -68,7 +67,7 @@ use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
 
 /// Seconds after the host device was made at which the threads are looked
 /// for.
-const PASSES_S: [u64; 15] = [0, 2, 5, 10, 20, 30, 45, 60, 90, 120, 180, 240, 300, 420, 600];
+const PASSES_S: [u64; 6] = [0, 2, 5, 10, 20, 30];
 /// The driver's shader compiler, the only code a thread is held in.
 const COMPILER: &str = "nvgpucomp64.dll";
 /// How often frames and threads are looked at.
