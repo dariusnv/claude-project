@@ -5037,6 +5037,7 @@ fn relay_wait(done: impl Fn(&Line) -> bool) {
         return;
     }
     let _time = crate::perf::time(crate::perf::Work::Wait);
+    crate::prof::note(crate::cpuprof::FLIGHTS, 0);
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
@@ -5094,7 +5095,7 @@ fn relay_worker() {
                 if let Err(e) = unsafe { host.fences[queue].SetEventOnCompletion(target, event) } {
                     fail(format_args!("the thread that lands submissions sent ahead could not wait for the card ({e})"));
                 }
-                wait_card(event);
+                wait_card(event, queue, target);
             }
         }
     }
@@ -6683,7 +6684,7 @@ impl Host {
                 crate::calls::lists(graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
                 crate::calls::signal(graphics, fence, sent, "a mip level's read back could not be signalled")?;
                 fence.SetEventOnCompletion(sent, event)?;
-                wait_card(event);
+                wait_card(event, OWN_FENCE, sent);
                 Ok(())
             })()
         };
@@ -6834,7 +6835,7 @@ impl Host {
                 let after = *order;
                 drop(order);
                 fence.SetEventOnCompletion(sent, event)?;
-                wait_card(event);
+                wait_card(event, OWN_FENCE, sent);
                 Ok(after)
             })()
         };
@@ -7200,7 +7201,7 @@ impl Host {
                     crate::calls::lists(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
-                    wait_card(self.event);
+                    wait_card(self.event, crate::queues::GRAPHICS, value);
                     Ok(())
                 })()
             };
@@ -7817,9 +7818,11 @@ impl Host {
         // (Behind every call lined up for the queue, `crate::calls`.)
         crate::calls::drain();
         let frame = crate::reflex::present_start();
+        let start = crate::cpuprof::now();
         // SAFETY: the caller's swap chain, whose current buffer a list on
         // the queue has written.
         let _ = unsafe { swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING) };
+        crate::cpuprof::presented(start);
         crate::reflex::present_end(frame);
     }
 
@@ -8311,11 +8314,12 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
-                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
+                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event).map(|()| value)
                 });
                 match waited {
-                    Ok(()) => {
+                    Ok(value) => {
                         let _time = crate::perf::time(crate::perf::Work::Wait);
+                        crate::prof::note(crate::cpuprof::CARD | (crate::queues::GRAPHICS as u64) << 8, value);
                         WaitForSingleObject(self.event, INFINITE);
                     }
                     // Not sent, or sent and not waited for: what follows
@@ -10315,8 +10319,18 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize, in_place: bool) {
     });
 }
 
-/// Waits for `event`, which the card sets at a fence value.
-fn wait_card(event: HANDLE) {
+/// A fence of the waiter's own, for [`wait_card`].
+const OWN_FENCE: usize = 0xff;
+
+/// Waits for `event`, which the card sets when the fence of queue `queue`
+/// ([`OWN_FENCE`]: one of the waiter's own, signalled on the graphics
+/// queue) reaches `value`. While the profiler runs the wait is timed for
+/// its file, with what it waits for (`crate::cpuprof`).
+fn wait_card(event: HANDLE, queue: usize, value: u64) {
+    let _span = crate::gpuprof::runs().then(|| {
+        crate::prof::note(crate::cpuprof::CARD | (queue as u64) << 8, value);
+        crate::prof::span(crate::prof::Site::CardWait)
+    });
     // SAFETY: an event of ours.
     unsafe { WaitForSingleObject(event, INFINITE) };
 }
@@ -10852,7 +10866,9 @@ impl Host {
             // (Behind every call lined up for the queue, `crate::calls`.)
             crate::calls::drain();
             let frame = crate::reflex::present_start();
+            let start = crate::cpuprof::now();
             let _ = p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
+            crate::cpuprof::presented(start);
             crate::reflex::present_end(frame);
             Some(())
         }

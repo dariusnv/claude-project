@@ -294,6 +294,12 @@ impl Fence {
             return S_OK;
         };
         settle();
+        // (Timed for the profiler's file while it runs, with the fence and
+        // the value waited for: `crate::cpuprof`.)
+        let _span = crate::gpuprof::runs().then(|| {
+            crate::prof::note(crate::cpuprof::TITLE_FENCE | (this as u64) << 8, value);
+            crate::prof::span(crate::prof::Site::FenceWait)
+        });
         let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         let waiters = self
             .changed

@@ -21,6 +21,7 @@ mod run;
 mod subrender;
 mod title_patches;
 
+use std::alloc::{GlobalAlloc, Layout};
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -42,8 +43,45 @@ use clap::{Parser, Subcommand};
 /// has passed ([`tune_heap`]: 200 ms, not mimalloc's 1000), and that expiry
 /// is checked while the allocator runs or collects, so idle time alone
 /// does not promise the memory back.
+///
+/// While the owner's profiler runs, each thread's blocks are counted on
+/// their way (`larp_hle::cpuprof`); while it does not, that is one load.
+struct Heap;
+
+// SAFETY: every call goes to mimalloc as it came.
+unsafe impl GlobalAlloc for Heap {
+    #[inline]
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        larp_hle::cpuprof::allocated(layout.size());
+        // SAFETY: the caller's.
+        unsafe { mimalloc::MiMalloc.alloc(layout) }
+    }
+
+    #[inline]
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        larp_hle::cpuprof::allocated(layout.size());
+        // SAFETY: the caller's.
+        unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) }
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        larp_hle::cpuprof::freed();
+        // SAFETY: the caller's.
+        unsafe { mimalloc::MiMalloc.dealloc(block, layout) }
+    }
+
+    #[inline]
+    unsafe fn realloc(&self, block: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        larp_hle::cpuprof::freed();
+        larp_hle::cpuprof::allocated(size);
+        // SAFETY: the caller's.
+        unsafe { mimalloc::MiMalloc.realloc(block, layout, size) }
+    }
+}
+
 #[global_allocator]
-static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static HEAP: Heap = Heap;
 
 // mimalloc's own functions, from the library the `mimalloc` crate links
 // (libmimalloc-sys 0.1.49, mimalloc 3.3.2).

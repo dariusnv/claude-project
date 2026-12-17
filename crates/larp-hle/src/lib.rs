@@ -33,6 +33,7 @@ pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
 pub use larp_gpu::overlay;
 pub use larp_gpu::copyback;
+pub use larp_gpu::cpuprof;
 pub use larp_gpu::reflex;
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::wcdemand;

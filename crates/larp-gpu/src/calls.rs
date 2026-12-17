@@ -153,13 +153,13 @@ impl Call {
             Call::Lists { on, lists } => unsafe { execute(&on, &lists) },
             Call::Signal { on, fence, value, failed } => {
                 // SAFETY: a queue and a fence of the device.
-                if let Err(e) = unsafe { on.Signal(&fence, value) } {
+                if let Err(e) = unsafe { signal_now(&on, &fence, value) } {
                     crate::host::fail(format_args!("{failed} ({e})"));
                 }
             }
             Call::Wait { on, fence, value, failed } => {
                 // SAFETY: a queue and a fence of the device.
-                if let Err(e) = unsafe { on.Wait(&fence, value) } {
+                if let Err(e) = unsafe { wait_now(&on, &fence, value) } {
                     crate::host::fail(format_args!("{failed} ({e})"));
                 }
             }
@@ -294,14 +294,41 @@ fn flush() {
 }
 
 /// `on.ExecuteCommandLists(lists)`, where it is made: the pass profiler is
-/// told the lists go to the queue now (`crate::gpuprof::sent`).
+/// told the lists go to the queue now (`crate::gpuprof::sent`), and the
+/// profiler's file of the call, as of the two below (`crate::cpuprof`).
 ///
 /// # Safety
 /// As the call's: closed lists of the queue's kind.
 unsafe fn execute(on: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
     crate::gpuprof::sent(on, lists);
+    let start = crate::cpuprof::now();
     // SAFETY: the caller's.
     unsafe { on.ExecuteCommandLists(lists) };
+    crate::cpuprof::called(crate::cpuprof::LISTS, on, lists.len(), None, 0, start);
+}
+
+/// `on.Signal(fence, value)`, where it is made.
+///
+/// # Safety
+/// As the call's: a queue and a fence of the device.
+unsafe fn signal_now(on: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+    let start = crate::cpuprof::now();
+    // SAFETY: the caller's.
+    let made = unsafe { on.Signal(fence, value) };
+    crate::cpuprof::called(crate::cpuprof::SIGNAL, on, 0, Some(fence), value, start);
+    made
+}
+
+/// `on.Wait(fence, value)`, where it is made.
+///
+/// # Safety
+/// As the call's: a queue and a fence of the device.
+unsafe fn wait_now(on: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+    let start = crate::cpuprof::now();
+    // SAFETY: the caller's.
+    let made = unsafe { on.Wait(fence, value) };
+    crate::cpuprof::called(crate::cpuprof::WAIT, on, 0, Some(fence), value, start);
+    made
 }
 
 fn issue(on: &ID3D12CommandQueue, lists: Vec<Option<ID3D12CommandList>>) {
@@ -390,7 +417,7 @@ pub(crate) unsafe fn signal(
     }
     settle();
     // SAFETY: the caller's.
-    unsafe { on.Signal(fence, value) }
+    unsafe { signal_now(on, fence, value) }
 }
 
 /// `on.Wait(fence, value)`, in its turn; a failure as [`signal`]'s.
@@ -409,7 +436,7 @@ pub(crate) unsafe fn wait(
     }
     settle();
     // SAFETY: the caller's.
-    unsafe { on.Wait(fence, value) }
+    unsafe { wait_now(on, fence, value) }
 }
 
 fn started() {

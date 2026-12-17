@@ -306,6 +306,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
     let mut spikes = crate::prof::Spikes::new(path.with_extension("spikes.txt"));
     let mut passes = crate::gpuprof::Passes::new(path);
     let mut counters = crate::nvperf::Counters::new(path);
+    let mut threads = crate::cpuprof::Threads::new(path);
     let mut out = std::io::BufWriter::new(file);
     let layer: Vec<String> = LAYER.iter().map(|(_, name)| format!("{name}_ms")).collect();
     let _ = writeln!(out, "frame,t_s,frame_ms,pace_ms,busy_ms,cpu_ms,{},{}", layer.join(","), COUNTED_NAMES.join(","));
@@ -321,6 +322,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
                 let _ = out.flush();
                 spikes.flush();
                 passes.flush();
+                threads.flush();
                 if let Some(counters) = counters.as_mut() {
                     counters.idle();
                 }
@@ -337,6 +339,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
         let at = row.end - began;
         let late = spikes.row(row.index, row.end_tsc, frame, busy, at.as_secs_f64(), per_ms);
         passes.row(row.index, row.end_tsc, at.as_secs_f64(), frame, late);
+        threads.row(row.index, row.end_tsc, at.as_secs_f64(), frame);
         if let Some(counters) = counters.as_mut() {
             counters.row(at.as_secs_f64());
         }
@@ -371,6 +374,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
             let _ = out.flush();
             spikes.flush();
             passes.flush();
+            threads.flush();
             if let Some(counters) = counters.as_mut() {
                 counters.flush();
             }

@@ -70,12 +70,24 @@ pub(crate) enum Site {
     LateWait,
     /// Work done ahead on a thread of its own (`crate::mips`).
     Ahead,
+    /// A thread of the layer's waiting for the card at one of the host's
+    /// fences. Timed while the profiler runs alone (`crate::gpuprof`), as
+    /// the next is; neither is work the sampler looks for ([`idle`]).
+    CardWait,
+    /// A title thread waiting in one of its fences for a value.
+    FenceWait,
 }
-const SITES: usize = WORKS + 9;
-const NAMES: [&str; SITES] = [
+pub(crate) const SITES: usize = WORKS + 11;
+pub(crate) const NAMES: [&str; SITES] = [
     "draw", "state", "copy", "list", "submit", "present", "stall", "translate", "wait", "pace", "reaper", "textures",
-    "detile", "wide", "relay", "land", "slot-return", "late-wait", "ahead",
+    "detile", "wide", "relay", "land", "slot-return", "late-wait", "ahead", "card-wait", "fence-wait",
 ];
+
+/// Whether a timer of `site` is a thread standing still: the title's frame
+/// clock, and the waits timed for the profiler.
+const fn idle(site: usize) -> bool {
+    site == Work::Pace as usize || site >= Site::CardWait as usize
+}
 
 /// Ticks of the time-stamp counter in a microsecond: it runs at 4.2 GHz on
 /// the supported processor. For the thresholds below only; what is written
@@ -83,6 +95,18 @@ const NAMES: [&str; SITES] = [
 const TICKS_US: u64 = 4200;
 /// A piece of work this long is noted on its own.
 const EVENT_TICKS: u64 = 100 * TICKS_US;
+/// While the profiler runs (`crate::gpuprof`), a piece of work this long
+/// goes to its file (`crate::cpuprof`), and of the kinds of [`ALWAYS`] every
+/// piece: what the card can be left waiting by (a submission, a present, a
+/// wait, the frame clock).
+const SPAN_TICKS: u64 = 25 * TICKS_US;
+const ALWAYS: u32 = 1 << Work::Submit as u32
+    | 1 << Work::Present as u32
+    | 1 << Work::Stall as u32
+    | 1 << Work::Wait as u32
+    | 1 << Work::Pace as u32
+    | 1 << Site::CardWait as u32
+    | 1 << Site::FenceWait as u32;
 /// A thread is sampled once it has been in the layer's work this long.
 const SAMPLE_AFTER: u64 = 20 * TICKS_US;
 /// How often the sampler takes a stack.
@@ -135,20 +159,37 @@ impl Thread {
 }
 
 #[derive(Default)]
-struct Log {
+pub(crate) struct Log {
     frames: VecDeque<Sums>,
     events: VecDeque<Event>,
+    /// While the profiler runs, for its file (`crate::cpuprof`, which takes
+    /// them): every frame's sums, and the pieces of work [`Noted`].
+    pub(crate) handed: Vec<Sums>,
+    pub(crate) spans: Vec<Noted>,
 }
 
 /// A thread's work in one frame.
 #[derive(Clone, Copy)]
-struct Sums {
-    frame: u64,
+pub(crate) struct Sums {
+    pub(crate) frame: u64,
     /// The thread's processor time since its sums before, in ticks.
-    cycles: u64,
-    ticks: [u64; SITES],
-    count: [u32; SITES],
-    most: [u64; SITES],
+    pub(crate) cycles: u64,
+    pub(crate) ticks: [u64; SITES],
+    pub(crate) count: [u32; SITES],
+    pub(crate) most: [u64; SITES],
+}
+
+/// A piece of work for the profiler's file: when it began and how long it
+/// took, its kind, the processor its thread was on at its end, and what it
+/// was about where its recorder said so ([`note`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Noted {
+    pub(crate) start: u64,
+    pub(crate) ticks: u64,
+    pub(crate) site: u8,
+    pub(crate) core: u8,
+    pub(crate) what: u64,
+    pub(crate) value: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -172,6 +213,8 @@ struct Mine {
     depth: Cell<u32>,
     /// Its processor time when it last handed its sums over.
     cycles: Cell<u64>,
+    /// What the piece of work that ends next is about ([`note`]).
+    note: Cell<(u64, u64)>,
     ticks: [Cell<u64>; SITES],
     count: [Cell<u32>; SITES],
     most: [Cell<u64>; SITES],
@@ -216,6 +259,7 @@ impl Mine {
             frame: Cell::new(FRAME.load(Relaxed)),
             depth: Cell::new(0),
             cycles: Cell::new(thread_cycles()),
+            note: Cell::new((0, 0)),
             ticks: [const { Cell::new(0) }; SITES],
             count: [const { Cell::new(0) }; SITES],
             most: [const { Cell::new(0) }; SITES],
@@ -234,10 +278,22 @@ impl Mine {
             most: self.most.each_ref().map(Cell::take),
         };
         let mut log = self.thread.log();
+        if crate::gpuprof::runs() {
+            log.handed.push(sums);
+        }
         if log.frames.len() == FRAMES {
             log.frames.pop_front();
         }
         log.frames.push_back(sums);
+    }
+
+    /// While the profiler runs: a piece of work for its file.
+    #[inline(never)]
+    fn noted(&self, site: usize, start: u64, ticks: u64) {
+        // SAFETY: a plain query.
+        let core = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessorNumber() };
+        let (what, value) = self.note.take();
+        self.thread.log().spans.push(Noted { start, ticks, site: site as u8, core: core as u8, what, value });
     }
 }
 
@@ -252,8 +308,9 @@ impl Drop for Mine {
 pub(crate) fn open(site: usize, start: u64) {
     let _ = MINE.try_with(|m| {
         let depth = m.depth.get();
-        // The title's frame clock is its own sleep, not the layer's work.
-        if depth == 0 && site != Work::Pace as usize {
+        // The title's frame clock is its own sleep, not the layer's work;
+        // nor is a wait timed for the profiler.
+        if depth == 0 && !idle(site) {
             m.thread.open.store(start, Relaxed);
         }
         m.depth.set(depth + 1);
@@ -286,7 +343,28 @@ pub(crate) fn close(site: usize, start: u64, now: u64) {
             }
             log.events.push_back(Event { start, ticks, site });
         }
+        if (ticks >= SPAN_TICKS || ALWAYS >> site & 1 != 0) && crate::gpuprof::runs() {
+            m.noted(site, start, ticks);
+        }
     });
+}
+
+/// The piece of work that ends next on this thread is about `what`, with
+/// `value` (`crate::cpuprof`'s kinds): for the profiler's file, where a wait
+/// says what it waited for. While the profiler does not run, one load.
+pub(crate) fn note(what: u64, value: u64) {
+    if crate::gpuprof::runs() {
+        let _ = MINE.try_with(|m| m.note.set((what, value)));
+    }
+}
+
+/// Every thread that has timed work, with what it keeps: for the profiler's
+/// file (`crate::cpuprof`), which takes what was handed over for it.
+pub(crate) fn each_thread(mut f: impl FnMut(u32, &mut Log)) {
+    let known = threads().clone();
+    for thread in &known {
+        f(thread.id, &mut thread.log());
+    }
 }
 
 /// Times a piece of `site`'s work, for the profiler alone, until dropped.
@@ -575,7 +653,7 @@ fn symbol(address: u64) -> Option<String> {
 }
 
 /// `module+0xoffset`, for code without debug information.
-fn module_offset(address: u64) -> String {
+pub(crate) fn module_offset(address: u64) -> String {
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
         GetModuleHandleExW,
@@ -599,15 +677,15 @@ fn module_offset(address: u64) -> String {
     format!("{name}+{:#x}", address - module as u64)
 }
 
-/// A thread's description, else its number.
-fn thread_name(thread: &Thread) -> String {
+/// The description of the thread behind `handle` (opened with the query
+/// right); empty for one that has none.
+pub(crate) fn description(handle: HANDLE) -> String {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::System::Threading::GetThreadDescription;
     let mut text = std::ptr::null_mut();
-    // SAFETY: a thread opened with the query right; the text the call
-    // allocates is read up to its zero and freed.
-    let name = unsafe {
-        if GetThreadDescription(thread.handle, &mut text) < 0 || text.is_null() {
+    // SAFETY: the text the call allocates is read up to its zero and freed.
+    unsafe {
+        if GetThreadDescription(handle, &mut text) < 0 || text.is_null() {
             String::new()
         } else {
             let len = (0..).take_while(|&i| *text.add(i) != 0).count();
@@ -615,7 +693,12 @@ fn thread_name(thread: &Thread) -> String {
             LocalFree(text.cast());
             name
         }
-    };
+    }
+}
+
+/// A thread's description, else its number.
+fn thread_name(thread: &Thread) -> String {
+    let name = description(thread.handle);
     if name.is_empty() { format!("thread {}", thread.id) } else { format!("{name} ({})", thread.id) }
 }
 
