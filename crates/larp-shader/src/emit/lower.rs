@@ -9924,6 +9924,20 @@ impl<'a> Lower<'a> {
         self.s.op(c, "binary.i32", Attr::ReadNone, i32t, code, &[a, b])
     }
 
+    /// The console lane a `v_readlane`/`v_writelane` selector names: its low bits for the
+    /// wave's size (the console reads `lane[5:0]` in wave64, `[4:0]` in wave32).
+    fn lane_selector(&mut self, lane: V) -> V {
+        let w = self.wave();
+        match self.s.m.int_value(lane) {
+            Some(k) if (k as u32) < w => lane,
+            Some(k) => self.s.m.i32(k as u32 & (w - 1)),
+            None => {
+                let m = self.s.m.i32(w - 1);
+                self.s.m.bin(self.cur, Bin::And, lane, m)
+            }
+        }
+    }
+
     fn read_lane(&mut self, x: V, lane: V) -> V {
         self.s.op(
             self.cur,
@@ -13823,14 +13837,16 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             "v_readlane_b32" => {
-                let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                let (a, selector) = (s(self, 0)?, s(self, 1)?);
                 // A computed lane in a pixel or vertex program is a host lane
                 // (from a mask or `v_mbcnt`); a constant one is the console's.
-                if self.mask_data == MaskData::Host && !matches!(lane, V::Const(_)) {
+                let lane = if self.mask_data == MaskData::Host && !matches!(selector, V::Const(_)) {
                     self.s.flags |= flags::WAVE_OPS;
+                    selector
                 } else {
                     self.cross_lane(false)?;
-                }
+                    self.lane_selector(selector)
+                };
                 if let Some(slot) = self.exchange.as_ref().map(|e| e.0) {
                     if self.local && self.local_any || self.in_local_body(self.cur_ir) {
                         // this host wave's lane of that number (lanes 32..63 are 0..31 here)
@@ -13888,6 +13904,7 @@ impl<'a> Lower<'a> {
                 if self.local && !self.local_any {
                     return Err("a lane write in a half-wave");
                 }
+                let lane = self.lane_selector(lane);
                 let mut me = self.console_lane();
                 if self.in_local_body(self.cur_ir) {
                     // (`by_hash::LOCAL_WAVE_BODY`) each host wave keeps the scalar in its own
