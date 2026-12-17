@@ -40,11 +40,20 @@ A session of a flight is mostly the load and the menus, so its means say little 
       A range capture (F8 in the game while the card's counters are read; crates/larp-gpu/src/nvperf/ranges.rs):
       for the frame, each pass in it and each draw or dispatch in a pass, the card's time, how near its peak each
       unit ran and which was nearest (the limiter), how full the shader cores were, what held their new warps up
-      (the occupancy's limiters) and what their warps waited for. Beside a pass's time as a range stands its time
-      by its timestamps in the seconds before the capture, where the session's .gpu.bin lies beside it: the card
-      finishes a range before it starts the next, so a pass of many short runs takes several times as long as a
-      range as it does in a frame. Writes <capture>.passes.csv, <capture>.draws.csv, <capture>.values.csv (every
-      value of every range) and <capture>.summary.json.
+      (the occupancy's limiters, as the library counts them) and what their warps waited for. Beside a pass's
+      time as a range stands its time by its timestamps in the seconds before the capture, where the session's
+      .gpu.bin lies beside it: the card finishes a range before it starts the next, so a pass of many short runs
+      takes several times as long as a range as it does in a frame. A capture has two parts, the frame with its
+      passes and the draws, and the second may be missing. Writes <capture>.passes.csv, <capture>.draws.csv,
+      <capture>.values.csv (every value of every range) and <capture>.summary.json.
+  python -I tools/gpuprof.py occupancy <session>.ranges-<n>.bin
+      The same capture's frame and longest passes by how full they have the shader cores: the warps in flight and
+      the register file by shader stage, the registers a thread and the threads a warp has, the compute groups,
+      the stores of the texture unit, what held new warps up and what warps in flight waited for, and per pass a
+      line that says what limits its occupancy: the warps a core has places for, its registers, its places for
+      compute groups, a store, or work that reaches the cores too thinly to fill them. The library's counts of
+      what a new compute warp waited for are checked against how full the thing they name is. Writes
+      <capture>.occupancy.md.
   python -I tools/gpuprof.py ranges-compare <base capture> <new capture>
       Two captures pass by pass, and the frame value by value. Writes <new capture>.compare.json.
 
@@ -1530,10 +1539,31 @@ SHAPE = [
     ("warps_eligible_pct", ["smsp__warps_eligible" + PEAK], 1),
     ("issue_active_pct", ["sm__issue_active" + PEAK], 1),
     ("inst_per_issue", ["smsp__inst_issued_per_issue_active.ratio"], 1),
+    ("warps_cs_pct", ["tpc__warps_active_shader_cs" + PEAK], 1),
+    ("warps_ps_pct", ["tpc__warps_active_shader_ps" + PEAK], 1),
+    ("warps_vtg_pct", ["tpc__warps_active_shader_vtg" + PEAK], 1),
     ("threads_per_warp", ["sm__average_threads_launched_per_warp.ratio"], 1),
+    ("threads_per_warp_cs", ["sm__average_threads_launched_per_warp_shader_cs.ratio"], 1),
+    ("threads_per_warp_ps", ["tpc__average_threads_launched_per_warp_shader_ps.ratio"], 1),
+    ("threads_per_warp_ps_covered", ["tpc__average_threads_launched_per_warp_shader_ps_killmask_off.ratio"], 1),
+    ("threads_per_warp_vs", ["sm__average_threads_launched_per_warp_shader_vs.ratio"], 1),
+    ("register_file_pct", ["tpc__sm_rf_registers_allocated" + PEAK], 1),
+    ("register_file_cs_pct", ["tpc__sm_rf_registers_allocated_shader_cs" + PEAK], 1),
+    ("register_file_ps_pct", ["tpc__sm_rf_registers_allocated_shader_ps" + PEAK], 1),
+    ("register_file_vtg_pct", ["tpc__sm_rf_registers_allocated_shader_vtg" + PEAK], 1),
+    ("register_file_3d_pct", ["tpc__sm_rf_registers_allocated_shader_3d" + PEAK], 1),
     ("registers_per_thread", ["tpc__average_registers_per_thread.ratio"], 1),
     ("registers_per_thread_3d", ["tpc__average_registers_per_thread_shader_3d.ratio"], 1),
     ("registers_per_thread_cs", ["tpc__average_registers_per_thread_shader_cs.ratio"], 1),
+    ("registers_per_thread_ps", ["tpc__average_registers_per_thread_shader_ps.ratio"], 1),
+    ("registers_per_thread_vtg", ["tpc__average_registers_per_thread_shader_vtg.ratio"], 1),
+    ("warps_launched", ["sm__warps_launched.sum"], 1),
+    ("groups_launched", ["gr__ctas_launched.sum"], 1),
+    ("groups_launched_pct", ["gr__ctas_launched" + PEAK], 1),
+    ("groups_active_pct", ["tpc__ctas_active" + PEAK], 1),
+    ("sharedmem_bytes_per_group", ["tpc__average_sharedmem_bytes_per_cta.ratio"], 1),
+    ("tram_bytes_per_warp", ["tpc__average_tram_bytes_per_warp.ratio"], 1),
+    ("isbe_bytes_per_warp", ["tpc__average_isbe_bytes_per_warp.ratio"], 1),
     ("warp_latency_cycles", ["smsp__average_warp_latency.ratio"], 1),
     ("inst_executed", ["sm__inst_executed.sum"], 1),
     ("l1_hit_rate", ["l1tex__t_sector_hit_rate.ratio"], 1),
@@ -1542,56 +1572,90 @@ SHAPE = [
     ("dram_write_mb", ["dram__bytes_op_write.sum"], 2**-20),
     ("rays", ["rtcore__rays.sum"], 1),
 ]
+# And its columns that are one value over another, times a factor. A pair of shader cores' texture unit cuts two
+# stores out of its memory beside its cache: one for the compute groups' shared memory and the outputs of the stages
+# before the pixel shader (ISBE), one for the pixel shader's inputs (TRAM). How full each is, in percent, and how
+# many KiB the cache and each store have (all three are cut anew as the work changes).
+STORE = "tpc__l1tex_sram_bytes_mem_untagged_data_"
+OVER = [
+    ("shared_store_full_pct", STORE + "shared_allocated.sum", STORE + "shared_realtime.sum", 100),
+    ("tram_full_pct", STORE + "tram_allocated.sum", STORE + "tram_realtime.sum", 100),
+    ("l1_cache_kb", "tpc__l1tex_sram_bytes_mem_tagged_realtime.sum", "tpc__cycles_elapsed.sum", 2**-10),
+    ("shared_store_kb", STORE + "shared_realtime.sum", "tpc__cycles_elapsed.sum", 2**-10),
+    ("tram_kb", STORE + "tram_realtime.sum", "tpc__cycles_elapsed.sum", 2**-10),
+]
+
+
+def names_in(data, at):
+    """A list of names in a capture's file from `at`, and where the list ends."""
+    (count,) = struct.unpack_from("<I", data, at)
+    at, names = at + 4, []
+    for _ in range(count):
+        (size,) = struct.unpack_from("<H", data, at)
+        names.append(bytes(data[at + 2 : at + 2 + size]).decode("utf-8", "replace"))
+        at += 2 + size
+    return names, at
 
 
 def read_ranges(path):
-    """A capture's file: the values' names, what the capture says of itself, and each range's names (the frame's,
-    the pass's, the draw's) with its values."""
+    """A capture's file: the values' names, what the capture says of itself and of each of its parts (the frame and
+    its passes, then the draws; a capture of the first kind, LARPRNG1, is one part of every depth), and each range's
+    names (the frame's, the pass's, the draw's) with its values."""
     data = opened(path)
-    if bytes(data[:8]) != b"LARPRNG1":
+    kind = bytes(data[:8])
+    if kind not in (b"LARPRNG1", b"LARPRNG2"):
         sys.exit(f"{path}: not a range capture")
-    at, lists = 8, []
-    for _ in range(2):
-        (count,) = struct.unpack_from("<I", data, at)
-        at, names = at + 4, []
-        for _ in range(count):
-            (size,) = struct.unpack_from("<H", data, at)
-            names.append(bytes(data[at + 2 : at + 2 + size]).decode("utf-8", "replace"))
-            at += 2 + size
-        lists.append(names)
-    passes, depths, first, ranges_dropped, bytes_dropped, frames = struct.unpack_from("<IIQIQI", data, at)
-    begun = list(struct.unpack_from(f"<{frames}I", data, at + 32))
-    at += 32 + 4 * frames
-    (count,) = struct.unpack_from("<I", data, at)
-    at, size, ranges = at + 4, 4 * len(lists[0]), []
-    for _ in range(count):
-        try:
-            names = []
-            for _ in range(data[at]):
-                (n,) = struct.unpack_from("<H", data, at + 1)
-                names.append(bytes(data[at + 3 : at + 3 + n]).decode("utf-8", "replace"))
-                at += 2 + n
-            at += 1
-        except (IndexError, struct.error):
-            break
-        if at + size > len(data):
-            break  # the game ended while the file was written
-        values = array("f")
-        values.frombytes(data[at : at + size])
-        ranges.append((tuple(names), values))
-        at += size
+    values, at = names_in(data, 8)
+    left_out, at = names_in(data, at)
+    passes, count = struct.unpack_from("<II", data, at)
+    at, size, parts, ranges, left = at + 8, 4 * len(values), [], [], 0
+    if kind == b"LARPRNG1":
+        parts, count = [{"least": 1, "depths": count, "why": ""}], 1
+    try:
+        for n in range(count):
+            if kind == b"LARPRNG2":
+                least, depths, length = struct.unpack_from("<HHH", data, at)
+                parts.append({"least": least, "depths": depths, "why": bytes(data[at + 6 : at + 6 + length]).decode("utf-8", "replace")})
+                at += 6 + length
+                if parts[n]["why"]:
+                    continue
+                parts[n]["session_mb"], parts[n]["behind"] = struct.unpack_from("<II", data, at)
+                at += 8
+            part = parts[n]
+            # (Until all of it is read: the game may have ended while the file was written.)
+            part["cut"] = True
+            part["first_frame"], part["ranges_dropped"], part["mark_bytes_dropped"], frames = struct.unpack_from("<QIQI", data, at)
+            part["begun"] = list(struct.unpack_from(f"<{frames}I", data, at + 24))
+            at += 24 + 4 * frames
+            (left,) = struct.unpack_from("<I", data, at)
+            part["ranges"], at = left, at + 4
+            while left:
+                names, to = [], at + 1
+                for _ in range(data[at]):
+                    (length,) = struct.unpack_from("<H", data, to)
+                    names.append(bytes(data[to + 2 : to + 2 + length]).decode("utf-8", "replace"))
+                    to += 2 + length
+                if to + size > len(data):
+                    raise IndexError
+                # (A part has the ranges of its depths; the library may list the ones above them, with no values.)
+                if len(names) >= part["least"]:
+                    row = array("f")
+                    row.frombytes(data[to : to + size])
+                    ranges.append((tuple(names), row))
+                at, left = to + size, left - 1
+            part["cut"] = False
+    except (IndexError, struct.error):
+        pass
     return {
         "path": str(path),
-        "values": lists[0],
-        "left_out": lists[1],
+        "values": values,
+        "left_out": left_out,
         "config_passes": passes,
-        "depths": depths,
-        "first_frame": first,
-        "ranges_dropped": ranges_dropped,
-        "mark_bytes_dropped": bytes_dropped,
-        "begun": begun,
+        "parts": parts,
+        "parts_cut": count - len(parts),
+        "first_frame": parts[0].get("first_frame", 0) if parts else 0,
         "ranges": ranges,
-        "ranges_cut": count - len(ranges),
+        "ranges_cut": left,
     }
 
 
@@ -1617,10 +1681,11 @@ def shaped(capture):
     # shader: neither is a limiter of its own.)
     holds = [h for h in held if h != "vtg" and not any(other.startswith(h + "_reason_") for other in held)]
     # The warps each stage started in a range. A stage that started none was not held up in it, and the compute
-    # stage's count runs on while the drawing stages have the shader cores: it says something only where they
-    # started none.
+    # stage's counts run on while the drawing stages have the shader cores (to a third or more of a pass that has no
+    # dispatch in it): they say something only where compute started most of the warps.
     started = {stage: place.get(f"sm__warps_launched_shader_{stage}.sum") for stage in ("cs", "ps", "vs", "gs", "tcs", "tes")}
     shape = [(column, next((place[n] for n in names if n in place), None), by) for column, names, by in SHAPE]
+    over = [(column, place.get(top), place.get(bottom), by) for column, top, bottom, by in OVER]
     time = place["gpu__time_duration.sum"]
     rows = []
     for names, v in capture["ranges"]:
@@ -1639,17 +1704,21 @@ def shaped(capture):
         row["under_peak"] = int(bool(near) and row["limiter_pct"] < 60.0)
         row.update({unit + "_pct": near.get(unit, "") for unit in sorted(units)})
         row.update({column: (v[at] * by if known(at) else "") for column, at, by in shape})
+        row.update({column: (v[top] / v[bottom] * by if known(top) and known(bottom) and v[bottom] > 0 else "") for column, top, bottom, by in over})
         waits = sorted(((v[stalls[r]], r) for r in waits_for if known(stalls[r])), reverse=True)
         for n in range(3):
             row[f"wait_{n + 1}"], row[f"wait_{n + 1}_share"] = (waits[n][1], waits[n][0]) if n < len(waits) else ("", "")
-        ran = {stage for stage, at in started.items() if known(at) and v[at] > 0}
-        if ran - {"cs"}:
+        launched = {stage: v[at] for stage, at in started.items() if known(at) and v[at] > 0}
+        ran = set(launched)
+        if 2 * launched.get("cs", 0) < sum(launched.values()):
             ran.discard("cs")
         if ran - {"cs", "ps"}:
             ran.add("vtg")
+        row["stages"] = " ".join(sorted(ran))
+        row.update({"warps_launched_" + stage: launched.get(stage, 0) for stage in ("cs", "ps", "vs")})
         most = sorted(((v[held[h]], h) for h in holds if h.split("_")[0] in ran and known(held[h])), reverse=True)
         for n in range(2):
-            row[f"held_{n + 1}"], row[f"held_{n + 1}_pct"] = (most[n][1].replace("_reason", ""), most[n][0]) if n < len(most) and most[n][0] > 0 else ("", "")
+            row[f"held_{n + 1}"], row[f"held_{n + 1}_pct"] = (most[n][1].replace("_reason", ""), most[n][0]) if n < len(most) and most[n][0] >= 0.5 else ("", "")
         row.update({"stalled_" + r: (v[at] if known(at) else "") for r, at in sorted(stalls.items())})
         row.update({"held_" + h.replace("_reason", ""): (v[at] if known(at) else "") for h, at in sorted(held.items())})
         rows.append(row)
@@ -1688,19 +1757,19 @@ def print_ranges(rows):
         print(f"{r['range'][:40]:<40} {text(r['timestamps_ms'], '7.3f'):>7} {r['gpu_ms']:7.3f} {text(r['runs_per_frame'], '6.1f'):>6}  {limiter:<12} {text(r.get('sm_pct', ''), '.0f'):>4}% {text(r['warps_active_pct'], '.0f'):>5}% {text(r['threads_per_warp'], '.1f'):>8}  {held:<34} {waits}")
 
 
-def ranges(path):
-    capture = read_ranges(path)
+def laid_out(capture):
+    """A capture's rows: the frame's; the passes' by what each costs a frame (its timestamps' time; alone, for a pass
+    the capture saw and the frames before it did not or with no passes' file, its range's); the draws' in their
+    passes' order; and the passes' times by their timestamps."""
     rows = shaped(capture)
     timed = timed_of(capture)
     frame = next((r for r in rows if r["depth"] == 1), None)
     if frame is None:
-        sys.exit(f"{path}: no range of a frame in it")
+        sys.exit(f"{capture['path']}: no range of a frame in it")
     frame["timestamps_ms"], frame["runs_per_frame"] = (sum(ms for ms, _ in timed.values()), 1.0) if timed else ("", "")
     passes = [r for r in rows if r["depth"] == 2]
     for r in passes:
         r["timestamps_ms"], r["runs_per_frame"] = timed.get(r["pass"], ("", ""))
-    # By what a pass costs a frame: its timestamps' time; alone (a pass the capture saw and the frames before it
-    # did not, or no passes' file) its range's.
     passes.sort(key=lambda r: -(r["timestamps_ms"] if r["timestamps_ms"] != "" else r["gpu_ms"]))
     order = {r["pass"]: n for n, r in enumerate(passes)}
     draws = sorted((r for r in rows if r["depth"] == 3), key=lambda r: (order.get(r["pass"], len(order)), int(r["draw"][1:]) if r["draw"][1:].isdigit() else 0))
@@ -1709,19 +1778,53 @@ def ranges(path):
         in_draws[r["pass"]] = in_draws.get(r["pass"], 0.0) + r["gpu_ms"]
     for r in passes:
         r["draws_ms"] = in_draws.get(r["pass"], "")
-    begun = sorted(capture["begun"])
+    return frame, passes, draws, timed
+
+
+def parts_of(capture):
+    """What a capture says of each of its parts, and the same as lines."""
+    parts, lines = [], []
+    for part in capture["parts"]:
+        depths = [part["least"], part["least"] + part["depths"] - 1]
+        what = " and ".join(["the frame", "its passes", "the draws"][depths[0] - 1 : depths[1]])
+        if part["why"] or "begun" not in part:
+            parts.append({"depths": depths, "not_taken_because": part["why"] or "the file ends before it"})
+            lines.append(f"{what}: not taken: {parts[-1]['not_taken_because']}")
+            continue
+        begun = sorted(part["begun"])
+        parts.append(
+            {
+                "depths": depths,
+                "frames": len(begun),
+                "first_frame": part["first_frame"],
+                "ranges_begun_per_frame": {"least": begun[0] if begun else 0, "median": percentile(begun, 0.5), "most": begun[-1] if begun else 0},
+                "ranges_dropped": part["ranges_dropped"],
+                "mark_bytes_dropped": part["mark_bytes_dropped"],
+                "session_mb": part.get("session_mb", ""),
+                "passes_the_card_was_behind_at_most": part.get("behind", ""),
+                "ranges_in_the_file": part["ranges"],
+                "cut_off": part["cut"],
+            }
+        )
+        line = f"{what}: {len(begun)} frames from frame {part['first_frame']}, which began {begun[0] if begun else 0} to {begun[-1] if begun else 0} ranges each; {part['ranges_dropped']} ranges and {part['mark_bytes_dropped']} bytes of marks dropped"
+        if "session_mb" in part:
+            line += f"; the library's session took {part['session_mb']} MiB, and the card was {part['behind']} passes behind at most"
+        lines.append(line)
+    return parts, lines
+
+
+def ranges(path):
+    capture = read_ranges(path)
+    frame, passes, draws, timed = laid_out(capture)
+    parts, lines = parts_of(capture)
     out = {
         "capture": capture["path"],
         "values": len(capture["values"]),
         "metrics_the_profiler_takes_in_no_pass": capture["left_out"],
-        "frames": len(begun),
         "passes_of_the_counters": capture["config_passes"],
-        "depths": capture["depths"],
+        "parts": parts,
         "first_frame": capture["first_frame"],
-        "ranges_begun_per_frame": {"least": begun[0] if begun else 0, "median": percentile(begun, 0.5), "most": begun[-1] if begun else 0},
         "ranges": {"frame": 1, "passes": len(passes), "draws": len(draws)},
-        "ranges_dropped": capture["ranges_dropped"],
-        "mark_bytes_dropped": capture["mark_bytes_dropped"],
         "ranges_cut_off_the_file": capture["ranges_cut"],
         "frame_gpu_ms": frame["gpu_ms"],
         "passes_gpu_ms": sum(r["gpu_ms"] for r in passes),
@@ -1742,11 +1845,11 @@ def ranges(path):
         for names, v in capture["ranges"]:
             writer.writerow(["/".join(names), len(names)] + ["" if math.isnan(x) else f"{x:.7g}" for x in v])
     Path(base + ".summary.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
-    spread = out["ranges_begun_per_frame"]
-    print(f"{capture['path']}: {out['values']} values of {len(passes)} passes and {len(draws)} draws, over {out['frames']} frames from frame {out['first_frame']}")
-    print(f"ranges begun per frame {spread['least']} to {spread['most']} (the frames differed by that much); {out['ranges_dropped']} ranges and {out['mark_bytes_dropped']} bytes of marks dropped; {len(capture['left_out'])} metrics not taken")
-    if capture["ranges_cut"]:
-        print(f"the file ends early: {capture['ranges_cut']} of its {len(capture['ranges']) + capture['ranges_cut']} ranges are missing (the game was closed while the capture was written)")
+    print(f"{capture['path']}: {out['values']} values of {len(passes)} passes and {len(draws)} draws; {len(capture['left_out'])} metrics not taken")
+    for line in lines:
+        print("  " + line)
+    if capture["ranges_cut"] or capture["parts_cut"]:
+        print(f"the file ends early: {capture['ranges_cut']} ranges of the part it ends in are missing (the game was closed while the capture was written)")
     print(f"the frame {frame['gpu_ms']:.3f} ms as one range; its passes each alone {out['passes_gpu_ms']:.3f} ms" + (f", by their timestamps before the capture {out['passes_timestamps_ms']:.3f} ms" if timed else "") + f"; their draws each alone {out['draws_gpu_ms']:.3f} ms")
     kinds = out["by_kind_timestamps_ms"] if timed else out["by_kind_gpu_ms"]
     print("by whose work, ms: " + ", ".join(f"{k} {v:.3f}" for k, v in kinds.items()))
@@ -1758,6 +1861,274 @@ def ranges(path):
     print("the timestamps' for a pass of a few long runs, several times it for a pass of many short ones, whose draws the card")
     print("otherwise overlaps. The percentages are of the range's time: of the unit's peak, and of the cycles a new warp was held up.")
     print("A long pass with every unit far under its peak is where the card is wasted.")
+
+
+# What holds a stage's new warps up, as the occupancy's tables and lines call it: the column of `shaped` it is in,
+# what the warp waits for (none: the library gives a stage's sum with no reason), and the kind of limit it is.
+LIMITS = {
+    "cs": [
+        ("cs_register", "registers", "registers"),
+        ("cs_shmem", "its group's shared memory", "the compute groups' shared memory"),
+        ("cs_warp", "a warp's place", "warps' places"),
+        ("cs_cta", "a group's place", "the compute groups' places"),
+        ("cs_barrier", "a barrier of its group's", "the compute groups' barriers"),
+    ],
+    "ps": [
+        ("ps_register", "registers", "registers"),
+        ("ps_warp", "a warp's place", "warps' places"),
+        ("ps_ooo_warp_completion", "the pixel warps before it, which end in order", "the order pixel warps end in"),
+        ("ps_tram", "the store of its inputs (TRAM)", "the pixel shader's inputs (TRAM)"),
+        ("ps_tram_fill", "the filling of the store of its inputs (TRAM)", "the pixel shader's inputs (TRAM)"),
+    ],
+    "vtg": [
+        ("vtg_isbe", "the store of its outputs (ISBE)", "the vertex stages' outputs (ISBE)"),
+        ("vs", None, "the vertex stages, no reason given"),
+        ("gs", None, "the vertex stages, no reason given"),
+        ("tcs", None, "the vertex stages, no reason given"),
+        ("tes", None, "the vertex stages, no reason given"),
+    ],
+}
+STAGES = {"cs": "compute", "ps": "pixel", "vtg": "vertex"}
+# A new warp held up in this share of the time the shader cores work limits the occupancy; in this share, it is named.
+LIMITING, NAMED = 25.0, 10.0
+# A pass with this share of the warps in flight that a core can hold of its work is at what the core can hold.
+AT = 0.75
+# A count of the compute stage's waits is believed where what it names is this full, in percent, while the cores work.
+BACKED = 50.0
+# How many of a capture's passes the occupancy's file has.
+LONGEST = 25
+
+
+def peaks_of(capture):
+    """What a shader core holds, from the frame's sums, their percentages of the peak and the cores' cycles: warps,
+    registers and compute groups (the last two are counted per pair of cores). None for one the capture has not."""
+    place = {name: at for at, name in enumerate(capture["values"])}
+    frame = next((v for names, v in capture["ranges"] if len(names) == 1), None)
+
+    def held(name):
+        ats = [place.get(n) for n in (name + ".sum", name + PEAK, "sm__cycles_elapsed.sum")]
+        if frame is None or any(at is None or math.isnan(frame[at]) or frame[at] <= 0 for at in ats):
+            return None
+        total, pct, cycles = (frame[at] for at in ats)
+        return total / (pct / 100 * cycles)
+
+    return held("sm__warps_active"), held("tpc__sm_rf_registers_allocated"), held("tpc__ctas_active")
+
+
+def at_work(r, slots):
+    """A range's shader cores while they have a warp at all, since a pass of many short runs is mostly the waits
+    between its ranges: what a percent of the range's time is of that time, the warps in flight in a core, how full
+    its register file is, and the warps that fit a core whose file is full of this range's. None: no shader ran."""
+    busy, warps, file = r["sm_active_pct"], r["warps_active_pct"], r["register_file_pct"]
+    if not r["warps_launched"] or "" in (busy, warps) or busy <= 0:
+        return None
+    # (Over 100 where the frames the capture took the range's values in differed.)
+    busy = min(busy, 100.0)
+    share = lambda pct: min(100.0 * pct / busy, 100.0) if pct != "" else 0.0
+    fit = min(slots * warps / file, slots) if file not in ("", 0) else slots
+    return share, share(warps) * slots / 100, share(file), fit
+
+
+def limit_of(r, slots, places):
+    """What limits a pass's occupancy: the kind of limit, and a line. A shader core has place for `slots` warps and
+    for `places` compute groups."""
+    work = at_work(r, slots)
+    if work is None:
+        return "no shader runs in it", "no shader runs in it: the shader cores are not what it takes its time on"
+    share, full, filled, fit = work
+    busy, stages = min(r["sm_active_pct"], 100.0), r["stages"].split()
+    store, tram, groups = share(r["shared_store_full_pct"]), share(r["tram_full_pct"]), share(r["groups_active_pct"])
+    whole = "pass" if r["depth"] > 1 else "frame"
+    count = lambda v: format(v, ".0f") if v != "" else "?"
+
+    # The warps a core can hold of this pass's work: as many as it has places for, as its register file takes and, of
+    # compute groups, as the groups it has places for are. The ones within a tenth of the least are what is tight.
+    per_group = r["warps_launched_cs"] / r["groups_launched"] if "cs" in stages and r["groups_launched"] else 0.0
+    caps = {"warps' places": slots, "registers": slots * r["warps_active_pct"] / r["register_file_pct"] if r["register_file_pct"] else math.inf}
+    if places and per_group:
+        caps["the compute groups' places"] = places * per_group
+    room = min(caps.values())
+    tight = [name for name, cap in caps.items() if cap <= 1.1 * room]
+
+    # The compute stage's counts are high in passes that cannot be waiting for what they name (a dozen warps in
+    # empty cores "wait for registers"), so each is believed only where what it names is half full while the cores
+    # work, and a barrier only where a twentieth of the warps in flight wait at one.
+    at_barrier = r.get("stalled_barrier", "") or 0.0
+    backed = {
+        "cs_register": (filled, f"the register file is {filled:.0f}% full"),
+        "cs_warp": (100 * full / slots, f"{full:.1f} of {slots:.0f} warps are in flight"),
+        "cs_shmem": (store if r["sharedmem_bytes_per_group"] else 0.0, f"the store it is in is {store:.0f}% full"),
+        "cs_cta": (groups, f"{groups:.0f}% of the groups' places are taken"),
+        "cs_barrier": (100.0 if at_barrier >= 0.05 else 0.0, f"{at_barrier:.1%} of the warps in flight are at one"),
+    }
+    held, doubted = [], []
+    for stage in (s for s in LIMITS if s in stages):
+        for column, words, kind in LIMITS[stage]:
+            pct = r.get("held_" + column, "")
+            if pct != "" and share(pct) >= NAMED:
+                (held if backed.get(column, (100.0,))[0] >= BACKED else doubted).append((share(pct), pct, stage, column, words, kind))
+    # (A core's places and its registers run out together where the registers allow as many warps as it has places.)
+    first = "_warp" if "warps' places" in tight else "_register"
+    held.sort(key=lambda h: (-h[0], not h[3].endswith(first), h[3]))
+    doubted.sort(key=lambda h: (-h[0], not h[3].endswith("_register"), h[3]))
+
+    def registers(stage):
+        if stage == "cs":
+            return f"{count(r['registers_per_thread_cs'])} registers a thread"
+        own = f"{count(r['registers_per_thread_ps'])} by the pixel shader's own counter" if "ps" in stages else f"{count(r['registers_per_thread_vtg'])} by the vertex stages' own counter"
+        return f"{count(r['registers_per_thread_3d'])} registers a thread by the register file ({own})"
+
+    def waits(h):
+        line = f"a new {STAGES[h[2]]} warp waited for {h[4] or 'something the library does not name'} in {h[1]:.0f}% of the {whole}, {h[0]:.0f}% of the time the cores worked"
+        if h[3] == "cs_warp" and per_group >= 4:
+            return line + f" (its groups are {per_group:.0f} warps each, and a group starts when a core has place for all of them)"
+        size, of, level = {
+            "cs_shmem": (r["sharedmem_bytes_per_group"], "group", store),
+            "ps_tram": (r["tram_bytes_per_warp"], "warp", tram),
+            "ps_tram_fill": (r["tram_bytes_per_warp"], "warp", tram),
+            "vtg_isbe": (r["isbe_bytes_per_warp"], "warp", store),
+        }.get(h[3], ("", "", 0.0))
+        return line + (f" ({size:.0f} bytes a {of}; the store is {level:.0f}% full while the cores work)" if size != "" else "")
+
+    main = "cs" if "cs" in stages else "ps"
+    also = lambda rest: ("; also held up by " + ", ".join(f"{h[4] or 'something the library does not name'} ({STAGES[h[2]]}) {h[0]:.0f}%" for h in rest[:3])) if rest else ""
+    thin = False
+    if full >= AT * room:
+        if "warps' places" in tight:
+            kind, line = "full", f"full: {full:.1f} of {slots:.0f} warps are in flight while the cores work"
+            if "registers" in tight:
+                # (Then a wait for a place and one for registers are one wait.)
+                line += f", and at {registers(main)} they fill the register file to {filled:.0f}%"
+                held = [h for h in held if not h[3].endswith("_register") or not any(o[3] == h[2] + "_warp" for o in held)]
+        else:
+            kind, why = " and ".join(tight), []
+            if "registers" in tight:
+                why.append(f"{registers(main)} let {fit:.0f} of {slots:.0f} warps fit a shader core")
+            if "the compute groups' places" in tight:
+                why.append(f"a core has places for {places:.0f} compute groups, here of {per_group:.1f} warps each" + ("" if "registers" in tight else f", so for {places * per_group:.0f} warps"))
+            line = f"{kind}: " + ", and ".join(why) + f": {full:.1f} are in flight while the cores work"
+        line += ("; " + waits(held[0]) + also(held[1:])) if held else "; no wait of a new warp's is counted in a tenth of that time"
+    elif held and held[0][0] >= LIMITING:
+        top, kind = held[0], held[0][5]
+        if top[3].endswith("_register"):
+            line = f"registers, at times: {registers(top[2])} let {fit:.0f} of {slots:.0f} warps fit a shader core, and {full:.1f} are in flight while the cores work; {waits(top)}{also(held[1:])}"
+        else:
+            line = f"{kind}: {waits(top)}{also(held[1:])}; {full:.1f} warps are in flight while the cores work"
+            if room < 0.9 * slots:
+                line += f", of the {room:.0f} that " + " and ".join(tight) + " let fit a core"
+    else:
+        thin = True
+        named = f"at most by {held[0][4] or 'something the library does not name'} ({STAGES[held[0][2]]}) in {held[0][0]:.0f}% of the time the cores worked" if held else "by nothing in a tenth of the time the cores worked"
+        line = f"not the shader cores' resources: new warps were held up {named}. The cores had no warp at all in {100 - busy:.0f}% of the {whole} and {full:.1f} of {slots:.0f} when they had"
+        if r["warps_launched"] < 1000 and r["warp_latency_cycles"] != "" and r["warp_latency_cycles"] > 100000:
+            kind = "few warps that run long"
+            line += f": it starts {r['warps_launched']:.0f} warps and each stays {r['warp_latency_cycles'] / 1e6:.2f} million cycles, so its time is how long its few threads run"
+        elif r["warps_launched_ps"] and r["threads_per_warp_ps_covered"] != "" and r["threads_per_warp_ps_covered"] < 24:
+            kind = "work that reaches the cores thinly"
+            line += f": the work reaches them slowly and thinly, {r['threads_per_warp_ps_covered']:.0f} covered pixels in a pixel warp of 32"
+        else:
+            kind = "work that reaches the cores thinly"
+            line += ": the work reaches them slowly"
+        if room < 0.9 * slots:
+            line += f"; were it there, {' and '.join(tight)} would let {room:.0f} of {slots:.0f} warps fit a core" + (f": {registers(main)}" if "registers" in tight else "")
+    if thin and doubted and doubted[0][0] >= LIMITING:
+        d = doubted[0]
+        level, state = backed[d[3]]
+        line += f"; the library counts a wait for {d[4]} in {d[1]:.0f}% of the {whole}, which " + ("can hold at times at most" if level >= BACKED / 2 else "cannot be") + f": {state} while the cores work"
+    # (Neither can be fuller than the share of the cycles the cores have a warp in.)
+    if r["sm_active_pct"] > 105 or max(r["warps_active_pct"], r["register_file_pct"] or 0.0) > 1.05 * r["sm_active_pct"]:
+        line += " (its values do not fit each other: the frames the capture took them in differed)"
+    if r["wait_1"]:
+        line += f"; warps in flight waited mostly for {r['wait_1']} ({r['wait_1_share']:.0%})"
+    return kind, line
+
+
+def occupancy(path):
+    capture = read_ranges(path)
+    frame, passes, _, timed = laid_out(capture)
+    slots, registers, places = peaks_of(capture)
+    if slots is None or registers is None:
+        sys.exit(f"{path}: the frame's range has not the values that give a shader core's size")
+    rows = [frame] + passes[:LONGEST]
+    limits = [limit_of(r, slots, places) for r in passes]
+    num = lambda v, form=".1f": format(v, form) if v != "" else "-"
+    pct = lambda v: num(v) + "%" if v != "" else "-"
+    out = ["# Occupancy of the shader cores, pass by pass", ""]
+    out.append(f"From `{Path(capture['path']).name}` (`python -I tools/gpuprof.py occupancy`): the frame and its {min(LONGEST, len(passes))} longest passes of {len(passes)}, by " + ("the card's time per frame in the seconds before the capture (timestamps)." if timed else "their ranges' time."))
+    out.append(f"A shader core (SM) of this card has place for {slots:.0f} warps" + (f" and {places:.0f} compute groups" if places else "") + f", and {registers:.0f} registers, by the frame's own sums: {slots:.0f} warps of 32 threads fit while a thread has {registers / slots / 32:.1f} registers or fewer" + (f", and compute groups of one warp fill {places:.0f} of the {slots:.0f} places at most." if places else "."))
+    out += ["", "The capture:", ""] + ["- " + line for line in parts_of(capture)[1]]
+
+    out += ["", "## What limits each pass's occupancy", ""]
+    work = at_work(frame, slots)
+    if work is not None:
+        _, full, filled, fit = work
+        waits = ", ".join(f"{frame[f'wait_{n}']} ({frame[f'wait_{n}_share']:.0%})" for n in (1, 2, 3) if frame[f"wait_{n}"])
+        out.append(f"The frame: a shader core had a warp in {min(frame['sm_active_pct'], 100.0):.0f}% of it, and then {full:.1f} of {slots:.0f} warps in flight and its register file {filled:.0f}% full, at {num(frame['registers_per_thread'], '.0f')} registers a thread over all its passes, by which {fit:.0f} of {slots:.0f} warps fit. Warps in flight waited mostly for {waits}. What held new warps up is told pass by pass: the frame's sums mix its passes, and the compute stage's counts run on under the drawing passes.")
+        out.append("")
+    out += [f"{n + 1}. `{r['range']}` ({num(r['timestamps_ms'] if timed else r['gpu_ms'], '.3f')} ms): {limits[n][1]}." for n, r in enumerate(rows[1:])]
+
+    out += ["", "## In sum", ""]
+    by = {}
+    for r, (kind, _) in zip(passes, limits):
+        ms = r["timestamps_ms"] if timed else r["gpu_ms"]
+        if ms != "":
+            total = by.setdefault(kind, [0, 0.0])
+            total[0], total[1] = total[0] + 1, total[1] + ms
+    out.append("All the frame's passes by what limits their occupancy, and " + ("what they take of a frame by their timestamps:" if timed else "their ranges' time:"))
+    out += ["", "| the occupancy's limit | passes | ms |", "|---|---:|---:|"]
+    out += [f"| {kind} | {count} | {ms:.3f} |" for kind, (count, ms) in sorted(by.items(), key=lambda item: -item[1][1])]
+    out.append(f"| all | {sum(count for count, _ in by.values())} | {sum(ms for _, ms in by.values()):.3f} |")
+
+    out += ["", "## How full the shader cores are", ""]
+    out.append("| # | pass | ms | alone | runs | SM busy | warps | cs | ps | vtg | reg file | cs | ps | vtg | 3d | in flight | file then | fit |")
+    out.append("|---:|---|" + "---:|" * 16)
+    for n, r in enumerate(rows):
+        work = at_work(r, slots)
+        cells = [str(n) if n else "", f"`{r['range']}`", num(r["timestamps_ms"], ".3f"), num(r["gpu_ms"], ".3f"), num(r["runs_per_frame"])]
+        cells += [pct(r[c]) for c in ("sm_active_pct", "warps_active_pct", "warps_cs_pct", "warps_ps_pct", "warps_vtg_pct", "register_file_pct", "register_file_cs_pct", "register_file_ps_pct", "register_file_vtg_pct", "register_file_3d_pct")]
+        cells += [format(work[1], ".1f"), format(work[2], ".0f") + "%", format(work[3], ".0f")] if work else ["-", "-", "-"]
+        out.append("| " + " | ".join(cells) + " |")
+
+    out += ["", "## Registers, threads, groups and stores", ""]
+    out.append("| # | pass | reg/thread | cs | ps | vtg | 3d | thr/warp | cs | ps | covered | vs | warps started | cycles a warp stays | groups started | of the peak rate | groups' places | shared memory, bytes a group | TRAM, bytes a warp | ISBE, bytes a warp | shared store full | TRAM full | cache / shared store / TRAM, KiB |")
+    out.append("|---:|---|" + "---:|" * 21)
+    for n, r in enumerate(rows):
+        cells = [str(n) if n else "", f"`{r['range']}`"]
+        cells += [num(r[c]) for c in ("registers_per_thread", "registers_per_thread_cs", "registers_per_thread_ps", "registers_per_thread_vtg", "registers_per_thread_3d", "threads_per_warp", "threads_per_warp_cs", "threads_per_warp_ps", "threads_per_warp_ps_covered", "threads_per_warp_vs")]
+        cells += [num(r["warps_launched"], ",.0f"), num(r["warp_latency_cycles"], ",.0f"), num(r["groups_launched"], ",.0f"), pct(r["groups_launched_pct"]), pct(r["groups_active_pct"])]
+        cells += [num(r[c], ",.0f") for c in ("sharedmem_bytes_per_group", "tram_bytes_per_warp", "isbe_bytes_per_warp")]
+        cells += [pct(r["shared_store_full_pct"]), pct(r["tram_full_pct"]), " / ".join(num(r[c], ".0f") for c in ("l1_cache_kb", "shared_store_kb", "tram_kb"))]
+        out.append("| " + " | ".join(cells) + " |")
+
+    out += ["", "## What held new warps up, and what warps in flight waited for", ""]
+    out.append("| # | pass | cs register | shmem | warp | cta | barrier | ps register | warp | order | tram | tram fill | vtg isbe | vs | warps in flight waited for |")
+    out.append("|---:|---|" + "---:|" * 12 + "---|")
+    for n, r in enumerate(rows):
+        stages = r["stages"].split()
+        cells = [str(n) if n else "", f"`{r['range']}`"]
+        cells += [num(r.get("held_" + column, ""), ".0f") if stage in stages else "-" for stage in LIMITS for column, _, _ in LIMITS[stage] if column not in ("gs", "tcs", "tes")]
+        waits = sorted(((r[c], c[len("stalled_") :]) for c in r if c.startswith("stalled_") and r[c] != "" and c != "stalled_selected" and not c.endswith(("_pipe_l1tex", "_pipe_mio"))), reverse=True)
+        cells.append(", ".join(f"{name} {share:.0%}" for share, name in waits[:5] if share >= 0.005))
+        out.append("| " + " | ".join(cells) + " |")
+
+    out += ["", "## How to read it", ""]
+    out += [
+        "- ms: the pass's time per frame by its timestamps, in the seconds before the capture. alone: its ranges' time in the capture, where the card finishes a range before it starts the next: a pass of many short runs is several times longer so, and most of that is the waits. runs: how often it began per frame.",
+        "- SM busy: the share of the pass's cycles a shader core had a warp at all (`sm__cycles_active`). warps: `sm__warps_active`, percent of the peak; cs, ps, vtg: `tpc__warps_active_shader_*`, the same by stage. reg file: `tpc__sm_rf_registers_allocated`, the share of the register file taken, and `tpc__sm_rf_registers_allocated_shader_*`, the same by stage. All are of the range's whole time, its waits too.",
+        "- in flight, file then: the warps in a core and how full its register file is while the cores work: warps and reg file over SM busy. fit: the warps a core holds when its register file is full of this pass's warps (warps over reg file, times the peak).",
+        "- reg/thread: `tpc__average_registers_per_thread` and `..._shader_*`. The ps and vtg counters read a quarter of what the register file shows for the drawing stages (3d, which with cs adds up to the whole): fit and the lines go by the file.",
+        "- thr/warp: the threads a warp starts with, of 32 (`sm__average_threads_launched_per_warp` and `..._shader_*`, `tpc__average_threads_launched_per_warp_shader_ps`); covered: those of a pixel warp that are pixels of the triangle, the others being the helpers of their quads.",
+        "- warps started, groups started: `sm__warps_launched`, `gr__ctas_launched`, in the one frame each was counted in, and the groups' as a percent of the peak rate. cycles a warp stays: `smsp__average_warp_latency`. groups' places: `tpc__ctas_active`, percent of the peak, of the range's whole time.",
+        "- The stores: a pair of shader cores' texture unit cuts two stores out of its 256 KiB beside its cache, anew as the work changes: one for the compute groups' shared memory and the vertex stages' outputs (ISBE), one for the pixel shader's inputs (TRAM). How full each is (`tpc__l1tex_sram_bytes_mem_untagged_data_*_allocated` over `..._realtime`), of the range's whole time, and the three sizes.",
+        "- What held new warps up: `tpc__warp_launch_cycles_stalled_shader_*_reason_*` and `tpc__pe2sm_*_cycles_stalled`, the percent of the pass's cycles a new warp of the stage waited for that (a cycle counts for every reason it waited for). A stage that started no warps has `-`, and so has compute where the drawing stages started most of the warps: its counts run on under them.",
+        "- Warps in flight waited for: `smsp__warp_issue_stalled_*_per_warp_active`, the share of the warps in flight that waited for it. long_scoreboard: a texture or memory read; short_scoreboard: another memory operation; wait: a fixed latency; not_selected: its turn (each quarter of a core issues one instruction a cycle); no_instruction: the fetch of its code; tex_throttle, lg_throttle, mio_throttle: a place in a queue of the texture or memory units; barrier: its group's other warps.",
+        f"- The lines. A core can hold as many of a pass's warps as it has places for, as its register file takes (fit) and, of compute groups, as the groups it has places for are; what is within a tenth of the least of these is tight. A pass with {AT:.0%} of that in flight while the cores work is at it: full, or at its registers, or at its groups' places. A pass below it is limited by what held a new warp up in {LIMITING:.0f}% or more of the time the cores worked (the percent of the pass over SM busy), and what did in {NAMED:.0f}% or more is named. Otherwise the cores are not what holds the pass up: the work reaches them too slowly to fill them.",
+        f"- The compute stage's counts are not all believed. They are high in passes that cannot be waiting for what they name: a dozen warps in empty cores are counted as waiting for registers and for a warp's place nearly all the pass, and every compute pass as waiting for shared memory and a barrier in a tenth of it, the ones with neither too. So a compute count stands in a line only where what it names is {BACKED:.0f}% full or more while the cores work (the register file, the warps' places, the shared store, the groups' places), a barrier only where a twentieth of the warps in flight wait at one; a count left out for that is told where it would have been the limit.",
+        "- A value is from one frame of the capture's and another from another, so a pass that does not repeat from frame to frame has values that do not fit each other; its line says so.",
+    ]
+    base = str(path)[: -len(".bin")] if str(path).endswith(".bin") else str(path)
+    Path(base + ".occupancy.md").write_text("\n".join(out) + "\n", encoding="utf-8")
+    print("\n".join(out))
 
 
 def ranges_compare(base_path, new_path):
@@ -1796,6 +2167,7 @@ if __name__ == "__main__":
         "counters": (counters, 1),
         "counters-compare": (counters_compare, 2),
         "ranges": (ranges, 1),
+        "occupancy": (occupancy, 1),
         "ranges-compare": (ranges_compare, 2),
     }
     if len(sys.argv) < 2 or sys.argv[1] not in commands or len(sys.argv) != 2 + commands[sys.argv[1]][1]:

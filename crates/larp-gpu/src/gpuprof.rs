@@ -497,7 +497,7 @@ pub(crate) fn own(list: &ID3D12GraphicsCommandList, pass: u32, copy: bool) -> Ow
     unsafe { list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, slot(n, 0, pass)) };
     // (The library takes no ranges of a copy queue.)
     let ranged = !copy && crate::nvperf::ranges::marks() && {
-        crate::nvperf::ranges::begun();
+        crate::nvperf::ranges::begun(false);
         crate::nvperf::ranges::live()
     };
     if ranged {

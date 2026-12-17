@@ -204,7 +204,8 @@ impl HostList {
     /// The list's ranges where it goes on in pass `to`, or with none where
     /// it marks no more: the range of the draw before ends, and the pass's
     /// where the pass `changed`; the pass's begins where none is open, and
-    /// a draw's, named by its number among the list's. A `unit` has the
+    /// a draw's, named by its number among the list's, while the capture
+    /// takes draws (`ranges::draws`). A `unit` has the
     /// next number; the layer's work in the middle of one, and the rest of
     /// the one after it, the number of the one they are in, so that a draw
     /// has the same number in every frame whatever the layer did about it.
@@ -233,8 +234,11 @@ impl HostList {
             if unit {
                 open += RANGE_ONE;
             }
-            self.range(Some(ranges::DRAW | open / RANGE_ONE), open & RANGE_LIVE != 0);
-            open |= RANGE_PASS | RANGE_DRAW;
+            open |= RANGE_PASS;
+            if ranges::draws() {
+                self.range(Some(ranges::DRAW | open / RANGE_ONE), open & RANGE_LIVE != 0);
+                open |= RANGE_DRAW;
+            }
         }
         self.prof.ranges.store(open, Relaxed);
     }
@@ -243,8 +247,8 @@ impl HostList {
     /// for the library where the list's marks are `live`.
     fn range(&self, name: Option<u32>, live: bool) {
         use crate::nvperf::ranges;
-        if name.is_some() {
-            ranges::begun();
+        if let Some(name) = name {
+            ranges::begun(name & ranges::DRAW != 0);
         }
         if !live {
             return;
