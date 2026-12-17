@@ -33,15 +33,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence};
 
 /// The calls the line holds at most: a thread that lines up one more waits
 /// for room.
 const MOST: usize = 4096;
-/// How long the thread looks for the next call before it sleeps.
-const SPIN: Duration = Duration::from_micros(15);
 
 struct State<T> {
     calls: VecDeque<T>,
@@ -112,16 +109,9 @@ impl<T> Line<T> {
     }
 
     /// The thread's: every call in the line, into `into` (emptied by the
-    /// caller before; the calls it took before have run). Looks for `spin`
-    /// before it sleeps.
-    fn take(&self, into: &mut Vec<T>, spin: Duration) {
-        let taken = self.done.load(Ordering::Acquire);
-        if self.put.load(Ordering::Acquire) <= taken && !spin.is_zero() {
-            let until = Instant::now() + spin;
-            while self.put.load(Ordering::Acquire) <= taken && Instant::now() < until {
-                std::hint::spin_loop();
-            }
-        }
+    /// caller before; the calls it took before have run). Sleeps while the
+    /// line is empty.
+    fn take(&self, into: &mut Vec<T>) {
         let mut state = self.lock();
         while state.calls.is_empty() {
             state.asleep = true;
@@ -428,7 +418,7 @@ fn run_line() {
     crate::host::priority::enter();
     let mut batch: Vec<Call> = Vec::with_capacity(64);
     loop {
-        LINE.take(&mut batch, SPIN);
+        LINE.take(&mut batch);
         let n = batch.len();
         for call in batch.drain(..) {
             call.run();
@@ -452,10 +442,10 @@ mod tests {
                 let mut batch = Vec::new();
                 let mut ran = 0;
                 while ran < 100 {
-                    line.take(&mut batch, Duration::from_micros(15));
+                    line.take(&mut batch);
                     let n = batch.len();
                     // (Slow, so that the line fills and `put` waits for room.)
-                    std::thread::sleep(Duration::from_micros(200));
+                    std::thread::sleep(std::time::Duration::from_micros(200));
                     seen.lock().unwrap().extend(batch.drain(..));
                     line.ran(n);
                     ran += n;
