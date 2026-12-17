@@ -24,8 +24,8 @@
 //!   to the function's end. Each lights' part records with a viewport of
 //!   its own ([`own_viewport`]).
 //! - The third lights' part waits at its history call for the second to
-//!   pass its marker, and the water's second part waits for the first to
-//!   start; the title's own record keeps the wait on what the phase draws.
+//!   pass its marker, the fourth waits for that before it starts, and the
+//!   water's second part waits for the first to start; the title's own record keeps the wait on what the phase draws.
 //! - The added records never go back to the title's pool ([`free_phase`]).
 //!
 //! Every replaced call is compared with the call the build has before it
@@ -233,9 +233,14 @@ pub fn estimate(part: Part) -> Option<(usize, u32)> {
     })
 }
 
-/// Whether a part cannot start yet: the water's second before its first has.
+/// Whether a part cannot start yet: the water's second before its first
+/// has, the lights' fourth before the second is past its marker.
 pub fn waits(part: Part) -> bool {
-    part == Part::WaterB && !flags().water_ready
+    match part {
+        Part::WaterB => !flags().water_ready,
+        Part::C => !flags().past_46,
+        _ => false,
+    }
 }
 
 fn signal(producer: Part) {
@@ -411,12 +416,16 @@ pub struct Entered {
 }
 
 /// Before the call that records the job of the phase record at `phase`: the
-/// thread's part is set, and the water's second part waits for the first.
+/// thread's part is set, the water's second part waits for the first, and
+/// the lights' fourth for the second to be past its marker: the second's
+/// `0x35D89F0` (at `0x15B57F2`) reads `title+0x8D422A0`, which the
+/// fourth's `0x142A430` writes.
 pub fn enter(phase: usize) -> Entered {
     let part = part_of(phase);
     match part {
         Part::WaterA => signal(Part::WaterA),
         Part::WaterB => wait_for(Part::WaterA),
+        Part::C => wait_for(Part::A2),
         _ => {}
     }
     Entered { part, previous: PART.replace(part) }
