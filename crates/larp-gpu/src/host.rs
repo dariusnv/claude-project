@@ -11164,12 +11164,24 @@ fn window_alive(hwnd: HWND) -> bool {
 
 fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
+        use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsIconic};
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
+            // A window of no size is not the title's: a process started under a
+            // pseudoconsole (a terminal's, or a launcher's script) can own a
+            // visible 0x0 `PseudoConsoleWindow` above the title's, and a swap
+            // chain bound to it shows nothing. A minimized window reports no
+            // size too, and may be the title's.
+            let mut client = windows::Win32::Foundation::RECT::default();
+            let mut sized = || {
+                IsIconic(hwnd).as_bool()
+                    || (GetClientRect(hwnd, &mut client).is_ok() && client.right > client.left && client.bottom > client.top)
+            };
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
+                && sized()
             {
                 *(found.0 as *mut Option<HWND>) = Some(hwnd);
                 return false.into();
