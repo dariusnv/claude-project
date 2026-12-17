@@ -7978,6 +7978,44 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, r, sign)
     }
 
+    /// `f` rounded toward zero to an f16 and widened again, as an f32: [`Self::f16_bits`]
+    /// toward zero and `legacyF16ToF32`, bit for bit over every f32, in integer operations
+    /// and no conversion. The f16 value is `f` with its low mantissa bits cleared: 13 of them
+    /// from 2^-14 up, `126 - e` below (the f16 denormals' step is 2^-24), all of them and the
+    /// exponent where that reaches 24 (`f` below 2^-24, and the f32 denormals the host
+    /// flushes: a zero of `f`'s sign). A finite `f` past 65504 gives 65504, an infinity
+    /// itself, a NaN the top of its payload quieted.
+    fn f16_rtz_widened(&mut self, f: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let x = self.as_int(f);
+        let magnitude = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, magnitude);
+        let (k23, k126, k13, k31, all) = (k(self, 23), k(self, 126), k(self, 13), k(self, 31), k(self, u32::MAX));
+        let e = self.s.m.bin(c, Bin::LShr, a, k23);
+        let s = self.s.m.bin(c, Bin::Sub, k126, e);
+        let i32t = self.s.t.i32;
+        let s = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[s, k13]);
+        let none = self.s.m.cmp(c, pred::SGT, s, k23);
+        let s = self.s.m.select(c, none, k31, s);
+        let keep = self.s.m.bin(c, Bin::Shl, all, s);
+        let m = self.s.m.bin(c, Bin::And, x, keep);
+        let sign = k(self, 0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, x, sign);
+        let (past, span) = (k(self, 0x477F_E001), k(self, 0x7F80_0000 - 0x477F_E001));
+        let over = self.s.m.bin(c, Bin::Sub, a, past);
+        let big = self.s.m.cmp(c, pred::IULT, over, span);
+        let most = k(self, 0x477F_E000);
+        let most = self.s.m.bin(c, Bin::Or, sign, most);
+        let m = self.s.m.select(c, big, most, m);
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let quiet = k(self, 0x40_0000);
+        let q = self.s.m.bin(c, Bin::Or, m, quiet);
+        let m = self.s.m.select(c, is_nan, q, m);
+        self.as_float(m)
+    }
+
     /// DXIL `Ibfe` (51) when `signed`, else `Ubfe` (52): `width[4:0]` bits
     /// of `a` from bit `off[4:0]`, sign-extended from the field's top bit
     /// when `signed`; 0 for width 0. A field that runs past bit 31 is `a`
@@ -17538,9 +17576,7 @@ impl<'a> Lower<'a> {
             // ([`with_fp16_exports`]). (An f16 export is one already.)
             let fp16 = FP16_EXPORTS.get();
             let x = if suffix == ".f32" && half.is_none() && !mesh && kind == 16 && slot < 8 && fp16 >> slot & 1 != 0 {
-                let h = self.f16_bits(x, true);
-                let f32t = self.s.t.f32;
-                self.s.op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h])
+                self.f16_rtz_widened(x)
             } else {
                 x
             };
