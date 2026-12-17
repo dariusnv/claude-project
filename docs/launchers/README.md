@@ -8,7 +8,6 @@ Plain `.bat` files for the top of your larp folder, next to `bin\`. Copy them al
 | `2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat` | administrator, once | Runs `bin\larp.exe nv-profile --mb 2048`, then shows the result with `bin\larp.exe nv-profile`. This raises the NVIDIA driver's shader heap for `larp.exe` and prevents `0x887A0005` device-removed crashes. |
 | `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` | administrator, optional | Adds or removes a Windows Defender real-time scanning exclusion for `cache\pipelines` only. |
 | `4-Play-SeriesX-Gamepad-Xbox.bat` | you (not as administrator) | Starts the game. |
-| `5-Bench-SeriesX-Gamepad-Xbox.bat` | you (not as administrator) | Starts the game in bench mode (`--bench`): the same launcher with that one flag, and a log named `larp-seriesx-xbox-bench-<date>-<time>.log`. For benchmark runs that must pass the "4-Gate Benchmark Integrity" check; mods in `mods\` are not loaded; slower, and not for play. |
 
 ## What the play launcher does
 

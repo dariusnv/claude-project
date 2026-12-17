@@ -32,17 +32,7 @@ Same benchmark, same PC (Ryzen 7 7800X3D, RTX 5080, 2560×1440, DLSS Quality; 60
 
 ## Bench mode
 
-`5-Bench-SeriesX-Gamepad-Xbox.bat` starts the game with `--bench`. That's for benchmark runs that must pass the "4-Gate Benchmark Integrity" check:
-
-- every draw waits for its pipeline;
-- ray-tracing structures are built before rays use them;
-- presents wait for the GPU;
-- shader loops aren't capped;
-- mods are not loaded.
-
-Each gate's counters go to the log as `gates:` lines. Bench mode is slower and isn't for play. Normal play (`4-Play-…`) is unchanged by it.
-
-The [`bench-gates-1`](https://github.com/dariusnv/claude-project/releases/tag/bench-gates-1) release is the build that passed it.
+Bench mode (`--bench`) was removed. The [`bench-gates-1`](https://github.com/dariusnv/claude-project/releases/tag/bench-gates-1) release is the build that passed the "4-Gate Benchmark Integrity" check with it.
 
 ## Before you try to build it
 

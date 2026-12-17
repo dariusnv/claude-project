@@ -1244,8 +1244,7 @@ struct Span {
     written: Vec<(Value, V)>,
 }
 
-/// Iterations after which a loop is left (per entry into it), unless
-/// [`super::loop_limit`] says otherwise. The console runs a loop as long as
+/// Iterations after which a loop is left (per entry into it). The console runs a loop as long as
 /// its data says; data the host has not mirrored yet (a null view reads
 /// zeros) can make that four billion iterations, which hangs the host GPU
 /// until the driver resets it. A lane that reaches the limit leaves the
@@ -6474,14 +6473,8 @@ impl<'a> Lower<'a> {
         // Loop headers count iterations (`LOOP_LIMIT`), but those of loops
         // that count to a literal (`super::counted`): they end by what
         // the code states.
-        // None counts where there is no limit ([`super::loop_limit`] 0,
-        // bench mode): no header has a counter then, so no back edge is
-        // counted or compared and no abort block is made ([`Self::exit`]).
         let mut counted = None;
         for &b in &order {
-            if super::loop_limit() == 0 {
-                break;
-            }
             let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
             let header = p.blocks[b].preds.iter().any(|&q| back(q))
                 && counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();
@@ -18001,11 +17994,12 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
+        let limit = if self.s.pixel {
+            1 << 7
+        } else if self.s.mesh.is_some() || self.s.threads.is_none() {
+            1 << 8
+        } else {
+            1 << 12
         };
         let limit = self.s.m.i32(limit);
         let over = self.s.m.cmp(c, p, next, limit);
@@ -18024,7 +18018,6 @@ impl<'a> Lower<'a> {
             return a;
         }
         let a = self.s.m.new_block();
-        super::note_abort_tail();
         if self.s.pixel {
             let t = self.s.m.bool(true);
             self.s

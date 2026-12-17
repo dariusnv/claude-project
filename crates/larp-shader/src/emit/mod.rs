@@ -86,7 +86,7 @@
 //!   console's in lanes (`[numthreads]` in the DXIL), the vertex and
 //!   primitive maxima its own, triangles only, no wave size required. The
 //!   console numbers groups in x only: the draw path passes the title's
-//!   count as `DispatchMesh(x, 1, 1)` (bench mode: the title's x, y and z). Per-primitive outputs (`PSG1`) are
+//!   count as `DispatchMesh(x, 1, 1)`. Per-primitive outputs (`PSG1`) are
 //!   the console's, without `SV_PrimitiveID` and `SV_CullPrimitive` (the
 //!   console never exports them).
 //! * **Rectangle lists** ([`rect_list_gs`], `gs_6_6`): the console draws a
@@ -128,49 +128,12 @@ pub use shader::{
 };
 
 /// The iteration count after which a translated loop is left, per lane and
-/// per entry into the loop: [`lower::LOOP_LIMIT`]; 0, none, once
-/// [`set_loops_uncapped`] said so (bench mode).
+/// per entry into the loop: [`lower::LOOP_LIMIT`].
 ///
 /// The value is part of the translation, so the shader cache keys on it
-/// (`larp-gpu`'s does): the translations of the two modes are kept apart.
+/// (`larp-gpu`'s does).
 pub fn loop_limit() -> u32 {
-    if LOOPS_UNCAPPED.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { lower::LOOP_LIMIT }
-}
-
-/// Whether translated loops have no iteration limit ([`set_loops_uncapped`]).
-static LOOPS_UNCAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// For the whole run, before anything is translated (bench mode,
-/// `larp run --bench`): with `on`, a translated loop runs as long as its
-/// data says, as on the console. The lowering emits no iteration counter and
-/// no way out of the program for a loop that goes on, and a ray query is
-/// walked until it has no candidate left ([`loop_limit`] is 0). Data the
-/// host has not mirrored yet (a null view reads zeros) can make that four
-/// billion iterations, which hangs the host GPU until the driver resets it:
-/// with the limits raised the opening cutscene lost the card 14 to 25
-/// frames in (`lower::Lower::count_iteration`). That is accepted in bench
-/// mode.
-pub fn set_loops_uncapped(on: bool) {
-    LOOPS_UNCAPPED.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// The ways out for a loop cut short that this process's translations have
-/// emitted ([`abort_tails`]).
-static ABORT_TAILS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// A translation emitted a way out of a loop at its iteration limit (the
-/// lowering's abort block, a ray query's abort): counted.
-fn note_abort_tail() {
-    ABORT_TAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// How many ways out for a loop cut short the translations made by this
-/// process have emitted: a program's abort block, a ray query's abort. None
-/// is emitted while [`loop_limit`] is 0. Translations read from a cache are
-/// not made here and not counted: their cache key holds the loop limit they
-/// were made with.
-pub fn abort_tails() -> u64 {
-    ABORT_TAILS.load(std::sync::atomic::Ordering::Relaxed)
+    lower::LOOP_LIMIT
 }
 
 /// The clean-up passes that run over a translated program before it is

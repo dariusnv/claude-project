@@ -53,12 +53,6 @@ pub fn feed_watchdog_at(at: usize) {
     larp_gpu::pipeline::feed_watchdog_at(at);
 }
 
-/// Bench mode for this run (`larp run --bench`, `larp_gpu::gates`): set
-/// once, before the title is loaded.
-pub fn set_bench(on: bool) {
-    larp_gpu::gates::set_bench(on);
-}
-
 pub(crate) fn module() -> HleModule {
     HleModule {
         dlls: &["d3d12_xs.dll"],

@@ -757,24 +757,6 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
     }
     let asked = Instant::now();
     start(p, REQUESTED);
-    if crate::gates::on() {
-        // Bench mode: the draw or dispatch waits until its pipeline is made,
-        // however long that takes ([`wait_for`]): none is skipped while its
-        // pipeline compiles (no skip of one new to the cache, no wait budget
-        // that drops the draw when it runs out), and a quad mask variant is
-        // waited for too, so its draw does not run whole with the base
-        // pipeline meanwhile. `None` only for a pipeline that cannot be
-        // made, and, counted, should the wait ever end with nothing made.
-        wait_for(p);
-        let Some(made) = p.made.get_cloned() else {
-            crate::gates::count(&crate::gates::G1_NOT_READY_SKIPS);
-            return None;
-        };
-        if made.is_some() {
-            lru_record(p, frame);
-        }
-        return made;
-    }
     if p.base.is_none() && super::requires_cull_wait(&p.shaders) {
         // A pipeline of the title's culling chain (`crate::cullfirst`): its
         // first use waits until it is made, with no skip while it is new to
@@ -886,7 +868,7 @@ static IN_WAIT: AtomicU64 = AtomicU64::new(0);
 /// workers. (The budgeted waits leave compute to the workers: a compile
 /// can take many seconds, and those waits can end.)
 ///
-/// In play (the render phases built, not bench mode) two things differ
+/// In play (the render phases built) two things differ
 /// (skuza-oss/vodka@a40d8cf8). It is made here only once the driver has its
 /// own cache mapped (`crate::drivercache`): the first pipeline the driver
 /// compiles maps it, for seconds, and a driver call on this thread cannot
@@ -901,7 +883,7 @@ fn wait_for(p: &Arc<Pending>) {
     let _time = crate::perf::timed(crate::perf::Work::Stall, crate::perf::Count::Stalls);
     feeder();
     IN_WAIT.fetch_add(1, Ordering::Relaxed);
-    let play = PHASES_DONE.load(Ordering::Relaxed) && !holding_input() && !crate::gates::on();
+    let play = PHASES_DONE.load(Ordering::Relaxed) && !holding_input();
     let here = (!play || crate::drivercache::mapped()) && claim(p);
     if here {
         make_here(p);

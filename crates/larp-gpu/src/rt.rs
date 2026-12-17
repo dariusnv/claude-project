@@ -206,14 +206,6 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
-/// [`Ready`] for the bind of a dispatch that traces a structure or reads the pool: if it is
-/// made ([`made`]), so that a dispatch before the first builder call is dropped; in bench
-/// mode (`crate::gates`) made here ([`ready`]: the bind holds no lock of the layer either),
-/// so that it runs, and `None` only without the builder's hooks or where it cannot be made.
-fn made_for_dispatch() -> Option<&'static Ready> {
-    if crate::gates::on() { ready() } else { made() }
-}
-
 fn make_ready() -> Option<Ready> {
     let host = host()?;
     let device = host.device.cast::<ID3D12Device5>().ok()?;
@@ -652,21 +644,13 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     old
 }
 
-/// A build, rehydrate or copy of the title's makes no host structure: counted for bench
-/// mode (`crate::gates`, gate 2's refused builds), once for each structure.
-fn refusal() {
-    crate::gates::count(&crate::gates::G2_REFUSED_BUILDS);
-}
-
-/// [`gone`] for a build or copy that is refused ([`refusal`]).
+/// [`gone`] for a build or copy that is refused.
 fn refused(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
-    refusal();
     gone(m, at)
 }
 
 /// [`refused`] with the map taken here.
 fn refused_at(at: u64) -> Option<Structure> {
-    refusal();
     map().as_mut().and_then(|m| gone(m, at))
 }
 
@@ -926,9 +910,8 @@ pub(crate) fn released(at: usize, len: usize) {
 /// ([`SLOT_INSTANCES`]): for the empty top level, or one with no instances, the pool's start
 /// (a top level with no instances has no hit, so it is not read).
 pub(crate) fn structure(list: &HostList, title: Option<u64>) -> Option<(u64, u64)> {
-    let ready = made_for_dispatch();
+    let ready = made();
     let Some(ready) = ready else {
-        crate::gates::count(&crate::gates::G2_DISPATCHES_DROPPED);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -965,8 +948,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>) -> Option<(u64, u64
         return Some((s.gpu, array));
     }
     // No host top level stands at the view's address (the title built none there, or its
-    // build was refused, which is counted where it is): the rays find nothing.
-    crate::gates::count(&crate::gates::G2_EMPTY_TLAS_BINDS);
+    // build was refused): the rays find nothing.
     list.keep(&ready.empty);
     Some((ready.empty_gpu, pool))
 }
@@ -1614,8 +1596,7 @@ fn warn_no_heap_structures(hash: &str) {
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped.
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made_for_dispatch().is_none() {
-        crate::gates::count(&crate::gates::G2_DISPATCHES_DROPPED);
+    if made().is_none() {
         return false;
     }
     // Nothing changed since this list's last pass on this thread: it keeps all it would keep.
@@ -1742,7 +1723,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
 
 /// The pool's address ([`SLOT_POOL`]); `None` before [`Ready`] is made.
 pub(crate) fn pool() -> Option<u64> {
-    Some(made_for_dispatch()?.copies.gpu)
+    Some(made()?.copies.gpu)
 }
 
 /// A program that reads title memory by address and traces no host structure is bound for a
@@ -1816,8 +1797,6 @@ struct Job {
     transforms: Vec<(usize, u64, [u32; 12])>,
     /// Top level: the title's instance array (host address, its bias from 16 bytes).
     instances: Option<(u64, u32)>,
-    /// Top level: the title address of that array ([`count_misses`]).
-    instances_at: u64,
     /// Top level: its instance array's range ([`instance_array`]).
     array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
@@ -1852,7 +1831,6 @@ struct Job {
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     LAST_BUILT.store(crate::frame::current().max(1), Ordering::Relaxed);
     let Some(ready) = ready() else {
-        crate::gates::add(&crate::gates::G2_REFUSED_BUILDS, u64::from(count));
         return;
     };
     let count = u64::from(count.min(4096));
@@ -1997,7 +1975,6 @@ fn post_asks(d: u64) -> Vec<u64> {
 /// cpu)`: full builds from the descriptions' inputs.
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else {
-        crate::gates::add(&crate::gates::G2_REFUSED_BUILDS, u64::from(count));
         return;
     };
     let mut jobs = Vec::new();
@@ -2025,7 +2002,6 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8) {
 /// its size fits the range the title gave it ([`placed`]).
 pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let Some(ready) = ready() else {
-        refusal();
         return;
     };
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
@@ -2203,7 +2179,6 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         positions: Vec::new(),
         transforms: Vec::new(),
         instances: None,
-        instances_at: 0,
         array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         block: None,
@@ -2226,7 +2201,6 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
             return refuse();
         }
         job.instances = Some((gpu, (gpu & 15) as u32));
-        job.instances_at = at;
         COPIES.with(|c| c.borrow_mut().push((copy, at, len)));
         return Some(job);
     }
@@ -2551,7 +2525,6 @@ pub(crate) fn prebuild(inputs: u64) -> Option<[u64; 3]> {
         None => {
             // Inputs the layer does not build: the title is told no structure, and builds
             // none for them.
-            refusal();
             Some([0; 3])
         }
     }
@@ -2695,7 +2668,6 @@ fn place_transforms(l: &HostList, jobs: &mut Vec<Job>) {
             if j.transforms.is_empty() {
                 return true;
             }
-            refusal();
             ended.extend(m.as_mut().and_then(|m| gone(m, j.dest)));
             false
         });
@@ -2730,8 +2702,7 @@ fn record(list: usize, jobs: Vec<Job>) {
     if jobs.is_empty() {
         return;
     }
-    let count = jobs.len() as u64;
-    let recorded = made().and_then(|ready| {
+    let _ = made().and_then(|ready| {
         crate::list::with_recording(list as crate::object::This, |l, state| {
             for (copy, at, len) in &copies {
                 copy.refresh(l, *at, *len);
@@ -2750,10 +2721,6 @@ fn record(list: usize, jobs: Vec<Job>) {
             }
         })
     });
-    if recorded.is_none() {
-        // No host list to record them on: none of the call's structures is built.
-        crate::gates::add(&crate::gates::G2_REFUSED_BUILDS, count);
-    }
 }
 
 /// Takes the next entry for a job index from an index-sorted table list.
@@ -2955,9 +2922,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
         let Some((live, table_gpu, offsets_gpu)) = &shared else { continue };
         let (table, holds, ranges) = (&live.table, live.holds.clone(), live.ranges.clone());
         let (table_gpu, offsets_gpu) = (*table_gpu, *offsets_gpu);
-        if crate::gates::on() {
-            count_misses(job.instances_at, job.count, table);
-        }
         if !instances_bound {
             ready.copies.instances.bind(l);
             instances_bound = true;
@@ -3309,7 +3273,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             let mut ended = Vec::new();
             let mut m = map();
             for (_, k, _) in &descs {
-                refusal();
                 ended.extend(m.as_mut().and_then(|m| gone(m, jobs[*k].dest)));
             }
             return passes;
@@ -3656,37 +3619,6 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
         }
     }
     made
-}
-
-/// Bench mode's count of gate 2's instance misses (`crate::gates`): the instances of a top
-/// level being built, `count` descriptions of 64 bytes at title address `at`, that name a
-/// bottom level with no host structure in `table` (the table [`INSTANCES`] searches, pairs of
-/// name and card address in the names' order). The pass gives such an instance mask 0 and no
-/// structure on the card; they are counted here from the same table and the title's bytes as
-/// they stand at the call, which is where the title has written them (the pass reads their
-/// host copy when the list runs). Descriptions that cannot be read are not counted.
-fn count_misses(at: u64, count: u32, table: &[u64]) {
-    let mut bytes = vec![0u8; count as usize * 64];
-    if !crate::host::read_title(at as *const u8, &mut bytes) {
-        return;
-    }
-    let names = table.len() / 2;
-    let misses = bytes
-        .chunks_exact(64)
-        .filter(|d| {
-            let named = u64::from_le_bytes(d[56..64].try_into().expect("8 bytes"));
-            if named == 0 {
-                return false;
-            }
-            let (mut lo, mut hi) = (0, names);
-            while lo < hi {
-                let mid = (lo + hi) / 2;
-                if table[2 * mid] < named { lo = mid + 1 } else { hi = mid }
-            }
-            !(lo < names && table[2 * lo] == named)
-        })
-        .count();
-    crate::gates::add(&crate::gates::G2_INSTANCE_MISSES, misses as u64);
 }
 
 /// Records [`TRIANGLES`] for each bottom level of `writes` (its job in `jobs`, its range):

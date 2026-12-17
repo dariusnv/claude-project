@@ -48,7 +48,6 @@ mod drivercache;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
-pub mod gates;
 pub mod hud;
 mod finals;
 mod fillclose;

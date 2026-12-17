@@ -104,13 +104,6 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// Bench mode: run without the shortcuts the "4-Gate Benchmark
-        /// Integrity" check names (draws skipped while pipelines compile,
-        /// ray-tracing dispatches dropped, waits passed at a present, loops
-        /// and mesh dispatches cut short) and log each gate's counters.
-        /// Slower, and it may stutter; for benchmark runs, not for play.
-        #[arg(long)]
-        bench: bool,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -157,13 +150,9 @@ fn main() -> Result<()> {
         Command::Run {
             exe,
             execute,
-            bench,
             title_args,
         } => {
-            // Before anything is translated, recorded or made.
-            larp_hle::modules::d3d12x::set_bench(bench);
-            // Bench mode runs the title as shipped: no mods.
-            if execute && !bench {
+            if execute {
                 mods::load_mods();
             }
             run::run(&exe, execute, &title_args)

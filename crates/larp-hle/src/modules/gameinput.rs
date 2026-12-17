@@ -25,8 +25,6 @@ use crate::{HleExport, HleModule};
 /// exit path (`lifecycle::end`, `kernel::exit`, a host GPU failure).
 pub fn shutdown() {
     host::stop_xinput_rumble();
-    // Bench mode's counters as the run ends (`larp_gpu::gates`).
-    larp_gpu::gates::at_exit();
 }
 
 /// Ctrl+C and closing the console stop the pads' motors too.

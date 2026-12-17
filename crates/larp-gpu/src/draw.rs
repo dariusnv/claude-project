@@ -3748,10 +3748,6 @@ impl State {
                 plan.walks_said.store(true, Ordering::Relaxed);
                 crate::rt::walks_unbuilt(&stage.shader.hash);
             }
-            // (bench mode counts every bind of such a program, `crate::gates`)
-            if crate::gates::on() && plan.memory && !plan.structures {
-                crate::gates::count(&crate::gates::G2_UNBUILT_WALK_BINDS);
-            }
             STORES.set(t.stores);
             // A stage that reads a view descriptor through a table reads
             // its view tables through lists (`t<SLOT_TABLES>`).
@@ -3943,7 +3939,6 @@ impl State {
                         None => crate::rt::pool(),
                     };
                     let Some(gpu) = gpu else {
-                        crate::gates::count(&crate::gates::G2_DISPATCHES_DROPPED);
                         once!(slot, "dispatch: dropped, its shader reads positions the host side does not have (or its structure view is not bound)");
                         return false;
                     };
@@ -4382,12 +4377,9 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
             );
-            crate::gates::count(&crate::gates::G1_DROPPED);
             return;
         };
-        if !self.dispatch_with(list, &p, [x, y, z], threads) {
-            crate::gates::count(&crate::gates::G1_DRAWS_NOT_RUN);
-        }
+        self.dispatch_with(list, &p, [x, y, z], threads);
         self.pipeline_back(p);
     }
 
@@ -4433,11 +4425,9 @@ impl State {
     }
 
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
-    /// programs are one-dimensional); in bench mode (`crate::gates`), of the
-    /// title's `x`, `y` and `z` groups as they are.
-    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
+    /// programs are one-dimensional).
+    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32, _y: u32, _z: u32) {
         let Some(p) = self.pipeline_taken() else {
-            crate::gates::count(&crate::gates::G1_DROPPED);
             self.queried(list, false);
             return;
         };
@@ -4446,17 +4436,8 @@ impl State {
             return;
         }
         // More than 65,535 groups in a dimension is undefined on the host
-        // (D3D12's limit); cut to that. Bench mode cuts nothing and passes
-        // the three counts whole; a dispatch past the host's limits (that,
-        // and 2^22 groups in all) is counted.
-        let [x, y, z] = if crate::gates::on() {
-            if x.max(y).max(z) > 65_535 || u64::from(x) * u64::from(y) * u64::from(z) > 1 << 22 {
-                crate::gates::count(&crate::gates::G4_MESH_OVER_HOST_LIMIT);
-            }
-            [x, y, z]
-        } else {
-            [x.min(65_535), 1, 1]
-        };
+        // (D3D12's limit); cut to that.
+        let [x, y, z] = [x.min(65_535), 1, 1];
         let ready = self.prepare(list, &p, false, true);
         self.pipeline_back(p);
         if ready {
@@ -4464,8 +4445,6 @@ impl State {
             // asked the list for its interface at every mesh dispatch.)
             // (An open list with everything set.)
             list.dispatch_mesh(x, y, z);
-        } else {
-            crate::gates::count(&crate::gates::G1_DRAWS_NOT_RUN);
         }
         self.queried(list, ready);
     }
@@ -5781,7 +5760,6 @@ impl State {
         first_instance: u32,
     ) {
         let Some(p) = self.pipeline_taken() else {
-            crate::gates::count(&crate::gates::G1_DROPPED);
             self.queried(list, false);
             return;
         };
@@ -5810,8 +5788,6 @@ impl State {
             };
             // (An open list with everything set.)
             list.draw(count, instances, from, first_instance);
-        } else {
-            crate::gates::count(&crate::gates::G1_DRAWS_NOT_RUN);
         }
         self.queried(list, ran);
     }
@@ -5942,7 +5918,6 @@ impl State {
         first_instance: u32,
     ) {
         let Some(p) = self.pipeline_taken() else {
-            crate::gates::count(&crate::gates::G1_DROPPED);
             self.queried(list, false);
             return;
         };
@@ -5961,8 +5936,6 @@ impl State {
         if ran {
             // (An open list with everything set.)
             list.draw_indexed(indices, instances, first, base, first_instance);
-        } else {
-            crate::gates::count(&crate::gates::G1_DRAWS_NOT_RUN);
         }
         self.queried(list, ran);
     }
@@ -5989,13 +5962,9 @@ impl State {
             return Err("the bound pipeline is a builder's");
         }
         let Some(p) = self.pipeline_taken() else {
-            crate::gates::count(&crate::gates::G1_DROPPED);
             return Err("the bound pipeline has no host pipeline (yet)");
         };
         let ran = self.execute_indirect_with(list, &p, signature, arguments, count);
-        if ran.is_err() {
-            crate::gates::count(&crate::gates::G1_DRAWS_NOT_RUN);
-        }
         self.pipeline_back(p);
         ran
     }

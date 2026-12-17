@@ -40,5 +40,7 @@ $shaders = Join-Path $bin 'shader-replace'
 if (Test-Path $shaders) { Remove-Item -Recurse -Force $shaders }
 Copy-Item -Recurse (Join-Path $repo 'target\shader-replace') $shaders
 Copy-Item (Join-Path $repo 'docs\launchers\*.bat') $dest -Force
+# The bench launchers were removed with bench mode and the Series S profile (Dec 17); their flags no longer exist.
+Remove-Item (Join-Path $dest '5-Bench-SeriesX-Gamepad-Xbox.bat'), (Join-Path $dest '6-Bench-SeriesS-Gamepad-Xbox.bat') -ErrorAction SilentlyContinue
 Add-Content (Join-Path $dest 'builds.txt') ('{0:yyyy-MM-dd HH:mm}  {1}{2}' -f (Get-Date), $commit, $dirty)
 Write-Host "experiment-bin: $commit$dirty"
