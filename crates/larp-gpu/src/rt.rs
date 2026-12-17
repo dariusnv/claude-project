@@ -2574,12 +2574,15 @@ const PREFER_FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLA
 
 /// The flags the host builds a structure of the title's `flags` with. A top level is built for
 /// trace speed whatever the title asked: it is one structure a frame and every ray walks it
-/// first, so a better tree shortens every trace for a little more build time. Bottom levels
+/// first, so a better tree shortens every trace for a little more build time. A static bottom
+/// level (neither `ALLOW_UPDATE` nor `PERFORM_UPDATE`) that asks `PREFER_FAST_BUILD` is built
+/// for trace speed too: it is built once and traced every frame it lives. Other bottom levels
 /// keep the title's flags (it refits many of them every frame). The prebuild, the build and
 /// every update go through here ([`host_inputs`]), so sizes and builds agree and an update
 /// repeats its build's preference.
 fn host_flags(top: bool, flags: u32) -> u32 {
-    if top { (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE } else { flags }
+    let fixed = !top && flags & (0x1 | 0x20) == 0 && flags & PREFER_FAST_BUILD != 0;
+    if top || fixed { (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE } else { flags }
 }
 
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
