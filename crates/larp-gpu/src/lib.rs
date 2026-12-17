@@ -70,6 +70,7 @@ pub mod queue;
 mod record;
 mod queues;
 mod nativecolour;
+mod nvperf;
 pub mod reflex;
 mod resethold;
 pub mod rr;

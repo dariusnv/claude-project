@@ -60,7 +60,7 @@ pub(crate) const STRUCTURES: u32 = 2;
 pub(crate) const SHARPEN: u32 = 3;
 
 /// The owner's setting (`gpu_profiler`), and whether the frame log runs.
-static ASKED: AtomicBool = AtomicBool::new(true);
+static ASKED: AtomicBool = AtomicBool::new(false);
 static LOGGED: AtomicBool = AtomicBool::new(false);
 static RUNS: AtomicBool = AtomicBool::new(false);
 
@@ -68,6 +68,11 @@ static RUNS: AtomicBool = AtomicBool::new(false);
 pub fn ask(on: bool) {
     ASKED.store(on, Relaxed);
     RUNS.store(on && LOGGED.load(Relaxed), Relaxed);
+}
+
+/// The owner's setting as it stands.
+pub(crate) fn asked() -> bool {
+    ASKED.load(Relaxed)
 }
 
 /// Whether lists opened now take timestamps.
