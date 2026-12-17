@@ -63,93 +63,6 @@ impl MadeSlot {
         *guard = Some(value);
         Ok(())
     }
-
-    fn evict(&self) -> bool {
-        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
-        if matches!(*guard, Some(Some(_))) {
-            *guard = None;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-struct LruEntry {
-    pending: std::sync::Weak<Pending>,
-    last_frame: u64,
-}
-
-static LRU_ENTRIES: Mutex<Vec<LruEntry>> = Mutex::new(Vec::new());
-
-/// The most graphics pipelines draws have asked for that are kept before
-/// the coldest go (the owner's machine has 32 GiB of RAM). More than the
-/// runs have drawn with so far (5,556 in `drawn-pipelines.txt`), so none
-/// goes in play: one let go is made again and waited for at its next draw.
-const LRU_MAX_GRAPHICS_PSOS: usize = 8192;
-
-fn lru_record(p: &Arc<Pending>, frame: u64) {
-    let prev = p.last_lru_frame.load(Ordering::Relaxed);
-    if prev != u64::MAX && frame.saturating_sub(prev) < 16 {
-        return;
-    }
-    if p.computes || p.lasting {
-        return;
-    }
-    if p.last_lru_frame
-        .compare_exchange(prev, frame, Ordering::Relaxed, Ordering::Relaxed)
-        .is_err()
-    {
-        return;
-    }
-    // Entered once: the exchange from `u64::MAX` (never recorded, or
-    // evicted, which takes the entry out) has one winner. Later records
-    // only move the pipeline's own frame.
-    if prev == u64::MAX {
-        let mut entries = LRU_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
-        entries.push(LruEntry {
-            pending: Arc::downgrade(p),
-            last_frame: frame,
-        });
-    }
-}
-
-fn lru_evict_cold(target_keep: usize, current_frame: u64) {
-    let mut entries = LRU_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
-    entries.retain(|e| e.pending.strong_count() > 0);
-    if entries.len() <= target_keep {
-        return;
-    }
-    // The frame each was last recorded in.
-    for e in entries.iter_mut() {
-        if let Some(p) = e.pending.upgrade() {
-            e.last_frame = p.last_lru_frame.load(Ordering::Relaxed);
-        }
-    }
-    entries.sort_by_key(|e| e.last_frame);
-    let mut excess = entries.len().saturating_sub(target_keep);
-    let mut i = 0usize;
-    while i < entries.len() && excess > 0 {
-        // Never evict PSOs touched in the last 120 frames (~4 s at 30 FPS).
-        if current_frame.saturating_sub(entries[i].last_frame) < 120 {
-            i += 1;
-            continue;
-        }
-        if let Some(p) = entries[i].pending.upgrade()
-            && p.made.evict()
-        {
-            // Not made any more: a draw that asks again waits for the
-            // remake as for a first making (its budget), not dropped at
-            // once, frame after frame, on a `done` left from before.
-            p.done.store(false, Ordering::SeqCst);
-            p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
-            p.last_lru_frame.store(u64::MAX, Ordering::Relaxed);
-            excess -= 1;
-            entries.swap_remove(i);
-            continue;
-        }
-        i += 1;
-    }
 }
 
 pub(crate) struct Pending {
@@ -201,9 +114,6 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
-    /// The last frame it was recorded in for `LRU_ENTRIES`, which reads
-    /// it there (`u64::MAX` = never / evicted).
-    last_lru_frame: AtomicU64,
     /// Created by the title during its world's load (after the menu's hold,
     /// before the render phases, [`in_world_load`]): made and kept, as if a
     /// draw had asked for it, since the world's first frames draw with it.
@@ -250,7 +160,6 @@ impl Pending {
             done: AtomicBool::new(false),
             waiters: AtomicU32::new(0),
             base: None,
-            last_lru_frame: AtomicU64::new(u64::MAX),
             world: AtomicBool::new(false),
         }
     }
@@ -278,7 +187,6 @@ impl Pending {
             done: AtomicBool::new(false),
             waiters: AtomicU32::new(0),
             base: Some(base.clone()),
-            last_lru_frame: AtomicU64::new(u64::MAX),
             world: AtomicBool::new(false),
         }
     }
@@ -315,28 +223,23 @@ impl Pending {
         // since makes it now; one asking later finds it released.
         // One kept resident is made even when its blob is there, a quad mask
         // variant too. Graphics pipelines that draws asked for in earlier
-        // runs (`drawn-pipelines.txt`) are kept resident unless Windows
-        // commit headroom is low.
+        // runs (`drawn-pipelines.txt`) are kept resident.
         let compute = self.computes();
-        let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
-        // A quad mask variant is kept once made, under the same commit
-        // guard as the drawn ones: the runs list a few hundred
+        let keep_drawn = !compute && drawn_before(&self.key);
+        // A quad mask variant is kept once made: the runs list a few hundred
         // (`super::created::note_quad`) and make them while the title is
         // held; released there, each was made again at its first draw, and
         // drawn whole with its base pipeline until then ([`ready`]), which
         // shows (dithered clouds flickering).
-        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
-        // Loading draw history for the first time can publish a commit pause.
-        // (Upstream larpcity/larp `8f49177b`, #4499, by hand.)
-        let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+        let keep_quad = !compute && self.base.is_some();
         // One the title created during its world's load is made and kept
-        // too, under the same commit guard ([`mark_for_world_load`]). Read
+        // too ([`mark_for_world_load`]). Read
         // again under the queue's lock before it is let go
         // ([`Pending::release_if_unasked`]): the title may mark it while the
         // driver builds it.
         let world = !compute && self.world.load(Ordering::Relaxed);
-        let guarded = keep_drawn || keep_quad || world;
-        let keep_resident = compute || kept_under_commit_guard(guarded, commit_low);
+        let wanted = keep_drawn || keep_quad || world;
+        let keep_resident = compute || wanted;
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
@@ -369,11 +272,8 @@ impl Pending {
             notify_done(self);
             return;
         };
-        // A worker or the progress thread can pause retention while the driver builds.
-        // A draw that asked meanwhile still wins under the queue lock in release_if_unasked.
-        let keep_finished = compute
-            || (made.is_some()
-                && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, lru_trim));
+        // A draw that asked meanwhile wins under the queue lock in release_if_unasked.
+        let keep_finished = compute || (made.is_some() && wanted);
         let kept = made.is_none() || !self.release_if_unasked(keep_finished);
         // A worker binds a graphics pipeline it keeps on its own list before
         // any draw can have it, so the driver's work at a pipeline's first
@@ -404,14 +304,11 @@ impl Pending {
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         // One the world's load marked since the caller read it
         // ([`mark_for_world_load`], under this lock) is kept after all.
-        if self.asked.load(Ordering::Relaxed) != u64::MAX
-            || kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed))
-        {
+        if self.asked.load(Ordering::Relaxed) != u64::MAX || self.world.load(Ordering::Relaxed) {
             return false;
         }
         self.warmed.store(true, Ordering::Relaxed);
-        // Let go after all (low commit headroom, or retention paused): a
-        // later creation of its key is as any other released one's, left
+        // Let go after all: a later creation of its key is as any other released one's, left
         // to its first draw, not made again from its blob. Its place in the
         // world's load goes to another.
         return_world_place(self);
@@ -467,58 +364,10 @@ pub(crate) fn key_of_described<'a>(
     key.finalize().to_hex()[..32].to_owned()
 }
 
-const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
-
-static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
-/// Never set: nothing stores to it (the commit headroom only cut the cache
-/// of drawn pipelines, [`lru_trim`], and does not any
-/// more), so what it guards is always kept.
-static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
-
-/// Count only candidates subject to the commit guard. An ordinary draw on every
-/// stride boundary of the overall graphics counter used to suppress every
-/// sample. (Upstream larpcity/larp `8f49177b`, #4499, by hand.)
-fn retain_built_graphics(
-    guarded: bool,
-    builds: &AtomicU64,
-    low: &AtomicBool,
-    refresh: impl FnOnce(),
-) -> bool {
-    if !guarded || low.load(Ordering::Relaxed) {
-        return false;
-    }
-    let previous = builds.fetch_add(1, Ordering::Relaxed);
-    if previous % DRAWN_COMMIT_CHECK_STRIDE == DRAWN_COMMIT_CHECK_STRIDE - 1 {
-        refresh();
-    }
-    !low.load(Ordering::Relaxed)
-}
-
-/// Lets the coldest drawn pipelines go past [`LRU_MAX_GRAPHICS_PSOS`].
-///
-/// Not fewer when memory is short. This cut the kept ones to 1,024 while
-/// the Windows commit headroom was under 4 GiB or free RAM under the host's
-/// floor, at every 64th kept making and, with the headroom low, every 30 s
-/// from the progress thread. In play that headroom is low on the owner's
-/// PC (the cut first ran at 240 s and at 360 s of two sessions, on the
-/// 30 s step), and a scene draws with more than 1,024: every pipeline not
-/// drawn for 120 frames was let go, the next turn of the camera asked for
-/// it again, a worker made it again from its blob and the draw waited (285
-/// waits a minute of about 5 ms, 44,680 in a session that drew with 5,556
-/// pipelines), and each 64 of those makings ran the cut again. It freed
-/// nothing for longer than that: what a session draws is kept from the
-/// next start on anyway ([`drawn_before`]).
-fn lru_trim() {
-    lru_evict_cold(LRU_MAX_GRAPHICS_PSOS, crate::frame::current());
-}
-
 fn drawn_before(key: &str) -> bool {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     DRAWN
-        .get_or_init(|| {
-            lru_trim();
-            super::created::drawn()
-        })
+        .get_or_init(super::created::drawn)
         .contains(key)
 }
 
@@ -555,26 +404,6 @@ fn warm_or_make<T>(
 fn forget_described() {
     let _ = super::blobs::take_last_name();
     let _ = super::samplers::take_run_own();
-}
-
-/// Whether a quad mask variant is kept resident once made: yes, unless the
-/// Windows commit headroom fell below the drawn-pipeline floor
-/// ([`DRAWN_COMMIT_LOW`], which nothing sets), which pauses this retention as it does
-/// the drawn pipelines'.
-fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
-    kept_under_commit_guard(is_quad_variant, commit_low)
-}
-
-/// Whether a pipeline `wanted` resident is kept: not while the Windows
-/// commit headroom is below the drawn-pipeline floor
-/// ([`DRAWN_COMMIT_LOW`], which nothing sets). The one guard of the quad mask variants
-/// ([`keeps_quad_variant`]).
-fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
-    wanted && !commit_low
-}
-
-fn keep_drawn_pipeline(key: &str) -> bool {
-    !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
 }
 
 /// Signalled whenever a worker has made a pipeline a title thread waits
@@ -750,9 +579,6 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
         }
     }
     if let Some(cached) = p.made.get_cloned() {
-        if cached.is_some() {
-            lru_record(p, frame);
-        }
         return cached;
     }
     let asked = Instant::now();
@@ -765,11 +591,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
         // frame's visibility. Not its quad mask variant, which keeps the
         // frame's budget: its draw runs whole with the base pipeline.
         wait_for(p);
-        let made = p.made.get_cloned()?;
-        if made.is_some() {
-            lru_record(p, frame);
-        }
-        return made;
+        return p.made.get_cloned()?;
     }
     if skips_new(p) {
         // New to the cache: a worker makes it, asked ahead of the queue
@@ -781,9 +603,6 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
             wait_skip_new(p, frame, asked);
         }
         if let Some(made) = p.made.get_cloned() {
-            if made.is_some() {
-                lru_record(p, frame);
-            }
             return made;
         }
         note_skipped(p);
@@ -804,11 +623,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
         }
         BudgetedWait::DefaultPath => wait_for(p),
     }
-    let out = p.made.get_cloned()?.as_ref().cloned();
-    if out.is_some() {
-        lru_record(p, frame);
-    }
-    out
+    p.made.get_cloned()?.as_ref().cloned()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1081,60 +896,18 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     p
 }
 
-/// The fewest creations the world's load marks to keep, and the most when
-/// the Windows commit headroom is under every one of [`WORLD_LOAD_TIERS`] or
-/// unread.
-const WORLD_LOAD_FLOOR: u64 = 256;
-
-/// One of [`WORLD_LOAD_TIERS`]: from this much Windows commit headroom,
-/// installed RAM and available RAM (bytes), at most `cap` creations.
-struct WorldLoadTier {
-    commit_headroom: u64,
-    installed: u64,
-    available: u64,
-    cap: u64,
-}
-
-/// The larger caps, the highest first. (With 1,024 kept the source's process
-/// held 0.35 GB more.) Those past 1,024 ask for physical RAM as well, so
-/// that a large page file on a small PC does not reach them: a world load
-/// that marked more than 1,024 creations made the rest, let them go and made
-/// them again at their first draws. The 2,048 tier asks for no more commit
-/// headroom than the 1,024 one (LarpCity's asks for 32 GiB, which a 32 GB
-/// PC with the title loaded has only with a page file of some 20 GB).
-const WORLD_LOAD_TIERS: [WorldLoadTier; 4] = [
-    WorldLoadTier { commit_headroom: 48 << 30, installed: 46 << 30, available: 16 << 30, cap: 4096 },
-    WorldLoadTier { commit_headroom: 16 << 30, installed: 30 << 30, available: 12 << 30, cap: 2048 },
-    WorldLoadTier { commit_headroom: 16 << 30, installed: 0, available: 0, cap: 1024 },
-    WorldLoadTier { commit_headroom: 8 << 30, installed: 0, available: 0, cap: 512 },
-];
-
-/// The most creations the world's load marks to keep, for the installed
-/// RAM, available RAM and Windows commit headroom when the menu's hold
-/// ended (`crate::host::ram_and_commit`): the cap of the first of
-/// [`WORLD_LOAD_TIERS`] they reach, else (or unread) [`WORLD_LOAD_FLOOR`].
-fn world_load_cap(memory: Option<(u64, u64, u64)>) -> u64 {
-    memory
-        .and_then(|(installed, available, headroom)| {
-            WORLD_LOAD_TIERS
-                .iter()
-                .find(|t| headroom >= t.commit_headroom && installed >= t.installed && available >= t.available)
-        })
-        .map_or(WORLD_LOAD_FLOOR, |t| t.cap)
-}
-
-/// [`world_load_cap`] as read when the hold ended ([`note_hold_ended`]).
-static WORLD_LOAD_CAP: AtomicU64 = AtomicU64::new(WORLD_LOAD_FLOOR);
+/// The most creations the world's load marks to keep. (With 1,024 kept the
+/// source's process held 0.35 GB more.) Past it, a world load made the rest,
+/// let them go and made them again at their first draws.
+const WORLD_LOAD_CAP: u64 = 2048;
 
 /// The places the world's load has taken ([`mark_for_world_load`]): those
 /// marked, less those given back ([`return_world_place`]).
 static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
 
 /// Marks one more creation in the world's load to keep, if there is a place
-/// for it: not past [`WORLD_LOAD_CAP`], and not once Windows commit headroom
-/// is low (the 4 GiB floor that pauses the drawn pipelines' retention). One
-/// that is made already, or that a draw of an earlier run asked for (kept
-/// anyway, [`keep_drawn_pipeline`]), takes no place: the places go to those
+/// for it: not past [`WORLD_LOAD_CAP`]. One that is made already, or that a
+/// draw of an earlier run asked for (kept anyway, [`drawn_before`]), takes no place: the places go to those
 /// that would be let go.
 ///
 /// The place is taken and the mark set under the queue's lock, where a
@@ -1148,16 +921,11 @@ fn mark_for_world_load(p: &Pending) {
     if p.world.load(Ordering::Relaxed) || p.made.is_some() || drawn_before(&p.key) {
         return;
     }
-    let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
-    // (Before the queue's lock: the trim takes the kept pipelines' own.)
-    if world_load_trims(WORLD_LOAD_MARKED.load(Ordering::Relaxed), cap) {
-        lru_trim();
-    }
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if p.world.load(Ordering::Relaxed) || p.made.is_some() || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+    if p.world.load(Ordering::Relaxed) || p.made.is_some() {
         return;
     }
-    if WORLD_LOAD_MARKED.load(Ordering::Relaxed) < cap {
+    if WORLD_LOAD_MARKED.load(Ordering::Relaxed) < WORLD_LOAD_CAP {
         WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed);
         p.world.store(true, Ordering::Relaxed);
     }
@@ -1171,15 +939,6 @@ fn return_world_place(p: &Pending) {
     }
 }
 
-/// Whether [`mark_for_world_load`] trims the kept pipelines first: at every
-/// [`DRAWN_COMMIT_CHECK_STRIDE`]th place, and not once the cap is reached.
-/// There the count stands still, at a multiple of the stride as every cap
-/// is, and each creation of the rest of the load would trim: the title's
-/// shader-loading threads queued on the lock of the kept ones for it.
-fn world_load_trims(marked: u64, cap: u64) -> bool {
-    marked < cap && marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
-}
-
 /// When (host ms) the menu's hold ended; 0 while it has not.
 static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -1187,12 +946,8 @@ static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 /// render phases are never built (a title left at its menu).
 const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 
-/// The menu's hold ended: sets the world load's cap for the commit headroom
-/// now and opens the world-load window ([`in_world_load`]).
+/// The menu's hold ended: opens the world-load window ([`in_world_load`]).
 fn note_hold_ended() {
-    // One `GlobalMemoryStatusEx`: the call that lists the whole system's
-    // counts (`K32GetPerformanceInfo`) takes milliseconds on a busy PC.
-    WORLD_LOAD_CAP.store(world_load_cap(crate::host::ram_and_commit()), Ordering::Relaxed);
     HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
 }
 
@@ -1231,7 +986,7 @@ fn listed() {
             let p = shared(pending);
             queue(&p);
             // The quad mask variants an earlier run's draw asked for, made here
-            // and kept (`keeps_quad_variant`), so they are ready at their first
+            // and kept (`Pending::make`), so they are ready at their first
             // fade-in draw instead of drawn whole with the base pipeline until
             // the workers make them. Only those: #109 narrowed the startup
             // prewarm to the variants used before, as guessed ones caused real
@@ -2043,34 +1798,6 @@ impl Drop for Making<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_full_world_load_trims_no_more() {
-        let cap = WORLD_LOAD_FLOOR;
-        assert!(world_load_trims(0, cap));
-        assert!(world_load_trims(DRAWN_COMMIT_CHECK_STRIDE, cap));
-        assert!(!world_load_trims(DRAWN_COMMIT_CHECK_STRIDE + 1, cap));
-        // Every cap is a multiple of the stride: at the cap the count stands still.
-        for tier in &WORLD_LOAD_TIERS {
-            assert!(tier.cap.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE));
-            assert!(!world_load_trims(tier.cap, tier.cap));
-        }
-        assert!(!world_load_trims(cap, cap));
-    }
-
-    #[test]
-    fn the_world_load_cap_follows_commit_headroom_and_ram() {
-        const GIB: u64 = 1 << 30;
-        assert_eq!(world_load_cap(None), WORLD_LOAD_FLOOR);
-        assert_eq!(world_load_cap(Some((32 * GIB, 20 * GIB, 4 * GIB))), WORLD_LOAD_FLOOR);
-        assert_eq!(world_load_cap(Some((16 * GIB, 8 * GIB, 8 * GIB))), 512);
-        // A large page file on a 16 GB PC reaches 1,024 and no more.
-        assert_eq!(world_load_cap(Some((16 * GIB, 10 * GIB, 64 * GIB))), 1024);
-        // A 32 GB PC reports a little under 32 GiB installed.
-        assert_eq!(world_load_cap(Some((31 * GIB + GIB / 2, 14 * GIB, 18 * GIB))), 2048);
-        assert_eq!(world_load_cap(Some((31 * GIB + GIB / 2, 11 * GIB, 18 * GIB))), 1024);
-        assert_eq!(world_load_cap(Some((63 * GIB, 40 * GIB, 60 * GIB))), 4096);
-    }
 
     #[test]
     fn a_dropped_pipeline_keeps_its_grace_for_its_time_and_frames() {
