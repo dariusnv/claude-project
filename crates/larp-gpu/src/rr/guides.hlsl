@@ -22,7 +22,17 @@
 // `DLSSD.SpecularHitDistance`, GPL-3.0): rough surfaces (roughness 0.48 and up) hold a steady 64 m, so
 // wide rays shimmer no history away; glossy ones take a 5x5 harmonic mean of the reflections' own hit
 // distance around them (hit_in, signed metres in red, at the reflections' size), neighbours at another
-// depth left out (a step of over 4 % in linear depth), faded in from 0.48 to 0.36.
+// depth left out, faded in from 0.48 to 0.36.
+//
+// The normals and roughness are steadied over each pixel's 3x3 (after VODKA PRO, GCSC666/VODKA-PRO@0ea416a
+// dlssrr.rs UNPACK_HLSL, GPL-3.0): the neighbours on the pixel's own plane (their distance from it
+// along its normal under 1.5 % of its depth) and facing near its way are averaged with it, and the
+// average's shortening (the spread of the normals under the pixel) is turned into roughness
+// (Toksvig). Taken at grazing angles and where the normals spread, so a fine normal map that the
+// jitter aliases from frame to frame gives Ray Reconstruction the same steady guides; mirrors and
+// edges keep their own. How flat the 3x3 is also scales the reflections' share of the specular motion
+// vectors. The hit distance's neighbours are tested the same way: on the pixel's plane, of a normal
+// within 0.9 and a roughness within 0.12 of its own.
 //
 // The specular motion vectors (after VODKA PRO, GCSC666/VODKA-PRO@0ea416a dlssrr.rs UNPACK_HLSL,
 // GPL-3.0): each reflection's virtual point, the hit distance on along the view ray past the surface
@@ -96,10 +106,44 @@ float linear_depth(float d)
     return (near_plane * far_plane) / (near_plane + rz * (far_plane - near_plane));
 }
 
-// The reflections' hit distance around pixel (zc its linear depth, 0 for none): x the guide's, y the
-// distance the specular motion vectors take its reflection's virtual point at (0 for none, HIT_SKY
-// for the sky).
-float2 hit_distance(uint2 pixel, float roughness, float zc)
+// Octahedral decode of x, y in [-1, 1], normalised: the title's own (the decal resolve's).
+float3 octahedral(float x, float y)
+{
+    float z = 1.0 - abs(x) - abs(y);
+    float t = saturate(-z);
+    x += x >= 0.0 ? -t : t;
+    y += y >= 0.0 ? -t : t;
+    return normalize(float3(x, y, z));
+}
+
+// The world normal and the roughness the G-buffer holds at pixel q.
+void surface_at(int2 q, out float3 n, out float roughness)
+{
+    float4 g = normal_in.Load(int3(q, 0));
+    uint3 bytes = uint3(g.gba * 255.0 + 0.5);
+    uint word = bytes.x | (bytes.y << 8) | (bytes.z << 16);
+    n = octahedral(float(word & 0xfffu) * (2.0 / 4095.0) - 1.0, float((word >> 12) & 0xfffu) * (2.0 / 4095.0) - 1.0);
+    roughness = saturate(1.0 - g.r);
+}
+
+// The point of pixel q at linear depth z, relative to the camera, in the world.
+float3 position_at(int2 q, float z)
+{
+    float2 ndc = float2((float(q.x) + 0.5) * right_w.w - 1.0, 1.0 - (float(q.y) + 0.5) * up_h.w);
+    return z * (forward.xyz + ndc.x * right_w.xyz + ndc.y * up_h.xyz);
+}
+
+// How far pixel q at linear depth z lies off the plane through center with normal n.
+float plane_distance(int2 q, float z, float3 center, float3 n)
+{
+    return abs(dot(n, position_at(q, z) - center));
+}
+
+// The reflections' hit distance around pixel (zc its linear depth, 0 for none; center its point, n
+// and material_roughness its G-buffer's normal and roughness, roughness the one given): x the
+// guide's, y the distance the specular motion vectors take its reflection's virtual point at (0 for
+// none, HIT_SKY for the sky).
+float2 hit_distance(uint2 pixel, float roughness, float zc, float3 center, float3 n, float material_roughness)
 {
     bool motion = (flags & SPEC_MOTION) != 0u && roughness < 0.55;
     if ((flags & HIT_BOUND) == 0u || (roughness >= 0.48 && !motion) || hit_size.x == 0u || hit_size.y == 0u)
@@ -108,7 +152,7 @@ float2 hit_distance(uint2 pixel, float roughness, float zc)
     int2 full_max = int2(size) - 1;
     float2 uv = (float2(pixel) + 0.5) / float2(size);
     int2 hc = clamp(int2(floor(uv * float2(hit_size))), int2(0, 0), hit_max);
-    float eps = max(zc * 0.04, 0.08);
+    float eps = max(zc * 0.015, 0.025);
     float inv_sum = 0.0;
     float w_sum = 0.0;
     // The hits on geometry (their weights over distance, and their weight) and the sky's weight.
@@ -130,7 +174,12 @@ float2 hit_distance(uint2 pixel, float roughness, float zc)
                 // The pixel at the middle of texel q.
                 int2 dq = clamp(int2(((2u * uint2(q) + 1u) * size - 1u) / (2u * hit_size)), int2(0, 0), full_max);
                 float zq = linear_depth(depth_in.Load(int3(dq, 0)));
-                if (zq <= 0.0 || abs(zq - zc) > eps)
+                if (zq <= 0.0 || plane_distance(dq, zq, center, n) > eps)
+                    continue;
+                float3 nq;
+                float rq;
+                surface_at(dq, nq, rq);
+                if (dot(nq, n) < 0.9 || abs(rq - material_roughness) > 0.12)
                     continue;
             }
             inv_sum += w / clamp(d, 0.12, HIT_FAR);
@@ -186,16 +235,6 @@ float3 to_linear(float3 c)
     return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
 }
 
-// Octahedral decode of x, y in [-1, 1], normalised: the title's own (the decal resolve's).
-float3 octahedral(float x, float y)
-{
-    float z = 1.0 - abs(x) - abs(y);
-    float t = saturate(-z);
-    x += x >= 0.0 ? -t : t;
-    y += y >= 0.0 ? -t : t;
-    return normalize(float3(x, y, z));
-}
-
 // NVIDIA's fit, n_dot_v taken whole: a shading normal turned away from the eye (a normal map at a
 // grazing angle) is weighed by its distance from the edge, not set to the edge, where the fit's
 // bias is at its largest (bright stipple in a fine grid on such surfaces otherwise).
@@ -235,10 +274,9 @@ void main(uint3 id : SV_DispatchThreadID)
     uint model = uint(a.a * 255.0 + 0.5) & 31u;
 
     float4 g = normal_in.Load(at);
-    uint3 bytes = uint3(g.gba * 255.0 + 0.5);
-    uint word = bytes.x | (bytes.y << 8) | (bytes.z << 16);
-    float3 n = octahedral(float(word & 0xfffu) * (2.0 / 4095.0) - 1.0, float((word >> 12) & 0xfffu) * (2.0 / 4095.0) - 1.0);
-    float roughness = saturate(1.0 - g.r);
+    float3 n;
+    float roughness;
+    surface_at(at.xy, n, roughness);
 
     float3 s = specular_in.Load(at).rgb;
     // No geometry wrote this pixel (the sky, the far background): no surface to describe. A mid grey
@@ -264,15 +302,65 @@ void main(uint3 id : SV_DispatchThreadID)
         ray = normalize(float3(ndc.x * length(right_w.xyz), ndc.y * length(up_h.xyz), -1.0));
     else
         ray = normalize(world_ray);
-    // Its sign kept: env_brdf_approx2 takes its magnitude.
-    float n_dot_v = dot(n, -ray);
     float z = (flags & DEPTH_BOUND) != 0u ? linear_depth(depth_in.Load(at)) : 0.0;
+    float3 center = z * world_ray;
 
-    float2 hits = hit_distance(id.xy, roughness, z);
+    // The 3x3 on this pixel's plane, the pixel itself weighed 2.
+    float3 n_out = n;
+    float r_out = roughness;
+    float flat_weight = 1.0;
+    if (z > 0.0)
+    {
+        float eps = max(z * 0.015, 0.025);
+        float3 n_sum = n * 2.0;
+        float r_sum = roughness * 2.0;
+        float w_sum = 2.0;
+        int2 full_max = int2(size) - 1;
+        [unroll] for (int dy = -1; dy <= 1; ++dy)
+        {
+            [unroll] for (int dx = -1; dx <= 1; ++dx)
+            {
+                if (dx == 0 && dy == 0)
+                    continue;
+                int2 q = clamp(int2(id.xy) + int2(dx, dy), int2(0, 0), full_max);
+                float zq = linear_depth(depth_in.Load(int3(q, 0)));
+                if (zq <= 0.0)
+                    continue;
+                float dz = plane_distance(q, zq, center, n);
+                if (dz >= eps)
+                    continue;
+                float3 nq;
+                float rq;
+                surface_at(q, nq, rq);
+                float n_dot = dot(n, nq);
+                if (n_dot <= 0.72)
+                    continue;
+                float w = (1.0 - dz / eps) * saturate((n_dot - 0.72) / 0.28) * ((dx == 0 || dy == 0) ? 1.0 : 0.707);
+                n_sum += nq * w;
+                r_sum += rq * w;
+                w_sum += w;
+            }
+        }
+        float3 n_avg = n_sum / w_sum;
+        float n_len = length(n_avg);
+        float3 n_filtered = n_len > 1e-4 ? n_avg / n_len : n;
+        float r_filtered = r_sum / w_sum;
+        float toksvig = saturate((1.0 - n_len) / max(n_len, 0.25));
+        float r_toksvig = sqrt(saturate(r_filtered * r_filtered + toksvig * 0.65));
+        float grazing = saturate((0.75 - saturate(dot(n_filtered, -ray))) / 0.45);
+        float filter_w = saturate(max(grazing * 0.85, saturate(toksvig * 12.0) * 0.75));
+        n_out = normalize(lerp(n, n_filtered, filter_w));
+        r_out = lerp(roughness, r_toksvig, filter_w);
+        flat_weight = saturate((n_len - 0.92) / 0.07);
+    }
+    // Its sign kept: env_brdf_approx2 takes its magnitude.
+    float n_dot_v = dot(n_out, -ray);
+
+    float2 hits = hit_distance(id.xy, r_out, z, center, n, roughness);
     diffuse_out[id.xy] = float4(diffuse, 1.0);
-    specular_out[id.xy] = float4(env_brdf_approx2(f0, roughness * roughness, n_dot_v), 1.0);
-    normals_out[id.xy] = float4(n, roughness);
+    specular_out[id.xy] = float4(env_brdf_approx2(f0, r_out * r_out, n_dot_v), 1.0);
+    normals_out[id.xy] = float4(n_out, r_out);
     hit_out[id.xy] = hits.x;
     if ((flags & SPEC_MOTION) != 0u)
-        spec_motion_out[id.xy] = specular_motion(id.xy, z, world_ray, roughness, hits.y, 1.0);
+        spec_motion_out[id.xy] = specular_motion(id.xy, z, world_ray, r_out, hits.y, flat_weight);
 }
