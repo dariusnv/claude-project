@@ -399,7 +399,7 @@ fn is_hlsl(name: &str) -> bool {
 /// program then runs as translated, and the ray tracing programs among them
 /// (the distant shadow traces, the shadow rays, the VBuffer trace) walk the
 /// console's own structures, which nothing builds under host ray tracing, so
-/// their effects silently miss (`rt::walks_unbuilt`). The usual cause is
+/// their effects silently miss. The usual cause is
 /// naming the HLSL sources (`shaders\replace`) in place of the compiled
 /// folder the build writes (`target\shader-replace`). `None` when something
 /// is usable.

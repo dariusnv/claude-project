@@ -1726,38 +1726,6 @@ pub(crate) fn pool() -> Option<u64> {
     Some(made()?.copies.gpu)
 }
 
-/// A program that reads title memory by address and traces no host structure is bound for a
-/// dispatch: one of the title's programs with a node test that is neither in the site table
-/// nor replaced, whose walks read title memory where nothing
-/// builds a structure. The first of each program is said once.
-pub(crate) fn walks_unbuilt(hash: &str) {
-    use std::hash::{Hash, Hasher};
-    thread_local! {
-        static SEEN: std::cell::RefCell<crate::host::FastSet<u64>> =
-            std::cell::RefCell::new(crate::host::FastSet::default());
-    }
-    let key = {
-        let mut h = std::hash::DefaultHasher::new();
-        hash.hash(&mut h);
-        h.finish()
-    };
-    if SEEN.with(|s| s.borrow().contains(&key)) {
-        return;
-    }
-    static SAID: OnceLock<std::sync::RwLock<crate::host::FastSet<String>>> = OnceLock::new();
-    let lock = SAID.get_or_init(|| std::sync::RwLock::new(crate::host::FastSet::default()));
-    if !lock.read().unwrap_or_else(|e| e.into_inner()).contains(hash) {
-        let mut said = lock.write().unwrap_or_else(|e| e.into_inner());
-        if said.insert(hash.to_owned()) {
-            tracing::warn!(
-                hash,
-                "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
-            );
-        }
-    }
-    SEEN.with(|s| s.borrow_mut().insert(key));
-}
-
 // ---- the hooks ----
 
 /// Reads a `T` of title memory.

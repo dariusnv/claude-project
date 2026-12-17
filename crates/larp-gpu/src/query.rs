@@ -394,14 +394,7 @@ impl Queries {
 /// Query `q`, no longer open on `list`, is answered: the old answer if the
 /// host could not count it.
 fn finish(list: &crate::host::HostList, q: &Open) {
-    let why = if q.lost {
-        Some(C_NO_SLOT)
-    } else if q.draws > 0 && q.recorded == 0 {
-        Some(C_NONE_DRAWN)
-    } else {
-        None
-    };
-    if why.is_some() {
+    if q.lost || (q.draws > 0 && q.recorded == 0) {
         list.defer_write(q.answers.answer(q.index) as *mut u8, crate::queue::Written::Own(OLD), 8);
     }
 }
@@ -627,8 +620,5 @@ pub(crate) fn reset(list: &crate::host::HostList) {
     list.queries().touched.store(false, Ordering::Relaxed);
     list.queries().open.store(false, Ordering::Relaxed);
 }
-
-const C_NONE_DRAWN: usize = 28;
-const C_NO_SLOT: usize = 29;
 
 

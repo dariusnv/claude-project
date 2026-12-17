@@ -2843,8 +2843,7 @@ impl ValueWait {
     /// stands at a wait (the title has five queues). That was a second or
     /// more of every cutscene frame on the thread that submits.
     pub(crate) fn met(&self) -> bool {
-        let met = self.holds();
-        met
+        self.holds()
     }
 
     fn holds(&self) -> bool {
@@ -2967,7 +2966,6 @@ fn zero_discarded(this: This, resource: This) {
 /// (the clocks a few frames later for its frame statistics, the
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
-    value_written(this, address);
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
@@ -2979,7 +2977,6 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
         _ => Written::Value(value),
     };
     if matches!(what, Written::Value(_)) {
-        value_written(this, address);
         write_value(this, address, what, 8);
     } else {
         defer_write(this, address, what, 8);
@@ -2996,14 +2993,6 @@ fn write_value(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     defer_write(this, address, what, bytes);
-}
-
-/// The title wrote a value at the bottom of the pipe (not a timestamp, not
-/// a query result).
-fn value_written(this: This, address: u64) {
-    if address == 0 || this.is_null() {
-        return;
-    }
 }
 
 fn defer_write(this: This, address: u64, what: Written, bytes: usize) {

@@ -426,13 +426,8 @@ pub(crate) struct Stage {
 pub(crate) struct Plan {
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
-    /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
-    /// host structure (a structure view's root SRV).
+    /// It reads title memory by address (`t<SLOT_MEMORY>`).
     pub(crate) memory: bool,
-    pub(crate) structures: bool,
-    /// A bind has said that it walks structures nothing builds
-    /// (`crate::rt::walks_unbuilt`, for `memory` without `structures`).
-    pub(crate) walks_said: std::sync::atomic::AtomicBool,
     /// The root SRV slots whose raw view's early bytes the shader adds
     /// (`USER_VIEW_BIAS`), one bit per slot.
     pub(crate) biased: [u64; 4],
@@ -545,8 +540,6 @@ impl Plan {
         Plan {
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
-            structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
-            walks_said: std::sync::atomic::AtomicBool::new(false),
             biased,
             structure_user,
             table_used,

@@ -9,7 +9,6 @@
 //! title sets it.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use larp_shader::{ResourceType, RootType, UsedResource};
 
@@ -2539,13 +2538,6 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
     if first == usize::MAX { 0..0 } else { first..last + 1 }
 }
 
-macro_rules! once {
-    ($($arg:tt)*) => {{
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!($($arg)*));
-    }};
-}
-
 /// The scratch (or vertex-range) size `rects * factor * stride`, refusing
 /// overflow instead of wrapping: a wrapped size would hand the GPU a tiny
 /// buffer for a huge draw.
@@ -3179,12 +3171,8 @@ impl State {
         self.targets_set = true;
         self.target_views.clear();
         for &h in handles {
-            match crate::descriptor::rtv_record(h) {
-                Some(record) => self.target_views.push(record),
-                None => once!(
-                    handle = format_args!("{h:#x}"),
-                    "render target: no recorded view"
-                ),
+            if let Some(record) = crate::descriptor::rtv_record(h) {
+                self.target_views.push(record);
             }
         }
         self.depth_view = crate::descriptor::dsv_record(depth);
@@ -3540,12 +3528,10 @@ impl State {
     /// rectangles check, then the bind and the buffers.
     fn prepare(&mut self, list: &HostList, p: &HostPipeline, indexed: bool, mesh: bool) -> bool {
         if p.compute || p.mesh != mesh {
-            once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return false;
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
-            once!("rectangle pipeline: drawn with another topology");
             return false;
         }
         let variant = self.quad_variant(p);
@@ -3742,12 +3728,6 @@ impl State {
             if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
                 return false;
             }
-            // A program that reads title memory by address and traces no host structure walks
-            // the console's structures, which nothing builds (said at its first bind).
-            if plan.memory && !plan.structures && !plan.walks_said.load(Ordering::Relaxed) {
-                plan.walks_said.store(true, Ordering::Relaxed);
-                crate::rt::walks_unbuilt(&stage.shader.hash);
-            }
             STORES.set(t.stores);
             // A stage that reads a view descriptor through a table reads
             // its view tables through lists (`t<SLOT_TABLES>`).
@@ -3759,10 +3739,6 @@ impl State {
             };
             STORES.set(true);
             if plan.lists && list_view.is_none() {
-                once!(
-                    "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory or \
-                     no free slot)"
-                );
                 return false;
             }
             // What the shader stores through root views and raw addresses is
@@ -3775,7 +3751,6 @@ impl State {
                 // CPU).
                 let writes = writes && t.stores_by_address;
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
-                    once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;
                 };
                 Some(ready)
@@ -3862,11 +3837,10 @@ impl State {
                     if srv && slot == larp_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
-                        match self.heap_buffers(list) {
+                        if let Some(gpu) = self.heap_buffers(list) {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
-                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader picks buffers from one that is not set"),
+                            unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
                         }
                         continue;
                     }
@@ -3874,10 +3848,9 @@ impl State {
                         // Ours, not the title's: the bytes each raw buffer
                         // view of the bound view heap begins before the
                         // title's view, which the shader adds to its offsets.
-                        match self.view_shifts(list) {
+                        if let Some(gpu) = self.view_shifts(list) {
                             // SAFETY: an open list; the list holds the table.
-                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader reads buffers through one that is not set"),
+                            unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
                         }
                         continue;
                     }
@@ -3939,7 +3912,6 @@ impl State {
                         None => crate::rt::pool(),
                     };
                     let Some(gpu) = gpu else {
-                        once!(slot, "dispatch: dropped, its shader reads positions the host side does not have (or its structure view is not bound)");
                         return false;
                     };
                     // SAFETY: an open list; the pool lives as long as the process, the array
@@ -3998,7 +3970,6 @@ impl State {
             h => Some(crate::descriptor::heap(h as This)),
         };
         let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
-            once!("draw: dropped, a root UAV without a bound view heap");
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), 0);
@@ -4373,10 +4344,6 @@ impl State {
             return;
         }
         let Some(p) = self.pipeline_taken() else {
-            once!(
-                pipeline = format_args!("{:#x}", self.pipeline),
-                "dispatch: dropped, no host pipeline"
-            );
             return;
         };
         self.dispatch_with(list, &p, [x, y, z], threads);
@@ -4387,7 +4354,6 @@ impl State {
     /// recorded on the host list.
     fn dispatch_with(&mut self, list: &HostList, p: &HostPipeline, asked: [u32; 3], threads: bool) -> bool {
         if !p.compute {
-            once!("dispatch: dropped, with a graphics pipeline");
             return false;
         }
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -4395,7 +4361,6 @@ impl State {
         // call it defines. Only x can go on in parts (the program's group base offsets x alone).
         let part = crate::indirect::PART;
         if y > part || z > part || (x > part && p.group.is_none()) {
-            once!(x, y, z, "dispatch: dropped, more groups in a dimension than the host runs");
             return false;
         }
         if !self.bind(list, p, true) {
@@ -4642,7 +4607,6 @@ impl State {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
         }) else {
-            once!("draw: dropped, a stage reads its tables through lists without a bound view heap");
             return None;
         };
         let host = heap.host()?;
@@ -4692,12 +4656,6 @@ impl State {
                 .map_or(Described::None, |s| s.described);
             let at = match described {
                 Described::None => {
-                    once!(
-                        slot,
-                        table = format_args!("{table:#x}"),
-                        "descriptor table: a draw or dispatch reads one nothing described (not the table of its \
-                         thread's last fill, not a persistent table), it is dropped"
-                    );
                     return None;
                 }
                 Described::Transient(_) => At::Slot(slot),
@@ -4938,7 +4896,6 @@ impl State {
             match self.list_views.get(&(heap_key, target)) {
                 Some(&view) if starts.iter().all(|p| p.chunk == target) => view,
                 _ => {
-                    once!("draw: dropped, a stage's table lists could not be put in one scratch chunk");
                     return None;
                 }
             }
@@ -5390,7 +5347,6 @@ impl State {
         // (The chunk's buffer is lent for this call, not counted: the list
         // holds the chunk until its reset, `HostList::scratch_view`.)
         let Some((buffer, offset, _, to)) = list.scratch_view(alloc_bytes as u64) else {
-            once!("draw: dropped, no scratch memory for a stage's table lists");
             return None;
         };
         let chunk = buffer.as_raw() as usize;
@@ -5826,14 +5782,12 @@ impl State {
                 rects_scratch_len(rects, 3, stride),
                 rects_scratch_len(rects, 6, stride),
             ) else {
-                once!(slot, "rectangles: scratch size overflows, not drawn");
                 return false;
             };
             // The view's `SizeInBytes` is u32: a scratch that does not fit
             // in u32 would truncate there, so the view would not describe
             // the bytes the CPU filled. Refused before any allocation.
             if scratch_len > u64::from(u32::MAX) {
-                once!(slot, "rectangles: scratch size exceeds u32, not drawn");
                 return false;
             }
             if v.address == 0
@@ -5841,7 +5795,6 @@ impl State {
                 || u64::from(first + count) * stride > u64::from(v.size)
                 || crate::shadow::find(from, vertex_len).is_none()
             {
-                once!(slot, "rectangles: vertices outside their buffer, not drawn");
                 return false;
             }
             // Vertices in memory the GPU owns: title memory there holds
@@ -5858,7 +5811,6 @@ impl State {
             let from = crate::pieces::readable(from);
             // No live piece behind a piece's address: nothing to read.
             if crate::pieces::holds(from) {
-                once!(slot, "rectangles: vertices at a piece's address with no piece, not drawn");
                 return false;
             }
             // A piece's system copy lies in the streaming allocator's arena,
@@ -5928,9 +5880,6 @@ impl State {
         // Indexed rectangles are drawn by the rectangle geometry stage
         // (`HostPipeline::rects`) alone (nothing expands them on the CPU).
         let lost = self.topology == RECTANGLES && !p.rects;
-        if lost {
-            once!("rectangles: indexed ones not drawn");
-        }
         let ran = !lost && self.prepare(list, &p, true, false);
         self.pipeline_back(p);
         if ran {
@@ -6212,8 +6161,7 @@ pub(crate) fn host_signature_made(kind: u32, stride: u32) -> Option<&'static ID3
             &mut signature,
         )
     };
-    if let Err(e) = result {
-        once!(error = %e, kind, stride, "host command signature: refused");
+    if result.is_err() {
         return None;
     }
     // (A few kinds and strides in a run.)
