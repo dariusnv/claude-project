@@ -896,6 +896,10 @@ struct Lower<'a> {
     /// A group barrier before every LDS access (a console wave run as two host waves, or as the
     /// lane pairs of one host wave), but where `lds_left` leaves it out.
     split_lds: bool,
+    /// The group memory the console program has, in dwords: an access past it reads 0 and
+    /// writes nothing, as on the console ([`Lower::lds`]), whatever the host allocates
+    /// beyond it for its own use.
+    lds_guest: u32,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and where the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<Meetings>)>,
@@ -5414,6 +5418,7 @@ impl<'a> Lower<'a> {
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
+        let mut lds_guest = 0;
         // with `split_lds`, LDS accesses in lane branches: the blocks every lane runs, and
         // where the host waves meet around those branches (`lds_meetings`)
         let mut lds_meet: Option<(Vec<bool>, Vec<Meetings>)> = None;
@@ -5438,6 +5443,7 @@ impl<'a> Lower<'a> {
             if let Some(own) = own_barriers {
                 s.lds_dwords = s.lds_dwords.min(own);
             }
+            lds_guest = s.lds_dwords;
             // each host wave on its own, with no barrier but the console's ([`super::by_hash::OWN_BARRIERS`])
             let own_barriers = own_barriers.is_some() && LOCAL_WAVES.get();
             // Code reading other lanes needs the console's wave size and
@@ -5639,6 +5645,7 @@ impl<'a> Lower<'a> {
         if let StageIo::Ms(ms) = &x.native.io {
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
+            lds_guest = s.lds_dwords;
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,
@@ -5768,6 +5775,7 @@ impl<'a> Lower<'a> {
             src0: None,
             console_lanes,
             split_lds,
+            lds_guest,
             lds_meet,
             lds_left,
             local: exchange.is_some() && LOCAL_WAVES.get(),
@@ -10253,11 +10261,13 @@ impl<'a> Lower<'a> {
             Some(g) if IDLE_LDS_READS.get() && name.starts_with("ds_read") => Some(g),
             _ => None,
         };
-        // shortcut: LDS addresses are taken as dword-aligned and in bounds
-        // (out-of-bounds console accesses read 0 and drop writes). An offset of whole
-        // dwords is added to the dword index of `a`, made once per DXIL block.
+        // LDS addresses are taken as dword-aligned. An access past the console program's
+        // group memory (`lds_guest`) reads 0 and writes nothing, as the console's does: its
+        // index is held at the last dword and `ok` is false there. An offset of whole dwords
+        // is added to the dword index of `a`, made once per DXIL block.
+        let bound = self.lds_guest;
         let mut a_index: Option<(usize, V)> = None;
-        let mut dword = |l: &mut Self, bytes: u32| -> V {
+        let mut dword = |l: &mut Self, bytes: u32| -> (V, V) {
             let c = l.cur;
             let two = l.s.m.i32(2);
             let mut index = if bytes % 4 == 0 {
@@ -10288,8 +10298,23 @@ impl<'a> Lower<'a> {
                 let z = l.s.m.i32(0);
                 index = l.s.m.select(c, g, index, z);
             }
+            let k = l.s.m.i32(bound);
+            let ok = l.s.m.cmp(c, pred::IULT, index, k);
+            let last = l.s.m.i32(bound.saturating_sub(1));
+            index = l.s.m.select(c, ok, index, last);
             let lds = l.s.lds();
-            l.s.m.element(c, lds, index)
+            (l.s.m.element(c, lds, index), ok)
+        };
+        // the lanes that access: those of `guard` whose address is in bounds
+        let both = |l: &mut Self, ok: V| -> Option<V> {
+            Some(match guard {
+                Some(g) => l.s.m.bin(l.cur, Bin::And, g, ok),
+                None => ok,
+            })
+        };
+        let bounded = |l: &mut Self, x: V, ok: V| -> V {
+            let z = l.s.m.i32(0);
+            l.s.m.select(l.cur, ok, x, z)
         };
         let width = |n: &str| match n.rsplit('_').next() {
             Some("b64") => 2,
@@ -10323,7 +10348,7 @@ impl<'a> Lower<'a> {
                 || name.ends_with("_d16_hi")
         });
         if let Some(bits) = sub {
-            let p = dword(self, offset);
+            let (p, ok) = dword(self, offset);
             let o = self.s.m.i32(offset);
             let at = self.s.m.bin(c, Bin::Add, a, o);
             let three = self.s.m.i32(3);
@@ -10333,6 +10358,7 @@ impl<'a> Lower<'a> {
             if name.starts_with("ds_read") {
                 let reg = dst_reg.ok_or("an LDS read result")?;
                 let w = self.s.m.load(c, p);
+                let w = bounded(self, w, ok);
                 let x = self.s.m.bin(c, Bin::LShr, w, sh);
                 let x = if base.contains("_i") {
                     let k = self.s.m.i32(32 - bits);
@@ -10375,7 +10401,8 @@ impl<'a> Lower<'a> {
                 let ones = self.s.m.i32(u32::MAX);
                 let keep = self.s.m.bin(c, Bin::Xor, m, ones);
                 use super::bitcode::Rmw;
-                let at = self.begin_guarded(guard);
+                let g = both(self, ok);
+                let at = self.begin_guarded(g);
                 self.s.m.atomic(self.cur, Rmw::And, p, keep);
                 self.s.m.atomic(self.cur, Rmw::Or, p, x);
                 self.end_guarded(at, &[]);
@@ -10394,8 +10421,9 @@ impl<'a> Lower<'a> {
             let mut n = 0;
             for (off, w) in elements {
                 for k in 0..w {
-                    let p = dword(self, off + 4 * k);
+                    let (p, ok) = dword(self, off + 4 * k);
                     let x = self.s.m.load(self.cur, p);
+                    let x = bounded(self, x, ok);
                     self.write(inst, Reg::V(reg + n), x, guard);
                     n += 1;
                 }
@@ -10428,12 +10456,13 @@ impl<'a> Lower<'a> {
                     stores.push((off + 4 * k as u32, x));
                 }
             }
-            let at = self.begin_guarded(guard);
             for (off, x) in stores {
-                let p = dword(self, off);
+                let (p, ok) = dword(self, off);
+                let g = both(self, ok);
+                let at = self.begin_guarded(g);
                 self.s.m.store(self.cur, p, x);
+                self.end_guarded(at, &[]);
             }
-            self.end_guarded(at, &[]);
             return Ok(());
         }
         // Atomics: the old value returns with `_rtn`.
@@ -10466,7 +10495,14 @@ impl<'a> Lower<'a> {
             Some((_, v)) => self.i32_of(v).unwrap_or(self.s.m.i32(0)),
             None => self.s.m.i32(0),
         };
-        let p = dword(self, offset);
+        let (p, ok) = dword(self, offset);
+        // (a lane of `guard` whose address is out of bounds gets 0)
+        let z = self.s.m.i32(0);
+        let outside = match guard {
+            Some(g) => self.s.m.select(c, g, z, outside),
+            None => z,
+        };
+        let in_bounds = both(self, ok);
         if matches!(op.as_str(), "max_f32" | "min_f32") {
             return Err("an LDS float minimum or maximum");
         }
@@ -10481,7 +10517,7 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        let at = self.begin_guarded(guard);
+        let at = self.begin_guarded(in_bounds);
         let r = match rmw {
             Some(Rmw::Add) if super::by_hash::current_lowering().exchanged_adds => self.lds_exchanged_add(p, v0),
             Some(op) => self.s.m.atomic(self.cur, op, p, v0),
