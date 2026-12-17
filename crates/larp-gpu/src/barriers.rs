@@ -946,6 +946,43 @@ pub(crate) fn wait_buffers(
     unsafe { list.list7().Barrier(&[group]) };
 }
 
+/// Records one `D3D12_BARRIER_TYPE_BUFFER` barrier on the whole of `buffer`
+/// for a copy that reads it: before the copy (`before`), everything earlier
+/// (a shader's unordered writes among them) is made visible to the copy's
+/// read; after it, the read is ordered before whatever comes next. A legacy
+/// UAV barrier orders only unordered accesses, not a copy's read, and left
+/// the title's GPU-written counters (its weather and rain among them) read
+/// as stale zeros (VODKA 17b0a519).
+pub(crate) fn copy_source(list: &HostList, buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, before: bool) {
+    #[repr(C)]
+    struct BufferBarrier {
+        sync: [u32; 2],
+        access: [u32; 2],
+        resource: *mut std::ffi::c_void,
+        offset: u64,
+        size: u64,
+    }
+    const _: () = assert!(
+        std::mem::size_of::<BufferBarrier>()
+            == std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_BARRIER>()
+    );
+    let (sync, access) = if before {
+        ([SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_SOURCE])
+    } else {
+        ([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_SOURCE, ACCESS_COMMON])
+    };
+    let entry = BufferBarrier { sync, access, resource: buffer.as_raw(), offset: 0, size: u64::MAX };
+    let group = D3D12_BARRIER_GROUP {
+        Type: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: (&raw const entry).cast() },
+    };
+    list.noted_barrier();
+    // SAFETY: an open list; `BufferBarrier` matches `D3D12_BUFFER_BARRIER`
+    // (checked at compile time) and `buffer` outlives the call.
+    unsafe { list.list7().Barrier(&[group]) };
+}
+
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {

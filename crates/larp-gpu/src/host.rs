@@ -9267,16 +9267,12 @@ impl HostList {
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
-            // Batch buffer transition + targeted source UAV barrier in one call.
             if *readable {
-                self.list().ResourceBarrier(&[
-                    transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
-                    uav_barrier_for(&shadow.buffer),
-                ]);
-            } else {
-                self.list().ResourceBarrier(&[uav_barrier_for(&shadow.buffer)]);
+                self.list().ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
+            crate::barriers::copy_source(self, &shadow.buffer, true);
             self.list().CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
+            crate::barriers::copy_source(self, &shadow.buffer, false);
             self.list().ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
             self.card_reads.push((
