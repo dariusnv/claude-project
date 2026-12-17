@@ -172,7 +172,8 @@ fn wait_until(deadline: Instant) {
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
-/// lateness never accumulates.
+/// lateness never accumulates; a blocking flip that missed its tick moves
+/// the start to now.
 pub(crate) extern "system" fn wait(
     _: This,
     kind: u32,
@@ -192,6 +193,14 @@ pub(crate) extern "system" fn wait(
     if limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
         tick -= 1;
         wait = Duration::ZERO;
+        // A blocking flip that missed its tick starts the clock from now on
+        // that tick, so the next flip is a whole interval later: on the
+        // fixed grid it came at the grid's next point however soon, and a
+        // 30 ms frame at the 90 cap showed as 11.1, 30, 3 ms.
+        if !origin && let Some(c) = clock().as_mut() && limit >= c.interval {
+            c.start = Instant::now();
+            c.first = tick;
+        }
     }
     // The flip wait that paces the title is the frame log's headroom.
     let pace = (!origin).then(|| crate::perf::time(crate::perf::Work::Pace));
