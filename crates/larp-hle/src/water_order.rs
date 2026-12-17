@@ -42,9 +42,7 @@
 //! get that count. Outside the pass, or before its locked read, the title's
 //! own count is returned.
 //!
-//! **Fallbacks, each counted; the `water order:` line says the counts only
-//! when one that should stay 0 moved (a record the title refused, a foreign
-//! rotation, a dropped set), looked at every 150 frame swaps.** The first record past `SET_CAP` (128) commits
+//! **Fallbacks.** The first record past `SET_CAP` (128) commits
 //! the set as it stands (in order, under both locks) and leaves the rest of
 //! the pass to the title. Sets before the first rotation, while rotations
 //! have stopped (two swaps without one: loads, pauses), or while a set
@@ -55,13 +53,12 @@
 //! there without claiming the generation. Lock ownership or reentry that
 //! does not match the title's protocol, or a panic in a hook, turns it
 //! off for the run, after which everything takes the title's path; a
-//! set still waiting then is counted as dropped.
+//! set still waiting then is dropped (said once).
 //!
 //! Host-side ordering of the title's own code: no GDK counterpart.
 
 use std::cell::Cell;
 use std::marker::PhantomData;
-use std::ops::DerefMut;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
@@ -88,8 +85,6 @@ const SET_CAP: usize = 128;
 const GUEST_ID: usize = 0x1454;
 /// Rotations are taken to have stopped once this many swaps pass without one.
 const STALL_SWAPS: u64 = 2;
-/// Frame swaps between two looks at the counts for the log line.
-const LOG_EVERY_SWAPS: u64 = 150;
 
 // The fields are read as atomics: each must sit at its size's alignment
 // (the image base is page aligned, so the offsets carry it).
@@ -417,16 +412,6 @@ struct ReaderCache {
     staged: [Option<i32>; 2],
 }
 
-/// What an unlocked count read gives back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Read {
-    value: i32,
-    /// The pass had read this manager's count under its lock.
-    hit: bool,
-    /// ... and the title's count has changed since.
-    tear: bool,
-}
-
 impl ReaderCache {
     const IDLE: Self = Self { active: false, staged: [None; 2] };
     const ENTERED: Self = Self { active: true, staged: [None; 2] };
@@ -440,63 +425,12 @@ impl ReaderCache {
 
     /// An unlocked read of `manager`'s count that found `live`: the count
     /// read under the lock when there is one, else `live`.
-    fn resolve(&self, manager: Manager, live: i32) -> Read {
+    fn resolve(&self, manager: Manager, live: i32) -> i32 {
         match self.staged[manager.index()] {
-            Some(staged) if self.active => Read { value: staged, hit: true, tear: live != staged },
-            _ => Read { value: live, hit: false, tear: false },
+            Some(staged) if self.active => staged,
+            _ => live,
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Counters (read by the log line).
-
-#[derive(Clone, Copy, Debug)]
-#[repr(usize)]
-enum Count {
-    /// Pass sets ended under the locks.
-    Sets,
-    /// Records committed through the title's append.
-    Records,
-    /// Records the title's append refused (its bank was full).
-    Rejected,
-    Now,
-    Deferred,
-    /// Waiting sets appended at their rotation.
-    Replayed,
-    /// Waiting sets appended early: before a stalled pass's or by a foreign rotation.
-    Recovered,
-    Unsynced,
-    Stalled,
-    Overflow,
-    Extra,
-    /// Sets ended after it went off for the run.
-    AfterOff,
-    Stale,
-    Foreign,
-    /// Waiting sets left when it went off for the run (at most one).
-    Dropped,
-    ReaderHits,
-    ReaderTears,
-    Len,
-}
-
-/// A counter on a cache line of its own: they are written from several threads.
-#[repr(align(64))]
-struct Slot(AtomicU64);
-
-static COUNTS: [Slot; Count::Len as usize] = [const { Slot(AtomicU64::new(0)) }; Count::Len as usize];
-
-fn bump(c: Count) {
-    bump_by(c, 1);
-}
-
-fn bump_by(c: Count, n: u64) {
-    COUNTS[c as usize].0.fetch_add(n, Relaxed);
-}
-
-fn counted(c: Count) -> u64 {
-    COUNTS[c as usize].0.load(Relaxed)
 }
 
 // ---------------------------------------------------------------------------
@@ -577,226 +511,150 @@ struct State {
     spare: Option<Box<Set>>,
 }
 
-/// Whether a guarded state currently holds a waiting pass set.
-trait HasWaiting {
-    fn has_waiting(&self) -> bool;
-}
-
-impl HasWaiting for State {
-    fn has_waiting(&self) -> bool {
-        self.ledger.waiting.is_some()
-    }
-}
-
 /// Status bits in [`SharedGate::status`]: one byte gives `active`, `waiting`,
-/// and `drop_counted` a single atomic modification order (no `SeqCst` Dekker
+/// and `drop_said` a single atomic modification order (no `SeqCst` Dekker
 /// pair across separate flags).
 const BIT_ACTIVE: u8 = 1 << 0;
 const BIT_WAITING: u8 = 1 << 1;
-const BIT_DROP_COUNTED: u8 = 1 << 2;
+const BIT_DROP_SAID: u8 = 1 << 2;
 
-/// The gate's atomic status word.
-trait GateStatus {
-    fn load_acq(&self) -> u8;
-    fn fetch_update_acqrel(&self, f: impl FnMut(u8) -> Option<u8>) -> Result<u8, u8>;
+/// Said once, when the gate latches off.
+fn said_latch_off(why: &str) {
+    tracing::warn!(
+        "water order: {why}; off for the rest of this run, every water disturber takes the title's own path (said once)"
+    );
 }
 
-impl GateStatus for AtomicU8 {
-    fn load_acq(&self) -> u8 {
-        self.load(Acquire)
-    }
-
-    fn fetch_update_acqrel(&self, f: impl FnMut(u8) -> Option<u8>) -> Result<u8, u8> {
-        self.fetch_update(AcqRel, Acquire, f)
-    }
+/// Said once, for a waiting set left behind after latch-off.
+fn said_dropped() {
+    tracing::warn!(
+        "water order: one held set of water disturbers was dropped when it went off; that frame may miss its ripples (said once)"
+    );
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LockFail {
-    WouldBlock,
-    Poisoned,
-}
-
-/// The gate's non-blocking mutex.
-trait GateMutex<T> {
-    type Guard<'a>: DerefMut<Target = T>
-    where
-        Self: 'a,
-        T: 'a;
-
-    fn try_acquire(&self) -> Result<Self::Guard<'_>, LockFail>;
-}
-
-impl<T> GateMutex<T> for Mutex<T> {
-    type Guard<'a>
-        = MutexGuard<'a, T>
-    where
-        T: 'a;
-
-    fn try_acquire(&self) -> Result<Self::Guard<'_>, LockFail> {
-        self.try_lock().map_err(|e| match e {
-            TryLockError::WouldBlock => LockFail::WouldBlock,
-            TryLockError::Poisoned(_) => LockFail::Poisoned,
-        })
-    }
-}
-
-/// Side effects fired at most once when the gate latches off or detects a
-/// waiting set left behind after latch-off.
-trait GateSink {
-    fn on_latch_off(&self, why: &str);
-    fn on_dropped(&self);
-}
-
-struct ProdSink;
-
-impl GateSink for ProdSink {
-    fn on_latch_off(&self, why: &str) {
-        tracing::warn!(
-            "water order: {why}; off for the rest of this run, every water disturber takes the title's own path (said once)"
-        );
-    }
-
-    fn on_dropped(&self) {
-        bump(Count::Dropped);
-        tracing::warn!(
-            "water order: one held set of water disturbers was dropped when it went off; that frame may miss its ripples (said once)"
-        );
-    }
-}
-
-/// Win32-free synchronization gate for the shared water-order state.
+/// The synchronization gate for the shared water-order state.
 ///
-/// Exclusive access comes from `M::try_acquire` (non-blocking `Mutex::try_lock`,
-/// never waiting and never aliasing, with no `unsafe`). Lock order is always
-/// title manager locks (A, then B) -> `SHARED` (non-blocking), and callers
-/// drop the guard before invoking any title append.
-struct SharedGate<T: HasWaiting, W: GateStatus, M: GateMutex<T>, S: GateSink> {
-    state: M,
-    /// Bitmask of `BIT_ACTIVE`, `BIT_WAITING`, and `BIT_DROP_COUNTED`.
-    status: W,
-    sink: S,
-    _marker: PhantomData<fn() -> T>,
+/// Exclusive access comes from a non-blocking `Mutex::try_lock`, never
+/// waiting and never aliasing. Lock order is always title manager locks (A,
+/// then B) -> `SHARED` (non-blocking), and callers drop the guard before
+/// invoking any title append.
+struct SharedGate {
+    state: Mutex<State>,
+    /// Bitmask of `BIT_ACTIVE`, `BIT_WAITING`, and `BIT_DROP_SAID`.
+    status: AtomicU8,
 }
 
-impl SharedGate<State, AtomicU8, Mutex<State>, ProdSink> {
-    const fn new_prod() -> Self {
-        Self {
-            state: Mutex::new(State { ledger: Ledger::new(), spare: None }),
-            status: AtomicU8::new(0),
-            sink: ProdSink,
-            _marker: PhantomData,
-        }
+impl SharedGate {
+    const fn new() -> Self {
+        Self { state: Mutex::new(State { ledger: Ledger::new(), spare: None }), status: AtomicU8::new(0) }
     }
 
     /// Returns an emptied buffer to `spare` for reuse without blocking.
     fn try_return_spare(&self, spare: Box<Set>) {
-        if let Ok(mut guard) = self.state.try_acquire()
+        if let Ok(mut guard) = self.state.try_lock()
             && guard.spare.is_none()
         {
             guard.spare = Some(spare);
         }
     }
-}
 
-impl<T: HasWaiting, W: GateStatus, M: GateMutex<T>, S: GateSink> SharedGate<T, W, M, S> {
     /// Acquire: pairs with `activate` and `latch_off`'s AcqRel RMWs on `status`.
     fn is_active(&self) -> bool {
-        (self.status.load_acq() & BIT_ACTIVE) != 0
+        (self.status.load(Acquire) & BIT_ACTIVE) != 0
     }
 
     /// AcqRel: publishes `BASE` and the installed hooks to hook threads.
     fn activate(&self) {
-        let _ = self.status.fetch_update_acqrel(|cur| Some(cur | BIT_ACTIVE));
+        self.status.fetch_or(BIT_ACTIVE, AcqRel);
     }
 
     /// Exclusive guard when the calling thread owns both managers' guest locks
     /// (`owns_locks`) and no other guard is out; otherwise turns the order off
     /// for the run.
-    fn enter(&self, owns_locks: bool) -> Option<SharedGuard<'_, T, W, M, S>> {
+    fn enter(&self, owns_locks: bool) -> Option<SharedGuard<'_>> {
         if !owns_locks {
             self.latch_off("the title's manager locks are not held as verified");
             return None;
         }
-        match self.state.try_acquire() {
+        match self.state.try_lock() {
             Ok(guard) => Some(SharedGuard { gate: self, guard, _not_send: PhantomData }),
-            Err(LockFail::WouldBlock) => {
+            Err(TryLockError::WouldBlock) => {
                 self.latch_off("its shared state was entered twice");
                 None
             }
-            Err(LockFail::Poisoned) => {
+            Err(TryLockError::Poisoned(_)) => {
                 self.latch_off("its shared state was poisoned by a panicked hook");
                 None
             }
         }
     }
 
-    /// Turns the order off for the rest of the run (said once) and counts a
+    /// Turns the order off for the rest of the run (said once) and says a
     /// waiting set left behind (once), serialized with `SharedGuard::drop` in
     /// `status`'s single modification order.
     fn latch_off(&self, why: &str) {
         let mut latched_now = false;
-        let mut counted_now = false;
-        // AcqRel: pairs with `SharedGuard::drop`'s `fetch_update_acqrel` on
-        // the same `status` word so `on_latch_off` and `on_dropped` each fire
-        // at most once and a waiting set left at latch-off is never missed.
-        let _ = self.status.fetch_update_acqrel(|cur| {
+        let mut dropped_now = false;
+        // AcqRel: pairs with `SharedGuard::drop`'s `fetch_update` on the same
+        // `status` word so each line is said at most once and a waiting set
+        // left at latch-off is never missed.
+        let _ = self.status.fetch_update(AcqRel, Acquire, |cur| {
             latched_now = (cur & BIT_ACTIVE) != 0;
             let mut next = cur & !BIT_ACTIVE;
-            counted_now = (next & BIT_WAITING) != 0 && (next & BIT_DROP_COUNTED) == 0;
-            if counted_now {
-                next |= BIT_DROP_COUNTED;
+            dropped_now = (next & BIT_WAITING) != 0 && (next & BIT_DROP_SAID) == 0;
+            if dropped_now {
+                next |= BIT_DROP_SAID;
             }
             Some(next)
         });
         if latched_now {
-            self.sink.on_latch_off(why);
+            said_latch_off(why);
         }
-        if counted_now {
-            self.sink.on_dropped();
+        if dropped_now {
+            said_dropped();
         }
     }
 }
 
 /// Exclusive access to a [`SharedGate`]'s state.
-struct SharedGuard<'a, T: HasWaiting, W: GateStatus, M: GateMutex<T>, S: GateSink> {
-    gate: &'a SharedGate<T, W, M, S>,
-    guard: M::Guard<'a>,
+struct SharedGuard<'a> {
+    gate: &'a SharedGate,
+    guard: MutexGuard<'a, State>,
     /// The guard stays on the thread that owns the locks.
     _not_send: PhantomData<*const ()>,
 }
 
-impl<T: HasWaiting, W: GateStatus, M: GateMutex<T>, S: GateSink> SharedGuard<'_, T, W, M, S> {
-    fn state(&mut self) -> &mut T {
+impl SharedGuard<'_> {
+    fn state(&mut self) -> &mut State {
         &mut self.guard
     }
 }
 
-impl<T: HasWaiting, W: GateStatus, M: GateMutex<T>, S: GateSink> Drop for SharedGuard<'_, T, W, M, S> {
+impl Drop for SharedGuard<'_> {
     fn drop(&mut self) {
-        let waiting = self.guard.has_waiting();
-        let mut counted_now = false;
-        // AcqRel: pairs with `latch_off`'s `fetch_update_acqrel` on `status`
-        // while `self.guard` is still held, so no other holder can overwrite
+        let waiting = self.guard.ledger.waiting.is_some();
+        let mut dropped_now = false;
+        // AcqRel: pairs with `latch_off`'s `fetch_update` on `status` while
+        // `self.guard` is still held, so no other holder can overwrite
         // `BIT_WAITING` before the mutex releases.
-        let _ = self.gate.status.fetch_update_acqrel(|cur| {
+        let _ = self.gate.status.fetch_update(AcqRel, Acquire, |cur| {
             let mut next = if waiting { cur | BIT_WAITING } else { cur & !BIT_WAITING };
-            counted_now = waiting && (next & BIT_ACTIVE) == 0 && (next & BIT_DROP_COUNTED) == 0;
-            if counted_now {
-                next |= BIT_DROP_COUNTED;
+            dropped_now = waiting && (next & BIT_ACTIVE) == 0 && (next & BIT_DROP_SAID) == 0;
+            if dropped_now {
+                next |= BIT_DROP_SAID;
             }
             Some(next)
         });
-        if counted_now {
-            self.gate.sink.on_dropped();
+        if dropped_now {
+            said_dropped();
         }
-        // `self.guard` drops next (mutex Release), publishing every write to `T`
-        // to any subsequent `enter`.
+        // `self.guard` drops next (mutex Release), publishing every write to
+        // the state to any subsequent `enter`.
     }
 }
 
-static SHARED: SharedGate<State, AtomicU8, Mutex<State>, ProdSink> = SharedGate::new_prod();
-type Shared = SharedGuard<'static, State, AtomicU8, Mutex<State>, ProdSink>;
+static SHARED: SharedGate = SharedGate::new();
+type Shared = SharedGuard<'static>;
 
 fn enter_shared(id: u32) -> Option<Shared> {
     SHARED.enter(owns(Manager::A, id) && owns(Manager::B, id))
@@ -883,11 +741,6 @@ fn selector(m: Manager) -> u32 {
     load_u32(manager(m) + SELECTOR)
 }
 
-/// How many records manager `m`'s write bank holds.
-fn write_count(m: Manager) -> u32 {
-    load_u32(manager(m) + BANKS[(selector(m) & 1) as usize] + 4)
-}
-
 /// The guest owner id of this thread, as the title's lock routine writes
 /// it; 0 when this thread has no title TLS block (never owns a lock).
 fn guest_id() -> u32 {
@@ -919,29 +772,12 @@ impl Drop for TitleLocks {
     }
 }
 
-/// Appends one record through the title's own append; counts if the title
-/// refused it. The caller owns both managers' locks.
-fn append_checked(m: Manager, record: usize) {
-    let before = write_count(m);
-    append(manager(m), record);
-    if write_count(m) == before {
-        bump(Count::Rejected);
-    }
-}
-
-/// Appends one overflowing record and counts it. The caller owns both locks.
-fn commit_one(m: Manager, record: usize) {
-    append_checked(m, record);
-    bump(Count::Records);
-}
-
-/// Appends a set, in order, through the title's own append; counts what it
-/// refused. The caller owns both managers' locks.
+/// Appends a set, in order, through the title's own append. The caller owns
+/// both managers' locks.
 fn commit(set: &Set) {
     for entry in &set.entries {
-        append_checked(entry.manager, entry.record.0.as_ptr() as usize);
+        append(manager(entry.manager), entry.record.0.as_ptr() as usize);
     }
-    bump_by(Count::Records, set.entries.len() as u64);
 }
 
 /// Appends a waiting set taken out of [`SHARED`], then returns its emptied
@@ -998,10 +834,6 @@ fn close_pass(open: OpenPass) {
 fn end(set: Box<Set>) -> Option<Box<Set>> {
     let _locks = TitleLocks::take();
     let swaps = SWAPS.load(Relaxed);
-    bump(Count::Sets);
-    if set.overflow {
-        bump(Count::Overflow);
-    }
     let Some(mut shared) = enter_shared(guest_id()) else {
         // The lock protocol is not as verified (the order is now off): the title's own path.
         commit(&set);
@@ -1013,10 +845,7 @@ fn end(set: Box<Set>) -> Option<Box<Set>> {
         End::Native(Why::Off)
     };
     let (to_flush, to_commit, keep) = match end {
-        End::Defer => {
-            bump(Count::Deferred);
-            (None, None, shared.state().spare.replace(set).map(emptied))
-        }
+        End::Defer => (None, None, shared.state().spare.replace(set).map(emptied)),
         End::Stalled { flush_waiting } => {
             let waiting = flush_waiting.then(|| shared.state().spare.take()).flatten();
             (waiting, Some(set), None)
@@ -1028,19 +857,9 @@ fn end(set: Box<Set>) -> Option<Box<Set>> {
     drop(shared);
     if let Some(waiting) = to_flush {
         flush_waiting_set(waiting);
-        bump(Count::Recovered);
     }
     if let Some(set) = to_commit {
         commit(&set);
-        match end {
-            End::Stalled { .. } => bump(Count::Stalled),
-            End::Now => bump(Count::Now),
-            End::Native(Why::Unsynced) => bump(Count::Unsynced),
-            End::Native(Why::Extra) => bump(Count::Extra),
-            End::Native(Why::Off) => bump(Count::AfterOff),
-            // Counted above, from the set.
-            End::Native(Why::Overflow) | End::Defer => {}
-        }
         Some(emptied(set))
     } else {
         keep
@@ -1130,10 +949,11 @@ fn keep(set: &mut Set, manager: Manager, record: usize) -> bool {
             if let Some(waiting) = w.take() {
                 flush_waiting_set(waiting);
             }
-            bump(Count::Recovered);
         },
         |_, prefix| commit(prefix),
-        |_, m, r| commit_one(m, r),
+        |_, m, r| {
+            append(self::manager(m), r);
+        },
     );
     true
 }
@@ -1172,18 +992,6 @@ fn rotated(m: usize) {
     drop(shared);
     if let Some(waiting) = waiting {
         flush_waiting_set(waiting);
-    }
-    match action {
-        Rotated::Idle => {}
-        Rotated::Replay => bump(Count::Replayed),
-        Rotated::ReplayStale => {
-            bump(Count::Replayed);
-            bump(Count::Stale);
-        }
-        Rotated::FlushForeign => {
-            bump(Count::Recovered);
-            bump(Count::Foreign);
-        }
     }
 }
 
@@ -1257,10 +1065,7 @@ extern "system" fn rotate(a: usize, b: usize, c: usize, d: usize) -> usize {
 /// The engine's frame swap (replaces the call at `0x8DE424`).
 extern "system" fn swap(a: usize, b: usize, c: usize, d: usize) -> usize {
     let r = call4(SWAP_FN, a, b, c, d);
-    let n = SWAPS.fetch_add(1, Relaxed) + 1;
-    if n.is_multiple_of(LOG_EVERY_SWAPS) {
-        guarded(log_counts);
-    }
+    SWAPS.fetch_add(1, Relaxed);
     r
 }
 
@@ -1293,56 +1098,13 @@ extern "system" fn count_locked(m: usize) -> i32 {
 /// A count read without the lock (replaces the seven unlocked calls).
 extern "system" fn count_unlocked(m: usize) -> i32 {
     let live = count_of(m);
-    guarded(|| resolve_count(m, live)).unwrap_or(live)
-}
-
-fn resolve_count(m: usize, live: i32) -> i32 {
     if !SHARED.is_active() {
         return live;
     }
     let Some(manager) = manager_at(m) else {
         return live;
     };
-    let read = READER_CACHE.get().resolve(manager, live);
-    if read.hit {
-        bump(Count::ReaderHits);
-    }
-    if read.tear {
-        bump(Count::ReaderTears);
-    }
-    read.value
-}
-
-/// The sum of the counts that say something went wrong, when last logged.
-static LOGGED: AtomicU64 = AtomicU64::new(0);
-
-/// Says the counts when one that should stay 0 has moved (a record the
-/// title refused, a foreign rotation, a dropped set): a healthy run is silent.
-fn log_counts() {
-    let sum = counted(Count::Rejected) + counted(Count::Foreign) + counted(Count::Dropped);
-    if LOGGED.swap(sum, Relaxed) == sum {
-        return;
-    }
-    let state = if SHARED.is_active() { "on" } else { "off for this run" };
-    let (hits, tears) = (counted(Count::ReaderHits), counted(Count::ReaderTears));
-    tracing::info!(
-        "water order ({state}): {sets} pass sets since start ({records} records, {rejected} refused by the title): {now} appended at once, {deferred} held for their rotation, {replayed} replayed at it ({stale} of them late)\n  title's order kept: {unsynced} before the first rotation, {stalled} with rotations stopped, {overflow} past {SET_CAP} records, {extra} with a set already waiting, {after_off} after it went off\n  waiting sets: {recovered} appended early, {foreign} after another rotation (expected 0), {dropped} dropped (expected 0)\n  unlocked count reads held to the locked one: {hits}, {tears} of them would have read another count",
-        sets = counted(Count::Sets),
-        records = counted(Count::Records),
-        rejected = counted(Count::Rejected),
-        now = counted(Count::Now),
-        deferred = counted(Count::Deferred),
-        replayed = counted(Count::Replayed),
-        stale = counted(Count::Stale),
-        unsynced = counted(Count::Unsynced),
-        stalled = counted(Count::Stalled),
-        overflow = counted(Count::Overflow),
-        extra = counted(Count::Extra),
-        after_off = counted(Count::AfterOff),
-        recovered = counted(Count::Recovered),
-        foreign = counted(Count::Foreign),
-        dropped = counted(Count::Dropped),
-    );
+    READER_CACHE.get().resolve(manager, live)
 }
 
 // ---------------------------------------------------------------------------

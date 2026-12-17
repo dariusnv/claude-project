@@ -399,13 +399,7 @@ pub extern "system" fn XApuEnqueueCommand(
 impl offload::Lane for StreamLane {
     fn run_one(&self) -> bool {
         if let Some(Job { ordinal, command, mut result }) = self.jobs.pop() {
-            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.run(&command, &mut result);
-            }));
-            if ran.is_err() {
-                tracing::error!(stream = { result.id.stream }, "audio decoder: a command panicked on its thread");
-                result.error = BAD_PACKET;
-            }
+            self.run(&command, &mut result);
             self.shared.complete(ordinal, result);
         }
         self.jobs.finish()

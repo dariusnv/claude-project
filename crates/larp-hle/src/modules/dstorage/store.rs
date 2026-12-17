@@ -12,15 +12,15 @@
 //! Two files in `dstorage` of the cache: `data.bin`, records appended one
 //! after another (magic, path length, key, path, decoded bytes), and
 //! `index.bin`, one fixed record per entry (key, where its data record
-//! starts, its lengths, the decoded bytes' CRC-32, the record's own CRC-32),
-//! written after the data record. Both start with the store's identity: a
-//! magic and the BLAKE3 of the store's format, the BCPack decoder's source
-//! and tables, and this module's sources; another identity empties both.
-//! At the start the index is read whole: a record whose CRC fails or that
-//! points past the data is ignored, a torn record at the end and data no
-//! record names (a run killed while writing) are cut off. A hit reads the
-//! record and checks its magic, key, path and CRC before it is served; one
-//! that fails is dropped from the index and decoded again.
+//! starts, its lengths, an unused word, the record's own CRC-32), written
+//! after the data record. Both start with the store's identity: a magic and
+//! the BLAKE3 of the store's format and the BCPack decoder's source and
+//! tables; another identity empties both. At the start the index is read
+//! whole: a record whose CRC fails or that points past the data is ignored,
+//! a torn record at the end and data no record names (a run killed while
+//! writing) are cut off. A hit reads the record and checks its magic, key
+//! and path before it is served; one that fails is dropped from the index
+//! and decoded again.
 //!
 //! Entries are written by one thread from a queue of at most 256 MiB of
 //! decoded bytes; a result that does not fit is not stored. The
@@ -44,7 +44,8 @@ const FORMAT: u32 = 1;
 /// Magic and identity.
 const HEADER: u64 = 48;
 const KEY: usize = 48;
-/// Key, data offset, path length, decoded length, decoded CRC, own CRC.
+/// Key, data offset, path length, decoded length, an unused word (0; the
+/// decoded bytes' CRC-32 before), own CRC.
 const INDEX_RECORD: usize = KEY + 8 + 4 + 4 + 4 + 4;
 const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 /// Magic, path length, key.
@@ -140,7 +141,6 @@ struct Loc {
     offset: u64,
     path_len: u32,
     len: u32,
-    crc: u32,
 }
 
 impl Loc {
@@ -346,7 +346,6 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
                 offset: u64::from_le_bytes(record[KEY..KEY + 8].try_into().unwrap_or_default()),
                 path_len: word(KEY + 8),
                 len: word(KEY + 12),
-                crc: word(KEY + 16),
             };
             if zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]) != own
                 || loc.offset < HEADER
@@ -425,7 +424,7 @@ fn append_batch(
             FULL.store(true, Relaxed);
             continue;
         }
-        let loc = Loc { offset: end, path_len, len, crc: zlib_rs::crc32::crc32(0, bytes) };
+        let loc = Loc { offset: end, path_len, len };
         let merge = bytes.len() <= WRITE_MERGE_MAX;
         let buffered = if merge { head_len + bytes.len() } else { head_len };
         if write_buf.len() + buffered > WRITE_GROUP_BYTES {
@@ -447,7 +446,6 @@ fn append_batch(
         record[KEY..KEY + 8].copy_from_slice(&loc.offset.to_le_bytes());
         record[KEY + 8..KEY + 12].copy_from_slice(&loc.path_len.to_le_bytes());
         record[KEY + 12..KEY + 16].copy_from_slice(&loc.len.to_le_bytes());
-        record[KEY + 16..KEY + 20].copy_from_slice(&loc.crc.to_le_bytes());
         let own = zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]);
         record[INDEX_RECORD - 4..].copy_from_slice(&own.to_le_bytes());
         index_buf.extend_from_slice(&record);
@@ -773,8 +771,7 @@ impl Wanted<'_> {
             && slice[..4] == RECORD_MAGIC.to_le_bytes()
             && slice[4..8] == loc.path_len.to_le_bytes()
             && slice[8..RECORD_HEAD] == self.key.0
-            && slice[RECORD_HEAD..start] == *self.file.path.as_bytes()
-            && zlib_rs::crc32::crc32(0, &slice[start..]) == loc.crc;
+            && slice[RECORD_HEAD..start] == *self.file.path.as_bytes();
         if ok {
             Ok(Stored { record, start, end: need })
         } else {
@@ -784,8 +781,8 @@ impl Wanted<'_> {
     }
 
     /// Reads and checks the record at `loc` as [`Self::read`] does, with its
-    /// head in this thread's scratch buffer and its payload straight into
-    /// `out` (at least the payload's length), checked there after the head.
+    /// head in this thread's scratch buffer and its payload read straight
+    /// into `out` (at least the payload's length) after the head.
     fn read_into(&self, store: &Store, loc: Loc, out: &mut [u8]) -> Result<usize, Unread> {
         let start = RECORD_HEAD + loc.path_len as usize;
         let len = loc.len as usize;
@@ -803,8 +800,7 @@ impl Wanted<'_> {
                 && head[4..8] == loc.path_len.to_le_bytes()
                 && head[8..RECORD_HEAD] == self.key.0
                 && head[RECORD_HEAD..] == *self.file.path.as_bytes()
-                && read_all_at(file, &mut out[..len], loc.offset + start as u64).is_ok()
-                && zlib_rs::crc32::crc32(0, &out[..len]) == loc.crc;
+                && read_all_at(file, &mut out[..len], loc.offset + start as u64).is_ok();
             reader.return_scratch(head);
             if ok { Ok(len) } else { Err(Unread::Bad) }
         })

@@ -323,15 +323,7 @@ impl StreamLane {
 impl offload::Lane for StreamLane {
     fn run_one(&self) -> bool {
         if let Some(block) = self.jobs.pop() {
-            let output = block.output as *mut f32;
-            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.compute(block.input.as_deref(), output, block.gains);
-            }));
-            if ran.is_err() && !output.is_null() {
-                tracing::error!("audio DSP: a block panicked on its thread; it goes out silent");
-                // SAFETY: the title's output buffer holds one block of the stream.
-                unsafe { std::ptr::write_bytes(output, 0, (self.frames * self.channels) as usize) };
-            }
+            self.compute(block.input.as_deref(), block.output as *mut f32, block.gains);
             self.publish(block.ticket);
         }
         self.jobs.finish()

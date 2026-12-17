@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -49,7 +49,6 @@ const FACTORY: Guid = Guid::new(
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
-const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
@@ -242,10 +241,6 @@ struct File {
     /// back after each read. A synchronous handle runs one read at a time,
     /// so workers sharing `file` would wait for each other's reads.
     readers: Mutex<Vec<std::fs::File>>,
-    /// No more handles are opened: the host refused to reopen `file`.
-    /// Reads that find `readers` empty go through `file`, one at a time as
-    /// before.
-    no_readers: AtomicBool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
@@ -255,7 +250,7 @@ struct File {
 
 impl File {
     fn new(file: std::fs::File, id: Option<store::FileId>) -> Self {
-        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(false), id, len: OnceLock::new() }
+        File { file, readers: Mutex::new(Vec::new()), id, len: OnceLock::new() }
     }
 
     /// The file's length: asked of the host at the first read and kept. The
@@ -274,16 +269,12 @@ impl File {
         if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             return Some(reader);
         }
-        if self.no_readers.load(Ordering::Relaxed) {
-            return None;
-        }
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
         const GENERIC_READ: u32 = 0x8000_0000;
         // SAFETY: `file` is an open handle; the new one is ours alone.
         let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            self.no_readers.store(true, Ordering::Relaxed);
             return None;
         }
         // SAFETY: a handle we just opened and nobody else owns.
@@ -631,12 +622,7 @@ fn work(scheduler: &'static Scheduler, pace: Pace) {
         if pace == Pace::Raised && job.pressed != raised && set_priority(job.pressed) {
             raised = job.pressed;
         }
-        // A read or a landing that panics fails its request, as any failed
-        // read does (the title stops at it), and the worker goes on: the
-        // request's staging, its hold on a mip buffer and its place in the
-        // lanes are given back below as for any other.
-        let mut result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&job.request, job.into.as_ref())))
-            .unwrap_or_else(|_| Err(fail(&job.request, E_FAIL)));
+        let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -653,10 +639,7 @@ fn work(scheduler: &'static Scheduler, pace: Pace) {
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
         if let Some(into) = job.into.take() {
-            let ok = result.is_ok();
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| larp_gpu::mips::landed(into, ok))).is_err() && ok {
-                result = Err(fail(&job.request, E_FAIL));
-            }
+            larp_gpu::mips::landed(into, result.is_ok());
         }
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion.
