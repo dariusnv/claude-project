@@ -671,11 +671,13 @@ impl Module {
             if self.fold_simple_diamonds() {
                 self.merge_linear_blocks();
             }
-            self.add_zero_to_legacy_muls();
         }
         // After the rounds: what moved before a loop may be the value of a read above it.
         if passes & HOIST != 0 && self.hoist() && passes & (REUSE | FIXED) != 0 {
             self.merge(passes);
+        }
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 && passes & FOLD != 0 {
+            self.add_zero_to_legacy_muls();
         }
         if passes & DEAD != 0 {
             if passes & (HEAP_SIGN | TABLE_BASE) != 0 {
@@ -736,8 +738,13 @@ impl Module {
     /// `(0.0 - x) * -k` for a negative `k`. A zero or flushed `x` gives `+0.0`
     /// times a positive constant, `+0.0`; any other `x` is unchanged by the add
     /// (or exactly negated), so the product is `x * k`'s own, an underflow's
-    /// `-0.0` and NaNs included. One add, shared by the guards of `x` in a
-    /// block, for a compare and a select.
+    /// `-0.0` and NaNs included. One add, for a compare and a select, shared
+    /// by a run of guards of `x` in a block that nothing else reads `x` between
+    /// (the guards' own compares and multiplies by constants aside). An add
+    /// shared past such a read lives beside `x` from the first guard to the
+    /// last, one more register over that span: the hot ray-gathering program's
+    /// peak went 247 to 255 live values with one add per `x` and block. It
+    /// runs after the last merge, which would make the adds of a block one.
     fn add_zero_to_legacy_muls(&mut self) {
         let reached = self.reached();
         for b in (0..self.blocks.len()).filter(|&b| reached[b]) {
@@ -769,6 +776,18 @@ impl Module {
                         };
                         let k = if negative { self.f32((-kv).to_bits()) } else { k };
                         self.insts[i as usize].op = Op::Bin(Bin::Mul, z, k);
+                    }
+                } else if !zeroed.is_empty() {
+                    let guard_part = match self.insts[i as usize].op {
+                        Op::Cmp(pred::OEQ, l, r) => self.is_pos_zero_f32_const(l) || self.is_pos_zero_f32_const(r),
+                        Op::Bin(Bin::Mul, l, r) => self.float_k(l).is_some() || self.float_k(r).is_some(),
+                        _ => false,
+                    };
+                    if !guard_part {
+                        for_each_operand(&self.insts[i as usize].op, |v| {
+                            zeroed.remove(&(v, false));
+                            zeroed.remove(&(v, true));
+                        });
                     }
                 }
                 body.push(i);
