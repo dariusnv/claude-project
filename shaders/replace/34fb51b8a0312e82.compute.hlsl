@@ -24,6 +24,8 @@
 // chains; dxc's fast flags), and the history gathers are skipped where every tap is disoccluded.
 // The early clear zeroes the translucent target the packed-specular flag (tonemap constants +672) picks, as the
 // stores below do, not the one the diffuse pack flag picks (skuza-oss/vodka#4006).
+// Not the console's, on purpose (skuza-oss/vodka#3801): a pixel with no history of its own, or a young one, is
+// started from what is close by on the same surface (look_nearby), not from its one raw sample.
 
 #include "view_heap_layout.hlsli"
 cbuffer UserData : register(b0, space0)
@@ -119,6 +121,134 @@ float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
         dot(select(pos, gR, 0.0f), w),
         dot(select(pos, gG, 0.0f), w),
         dot(select(pos, gB, 0.0f), w));
+}
+
+// What is close by on the same surface, for a pixel that has just come into view. The title starts such a pixel
+// from its one raw sample and needs about eight frames to settle: a dark trail with bright specks behind a
+// player against a pale wall while the camera turns.
+// Taps on a disc round the pixel (16, and 8 for this frame's light alone) give
+// - the neighbours' converged light of the frame before (each found by its own motion vector), right where what
+//   was in the way stands still in the world, so the light there has not changed;
+// - the neighbours' raw light of this frame, which has no memory: for what a moving car or person uncovers, where
+//   borrowed light would lag behind as dark copies of its shadow.
+struct Nearby
+{
+    float3 diff;
+    float3 spec;
+    float3 half655;
+    float  weight;
+    float3 fresh;
+    float  freshWeight;
+    bool   still;   // something nearer stands close by, and none of it moves in the world
+};
+
+// The heap slots of the views look_nearby reads, and the previous frame's view-projection rows (cbPrevVP +416).
+struct NearbyViews
+{
+    uint depth, mv, mat, norm, curDiff, prevDepth, prevMeta, prevDiff, prevSpec, prevHalf;
+    float4 r0, r1, r2, r3;
+};
+
+float3 unpack_655(uint v)
+{
+    return float3((float)(v & 63u) * 0.0158730168f, (float)((v >> 6u) & 31u) * 0.0322580636f, (float)((v >> 11u) & 31u) * 0.0322580636f);
+}
+
+float3 decode_gbuf_normal(float3 rgb)
+{
+    uint3 b = uint3(255.0f * rgb);
+    uint v = b.x | (b.y << 8u) | (b.z << 16u);
+    return decode_oct(mad(0.000488400517f, float2(v & 4095u, (v >> 12u) & 4095u), -1.0f));
+}
+
+// The kind of surface the title keeps histories apart by.
+uint surface_class(uint matFlags)
+{
+    const uint id = matFlags & 7u;
+    return select((matFlags & 3u) == 1u, 1u, select(id == 2u, 2u, select((id == 3u) | ((matFlags & 64u) != 0u), 3u, 0u)));
+}
+
+Nearby look_nearby(uint2 pix, float4 screenParams, float3 pos, float3 N, float linearZ, uint surfaceClass,
+                   float4 cam8, float4 cam24, float3 cam40, float2 mvScale, float exposure, bool history, NearbyViews v)
+{
+    Texture2D<float4> depthTex     = ResourceDescriptorHeap[min(v.depth, NULL_VIEW_SLOT)];
+    Texture2D<float4> mvTex        = ResourceDescriptorHeap[min(v.mv, NULL_VIEW_SLOT)];
+    Texture2D<uint4>  gbufMatTex   = ResourceDescriptorHeap[min(v.mat, NULL_VIEW_SLOT)];
+    Texture2D<float4> gbufNormTex  = ResourceDescriptorHeap[min(v.norm, NULL_VIEW_SLOT)];
+    Texture2D<float4> curDiffTex   = ResourceDescriptorHeap[min(v.curDiff, NULL_VIEW_SLOT)];
+    Texture2D<float4> prevDepthTex = ResourceDescriptorHeap[min(v.prevDepth, NULL_VIEW_SLOT)];
+    Texture2D<float4> prevMetaTex  = ResourceDescriptorHeap[min(v.prevMeta, NULL_VIEW_SLOT)];
+    Texture2D<float4> prevDiffTex  = ResourceDescriptorHeap[min(v.prevDiff, NULL_VIEW_SLOT)];
+    Texture2D<float4> prevSpecTex  = ResourceDescriptorHeap[min(v.prevSpec, NULL_VIEW_SLOT)];
+    Texture2D<uint4>  prevHalfTex  = ResourceDescriptorHeap[min(v.prevHalf, NULL_VIEW_SLOT)];
+    Nearby o;
+    o.diff = 0.0f; o.spec = 0.0f; o.half655 = 0.0f; o.weight = 0.0f; o.fresh = 0.0f; o.freshWeight = 0.0f;
+    bool stands = false, moves = false;
+    const float radius = 0.026f * screenParams.x;
+    const int2 last = int2(screenParams.xy) - 1;
+    const float turn = 6.2831853f * frac(52.9829189f * frac(dot(float2(pix), float2(0.06711056f, 0.00583715f))));
+    const uint taps = history ? 16u : 8u;
+    const float share = history ? 0.0625f : 0.125f;
+    for (uint i = 0u; i < taps; ++i)
+    {
+        float r = sqrt(((float)i + 0.5f) * share);
+        float sn, cs;
+        sincos(turn + 2.39996323f * (float)i, sn, cs);
+        int2 q = int2(round(float2(pix) + radius * r * float2(cs, sn)));
+        if (any(q < 0) | any(q > last)) continue;
+        float dq = depthTex.Load(int3(q, 0)).x;
+        if (dq == 0.0f) continue;
+        float2 uvq = (float2(q) + 0.5f) * screenParams.zw;
+        float zq = cam8.x / ((cam8.y + 1.0f) - dq);
+        float2 ndcq = float2(mad(uvq.x, 2.0f, -1.0f), mad(uvq.y, -2.0f, 1.0f));
+        float3 posq = zq * float3(
+            mad(cam8.z,  ndcq.x, mad(cam8.w,  ndcq.y, cam24.x)),
+            mad(cam24.y, ndcq.x, mad(cam24.z, ndcq.y, cam24.w)),
+            mad(cam40.x, ndcq.x, mad(cam40.y, ndcq.y, cam40.z)));
+        bool same = abs(dot(posq - pos, N)) <= 0.012f * linearZ;
+        if (!same)
+        {
+            if (history & (zq < 0.97f * linearZ))
+            {
+                // In front: does it move in the world, or only with the camera?
+                float2 went = mad(mvScale, mvTex.SampleLevel(s0, uvq, 0.0f).xy, uvq);
+                float3 c = posq.x * v.r0.xyw + posq.y * v.r1.xyw + posq.z * v.r2.xyw + v.r3.xyw;
+                float2 stood = float2(mad(0.5f, c.x / c.z, 0.5f), mad(-0.5f, c.y / c.z, 0.5f));
+                // Behind the camera of the frame before, there is nothing to compare with: taken as moving.
+                if (!(c.z > 0.0f) || length(went - stood) > 0.002f) moves = true; else stands = true;
+            }
+            continue;
+        }
+        // Neither this frame's light nor the last one's from another kind of surface.
+        if (surface_class(gbufMatTex.Load(int3(q, 0)).y) != surfaceClass) continue;
+        float nd = dot(decode_gbuf_normal(gbufNormTex.Load(int3(q, 0)).xyz), N);
+        if (nd < 0.85f) continue;
+        float near = (1.15f - r) * nd * nd;
+        o.fresh += near * curDiffTex.Load(int3(q, 0)).xyz * exposure;
+        o.freshWeight += near;
+        if (!history) continue;
+        float2 prevq = mad(mvScale, mvTex.SampleLevel(s0, uvq, 0.0f).xy, uvq);
+        if (any(prevq <= 0.0f) | any(prevq >= 1.0f)) continue;
+        int3 pq = int3(min(int2(prevq * screenParams.xy), last), 0);
+        float pz = abs(prevDepthTex.Load(pq).x);
+        if ((pz == 0.0f) | (abs(pz - zq) > 0.05f * zq)) continue;
+        uint meta = asuint(prevMetaTex.Load(pq).x);
+        uint seen = meta & 15u;
+        if (((meta >> 6u) != surfaceClass) | (seen < 3u)) continue;
+        float w = (float)seen * near;
+        o.diff += w * prevDiffTex.Load(pq).xyz;
+        o.spec += w * prevSpecTex.Load(pq).xyz;
+        o.half655 += w * unpack_655(prevHalfTex.Load(int3(pq.xy >> 1, 0)).x);
+        o.weight += w;
+    }
+    if (o.weight > 0.0f)
+    {
+        float inv = 1.0f / o.weight;
+        o.diff *= inv; o.spec *= inv; o.half655 *= inv;
+    }
+    if (o.freshWeight > 0.0f) o.fresh /= o.freshWeight;
+    o.still = stands & !moves;
+    return o;
 }
 
 [WaveSize(32)]
@@ -235,9 +365,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     bool isMat1 = (matId2 == 1u);
     bool isMat2 = (matId3 == 2u);
     bool isMat1Or2 = isMat1 | isMat2;
-    uint surfaceClass = select(isMat1, 1u,
-        select(isMat2, 2u,
-        select((matId3 == 3u) | ((matFlags & 64u) != 0u), 3u, 0u)));
+    uint surfaceClass = surface_class(matFlags);
 
     // Reconstruct linear depth and view/world-relative position.
     float2 ndc = float2(mad(uv.x, 2.0f, -1.0f), mad(uv.y, -2.0f, 1.0f));
@@ -261,6 +389,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
     int    effHistCount = 1;
     float  negMaxPrevDepth = asfloat(0x80000000u);
     float  prevExp = 0.0f;
+    bool   noHistory = true;
+
+    NearbyViews nv;
+    nv.depth = table_word_at(t0Base, 2752u); nv.mv = table_word_at(t0Base, 2080u); nv.mat = table_word_at(t0Base, 1856u);
+    nv.norm = tab1_032.y; nv.curDiff = tab1_384.w; nv.prevDepth = tab1_032.x; nv.prevMeta = tab1_128.x;
+    nv.prevDiff = tab1_256.y; nv.prevSpec = tab1_128.y; nv.prevHalf = tab1_256.z;
+    nv.r0 = 0.0f; nv.r1 = 0.0f; nv.r2 = 0.0f; nv.r3 = 0.0f;
 
     bool reprojInBounds = (enableReproj != 0u) &
         (abs(mad(prevUV.x, 2.0f, -1.0f)) < 1.0f) &
@@ -351,6 +486,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float wSum = reprojW.x + reprojW.y + reprojW.z + reprojW.w;
         if (wSum > 0.0f)
         {
+            noHistory = false;
             float invWSum = 1.0f / wSum;
             reprojW *= invWSum;
 
@@ -419,10 +555,49 @@ void main(uint3 dtid : SV_DispatchThreadID)
             blendFactor = 1.0f - (1.0f / (float)clampedHist);
 
             // Perceptually compressed HDR temporal blend for diffuse GI.
+            float3 now = curDiff;
+            if (histCount <= 5)
+            {
+                // Young history: this frame's light averaged over the same surface, for fewer specks and no lag.
+                Nearby by = look_nearby(pix, screenParams, pos, N, linearZ, surfaceClass, cam8, cam24, cam40, mvScale, expCur.x, false, nv);
+                if (by.freshWeight > 1.0f) now = lerp(curDiff, by.fresh, 0.85f);
+            }
             float3 prevComp = select(prevDiff > 1.0f, sqrt(prevDiff), prevDiff);
-            float3 curComp  = select(curDiff  > 1.0f, sqrt(curDiff),  curDiff);
+            float3 curComp  = select(now > 1.0f, sqrt(now), now);
             float3 blended  = lerp(curComp, prevComp, blendFactor);
             diffOut = select(blended > 1.0f, blended * blended, blended);
+        }
+    }
+
+    // 5b. No history of its own.
+    float fillBlend = 0.0f;
+    float3 fillSpec = 0.0f;
+    float3 fillHalf = 0.0f;
+    if ((enableReproj != 0u) & noHistory)
+    {
+        uint cbPrevVPBase;
+        ByteAddressBuffer cbPrevVP = open_cbv_word(tab1_768.w, cbPrevVPBase);
+        nv.r0 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 416u, RAW_MAX_OFFSET)));
+        nv.r1 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 432u, RAW_MAX_OFFSET)));
+        nv.r2 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 448u, RAW_MAX_OFFSET)));
+        nv.r3 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 464u, RAW_MAX_OFFSET)));
+        Nearby by = look_nearby(pix, screenParams, pos, N, linearZ, surfaceClass, cam8, cam24, cam40, mvScale, expCur.x, true, nv);
+        if (by.freshWeight > 1.0f) diffOut = lerp(curDiff, by.fresh, 0.85f);
+        if (by.still & (by.weight > 4.0f))
+        {
+            // The converged light close by, as if nine frames had been seen here.
+            uint prevExpBase;
+            ByteAddressBuffer prevExpBuf = open_raw_word(table_word_at(t0Base, 1216u), prevExpBase);
+            prevExp = asfloat(prevExpBuf.Load(raw_off(prevExpBase, 0u)));
+            fillBlend = 0.9f;
+            float3 from = by.diff * prevExp;
+            float3 prevComp = select(from > 1.0f, sqrt(from), from);
+            float3 curComp  = select(diffOut > 1.0f, sqrt(diffOut), diffOut);
+            float3 blended  = lerp(curComp, prevComp, fillBlend);
+            diffOut = select(blended > 1.0f, blended * blended, blended);
+            fillSpec = by.spec * prevExp;
+            fillHalf = by.half655;
+            effHistCount = 9;
         }
     }
 
@@ -495,6 +670,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float3 prevSpec = weighted_gather_rgb(reprojW, gSpecR, gSpecG, gSpecB) * prevExp;
             float3 tmPrevSpec = tonemap_fwd(prevSpec, tonemapScale);
             tmSpec = lerp(tmSpec, tmPrevSpec, (blendFactor * specHistFactor) * viewAlign);
+        }
+        else if (fillBlend > 0.0f)
+        {
+            tmSpec = lerp(tmSpec, tonemap_fwd(fillSpec, tonemapScale), fillBlend);
         }
 
         float3 specFinal = tonemap_inv(tmSpec, tonemapScale) * expCur.y;
@@ -578,6 +757,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 saturate((float)((prev16 >> 11u) & 31u) * 0.0322580636f));
             c = lerp(c, p, blendFactor);
         }
+        c = lerp(c, fillHalf, fillBlend);
 
         uint p0 = (uint)(63.0f * saturate(c.x));
         uint p1 = (uint)(31.0f * saturate(c.y));
