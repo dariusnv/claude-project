@@ -14255,16 +14255,17 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        let raw = self.half_src(inst, k)?;
-        let mut h = self.i32_to_half(raw);
+        // The modifiers on the half's sign bit, as the console applies them (a NaN's sign too).
+        let mut raw = self.half_src(inst, k)?;
         if v.abs >> k & 1 != 0 {
-            h = self.unary_f16(6, h);
+            let m = self.s.m.i32(0x7FFF);
+            raw = self.s.m.bin(self.cur, Bin::And, raw, m);
         }
         if v.neg >> k & 1 != 0 {
-            let neg_zero = self.s.m.f16(0x8000);
-            h = self.s.m.bin(self.cur, Bin::Sub, neg_zero, h);
+            let sign = self.s.m.i32(0x8000);
+            raw = self.s.m.bin(self.cur, Bin::Xor, raw, sign);
         }
-        Ok(h)
+        Ok(self.i32_to_half(raw))
     }
 
     /// An f16 source as an f32 (exact), with its abs/neg modifiers.
@@ -14408,6 +14409,19 @@ impl<'a> Lower<'a> {
                 _ => Bin::Mul,
             };
             let r = self.s.m.bin(c, op, a, b);
+            return half_result(self, r);
+        }
+        // Exact in f16: no widening and no narrowing.
+        if native_f16 && matches!(name, "v_max_f16" | "v_min_f16" | "v_trunc_f16") {
+            let a = self.half_f16_src(inst, 0)?;
+            let r = if name == "v_trunc_f16" {
+                self.unary_f16(29, a)
+            } else {
+                let b = self.half_f16_src(inst, 1)?;
+                let f16t = self.s.m.half();
+                let op = if name == "v_max_f16" { 35 } else { 36 };
+                self.s.op(c, "binary.f16", Attr::ReadNone, f16t, op, &[a, b])
+            };
             return half_result(self, r);
         }
         if matches!(name, "v_max_f16" | "v_min_f16") {
