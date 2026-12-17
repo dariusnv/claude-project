@@ -318,6 +318,9 @@ pub(crate) struct Module {
     /// Whether the module is a pixel program (helper lanes: `opt::bounded_loops` proves no
     /// first-lane loop bound there).
     pub(crate) pixel: bool,
+    /// The thread group's size, if the program has one (`opt::ranges` bounds the thread's
+    /// index in the group by it).
+    pub(crate) threads: Option<[u32; 3]>,
 }
 
 impl Module {

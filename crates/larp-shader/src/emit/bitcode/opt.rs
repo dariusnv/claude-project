@@ -91,6 +91,7 @@ mod bitcode_passes;
 mod bounded_loops;
 mod flow;
 mod guarded_facts;
+mod ranges;
 mod table;
 
 use super::{
@@ -659,6 +660,10 @@ impl Module {
             // Loops whose own exit comes before the iteration limit lose its counter
             // ([`bounded_loops`]); the rounds and `drop_dead` take what is left of it.
             if self.strip_bounded_loop_guards() {
+                self.rounds(passes);
+            }
+            // Compares and clamps the values' ranges decide ([`ranges`]).
+            if self.fold_ranges() {
                 self.rounds(passes);
             }
         }
