@@ -305,13 +305,15 @@ void main(uint3 id : SV_DispatchThreadID)
 
     float3 s = specular_in.Load(at).rgb;
     // No geometry wrote this pixel (the sky, the far background): no surface to describe. A mid grey
-    // albedo, no specular reflectance and a zero normal and roughness, not what decoding zeros gives.
+    // albedo, no specular reflectance, a zero normal and roughness and the largest hit distance a
+    // half float holds, not what decoding zeros gives: NVIDIA's defaults for sky pixels (DLSS-RR
+    // Integration Guide, August 2026, 3.4.1 to 3.4.4 and 3.4.9).
     if ((flags & UNWRITTEN_NEUTRAL) != 0u && !any(a.rgb) && !any(g) && !any(s))
     {
         diffuse_out[id.xy] = float4(0.5, 0.5, 0.5, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
-        hit_out[id.xy] = HIT_FAR;
+        hit_out[id.xy] = 65504.0;
         if ((flags & SPEC_MOTION) != 0u)
             spec_motion_out[id.xy] = specular_motion(id.xy, 0.0, float3(0.0, 0.0, 0.0), 1.0, 0.0, 0.0);
         return;
