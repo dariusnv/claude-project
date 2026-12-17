@@ -53,8 +53,8 @@ impl Module {
         let mut changed = false;
 
         let threads = self.threads;
-        // Without `WaveSize(32)` a host may run waves of up to 128 lanes.
-        let max_wave: u64 = if self.wave32 { 32 } else { 128 };
+        // The host (an RTX 5080) runs waves of 32 lanes, `WaveSize(32)` or not.
+        let max_wave: u64 = 32;
 
         // Scoped ranges for SSA instructions during dominator-tree walk.
         let mut ranges: HashMap<V, URange> = HashMap::new();

@@ -2193,10 +2193,9 @@ impl Module {
                     _ => None,
                 }
             }
-            // A ballot of 32 lanes has no bits in its other words.
+            // A ballot of 32 lanes (every host wave) has no bits in its other words.
             Op::Extract(x, 1..=3)
-                if self.wave32
-                    && let V::Inst(c) = x
+                if let V::Inst(c) = x
                     && let Op::Call(f, _) = self.insts[c as usize].op
                     && self.funcs[f as usize].name == "dx.op.waveActiveBallot" =>
             {

@@ -793,16 +793,6 @@ impl Shader {
             let i32t = self.t.i32;
             let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
             v
-        } else if sampler {
-            // A sampler heap has at most 2,048 samplers on any host: an
-            // index past that (a number read from memory the host has not
-            // got yet) stays inside the largest heap there is.
-            // shortcut: not the bound heap's own count, which a title
-            // heap smaller than 2,048 would need.
-            let last = self.m.i32(2047);
-            let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
-            v
         } else {
             index
         };
@@ -920,7 +910,6 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            self.m.wave32 = self.wave_size == Some(32);
             self.m.pixel = self.pixel;
             self.m.threads = self.threads;
             self.m.optimise(passes);

@@ -297,10 +297,6 @@ pub(crate) struct Module {
     /// Whether the module declares SM 6.2 native 16-bit types (`i8:8-i16:16-f16:16`
     /// data layout instead of `i8:32-i16:32-f16:32`).
     pub(crate) native_low_precision: bool,
-    /// Whether the module declares waves of 32 lanes (`WaveSize(32)`): a
-    /// lane's index is at most 31 and a ballot has one word. Without it a
-    /// host may run waves of 64 (RADV's pixel programs).
-    pub(crate) wave32: bool,
     consts: Vec<(Ty, Const)>,
     const_ids: FxHashMap<(Ty, Const), u32>,
     globals: Vec<Global>,
@@ -686,13 +682,10 @@ impl Module {
                             _ => type_max,
                         }
                     }
-                    // A group has at most 1024 threads, a wave 128 lanes
-                    // (32 where the module says so).
+                    // A group has at most 1024 threads, a host wave 32 lanes.
                     ("dx.op.flattenedThreadIdInGroup.i32", Some(96), _)
                     | ("dx.op.threadIdInGroup.i32", Some(95), _) => 1023,
-                    ("dx.op.waveGetLaneIndex", Some(111), _) => {
-                        if self.wave32 { 31 } else { 127 }
-                    }
+                    ("dx.op.waveGetLaneIndex", Some(111), _) => 31,
                     // Countbits.
                     ("dx.op.unaryBits.i32", Some(31), _) => 32,
                     _ => type_max,

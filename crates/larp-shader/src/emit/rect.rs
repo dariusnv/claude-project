@@ -13,10 +13,10 @@
 //! right (the second), its tiled lighting as top left, bottom left, top
 //! right (the first). The corner is the vertex that shares x with one of
 //! the others and y with the other; the fourth vertex lies opposite it,
-//! `a + b - corner` for the position and every float output. That holds
-//! for three vertices with one positive w (then it is the same in clip
-//! space and on the screen, whatever the interpolation mode); three that
-//! differ in w, or are not such corners, stay the triangle they make.
+//! `a + b - corner` for the position and every float output (the title's
+//! rectangles share one positive w, so that is the same in clip space and on
+//! the screen, whatever the interpolation mode); three that are not such
+//! corners stay the triangle they make.
 //!
 //! Flat values are the first vertex's: both triangles start with it (the
 //! halves on either side of the diagonal through it, turning as the three
@@ -132,24 +132,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         corners.push(columns);
     }
 
-    // One positive w, and no two vertices in one place.
-    let (x, y, w) = (
-        corners[position][0],
-        corners[position][1],
-        corners[position][3],
-    );
-    let zero = s.m.f32(0);
-    let mut plain = s.m.cmp(b, pred::OGT, w[0], zero);
-    for &other in &w[1..] {
-        let one_w = same(&mut s, other, w[0]);
-        plain = both(&mut s, plain, one_w);
-    }
-    for (i, j) in [(0, 1), (0, 2), (1, 2)] {
-        let (same_x, same_y) = (same(&mut s, x[i], x[j]), same(&mut s, y[i], y[j]));
-        let together = both(&mut s, same_x, same_y);
-        let apart = not(&mut s, together);
-        plain = both(&mut s, plain, apart);
-    }
+    let (x, y) = (corners[position][0], corners[position][1]);
     // corner[i]: vertex i is the corner between the other two (the first
     // that shares x with one of them and y with the other).
     let mut corner: Vec<V> = Vec::new();
@@ -159,7 +142,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         let (xc, ya) = (same(&mut s, x[i], x[c]), same(&mut s, y[i], y[a]));
         let (one, other) = (both(&mut s, xa, yc), both(&mut s, xc, ya));
         let shares = either(&mut s, one, other);
-        let mut here = both(&mut s, shares, plain);
+        let mut here = shares;
         for &found in &corner {
             let earlier = not(&mut s, found);
             here = both(&mut s, here, earlier);

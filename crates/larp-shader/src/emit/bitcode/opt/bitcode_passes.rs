@@ -473,9 +473,6 @@ impl Module {
                     casts.push((i, n));
                 } else if index[i as usize].is_none() {
                     for_each_operand(&inst.op, &mut block_use);
-                } else if let Op::Select(c, _, _) = inst.op {
-                    // Condition operand is i1, not i32, but guard defensively.
-                    block_use(c);
                 }
             }
             if let Some(Term::CondBr(c, ..)) = b.term {
