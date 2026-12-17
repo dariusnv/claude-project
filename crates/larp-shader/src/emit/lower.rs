@@ -6297,7 +6297,18 @@ impl<'a> Lower<'a> {
         } else {
             r
         };
-        Ok(if float { self.as_int(r) } else { r })
+        let r = if float { self.as_int(r) } else { r };
+        // A pixel program's helper lane takes the reduction over itself alone (its own masked
+        // operand), as [`Self::helper_reads_own`] gives it its own value at a lane read. The
+        // console runs the section in every lane of whole-quad mode, helpers included, and
+        // every lane gets the result; the host's wave operations leave helper lanes out. The
+        // compiler's "next distinct value" loop (the wave's least value, the lanes holding it
+        // advance, out when the least is the identity) then never ends in a helper lane left
+        // alone in it: its result is neither its own value nor the identity. That was the
+        // clustered-light walk of the two PS_MapFires programs (`4af5fbd951bb410a`,
+        // `ed4cf75b1a86f1ea`) in every partly covered quad, to the loop limit. A live lane's
+        // result stays what it was.
+        Ok(if prefix.is_none() { self.helper_reads_own(x, r) } else { r })
     }
 
     /// `WaveActiveSum` of 64-bit floats (`f64(lo, hi)` in active lanes, `+0.0` elsewhere),
@@ -14004,6 +14015,9 @@ impl<'a> Lower<'a> {
                     return int(self, r);
                 }
                 let r = self.read_lane(a, lane);
+                // (PS_MapFires, `ed4cf75b1a86f1ea`: a helper lane takes its light list's first
+                // entry from its own first-lane read and the end from a lane read of that value)
+                let r = self.helper_reads_own(a, r);
                 int(self, r)
             }
             "v_writelane_b32" => {
