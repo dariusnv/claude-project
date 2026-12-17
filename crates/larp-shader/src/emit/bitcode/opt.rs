@@ -96,6 +96,7 @@ mod bitcode_passes;
 mod bounded_loops;
 mod flow;
 mod guarded_facts;
+mod lanes;
 mod ranges;
 mod table;
 
@@ -679,6 +680,11 @@ impl Module {
         }
         // After the rounds: what moved before a loop may be the value of a read above it.
         if passes & HOIST != 0 && self.hoist() && passes & (REUSE | FIXED) != 0 {
+            self.merge(passes);
+        }
+        // Reads of a fixed lane across blocks ([`lanes`]); what was made of a read removed is
+        // then made again of the one kept, which the merge takes.
+        if passes & REUSE != 0 && self.dedup_lane_reads() {
             self.merge(passes);
         }
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 && passes & FOLD != 0 {
