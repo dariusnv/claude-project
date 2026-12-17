@@ -1168,9 +1168,7 @@ fn stream_pipeline<S>(
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
-    let device = host()
-        .and_then(|h| h.device10())
-        .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_NOINTERFACE))?;
+    let device = &host().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_NOINTERFACE))?.device10;
     super::blobs::pipeline(
         name,
         kind,

@@ -2912,7 +2912,7 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static 
         }
     });
     let host = host();
-    let Some((host, texture, alpha)) = host.and_then(|h| Some((h, h.neutral.as_ref()?, alpha?))) else {
+    let Some((host, texture, alpha)) = host.and_then(|h| Some((h, &h.neutral, alpha?))) else {
         null_for(view, at);
         return None;
     };

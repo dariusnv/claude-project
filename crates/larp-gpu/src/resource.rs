@@ -1936,7 +1936,7 @@ fn host_texture(
         let (texture, bytes) = crate::texheap::texture(host, (&raw const d).cast(), state)?;
         return Some((texture, Box::default(), Some(bytes)));
     };
-    let device = host.device10()?;
+    let device = &host.device10;
     let casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
     // SAFETY: the description has the host layout (checked size, same
     // fields).

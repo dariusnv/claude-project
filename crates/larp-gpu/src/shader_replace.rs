@@ -270,15 +270,11 @@ fn folder() -> Result<PathBuf, String> {
 /// Where the replacements' folder is looked for, in order, from the
 /// executable's folder `at`: beside the executable (a distribution's
 /// layout), then the build tree's `target\shader-replace`, which `build.rs`
-/// writes: one level up from `target\<profile>\` (a plain `cargo build`,
-/// as the README builds) and two levels up from `target\<target>\<profile>\`
-/// (a build with `--target`). `build.rs` writes only `target\shader-replace`,
-/// so the folder one level up is tried only when it is `target`: under
-/// `--target` it is `target\<target>`, and a stale `shader-replace` left
-/// there must not win over the real one.
+/// writes, one level up from `target\<profile>\` (a plain `cargo build`),
+/// tried only when that folder is `target`.
 fn candidates(at: &Path) -> Vec<PathBuf> {
     let up = at.parent().filter(|d| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("target")));
-    [Some(at), up, at.parent().and_then(Path::parent)]
+    [Some(at), up]
         .into_iter()
         .flatten()
         .map(|d| d.join("shader-replace"))

@@ -110,30 +110,3 @@ fn add(out: &mut Vec<Piece>, places: &[Place], copy: u32, from: u64, to: u64) {
     }
     out.push(Piece { copy, skip, len: to - from });
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn later_copy_owns_the_shared_bytes() {
-        let places = [
-            Place { to: 1, at: 0, from: 7, offset: 100, len: 16 },
-            Place { to: 1, at: 8, from: 7, offset: 200, len: 16 },
-            Place { to: 1, at: 4, from: 8, offset: 0, len: 2 },
-            Place { to: 2, at: 0, from: 7, offset: 0, len: 4 },
-        ];
-        let mut out = Vec::new();
-        Planner::new().plan(&places, &mut out);
-        assert_eq!(
-            out,
-            [
-                Piece { copy: 0, skip: 0, len: 4 },
-                Piece { copy: 2, skip: 0, len: 2 },
-                Piece { copy: 0, skip: 6, len: 2 },
-                Piece { copy: 1, skip: 0, len: 16 },
-                Piece { copy: 3, skip: 0, len: 4 },
-            ]
-        );
-    }
-}

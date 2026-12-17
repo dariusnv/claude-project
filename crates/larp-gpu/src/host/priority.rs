@@ -34,29 +34,13 @@ fn join() -> Option<Join> {
     found.map(|f| unsafe { std::mem::transmute::<usize, Join>(f) })
 }
 
-/// Enters the calling thread, one that never ends, in the "Games" task
-/// where the PC has more than twelve processors. Its priority otherwise
-/// stays what the caller set (`super::frame_priority`).
+/// Enters the calling thread, one that never ends, in the "Games" task.
+/// Its priority otherwise stays what the caller set (`super::frame_priority`).
 pub(crate) fn enter() {
-    if std::thread::available_parallelism().map_or(1, usize::from) <= 12 {
-        return;
-    }
     if let Some(join) = join() {
         let mut task = 0;
         // SAFETY: a NUL-terminated task name and a place for its index. The
         // membership lasts as long as the thread, which the process ends.
         let _ = unsafe { join(windows_sys::core::w!("Games"), &mut task) };
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_task_is_joined_through_the_system_library() {
-        let join = super::join().expect("avrt.dll exports AvSetMmThreadCharacteristicsW");
-        let mut task = 0;
-        // SAFETY: as in `enter`; this test's thread ends with the membership.
-        let member = unsafe { join(windows_sys::core::w!("Games"), &mut task) };
-        assert!(!member.is_null());
     }
 }

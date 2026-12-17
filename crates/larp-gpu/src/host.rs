@@ -135,9 +135,11 @@ pub(crate) struct Host {
     adapter: Option<IDXGIAdapter3>,
     /// A 1x1 mid-grey texture of alpha 0 in the shader-read state, made with
     /// the device: what a plain 2D texture slot with no texture to show yet
-    /// reads (`crate::descriptor::host` `neutral_for`). None if it could
-    /// not be made: such slots read null.
-    pub(crate) neutral: Option<ID3D12Resource>,
+    /// reads (`crate::descriptor::host` `neutral_for`).
+    pub(crate) neutral: ID3D12Resource,
+    /// The device as `ID3D12Device10`, whose creation calls take a
+    /// resource's first layout (`crate::resource` `host_texture`).
+    pub(crate) device10: ID3D12Device10,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1358,7 +1360,8 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter)));
-        let neutral = make_neutral_texture(&device, &queue).ok();
+        let neutral = make_neutral_texture(&device, &queue)?;
+        let device10 = device.cast()?;
         Ok(Host {
             device,
             queues: [queue, compute],
@@ -1378,6 +1381,7 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             adapter,
             neutral,
+            device10,
         })
     }
 }
@@ -5251,13 +5255,6 @@ fn hand_back(back: &[Declared]) {
 }
 
 impl Host {
-    /// The host device as `ID3D12Device10`, whose creation calls take a
-    /// texture's first layout (`crate::resource` `host_texture`).
-    pub(crate) fn device10(&self) -> Option<&'static ID3D12Device10> {
-        static DEVICE: OnceLock<Option<ID3D12Device10>> = OnceLock::new();
-        DEVICE.get_or_init(|| self.device.cast().ok()).as_ref()
-    }
-
     /// A new list, open for recording on one of this thread's allocators.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
         self.make_list(true)
@@ -11226,7 +11223,7 @@ impl Host {
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
     ) -> Option<ID3D12Resource> {
-        let device = self.device10()?;
+        let device = &self.device10;
         let desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
