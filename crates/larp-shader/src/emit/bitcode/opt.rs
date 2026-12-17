@@ -87,6 +87,7 @@
 
 use std::hash::{Hash, Hasher};
 
+mod bitcode_passes;
 mod flow;
 mod guarded_facts;
 mod table;
@@ -643,6 +644,17 @@ impl Module {
         // the folds.
         if passes & FLAT != 0 && self.flow() {
             self.rounds(passes);
+        }
+        // Selects whose other arm no use can see, and joins of float bits kept as floats
+        // ([`bitcode_passes`]): what they leave goes round once more.
+        if passes & (FOLD | DEAD) == (FOLD | DEAD) && !self.blocks.is_empty() {
+            self.drop_dead_insts();
+            let mut post = self.remove_guarded_selects();
+            post |= self.retype_float_joins();
+            post |= self.retype_half_joins();
+            if post {
+                self.rounds(passes);
+            }
         }
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 && passes & FOLD != 0 {
             if self.fold_simple_diamonds() {
@@ -3788,6 +3800,13 @@ impl Module {
                     changed = true;
                     continue;
                 }
+                if passes & FOLD != 0
+                    && let Some(v) = self.simplify_integer(i, &mut changed)
+                {
+                    repl[i as usize] = Some(v);
+                    changed = true;
+                    continue;
+                }
                 let class = self.class(&effects, i);
                 let unchanging = match class {
                     Effect::Pure => passes & REUSE != 0,
@@ -5193,6 +5212,15 @@ impl Module {
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
     pub(super) fn drop_dead(&mut self) {
+        self.drop_dead_insts();
+        self.drop_unused_functions();
+        self.drop_unused_tables();
+    }
+
+    /// The instructions of [`Self::drop_dead`] alone: the functions and tables stay as they
+    /// are, so instructions left out of every block keep naming theirs (for passes that
+    /// still go round).
+    fn drop_dead_insts(&mut self) {
         let effects = self.effects();
         let reached = self.reached();
         let live = self.alive(&effects, &reached);
@@ -5205,8 +5233,6 @@ impl Module {
                 blk.phis.clear();
             }
         }
-        self.drop_unused_functions();
-        self.drop_unused_tables();
     }
 
     /// Per instruction, whether [`Self::drop_dead`] keeps it.
