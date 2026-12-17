@@ -154,7 +154,47 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+static RETIRED: Mutex<Retirements<Retired>> = Mutex::new(Retirements::new());
+
+/// Objects by the submission count they wait for, so a bury takes only the
+/// entries that are due (in count order, and in arrival order within one)
+/// instead of walking the whole list under its lock. Objects wait many
+/// submissions, so the lists are long. From TrustNo1/Darner@497e8ac6
+/// (`host/retirement.rs`), a port of its upstream 23a4cd0b0 (#274) by MystifiedSky
+/// (GPL-3.0-or-later).
+struct Retirements<T> {
+    waiting: std::collections::BTreeMap<u64, Vec<T>>,
+}
+
+impl<T> Retirements<T> {
+    const fn new() -> Self {
+        Self { waiting: std::collections::BTreeMap::new() }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.waiting.is_empty()
+    }
+
+    fn push(&mut self, at: u64, object: T) {
+        self.waiting.entry(at).or_default().push(object);
+    }
+
+    fn extend(&mut self, at: u64, objects: impl IntoIterator<Item = T>) {
+        self.waiting.entry(at).or_default().extend(objects);
+    }
+
+    /// The objects waiting for `finished` or earlier, left to drop after
+    /// the lock is given back.
+    fn take_due(&mut self, finished: u64) -> Vec<T> {
+        let mut due = Vec::new();
+        while let Some(first) = self.waiting.first_entry()
+            && *first.key() <= finished
+        {
+            due.extend(first.remove());
+        }
+        due
+    }
+}
 /// Count of objects currently stored in [`RETIRED`] and [`RETIRED_RELEASE`],
 /// updated under their mutexes so [`retired_waiting`] can return `0` lock-free
 /// when truly idle.
@@ -436,7 +476,7 @@ fn stamp_ready_retirements(
                 ready_retired
             } else {
                 let count = ready_retired.len();
-                retired.extend(ready_retired.into_iter().map(|obj| (stamp, obj)));
+                retired.extend(stamp, ready_retired);
                 RETIRED_QUEUED.fetch_add(count, Ordering::SeqCst);
                 Vec::new()
             }
@@ -450,7 +490,7 @@ fn stamp_ready_retirements(
                 ready_release
             } else {
                 let count = ready_release.len();
-                retired.extend(ready_release.into_iter().map(|(_, bytes, obj)| (stamp, bytes, obj)));
+                retired.extend(stamp, ready_release.into_iter().map(|(_, bytes, obj)| (stamp, bytes, obj)));
                 RETIRED_QUEUED.fetch_add(count, Ordering::SeqCst);
                 Vec::new()
             }
@@ -1030,7 +1070,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         object,
         &RETIRED,
         |win, token, object| win.pending_retired.push((token, Retired(Box::new(object)))),
-        |started, object| (started, Retired(Box::new(object))),
+        |_, object| Retired(Box::new(object)),
     );
 }
 
@@ -1040,7 +1080,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
 /// the last started, unless it finished meanwhile.
 fn retire_into<T, E>(
     object: T,
-    list: &Mutex<Vec<E>>,
+    list: &Mutex<Retirements<E>>,
     pend: impl FnOnce(&mut SubmitWindow, u64, T),
     entry: impl FnOnce(u64, T) -> E,
 ) {
@@ -1066,7 +1106,7 @@ fn retire_into<T, E>(
         if started <= FINISHED.load(Ordering::SeqCst) {
             Some(object)
         } else {
-            retired.push(entry(started, object));
+            retired.push(started, entry(started, object));
             RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
             None
         }
@@ -1080,7 +1120,7 @@ fn retire_into<T, E>(
 /// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
 /// never completion side effects such as `rt::Remake`.
 type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
-static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
+static RETIRED_RELEASE: Mutex<Retirements<ReleaseEntry>> = Mutex::new(Retirements::new());
 /// Approximate upload bytes currently queued in `larp-reaper`; batches that
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1146,12 +1186,12 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
-    let done: Vec<(u64, Retired)> = {
+    let done: Vec<Retired> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
             Vec::new()
         } else {
-            let done: Vec<_> = retired.extract_if(.., |(at, _)| *at <= finished).collect();
+            let done = retired.take_due(finished);
             if !done.is_empty() {
                 RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
             }
@@ -1164,7 +1204,7 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             return;
         }
-        let done: Vec<_> = retired.extract_if(.., |(at, ..)| *at <= finished).collect();
+        let done = retired.take_due(finished);
         if !done.is_empty() {
             RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
         }
