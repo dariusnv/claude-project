@@ -23,9 +23,11 @@
 //!   is set ([`bind_part`]); at the call where its part ends, a part jumps
 //!   to the function's end. Each lights' part records with a viewport of
 //!   its own ([`own_viewport`]).
-//! - The third lights' part waits at its history call for the second to
-//!   pass its marker, the fourth waits for that before it starts, and the
-//!   water's second part waits for the first to start; the title's own record keeps the wait on what the phase draws.
+//! - The second lights' part starts once the first is at its end, the
+//!   third waits at its history call for the second to pass its marker,
+//!   the fourth waits for that before it starts, and the water's second
+//!   part waits for the first to start; the title's own record keeps the
+//!   wait on what the phase draws.
 //! - The added records never go back to the title's pool ([`free_phase`]).
 //!
 //! Every replaced call is compared with the call the build has before it
@@ -179,13 +181,15 @@ static EXTRAS_USED: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 struct Flags {
     /// The water's first part has started.
     water_ready: bool,
+    /// The lights' first part is at its end (`0x15B5120`), or done.
+    a1_done: bool,
     /// The lights' second part is past its marker, or done.
     past_46: bool,
 }
 
 // Taken after the title's queue lock where both are held; no call into the
 // title is made with it.
-static FLAGS: Mutex<Flags> = Mutex::new(Flags { water_ready: false, past_46: false });
+static FLAGS: Mutex<Flags> = Mutex::new(Flags { water_ready: false, a1_done: false, past_46: false });
 static READY: Condvar = Condvar::new();
 
 thread_local! {
@@ -238,6 +242,7 @@ pub fn estimate(part: Part) -> Option<(usize, u32)> {
 pub fn waits(part: Part) -> bool {
     match part {
         Part::WaterB => !flags().water_ready,
+        Part::A2 => !flags().a1_done,
         Part::C => !flags().past_46,
         _ => false,
     }
@@ -246,6 +251,7 @@ pub fn waits(part: Part) -> bool {
 fn signal(producer: Part) {
     let mut f = flags();
     match producer {
+        Part::A1 => f.a1_done = true,
         Part::A2 => f.past_46 = true,
         Part::WaterA => f.water_ready = true,
         _ => return,
@@ -256,6 +262,7 @@ fn signal(producer: Part) {
 fn wait_for(producer: Part) {
     let mut f = flags();
     while match producer {
+        Part::A1 => !f.a1_done,
         Part::A2 => !f.past_46,
         Part::WaterA => !f.water_ready,
         _ => false,
@@ -347,6 +354,7 @@ fn publish(frame: Frame) {
     {
         let mut f = flags();
         f.water_ready = frame.water_ready;
+        f.a1_done = false;
         f.past_46 = false;
     }
     LIGHTING.store(frame.lighting, Ordering::Release);
@@ -419,12 +427,16 @@ pub struct Entered {
 /// thread's part is set, the water's second part waits for the first, and
 /// the lights' fourth for the second to be past its marker: the second's
 /// `0x35D89F0` (at `0x15B57F2`) reads `title+0x8D422A0`, which the
-/// fourth's `0x142A430` writes.
+/// fourth's `0x142A430` writes. The lights' second waits for the first to
+/// be at its end: the four parts split the recording, not only the lists,
+/// and what the second sets for its thread and records next follows the
+/// first's depth copy and render target unlock (`0x15B511B`).
 pub fn enter(phase: usize) -> Entered {
     let part = part_of(phase);
     match part {
         Part::WaterA => signal(Part::WaterA),
         Part::WaterB => wait_for(Part::WaterA),
+        Part::A2 => wait_for(Part::A1),
         Part::C => wait_for(Part::A2),
         _ => {}
     }
@@ -434,9 +446,10 @@ pub fn enter(phase: usize) -> Entered {
 /// After that call.
 pub fn leave(entered: Entered) {
     PART.set(entered.previous);
-    // A second part that returned before its marker lets the third go too.
-    if entered.part == Part::A2 {
-        signal(Part::A2);
+    // A part that returned before the call its waiter waits on lets that
+    // one go too.
+    if matches!(entered.part, Part::A1 | Part::A2) {
+        signal(entered.part);
     }
 }
 
@@ -728,6 +741,10 @@ extern "C" fn route(site: usize, object: usize) -> usize {
     let Some(target) = redirect(boundary, part) else {
         return 0;
     };
+    if part == Part::A1 {
+        // The first part's end: the second records on from here.
+        signal(Part::A1);
+    }
     let base = image();
     if matches!(boundary, Boundary::LightBegin | Boundary::WaterBegin) {
         // SAFETY: the function's prologue has run on this thread, and the thunk passes its rdi.
