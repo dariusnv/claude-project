@@ -1489,16 +1489,40 @@ fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3
     type Roots = HashMap<usize, HashMap<Vec<u8>, SharedRoot>>;
     static ROOTS: LazyLock<RwLock<Roots>> = LazyLock::new(Default::default);
     let raw = device.as_raw() as usize;
-    if let Some(root) = ROOTS.read().unwrap_or_else(|e| e.into_inner()).get(&raw).and_then(|roots| roots.get(bytes)) {
-        return Ok(root.0.clone());
+    {
+        let roots = ROOTS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(root) = roots.get(&raw).and_then(|roots| roots.get(bytes)) {
+            return Ok(root.0.clone());
+        }
+        if !roots.contains_key(&raw) {
+            drop(roots);
+            // The device's first: those earlier runs made, in the order
+            // they made them (`super::roots`), before any other, under the
+            // lock so that no other is made meanwhile.
+            let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
+            if !roots.contains_key(&raw) {
+                let listed = super::roots::listed(device).into_iter().map(|(k, v)| (k, SharedRoot(v))).collect();
+                roots.insert(raw, listed);
+            }
+            if let Some(root) = roots[&raw].get(bytes) {
+                return Ok(root.0.clone());
+            }
+        }
     }
     // Made outside the lock: the driver may take a while.
     // SAFETY: `bytes` is a whole serialized root signature.
     let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes)? };
     let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
     // Another thread may have made the same one meanwhile: every caller
-    // takes the one kept first.
-    let kept = roots.entry(raw).or_default().entry(bytes.to_vec()).or_insert(SharedRoot(made));
-    Ok(kept.0.clone())
+    // takes the one kept first, and the first lists it.
+    match roots.entry(raw).or_default().entry(bytes.to_vec()) {
+        std::collections::hash_map::Entry::Occupied(kept) => Ok(kept.get().0.clone()),
+        std::collections::hash_map::Entry::Vacant(new) => {
+            new.insert(SharedRoot(made.clone()));
+            drop(roots);
+            super::roots::append(bytes);
+            Ok(made)
+        }
+    }
 }
 

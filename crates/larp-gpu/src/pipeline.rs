@@ -764,6 +764,7 @@ pub(crate) mod host;
 mod make;
 mod manifest;
 mod replacement_retry;
+mod roots;
 
 /// Whether a pipeline contains any shader in the dependent culling chain.
 pub(crate) fn requires_cull_wait(shaders: &[Arc<Shader>]) -> bool {
