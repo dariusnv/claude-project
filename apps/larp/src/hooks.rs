@@ -1460,8 +1460,15 @@ extern "system" fn rings_created(settings: u64, a: u64, b: u64) -> u64 {
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(RINGS_CREATE.load(Ordering::Acquire)) };
     let result = original(settings, a, b);
-    RINGS_MADE.store(true, Ordering::Release);
+    rings_made();
     result
+}
+
+/// The title's descriptor rings are made: binds that wait for them go on.
+/// Also called by the record pools' detour of the same function
+/// (`crate::record_pools`), which then stands in for ours.
+pub fn rings_made() {
+    RINGS_MADE.store(true, Ordering::Release);
 }
 
 /// A block's first bind in a frame rewrites its table into the descriptor
@@ -1525,6 +1532,12 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
     let Some(rings) = tables.rings else {
         return;
     };
+    // The record pools detour the same function first (`desc_rings_create`
+    // is their `frameheap_layout_init`) and tell us when it has run.
+    if crate::record_pools::layout_hooked() {
+        RINGS_HOOKED.store(true, Ordering::Release);
+        return;
+    }
     // SAFETY: as above.
     match unsafe { larp_loader::detour(base + rings.rva, rings.entry, rings.rip_relative, rings_created as *const () as usize, &RINGS_CREATE) } {
         Ok(()) => RINGS_HOOKED.store(true, Ordering::Release),

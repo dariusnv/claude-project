@@ -28,6 +28,9 @@ static GROWN: AtomicBool = AtomicBool::new(false);
 
 static SLABS_INIT: AtomicUsize = AtomicUsize::new(0);
 static LAYOUT_INIT: AtomicUsize = AtomicUsize::new(0);
+/// The layout detour is placed: the same function is the descriptor rings'
+/// maker the global tables wait for (`crate::hooks::global_tables`).
+static LAYOUT_PLACED: AtomicBool = AtomicBool::new(false);
 static COUNT_LOOKUP: AtomicUsize = AtomicUsize::new(0);
 
 /// A grown count: never below the title's own, 0 left alone.
@@ -86,7 +89,8 @@ extern "system" fn layout_init(cfg: usize, r4_bytes: usize, flag: i32) {
         // the u32 count the function multiplies by 48.
         unsafe { count.write_unaligned(grown(count.read_unaligned())) };
     }
-    original(cfg, r4_bytes, flag)
+    original(cfg, r4_bytes, flag);
+    crate::hooks::rings_made();
 }
 
 /// In place of `gpupool_count_lookup(pool) -> count`, which sizes R4's
@@ -120,11 +124,21 @@ pub fn install(blake3_hex: &str, base: usize) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`; each entry is whole instructions no branch lands in (the
         // detour compares them), and no title code runs yet.
-        if let Err(e) = unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-            tracing::warn!("record pools: {name} at title+{:#x} not placed: {e}; stock pools", f.rva);
-            if name == "gpu_slabs_init" {
-                return;
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) if name == "frameheap_layout_init" => LAYOUT_PLACED.store(true, Ordering::Release),
+            Ok(()) => (),
+            Err(e) => {
+                tracing::warn!("record pools: {name} at title+{:#x} not placed: {e}; stock pools", f.rva);
+                if name == "gpu_slabs_init" {
+                    return;
+                }
             }
         }
     }
+}
+
+/// Whether the layout detour is placed (`crate::hooks::global_tables` then
+/// learns from it when the descriptor rings are made).
+pub fn layout_hooked() -> bool {
+    LAYOUT_PLACED.load(Ordering::Acquire)
 }
