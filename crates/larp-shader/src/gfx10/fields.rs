@@ -441,7 +441,7 @@ impl Instruction {
             Encoding::Vop3 => self.opcode < 0x100,
             _ => false,
         };
-        let vop3b = VOP3B.contains(&name);
+        let vop3b = vop3b(self.opcode);
         let carry_in = name.ends_with("_co_ci_u32") || name == "v_cndmask_b32";
         let mut v = Valu::default();
         match self.encoding {
@@ -554,7 +554,25 @@ impl Instruction {
                     0x000..0x100 => 2,
                     0x100..0x140 => 2 + usize::from(carry_in),
                     0x180..0x200 => 1,
-                    _ if VOP3_TWO_SOURCES.contains(&name) => 2,
+                    // VOP3-only opcodes that take two sources (the rest take three): v_add_f64,
+                    // v_mul_f64, v_min_f64, v_max_f64, v_ldexp_f64, v_mul_lo/hi_u32/i32;
+                    // v_trig_preop_f64; v_lshlrev_b64, v_lshrrev_b64, v_ashrrev_i64; v_add_nc_u16,
+                    // v_sub_nc_u16, v_mul_lo_u16; v_lshrrev_b16 to v_lshlrev_b16 (with the 16-bit
+                    // min/max and add/sub, v_add_co_u32, v_sub_co_u32, v_pack_b32_f16, the f16
+                    // pknorm); v_subrev_co_u32; v_interp_p1ll_f16; v_readlane_b32 to
+                    // v_mbcnt_hi_u32_b32; v_cvt_pknorm_i16_f32 to v_cvt_pk_i16_i32; v_sub_nc_i32;
+                    // v_add_nc_i32.
+                    0x164..=0x16c
+                    | 0x174
+                    | 0x2ff..=0x301
+                    | 0x303..=0x305
+                    | 0x307..=0x314
+                    | 0x319
+                    | 0x342
+                    | 0x360..=0x366
+                    | 0x368..=0x36b
+                    | 0x376
+                    | 0x37f => 2,
                     _ => 3,
                 };
                 v.src = (0..count)
@@ -601,68 +619,13 @@ impl Instruction {
     }
 }
 
-/// VOP3-only opcodes that take two sources (the rest take three).
-const VOP3_TWO_SOURCES: &[&str] = &[
-    "v_add_f64",
-    "v_mul_f64",
-    "v_min_f64",
-    "v_max_f64",
-    "v_ldexp_f64",
-    "v_mul_lo_u32",
-    "v_mul_hi_u32",
-    "v_mul_lo_i32",
-    "v_mul_hi_i32",
-    "v_trig_preop_f64",
-    "v_lshlrev_b64",
-    "v_lshrrev_b64",
-    "v_ashrrev_i64",
-    "v_add_nc_u16",
-    "v_sub_nc_u16",
-    "v_mul_lo_u16",
-    "v_lshrrev_b16",
-    "v_ashrrev_i16",
-    "v_max_u16",
-    "v_max_i16",
-    "v_min_u16",
-    "v_min_i16",
-    "v_add_nc_i16",
-    "v_sub_nc_i16",
-    "v_add_co_u32",
-    "v_sub_co_u32",
-    "v_subrev_co_u32",
-    "v_pack_b32_f16",
-    "v_cvt_pknorm_i16_f16",
-    "v_cvt_pknorm_u16_f16",
-    "v_lshlrev_b16",
-    "v_interp_p1ll_f16",
-    "v_readlane_b32",
-    "v_writelane_b32",
-    "v_ldexp_f32",
-    "v_bfm_b32",
-    "v_bcnt_u32_b32",
-    "v_mbcnt_lo_u32_b32",
-    "v_mbcnt_hi_u32_b32",
-    "v_cvt_pknorm_i16_f32",
-    "v_cvt_pknorm_u16_f32",
-    "v_cvt_pk_u16_u32",
-    "v_cvt_pk_i16_i32",
-    "v_sub_nc_i32",
-    "v_add_nc_i32",
-];
-
-/// VOP3 opcodes whose bits 14:8 hold a scalar destination instead of `abs`/`opsel`.
-const VOP3B: &[&str] = &[
-    "v_add_co_u32",
-    "v_sub_co_u32",
-    "v_subrev_co_u32",
-    "v_add_co_ci_u32",
-    "v_sub_co_ci_u32",
-    "v_subrev_co_ci_u32",
-    "v_div_scale_f32",
-    "v_div_scale_f64",
-    "v_mad_u64_u32",
-    "v_mad_i64_i32",
-];
+/// VOP3 opcodes whose bits 14:8 hold a scalar destination instead of `abs`/`opsel`:
+/// v_add_co_ci_u32, v_sub_co_ci_u32, v_subrev_co_ci_u32, v_div_scale_f32,
+/// v_div_scale_f64, v_mad_u64_u32, v_mad_i64_i32, v_add_co_u32, v_sub_co_u32,
+/// v_subrev_co_u32.
+fn vop3b(opcode: u16) -> bool {
+    matches!(opcode, 0x128..=0x12a | 0x16d | 0x16e | 0x176 | 0x177 | 0x30f | 0x310 | 0x319)
+}
 
 fn scalar(code: u8, dwords: u8) -> Operand {
     Operand::Scalar { code, dwords }

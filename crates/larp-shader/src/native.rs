@@ -73,7 +73,6 @@ use crate::ShaderError::{self, Malformed};
 use crate::dxbc::{u32_at, u64_at};
 
 const XDAT_OFFSET: usize = 0x18;
-const MAX_XDAT_ENTRIES: usize = 64;
 const KIND_NATIVE: u32 = 0x0d;
 const XBCH_VERSION: u32 = 3;
 const XBCH_HEADER: usize = 0x18;
@@ -100,7 +99,6 @@ const RECORD_LAYOUT: usize = 0x28;
 const RECORD_USED: usize = 0x30;
 const RECORD_COUNTS: usize = 0x38;
 const ENTRY_SIZE: u64 = 20;
-const MAX_SEMANTICS: u32 = 32;
 const PS_INPUTS: usize = 0x24;
 const PS_INPUT_COUNT: usize = 0x124;
 const PS_INPUT_ADDR: usize = 0x134;
@@ -119,16 +117,9 @@ const VS_OUTPUTS: usize = 0xc8;
 const VS_OUTPUT_COUNT: usize = 0x188;
 const CS_RSRC2: usize = 0x24;
 const CS_THREADS: usize = 0x28;
-/// The largest thread-group dimension kept from a native program. No valid
-/// dispatch declares a dimension past 1024 (D3D and Vulkan cap one there),
-/// and 1024^3 fits `u32`, so a product of the three kept dimensions cannot
-/// overflow downstream.
-const MAX_THREADS_DIM: u32 = 1024;
 const RECORD_LDS: usize = 0x4c;
 const MS_CLIP_CNTL: usize = 0x194;
 const MS_INFO: usize = 0x448;
-/// Unpacked blobs are a few KiB; refuse to allocate for absurd sizes.
-const MAX_UNPACKED: u64 = 16 << 20;
 
 /// Hardware shader stage a native program runs as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -356,19 +347,9 @@ impl ComputeIo {
     }
 }
 
-/// Threads in a group of `threads` per dimension, saturated at `u32::MAX`.
-/// A crafted size whose product passes `u32::MAX` overflowed a plain `u32`
-/// product, which panics in debug builds and wraps in release ones.
+/// Threads in a group of `threads` per dimension.
 pub(crate) fn group_threads(threads: &[u32; 3]) -> u32 {
-    threads.iter().fold(1, |a, &b| a.saturating_mul(b))
-}
-
-/// A parsed thread-group size with each dimension clamped to
-/// [`MAX_THREADS_DIM`], so products of the three never overflow `u32`
-/// downstream ([`group_threads`] also saturates, for programs built here
-/// rather than parsed).
-fn clamped_threads(threads: [u32; 3]) -> [u32; 3] {
-    threads.map(|n| n.min(MAX_THREADS_DIM))
+    threads.iter().product()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -447,9 +428,6 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
         return Ok(Vec::new());
     }
     let count = u32_at(part, XDAT_OFFSET + 4)? as usize;
-    if count > MAX_XDAT_ENTRIES {
-        return Err(Malformed("implausible XDAT entry count"));
-    }
     let mut out = Vec::new();
     for i in 0..count {
         let at = XDAT_OFFSET + 12 + 12 * i;
@@ -473,9 +451,6 @@ fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
     }
     let packed = u64_at(blob, 8)?;
     let unpacked = u64_at(blob, 16)?;
-    if unpacked > MAX_UNPACKED {
-        return Err(Malformed("implausible XBCH unpacked size"));
-    }
     let stream =
         bytes(blob, XBCH_HEADER as u64, packed).ok_or(Malformed("XBCH stream out of bounds"))?;
     let out = inflate_zlib_exact(stream, unpacked as usize)
@@ -483,56 +458,11 @@ fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
     Ok(out)
 }
 
-/// Inflates a zlib stream incrementally up to `expected` bytes, rejecting
-/// truncated, corrupt, under-filled, or oversized streams without eagerly
-/// allocating the full declared size up front.
+/// Inflates a zlib stream that must give exactly `expected` bytes.
 fn inflate_zlib_exact(source: &[u8], expected: usize) -> Option<Vec<u8>> {
-    let mut state = zlib_rs::Inflate::new(true, 15);
-    let mut out = Vec::new();
-    let (mut in_pos, mut out_pos) = (0usize, 0usize);
-    loop {
-        if out_pos == expected {
-            let mut extra = [0u8; 1];
-            let status = state
-                .decompress(
-                    &source[in_pos..],
-                    &mut extra,
-                    zlib_rs::InflateFlush::NoFlush,
-                )
-                .ok()?;
-            return (status == zlib_rs::Status::StreamEnd
-                && state.total_out() as usize == expected)
-                .then_some(out);
-        }
-        if out_pos == out.len() {
-            let next_len = if out.is_empty() {
-                expected.min(source.len().saturating_mul(4).max(4096))
-            } else {
-                out.len().saturating_mul(2).min(expected)
-            };
-            out.resize(next_len, 0);
-        }
-        let status = state
-            .decompress(
-                &source[in_pos..],
-                &mut out[out_pos..],
-                zlib_rs::InflateFlush::NoFlush,
-            )
-            .ok()?;
-        let next_in = state.total_in() as usize;
-        let next_out = state.total_out() as usize;
-        match status {
-            zlib_rs::Status::StreamEnd => {
-                out.truncate(next_out);
-                return (next_out == expected).then_some(out);
-            }
-            zlib_rs::Status::Ok if next_in != in_pos || next_out != out_pos => {
-                in_pos = next_in;
-                out_pos = next_out;
-            }
-            zlib_rs::Status::Ok | zlib_rs::Status::BufError => return None,
-        }
-    }
+    let mut out = vec![0u8; expected];
+    let (inflated, rc) = zlib_rs::decompress_slice(&mut out, source, zlib_rs::InflateConfig::default());
+    (rc == zlib_rs::ReturnCode::Ok && inflated.len() == expected).then_some(out)
 }
 
 fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
@@ -560,9 +490,6 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
         let code = bytes(payload, u64_at(record, 0)?, u64_at(record, 8)?)
             .ok_or(Malformed("native code out of bounds"))?;
         let vgprs = (u32_at(record, RECORD_REGS)? & 0x3FF) as u16;
-        if vgprs > 256 {
-            return Err(Malformed("implausible VGPR count"));
-        }
         let table = |at: usize, count_at: usize| -> Result<&[u8], ShaderError> {
             let len = ENTRY_SIZE * u64::from(u32_at(record, count_at)?);
             if len == 0 {
@@ -612,11 +539,11 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
             HwStage::Vs => vs_io(stage_data)?,
             HwStage::Cs => StageIo::Cs(ComputeIo {
                 rsrc2: u32_at(stage_data, CS_RSRC2)?,
-                threads: clamped_threads([
+                threads: [
                     u32_at(stage_data, CS_THREADS)?,
                     u32_at(stage_data, CS_THREADS + 4)?,
                     u32_at(stage_data, CS_THREADS + 8)?,
-                ]),
+                ],
             }),
             HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
             _ => StageIo::None,
@@ -637,9 +564,6 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
 /// The entries of `size` bytes from `at`, with their count at `count_at`.
 fn semantics(data: &[u8], at: usize, size: usize, count_at: usize) -> Result<&[u8], ShaderError> {
     let count = u32_at(data, count_at)?;
-    if count > MAX_SEMANTICS {
-        return Err(Malformed("implausible semantic count"));
-    }
     data.get(at..at + size * count as usize)
         .ok_or(Malformed("stage data out of bounds"))
 }

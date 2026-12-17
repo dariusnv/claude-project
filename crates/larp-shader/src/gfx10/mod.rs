@@ -95,12 +95,6 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
         }
     }
     list.sort_unstable_by_key(|i| i.offset);
-    if let Some(w) = list
-        .windows(2)
-        .find(|w| w[0].offset + 4 * w[0].words.len() > w[1].offset)
-    {
-        return Err(isa(w[1].offset, "a branch lands inside an instruction"));
-    }
     Ok(list)
 }
 
