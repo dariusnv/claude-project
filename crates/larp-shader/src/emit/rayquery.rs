@@ -31,21 +31,6 @@ use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RTAS, SPARES, Sy
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Shader, Term, V, Why, pred};
 use crate::native::RootType;
 
-/// Emergency TDR guard on `rayQuery_Proceed` iterations per `body: None` query.
-///
-/// All `body: None` sites in [`sites`] carry `FORCE_OPAQUE` and `emit_ray_query` adds
-/// [`RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`], so hardware DXR traversal resolves opaque
-/// triangles inside a single `rayQuery_Proceed` call (`<= 1` step on normal scenes).
-/// `65_536` (16x above the original `4_096` guard) gives generous headroom past the
-/// title's `0xfffe` / `65_535`-step software traversal ceiling (`sites/table.rs`
-/// `LaserLightShadowRaytracing`) while breaking pathological driver/BLAS hang loops
-/// before Windows TDR (`2s`). Reaching the limit emits `rayQuery_Abort` and still
-/// reads `CommittedStatus` / `CommittedRayT` in `done` rather than forcing a miss:
-/// under the DXIL RayQuery contract, `rayQuery_Abort` halts traversal while
-/// preserving any triangle hit already committed (`COMMITTED_TRIANGLE_HIT` = `1`),
-/// whereas an uncommitted query keeps `COMMITTED_NOTHING` (`0`, clean miss).
-const RAY_PROCEED_LIMIT: u32 = 65_536;
-
 /// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): all BLASes built by
 /// `larp-gpu::rt` contain triangle geometry only (no procedural AABBs), so
 /// setting this static flag lets the GPU driver/RT cores take the hardware
@@ -356,7 +341,7 @@ impl<'a> Lower<'a> {
             Some(g) => self.s.m.bin(c, Bin::And, g, yes),
             None => yes,
         };
-        let (_, join) = emit_ray_commit(&mut self.s, c, rq, yes, site.flags);
+        let (_, join) = emit_ray_commit(&mut self.s, c, rq, yes);
         self.cur = join;
         Ok(())
     }
@@ -516,7 +501,6 @@ fn emit_ray_query(
     let no_t = s.m.f32(0);
     let (valid, tmin) = emit_ray_valid(s, block, tmin, tmax, origin, direction);
     let (trace, walk) = (s.m.new_block(), s.m.new_block());
-    let (check, abort) = (s.m.new_block(), s.m.new_block());
     let (done, join) = (s.m.new_block(), s.m.new_block());
     s.m.terminate(block, Term::CondBr(valid, trace, join));
     let flags = s.m.i32(flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
@@ -530,22 +514,9 @@ fn emit_ray_query(
     s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
     s.m.terminate(trace, Term::Br(walk));
     // Every candidate is an opaque triangle: nothing to decide between the steps.
-    let iter = s.m.phi(walk, i32t);
-    let zero = s.m.i32(0);
-    let one = s.m.i32(1);
-    let limit = s.m.i32(RAY_PROCEED_LIMIT);
-    let next = s.m.bin(walk, Bin::Add, iter, one);
     let more = s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-    s.m.terminate(walk, Term::CondBr(more, check, done));
-    let below = s.m.cmp(check, pred::IULT, next, limit);
-    s.m.terminate(check, Term::CondBr(below, walk, abort));
-    s.op(abort, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
-    s.m.terminate(abort, Term::Br(done));
-    s.m.set_phi(iter, vec![(zero, trace), (next, check)]);
-    // Per the DXIL RayQuery spec contract, `rayQuery_Abort` (181) stops further traversal
-    // while keeping committed hit state intact: `done` reads `CommittedStatus` (`184`,
-    // `COMMITTED_TRIANGLE_HIT = 1`) and `CommittedRayT` (`200`) safely after abort so any
-    // already-committed hit is preserved rather than forced into a synthetic miss.
+    s.m.terminate(walk, Term::CondBr(more, walk, done));
+    let one = s.m.i32(1);
     let status = s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
     // (COMMITTED_TRIANGLE_HIT)
     let hit = s.m.cmp(done, pred::EQ, status, one);
@@ -569,16 +540,12 @@ fn emit_ray_query(
     (phi, phi_t, join)
 }
 
-/// Emits the conditional non-opaque triangle commit in `block`, plus `rayQuery_Abort`
-/// when `ACCEPT_FIRST_HIT_AND_END_SEARCH` is set in `flags`. Returns `(commit_block, join_block)`.
-fn emit_ray_commit(s: &mut Shader, block: usize, rq: V, yes: V, flags: u32) -> (usize, usize) {
+/// Emits the conditional non-opaque triangle commit in `block`. Returns `(commit_block, join_block)`.
+fn emit_ray_commit(s: &mut Shader, block: usize, rq: V, yes: V) -> (usize, usize) {
     let void = s.t.void;
     let (commit, join) = (s.m.new_block(), s.m.new_block());
     s.m.terminate(block, Term::CondBr(yes, commit, join));
     s.op(commit, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[rq]);
-    if flags & sites::ACCEPT_FIRST_HIT_AND_END_SEARCH != 0 {
-        s.op(commit, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
-    }
     s.m.terminate(commit, Term::Br(join));
     (commit, join)
 }

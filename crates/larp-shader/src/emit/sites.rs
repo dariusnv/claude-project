@@ -63,7 +63,7 @@ use crate::ShaderError;
 /// D3D12 ray flags.
 const FORCE_OPAQUE: u32 = 0x1;
 const FORCE_NON_OPAQUE: u32 = 0x2;
-pub(super) const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x4;
+const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x4;
 const CULL_BACK_FACING_TRIANGLES: u32 = 0x10;
 const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
 
@@ -2975,26 +2975,11 @@ fn drop_unreachable(blocks: &mut Vec<Block>) {
 }
 
 /// `p`, the program in `c`, with its sites substituted when it is listed and every check
-/// passes; a failure is logged by program.
+/// passes.
 pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Program) -> Option<Program> {
-    let hash = super::by_hash::hash(c);
-    match plan(hash, native, p)? {
-        Err(why) => {
-            note(hash, &format!("translated with its walks: {why}"));
-            None
-        }
-        Ok(plan) => match apply(&plan, p) {
-            Ok(q) if !loops_kept(native, p, &q) => {
-                note(hash, "translated with its walks: a per-lane resource loop proven on the program is not proven with the queries");
-                None
-            }
-            Ok(q) => Some(q),
-            Err(e) => {
-                note(hash, &format!("translated with its walks: the substitution: {e}"));
-                None
-            }
-        },
-    }
+    let plan = plan(super::by_hash::hash(c), native, p)?.ok()?;
+    let q = apply(&plan, p).ok()?;
+    loops_kept(native, p, &q).then_some(q)
 }
 
 /// Whether every per-lane resource loop whose compare resource tracking proves on `p`, as
@@ -3018,10 +3003,5 @@ fn loops_kept(native: &crate::NativeProgram, p: &Program, q: &Program) -> bool {
             .enumerate()
             .all(|(i, inst)| !offsets.contains(&inst.machine.offset) || after.contains(&(b, i)))
     })
-}
-
-/// One line about program `hash` in the log.
-pub(crate) fn note(hash: u64, what: &str) {
-    eprintln!("RT-HOST {hash:016x}: {what}");
 }
 
