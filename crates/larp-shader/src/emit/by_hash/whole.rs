@@ -323,4 +323,20 @@
     (0x0494_59e0_c78e_0d50, Rule::LanePairs),
     (0x1127_6d0c_8bbe_180a, Rule::LanePairs),
     (0xcbf9_b65f_2249_ba96, Rule::LanePairs), // CS_CullWaterPatchesUsingCalmingInfo
+    // Seven programs GimzzyLarp v5 runs as the console does (its `whole.rs`): five ran in the
+    // stripped form (skips left out, the two host waves exchanging), the form that stood as
+    // 16 x 16-pixel steps in the tiled shadows above, and two (`5567`, `89d0`) as local waves,
+    // each 32-lane half giving its own wave-wide values. Lane pairs take the first six with no
+    // barrier. CSVegetationPtFxOBBGpuSpawn (`e75a`) is one console wave with no group memory.
+    // CS_Emit_Static_Cylinder (`df3c`) keeps its lane-zero allocation and LDS guards whole.
+    // GimzzyLarp lists ten more as lane pairs: lane pairs refuse nine of them here and they
+    // translate as before, and CS_ShadowRenderTiledCascades (191ecaed66eea3b1) runs as its
+    // replacement (shaders/replace), so none has an entry.
+    (0x2809_db6c_31de_483d, Rule::LanePairs),
+    (0x5567_9a05_4764_9d0b, Rule::LanePairs),
+    (0x89d0_8e56_1897_d4e5, Rule::LanePairs),
+    (0x9d1d_228b_02e5_6a96, Rule::LanePairs),
+    (0xbad0_1f53_f532_48e5, Rule::LanePairs),
+    (0xe75a_b410_050a_e3e0, Rule::LanePairs), // CSVegetationPtFxOBBGpuSpawn
+    (0xdf3c_f10a_274e_26ca, Rule::WaveWideMade), // CS_Emit_Static_Cylinder
 ]
