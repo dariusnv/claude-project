@@ -3447,6 +3447,9 @@ fn give_sizes(
     // state behind the builds (and the wait they may still be owed made first), and the
     // copies waited for. A size stored by the CPU once the list has run needs neither.
     let mut copied = false;
+    // The buffers the sizes were copied into, each once: what is waited for after the
+    // copies (before, a wait on every resource).
+    let mut written: Vec<ID3D12Resource> = Vec::new();
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3477,12 +3480,15 @@ fn give_sizes(
             if !copied {
                 copied = true;
                 settle(l);
-                // SAFETY: an open list; the buffer was written by this list's builds.
+                // SAFETY: an open list; the buffer was written by this list's builds, which
+                // their wait (recorded after them or by `settle` just above) is behind: no
+                // second wait on every resource with the transition.
                 unsafe {
-                    l.list().ResourceBarrier(&[
-                        transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                        uav_barrier(),
-                    ]);
+                    l.list().ResourceBarrier(&[transition(
+                        &post.resource,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
                 }
             }
             copy.refresh(l, dest, 8);
@@ -3490,11 +3496,15 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list().CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            if !written.iter().any(|w| w.as_raw() == copy.buffer.as_raw()) {
+                written.push(copy.buffer.clone());
+            }
         }
     }
-    if copied {
-        // SAFETY: an open list.
-        unsafe { l.list().ResourceBarrier(&[uav_barrier()]) };
+    if !written.is_empty() {
+        let waits: Vec<_> = written.iter().map(|w| uav_barrier_for(w)).collect();
+        // SAFETY: an open list; the buffers live while the list holds them.
+        unsafe { l.list().ResourceBarrier(&waits) };
     }
 }
 
