@@ -34,7 +34,7 @@
 
 use std::cell::{Cell, UnsafeCell};
 use std::mem::{offset_of, size_of};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 /// `frame_run_render_phases` of the build the offsets below describe.
@@ -47,6 +47,10 @@ const LOCK_RT: usize = 0x052D_22E0;
 const HISTORY: usize = 0x0329_8510;
 /// The function that gives a phase record back to the title's pool.
 const RELEASE: usize = 0x04EA_5B20;
+/// Where the lights' second part starts.
+const A2_START: usize = 0x015B_5120;
+/// The pointer to the lights' state the function reads its shadow flag from.
+const LIGHT_STATE: usize = 0x08FD_C570;
 /// In the list `frame_run_render_phases` is given: its ring of 128 phase
 /// records, the ring's three counters (written last, taken last, count),
 /// and the pointer to a dword per phase number.
@@ -141,6 +145,13 @@ struct Frame {
     extra: [usize; 4],
     water_ready: bool,
 }
+
+/// The lights' shadow flag for the frame's second part. The function sets
+/// it in `dil` at `0x15B4DD8`, in the code that part jumps over, and tests
+/// it at `0x15B57E8`, `0x15B5875` and `0x15B59EA` (the shadowed lights'
+/// work); at `0x15B59ED` it sets `rdi` to the phase's object again. Read by
+/// the thunk, written by the render thread before the frame's jobs.
+static A2_SHADOWS: AtomicU8 = AtomicU8::new(0);
 
 static LIGHTING: AtomicUsize = AtomicUsize::new(0);
 static WATERING: AtomicUsize = AtomicUsize::new(0);
@@ -354,6 +365,14 @@ pub fn begin(list: usize) {
                 counters.write(ring.write as u32);
                 counters.add(2).write(ring.count as u32);
             }
+            if frame.lighting != 0 {
+                // The function's own test at 0x15B4DD8: the lights' state
+                // (made once at the title's start) has a shadow state and
+                // lights.
+                let state = ((base + LIGHT_STATE) as *const usize).read();
+                let shadows = ((state + 0x248) as *const u64).read() != 0 && ((state + 8) as *const u32).read() != 0;
+                A2_SHADOWS.store(u8::from(shadows), Ordering::Relaxed);
+            }
             frame
         }
     };
@@ -428,7 +447,7 @@ pub fn place(
     detour("the phase record's release", RELEASE, free_phase as *const () as usize, &RELEASE_ORIGINAL)?;
     for (site, target, hook) in [
         (0x015B_4B71, MARKER, larp_light_begin as *const ()),
-        (0x015B_5120, DEPTH, larp_light_depth as *const ()),
+        (A2_START, DEPTH, larp_light_depth as *const ()),
         (0x015B_58AE, MARKER, past_46 as *const ()),
         (0x015B_5C66, MARKER, larp_light_49 as *const ()),
         (0x015B_6207, HISTORY, history as *const ()),
@@ -574,7 +593,7 @@ enum Boundary {
 fn redirect(boundary: Boundary, part: Part) -> Option<usize> {
     use Boundary::*;
     match (boundary, part) {
-        (LightBegin, Part::A2) => Some(0x015B_5120),
+        (LightBegin, Part::A2) => Some(A2_START),
         (LightBegin, Part::B) => Some(0x015B_5C3C),
         (LightBegin, Part::C) => Some(0x015B_63AB),
         (Depth, Part::A1) | (Marker49, Part::A2) | (LockRt, Part::B) => Some(0x015B_6D84),
@@ -610,7 +629,8 @@ extern "C" fn route(site: usize, object: usize) -> usize {
 // The six calls take rcx and rdx at most: both are kept across `route`,
 // with the shadow space and the stack aligned. A jump away drops only the
 // replaced call's return address. The code the lights' later parts jump
-// over also set rdi.
+// over also set rdi: the phase's object for the third and fourth, which
+// start past 0x15B59ED, and the shadow flag in dil for the second.
 std::arch::global_asm!(
     r#"
     .macro phase_call name, site, target
@@ -633,7 +653,13 @@ std::arch::global_asm!(
 1:
     add rsp, 8
     .if \site == 0
+    mov rdi, [rip + {image}]
+    add rdi, {a2_start}
+    cmp rax, rdi
     mov rdi, rbx
+    jne 2f
+    movzx edi, byte ptr [rip + {a2_shadows}]
+2:
     .endif
     jmp rax
     .endm
@@ -644,5 +670,5 @@ std::arch::global_asm!(
     phase_call larp_water_begin, 4, {marker}
     phase_call larp_water_6d, 5, {marker}
     "#,
-    route = sym route, image = sym IMAGE, marker = const MARKER, depth = const DEPTH, lock_rt = const LOCK_RT,
+    route = sym route, image = sym IMAGE, a2_shadows = sym A2_SHADOWS, a2_start = const A2_START, marker = const MARKER, depth = const DEPTH, lock_rt = const LOCK_RT,
 );
