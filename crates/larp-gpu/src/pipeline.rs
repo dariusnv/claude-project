@@ -115,6 +115,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 rules: OnceLock::new(),
                 builder: OnceLock::new(),
                 stores_any: OnceLock::new(),
+                original: OnceLock::new(),
             })
         })
         .clone()
@@ -137,6 +138,7 @@ pub(crate) fn fp16_variant(ps: &Arc<Shader>, mask: u8) -> Arc<Shader> {
             Arc::new(Shader {
                 stage: ps.stage,
                 hash: ps.hash.clone(),
+                cull: ps.cull,
                 container: ps.container.clone(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),

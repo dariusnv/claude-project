@@ -39,6 +39,7 @@ impl Shader {
             container: self.container.clone(),
             translated: OnceLock::from(Some(translated)),
             quad: OnceLock::new(),
+            fp16: self.fp16,
             rules: OnceLock::new(),
             builder: OnceLock::new(),
             stores_any: OnceLock::new(),
