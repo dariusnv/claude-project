@@ -3176,8 +3176,9 @@ impl State {
             }
         }
         self.depth_view = crate::descriptor::dsv_record(depth);
-        // Its G-buffer, for DLSS Ray Reconstruction's guides.
-        crate::rr::targets_set(&self.target_views, self.depth_view.as_ref());
+        // Its G-buffer and its scene's colour before the transparents, for DLSS Ray
+        // Reconstruction's guides.
+        crate::rr::targets_set(list, &self.target_views, self.depth_view.as_ref());
         self.targets_viewed(list);
     }
 

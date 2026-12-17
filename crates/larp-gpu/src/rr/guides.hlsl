@@ -34,6 +34,11 @@
 // vectors. The hit distance's neighbours are tested the same way: on the pixel's plane, of a normal
 // within 0.9 and a roughness within 0.12 of its own.
 //
+// The responsivity mask (after VODKA PRO, dlssrr.rs transparency_responsivity): how much the
+// transparents drawn after the G-buffer (glass, smoke, rain, particles) changed each pixel, from the
+// scene's colour before them (before_in) and after them (after_in, the colour evaluated), so Ray
+// Reconstruction follows them there instead of the surface the G-buffer describes behind them.
+//
 // The specular motion vectors (after VODKA PRO, GCSC666/VODKA-PRO@0ea416a dlssrr.rs UNPACK_HLSL,
 // GPL-3.0): each reflection's virtual point, the hit distance on along the view ray past the surface
 // (a direction only where the reflection is of the sky, a hit of 9000 m and over), is taken to the
@@ -79,6 +84,8 @@ static const uint DEPTH_INVERTED = 32u;
 static const uint DEPTH_BOUND = 64u;
 // Bit 7: motion_in is bound and the specular motion vectors are written.
 static const uint SPEC_MOTION = 128u;
+// Bit 8: before_in and after_in are bound and the responsivity mask is written.
+static const uint TRANSPARENCY = 256u;
 static const float SKIN_F0 = 0.028;
 static const float HIT_FAR = 64.0;
 // A reflection's hit of this distance and over is of the sky.
@@ -91,11 +98,14 @@ Texture2D<float4> specular_in : register(t2);
 Texture2D<float4> hit_in : register(t3);
 Texture2D<float> depth_in : register(t4);
 Texture2D<float2> motion_in : register(t5);
+Texture2D<float4> before_in : register(t6);
+Texture2D<float4> after_in : register(t7);
 RWTexture2D<float4> diffuse_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
 RWTexture2D<float> hit_out : register(u3);
 RWTexture2D<float2> spec_motion_out : register(u4);
+RWTexture2D<float> mask_out : register(u5);
 
 // The distance from the camera of depth d; 0 for none (the far plane, a number that is none).
 float linear_depth(float d)
@@ -262,12 +272,27 @@ float3 env_brdf_approx2(float3 specular_color, float alpha, float n_dot_v)
     return mad(specular_color, max(0.0, scale), max(0.0, bias));
 }
 
+// How much the transparents changed pixel at: 0 for no more than 3 % of its brightest channel.
+float responsivity(int3 at)
+{
+    float3 before = before_in.Load(at).rgb;
+    float3 after = after_in.Load(at).rgb;
+    if (!all(isfinite(before)) || !all(isfinite(after)))
+        return 0.0;
+    float3 delta = abs(after - before);
+    float3 peak = max(abs(before), abs(after));
+    float change = max(delta.x, max(delta.y, delta.z)) / (max(peak.x, max(peak.y, peak.z)) + 0.05);
+    return saturate((change - 0.03) * 1.6);
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= size.x || id.y >= size.y)
         return;
     int3 at = int3(id.xy, 0);
+    if ((flags & TRANSPARENCY) != 0u)
+        mask_out[id.xy] = responsivity(at);
 
     float4 a = albedo_in.Load(at);
     float3 diffuse = (flags & SRGB_VIEW) != 0u ? a.rgb : to_linear(a.rgb);

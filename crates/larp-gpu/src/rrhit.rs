@@ -26,7 +26,7 @@
 //! vectors). After VODKA PRO (GCSC666/VODKA-PRO@0ea416a `crates/larp-gpu/src/dlssrr/camera.rs`,
 //! after rickestrickster/larp ed7eb43).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -35,6 +35,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, WHOLE};
 use crate::host::HostList;
 use crate::object::This;
+use crate::resource::HostTexture;
 
 /// The program whose dispatch the capture is taken at.
 pub(crate) const RESOLVE: &str = "71883e40620a567a";
@@ -53,7 +54,7 @@ pub(crate) const RAY_BASIS: (usize, u64) = (1, 8);
 pub(crate) const PREVIOUS_CONSTANTS: (usize, u64) = (1, 152);
 const PREVIOUS_AT: u64 = 416;
 /// Captures in turn.
-const RING: usize = 4;
+pub(crate) const RING: usize = 4;
 
 struct Ring {
     size: [u32; 2],
@@ -191,7 +192,8 @@ fn region(source: [u32; 2], said: Option<[f32; 2]>, render: [u32; 2]) -> Option<
     (!render.contains(&0) && source[0] <= render[0].div_ceil(2) && source[1] <= render[1].div_ceil(2)).then_some(source)
 }
 
-fn textures(size: [u32; 2]) -> Option<[ID3D12Resource; RING]> {
+/// A ring of textures of ours of `size` and `format`, resting in the common layout.
+pub(crate) fn textures(size: [u32; 2], format: DXGI_FORMAT) -> Option<[ID3D12Resource; RING]> {
     let host = crate::host::host()?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -199,7 +201,7 @@ fn textures(size: [u32; 2]) -> Option<[ID3D12Resource; RING]> {
         Height: size[1],
         DepthOrArraySize: 1,
         MipLevels: 1,
-        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         ..Default::default()
     };
@@ -239,7 +241,7 @@ pub(crate) fn capture(list: &HostList, source: This, said: Option<[f32; 2]>, cam
     let (to, at) = {
         let mut ring = ring();
         if ring.as_ref().is_none_or(|r| r.size != size) {
-            let Some(textures) = textures(size) else { return };
+            let Some(textures) = textures(size, DXGI_FORMAT_R16G16B16A16_FLOAT) else { return };
             if let Some(old) = ring.replace(Ring { size, textures, next: 0, newest: None }) {
                 crate::host::retire(old.textures);
             }
@@ -251,6 +253,17 @@ pub(crate) fn capture(list: &HostList, source: This, said: Option<[f32; 2]>, cam
         r.newest = None;
         (r.textures[at].clone(), at)
     };
+    copy_into(list, copy, layout, &to, size);
+    if let Some(r) = ring().as_mut().filter(|r| r.size == size) {
+        r.newest = Some((at, frame, camera));
+        EVER.store(true, Relaxed);
+    }
+}
+
+/// Copies the top-left `size` of the title's texture `copy`, in `layout` where `list` stands,
+/// into `to`, a texture of ours resting in the common layout, on `list`; both are kept by it.
+/// The bound pipeline and roots are not touched.
+pub(crate) fn copy_into(list: &HostList, copy: Arc<HostTexture>, layout: u32, to: &ID3D12Resource, size: [u32; 2]) {
     let location = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer for the call's time.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -259,7 +272,7 @@ pub(crate) fn capture(list: &HostList, source: This, said: Option<[f32; 2]>, cam
     };
     let around = (!crate::barriers::holds(layout, ACCESS_COPY_SOURCE))
         .then(|| crate::barriers::around(&copy.texture, [0; 6], layout, ACCESS_COPY_SOURCE));
-    let [ours_there, ours_back] = crate::barriers::around(&to, WHOLE, LAYOUT_COMMON, ACCESS_COPY_DEST);
+    let [ours_there, ours_back] = crate::barriers::around(to, WHOLE, LAYOUT_COMMON, ACCESS_COPY_DEST);
     let whole = D3D12_BOX { left: 0, top: 0, front: 0, right: size[0], bottom: size[1], back: 1 };
     // SAFETY: an open host list; both textures live and kept by the list; the title's goes to a
     // layout a copy reads and back around the copy, ours from its rest to copy destination and
@@ -269,17 +282,13 @@ pub(crate) fn capture(list: &HostList, source: This, said: Option<[f32; 2]>, cam
         there.extend(around.as_ref().map(|[to, _]| *to));
         let l = list.list();
         crate::barriers::record_textures(&l, &there);
-        l.CopyTextureRegion(&location(&to), 0, 0, 0, &location(&copy.texture), Some(&whole));
+        l.CopyTextureRegion(&location(to), 0, 0, 0, &location(&copy.texture), Some(&whole));
         let mut back = vec![ours_back];
         back.extend(around.as_ref().map(|[_, back]| *back));
         crate::barriers::record_textures(&l, &back);
     }
-    list.keep(&to);
+    list.keep(to);
     list.hold(Box::new(copy));
-    if let Some(r) = ring().as_mut().filter(|r| r.size == size) {
-        r.newest = Some((at, frame, camera));
-        EVER.store(true, Relaxed);
-    }
 }
 
 /// The capture of this frame, its size and its dispatch's camera, kept by `list`.

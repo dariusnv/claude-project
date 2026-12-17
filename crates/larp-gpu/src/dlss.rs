@@ -1275,6 +1275,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let running =
             ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|f| f.kind == Kind::Reconstruction);
         let mut guides = crate::rr::ready(list, &crate::rr::Dispatch {
+            color: title_inputs[0],
             depth: title.0,
             vectors: title.1,
             render,
@@ -1521,6 +1522,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_resource(c"GBuffer.SpecularMvec", motion);
                 let hit = g.hit_distance.filter(|_| g.spec_motion.is_none());
                 map.set_resource(c"DLSSD.SpecularHitDistance", hit.unwrap_or(std::ptr::null_mut()));
+                // The scene's colour before the transparents, after them (the colour evaluated)
+                // and where they changed it.
+                let [before, mask] = g.transparency.unwrap_or([std::ptr::null_mut(); 2]);
+                map.set_resource(c"DLSSD.ColorBeforeTransparency", before);
+                map.set_resource(c"DLSSD.ColorAfterTransparency", if before.is_null() { std::ptr::null_mut() } else { color });
+                map.set_resource(c"DLSSD.ResponsivityMask", mask);
                 map.set_pointer(c"WorldToViewMatrix", g.matrices[0].as_ptr().cast());
                 map.set_pointer(c"ViewToClipMatrix", g.matrices[1].as_ptr().cast());
             }

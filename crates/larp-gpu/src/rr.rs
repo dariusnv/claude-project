@@ -28,7 +28,7 @@
 //! (`crate::dlss` keeps that feature beside this one). A guides pass that
 //! cannot be made, or a creation or evaluation NGX refuses, ends it for the
 //! run. Off, or where NGX does not offer it, the title's setting of its
-//! targets pays one length test and nothing else runs.
+//! targets pays one test of a flag and nothing else runs.
 //!
 //! After `presentation/upscale/rr.rs`, `rr/camera.rs`, `rr/guides.rs` and
 //! `rr/guides.hlsl` of Kelvaroq 0.3.1-test.46. Not taken: its guides made at
@@ -177,13 +177,23 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 static BOUND: AtomicU64 = AtomicU64::new(0);
 static BOUND_AT_DISPATCH: AtomicU64 = AtomicU64::new(0);
 
-/// The title set `views` and `depth` as its targets: noted if they are its
-/// G-buffer.
-pub(crate) fn targets_set(views: &[crate::descriptor::RtvRecord], depth: Option<&crate::descriptor::RtvRecord>) {
-    if views.len() != GBUFFER_FORMATS.len() || !WATCH.load(Relaxed) {
+/// The title set `views` and `depth` as its targets on `list`: noted if they are its
+/// G-buffer, the colour copied if it is the scene's before its transparents
+/// ([`transparency_snapshot`]).
+pub(crate) fn targets_set(list: &HostList, views: &[crate::descriptor::RtvRecord], depth: Option<&crate::descriptor::RtvRecord>) {
+    if !WATCH.load(Relaxed) {
         return;
     }
     let Some(depth) = depth else { return };
+    if let [color] = views {
+        if color.desc().is_some_and(|d| d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+            transparency_snapshot(list, color.resource, depth.resource);
+        }
+        return;
+    }
+    if views.len() != GBUFFER_FORMATS.len() {
+        return;
+    }
     if !views.iter().zip(GBUFFER_FORMATS).all(|(v, format)| v.desc().is_some_and(|d| d.Format.0 == format)) {
         return;
     }
@@ -230,6 +240,9 @@ pub(crate) fn forget() {
     EPOCH.fetch_add(1, Relaxed);
     let seen = std::mem::take(&mut *held(&SEEN));
     drop(seen);
+    if let Some(b) = held(&BEFORE).as_mut() {
+        b.taken = [(0, 0, 0); crate::rrhit::RING];
+    }
     *held(&LAST_MATRICES) = None;
     crate::rrhit::forget();
 }
@@ -287,6 +300,87 @@ fn sources(list: &HostList, d: &Dispatch) -> Option<[Arc<HostTexture>; 3]> {
         list.uses(*target as This, copy, NON_PIXEL_SHADER_RESOURCE);
     }
     Some(s.copies.clone())
+}
+
+// ---------------------------------------------------------------------------
+// The colour before the transparents.
+
+/// The copies of the scene's colour before the title draws its transparents over it: the
+/// title's colour and depth targets and the frame of each texture of the ring.
+struct Before {
+    size: [u32; 2],
+    textures: [ID3D12Resource; crate::rrhit::RING],
+    taken: [(usize, usize, u64); crate::rrhit::RING],
+    next: usize,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Before {}
+
+static BEFORE: Mutex<Option<Before>> = Mutex::new(None);
+
+/// The title set `color` alone as its target with depth `depth`: the first time in a frame for a
+/// scene colour (RGBA16F, of the depth's size) drawn with the depth of a G-buffer of this frame,
+/// that is the opaque scene before the transparents are drawn over it, and it is copied for Ray
+/// Reconstruction's `DLSSD.ColorBeforeTransparency` (taken by the guides' pass where the
+/// upscaler's colour is that target). After VODKA PRO (GCSC666/VODKA-PRO@0ea416a
+/// `crates/larp-gpu/src/dlssrr/transparency.rs`).
+fn transparency_snapshot(list: &HostList, color: This, depth: This) {
+    let frame = crate::frame::current();
+    let key = (color as usize, depth as usize, frame);
+    if held(&BEFORE).as_ref().is_some_and(|b| b.taken.contains(&key)) {
+        return;
+    }
+    if !held(&SEEN).iter().any(|s| s.candidate.depth == depth as usize && s.candidate.frame == frame) {
+        return;
+    }
+    let (Some(copy), Some(depth_texture)) = (crate::resource::host_copy(color), crate::resource::host_resource(depth)) else {
+        return;
+    };
+    if copy.rest().is_some() {
+        return;
+    }
+    // SAFETY: live textures' descriptions.
+    let (desc, of_depth) = unsafe { (copy.texture.GetDesc(), depth_texture.GetDesc()) };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT
+        || desc.MipLevels != 1
+        || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1
+        || desc.Width != of_depth.Width
+        || desc.Height != of_depth.Height
+    {
+        return;
+    }
+    let Some(layout) = list.layouts_now(&copy).layout_of(0).filter(|&l| l != crate::barriers::LAYOUT_UNDEFINED) else {
+        return;
+    };
+    let size = [desc.Width as u32, desc.Height];
+    let to = {
+        let mut before = held(&BEFORE);
+        if before.as_ref().is_none_or(|b| b.size != size) {
+            let Some(textures) = crate::rrhit::textures(size, DXGI_FORMAT_R16G16B16A16_FLOAT) else { return };
+            if let Some(old) = before.replace(Before { size, textures, taken: [(0, 0, 0); crate::rrhit::RING], next: 0 }) {
+                crate::host::retire(old.textures);
+            }
+        }
+        let Some(b) = before.as_mut() else { return };
+        let at = b.next;
+        b.next = (at + 1) % crate::rrhit::RING;
+        b.taken[at] = key;
+        b.textures[at].clone()
+    };
+    crate::rrhit::copy_into(list, copy, layout, &to, size);
+}
+
+/// This frame's copy of `color` before the transparents, drawn with `depth`, kept by `list`.
+fn before_transparency(list: &HostList, color: This, depth: This) -> Option<ID3D12Resource> {
+    let key = (color as usize, depth as usize, crate::frame::current());
+    let before = held(&BEFORE);
+    let b = before.as_ref()?;
+    let texture = &b.textures[b.taken.iter().position(|&t| t == key)?];
+    list.keep(texture);
+    Some(texture.clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -448,10 +542,10 @@ static FOLLOW: Mutex<Follow> = Mutex::new(Follow { missing: 0, until: 0, hand_ov
 
 const SOURCE: &str = include_str!("rr/guides.hlsl");
 const CONSTANT_WORDS: u32 = 40;
-/// Views a pass: the three targets, the hit distance's capture, the depth and the motion vectors
-/// read, the five guides written.
-const READS: u32 = 6;
-const GUIDES_MADE: usize = 5;
+/// Views a pass: the three targets, the hit distance's capture, the depth, the motion vectors and
+/// the colour before and after the transparents read, the six guides written.
+const READS: u32 = 8;
+const GUIDES_MADE: usize = 6;
 const VIEWS: u32 = READS + GUIDES_MADE as u32;
 const RING: u32 = 64;
 const GROUP: u32 = 8;
@@ -461,11 +555,14 @@ const GUIDE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const HIT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
 /// The specular motion vectors'.
 const MOTION_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16_FLOAT;
+/// The transparents' responsivity mask's.
+const MASK_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8_UNORM;
 /// The format guide `i` is made and written in.
 fn guide_format(i: usize) -> DXGI_FORMAT {
     match i {
         3 => HIT_FORMAT,
         4 => MOTION_FORMAT,
+        5 => MASK_FORMAT,
         _ => GUIDE_FORMAT,
     }
 }
@@ -479,6 +576,8 @@ const DEPTH_INVERTED: u32 = 32;
 const DEPTH_BOUND: u32 = 64;
 /// The motion vectors are bound and the specular motion vectors written.
 const SPEC_MOTION: u32 = 128;
+/// The colour before the transparents is bound and the responsivity mask written.
+const TRANSPARENCY: u32 = 256;
 
 struct Pass {
     views: ID3D12DescriptorHeap,
@@ -547,8 +646,9 @@ fn make_pass() -> Result<Pass, String> {
     }
 }
 
-/// The five guides (diffuse albedo, specular albedo, normals with the
-/// roughness, the reflections' hit distance, the specular motion vectors), the size they were made at
+/// The six guides (diffuse albedo, specular albedo, normals with the
+/// roughness, the reflections' hit distance, the specular motion vectors, the
+/// transparents' responsivity mask), the size they were made at
 /// and the render size they were last written at.
 struct Guides {
     textures: [ID3D12Resource; GUIDES_MADE],
@@ -592,7 +692,7 @@ fn textures_for(render: [u32; 2]) -> Result<[ID3D12Resource; GUIDES_MADE], Strin
         .map_err(|e| format!("a guide of {}x{} ({e})", render[0], render[1]))?;
         made.ok_or_else(|| "a guide (none made)".to_owned())
     };
-    let textures = [make(0)?, make(1)?, make(2)?, make(3)?, make(4)?];
+    let textures = [make(0)?, make(1)?, make(2)?, make(3)?, make(4)?, make(5)?];
     if let Some(old) = guides.replace(Guides { textures: textures.clone(), size: render, render: [0, 0] }) {
         crate::host::retire(old.textures);
     }
@@ -656,13 +756,15 @@ fn guide_barrier(texture: &ID3D12Resource, to_write: bool) -> crate::barriers::T
 /// motion vectors are written where the capture has the camera the title traced
 /// with and `d`'s motion vectors are read: then whether they were, and the
 /// matrices made with that camera (`m`'s else). The list's heaps, compute root
-/// signature and pipeline are the pass's after it.
+/// signature and pipeline are the pass's after it. The responsivity mask is
+/// written where this frame has a copy of `d`'s colour before the transparents
+/// ([`transparency_snapshot`]): then that copy.
 fn record(
     list: &HostList,
     sources: &[Arc<HostTexture>; 3],
     d: &Dispatch,
     m: &Matrices,
-) -> Result<([ID3D12Resource; GUIDES_MADE], Matrices, bool), String> {
+) -> Result<([ID3D12Resource; GUIDES_MADE], Matrices, bool, Option<ID3D12Resource>), String> {
     let render = d.render;
     let pass = pass()?;
     let host = crate::host::host().ok_or("no host device")?;
@@ -713,6 +815,8 @@ fn record(
         Some((texture, depth_read_format(desc.Format).filter(|_| reads)?))
     });
     let spec_motion = traced.is_some() && motion.is_some() && depth.is_some() && d.motion_scale.is_some();
+    let before = before_transparency(list, d.color, d.depth);
+    let after = before.as_ref().and_then(|_| crate::resource::host_resource(d.color));
     let mv_scale = d.motion_scale.unwrap_or([1.0; 2]);
     let previous = traced.map_or([[0.0; 4]; 4], |t| t.1);
     let (near, far) = (d.planes[0].min(d.planes[1]), d.planes[0].max(d.planes[1]));
@@ -730,7 +834,8 @@ fn record(
             | u32::from(hit.is_some()) * HIT_BOUND
             | u32::from(d.depth_inverted) * DEPTH_INVERTED
             | u32::from(depth.is_some()) * DEPTH_BOUND
-            | u32::from(spec_motion) * SPEC_MOTION,
+            | u32::from(spec_motion) * SPEC_MOTION
+            | u32::from(after.is_some()) * TRANSPARENCY,
         0,
         f(m.right[0]),
         f(m.right[1]),
@@ -791,6 +896,9 @@ fn record(
             Some(&plain(motion.map_or(MOTION_FORMAT, |(_, format)| format))),
             cpu(5),
         );
+        let transparency = before.as_ref().zip(after);
+        host.device.CreateShaderResourceView(transparency.map(|t| t.0), Some(&plain(GUIDE_FORMAT)), cpu(6));
+        host.device.CreateShaderResourceView(transparency.map(|t| t.1), Some(&plain(GUIDE_FORMAT)), cpu(7));
         for (i, guide) in guides.iter().enumerate() {
             host.device.CreateUnorderedAccessView(guide, None::<&ID3D12Resource>, Some(&write(i)), cpu(READS + i as u32));
         }
@@ -810,7 +918,7 @@ fn record(
     if let Some(g) = held(&GUIDES).as_mut() {
         g.render = render;
     }
-    Ok((guides, *m, spec_motion))
+    Ok((guides, *m, spec_motion, before.filter(|_| after.is_some())))
 }
 
 // ---------------------------------------------------------------------------
@@ -818,7 +926,8 @@ fn record(
 
 /// What a dispatch of the title's upscaler says of itself.
 pub(crate) struct Dispatch {
-    /// The title's depth target and motion vectors.
+    /// The title's colour, depth target and motion vectors.
+    pub(crate) color: This,
     pub(crate) depth: This,
     pub(crate) vectors: This,
     pub(crate) render: [u32; 2],
@@ -848,6 +957,9 @@ pub(crate) struct Ready {
     /// The specular motion vectors, where this dispatch's guides have them: given in place of
     /// the hit distance.
     pub(crate) spec_motion: Option<*mut c_void>,
+    /// The colour before the transparents and the responsivity mask made of it and the colour
+    /// after them (the upscaler's), where this dispatch's guides have them.
+    pub(crate) transparency: Option<[*mut c_void; 2]>,
     pub(crate) matrices: Box<[[[f32; 4]; 4]; 2]>,
 }
 
@@ -868,11 +980,11 @@ pub(crate) fn ready(list: &HostList, d: &Dispatch) -> Option<Ready> {
     let kept = held(&GUIDES).as_ref().is_some_and(|g| g.render == d.render);
     let continuing = d.running && held(&LAST_MATRICES).is_some();
     let step = held(&FOLLOW).step(found.is_some(), continuing, kept, now);
-    let (guides, matrices, spec_motion) = match (step, found) {
+    let (guides, matrices, spec_motion, before) = match (step, found) {
         (Step::Fresh, Some((matrices, sources))) => match record(list, &sources, d, &matrices) {
-            Ok((guides, matrices, spec_motion)) => {
+            Ok((guides, matrices, spec_motion, before)) => {
                 *held(&LAST_MATRICES) = Some(matrices);
-                (guides, matrices, spec_motion)
+                (guides, matrices, spec_motion, before)
             }
             Err(why) => {
                 end_for_the_run(format_args!("the guides' pass could not be made: {why}"));
@@ -882,11 +994,11 @@ pub(crate) fn ready(list: &HostList, d: &Dispatch) -> Option<Ready> {
         (Step::Stale, _) => {
             let matrices = *held(&LAST_MATRICES);
             let (guides, matrices) = last(list, d.render).zip(matrices)?;
-            (guides, matrices, false)
+            (guides, matrices, false, None)
         }
         _ => return None,
     };
-    let [diffuse, specular, normals, hit, motion] = guides.each_ref().map(Interface::as_raw);
+    let [diffuse, specular, normals, hit, motion, mask] = guides.each_ref().map(Interface::as_raw);
     LAST_READY.store(now, Relaxed);
     Some(Ready {
         diffuse,
@@ -894,6 +1006,7 @@ pub(crate) fn ready(list: &HostList, d: &Dispatch) -> Option<Ready> {
         normals,
         hit_distance: crate::rrhit::ever().then_some(hit),
         spec_motion: spec_motion.then_some(motion),
+        transparency: before.map(|b| [b.as_raw(), mask]),
         matrices: Box::new([matrices.world_to_view, matrices.view_to_clip]),
     })
 }
