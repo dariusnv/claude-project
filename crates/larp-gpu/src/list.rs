@@ -1854,19 +1854,17 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    use windows::core::Interface;
     let _time = perf::time(Work::Copy);
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
         return;
     };
-    let (Some(texture), Some(host)) = (
-        crate::resource::host_resource(record.resource),
-        crate::host::host(),
-    ) else {
+    let Some(texture) = crate::resource::host_resource(record.resource) else {
         return;
     };
     // SAFETY: the title passes four floats (null is tolerated).
-    let Some(color) = (unsafe { color.as_ref() }) else {
+    let Some(&color) = (unsafe { color.as_ref() }) else {
         return;
     };
     let rects = (count > 0 && !rects.is_null()).then(|| {
@@ -1875,13 +1873,10 @@ extern "system" fn clear_rtv(
     });
     let rects = whole_clear(texture, rects);
     const RENDER_TARGET: u32 = 0x4;
-    let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
+    uses(list, record.resource, RENDER_TARGET);
+    let view = crate::record::Rtv { resource: texture.as_raw() as usize, desc: record.desc() };
     list.pass(crate::gpuprof::GAME_CLEARS);
-    // SAFETY: an open list, a fresh view of a live texture.
-    unsafe {
-        uses(list, record.resource, RENDER_TARGET);
-        list.list().ClearRenderTargetView(rtv, color, rects);
-    }
+    list.clear_target(crate::record::ClearTarget { view, color }, rects.unwrap_or_default());
 }
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
@@ -1895,16 +1890,13 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    use windows::core::Interface;
     let _time = perf::time(Work::Copy);
-    use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
         return;
     };
-    let (Some(texture), Some(host)) = (
-        crate::resource::host_resource(record.resource),
-        crate::host::host(),
-    ) else {
+    let Some(texture) = crate::resource::host_resource(record.resource) else {
         return;
     };
     let rects = (count > 0 && !rects.is_null()).then(|| {
@@ -1914,17 +1906,13 @@ extern "system" fn clear_dsv(
     let rects = whole_clear(texture, rects);
     const DEPTH_WRITE: u32 = 0x10;
     uses(list, record.resource, DEPTH_WRITE);
-    let clear_flags = flags as i32 & 3;
-    if clear_flags == 0 {
+    let flags = flags as i32 & 3;
+    if flags == 0 {
         return;
     }
-    let dsv = host.dsv(texture, record.depth_desc().as_ref());
+    let view = crate::record::Dsv { resource: texture.as_raw() as usize, desc: record.depth_desc() };
     list.pass(crate::gpuprof::GAME_CLEARS);
-    // SAFETY: an open list, a fresh view of a live texture.
-    unsafe {
-        list.list()
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
-    };
+    list.clear_depth(crate::record::ClearDepth { view, flags, depth, stencil }, rects.unwrap_or_default());
 }
 
 fn resource_allows_uav(resource: This) -> bool {

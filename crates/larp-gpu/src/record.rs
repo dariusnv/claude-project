@@ -87,6 +87,95 @@ pub(crate) enum Command {
     RangePop,
     /// One `ExecuteIndirect`, an [`Indirect`] in the chunk's data.
     Indirect(Span),
+    /// `OMSetRenderTargets`: the [`Rtv`]s, and the [`Dsv`] if any.
+    Targets(Span, Span),
+    /// `ClearRenderTargetView`: a [`ClearTarget`], the rectangles (none: all).
+    ClearTarget(Span, Span),
+    /// `ClearDepthStencilView`: a [`ClearDepth`], the rectangles (none: all).
+    ClearDepth(Span, Span),
+}
+
+/// A render target view the issuing thread makes in its own slot
+/// (`crate::host::Host::rtv`), which lives only until the call that names
+/// it is made: the texture by interface pointer (0: a typed null view),
+/// which the title keeps until the list has run, and the description.
+#[derive(Clone, Copy)]
+pub(crate) struct Rtv {
+    pub(crate) resource: usize,
+    pub(crate) desc: Option<D3D12_RENDER_TARGET_VIEW_DESC>,
+}
+
+/// A depth view, as an [`Rtv`] is made (`crate::host::Host::dsv`).
+#[derive(Clone, Copy)]
+pub(crate) struct Dsv {
+    pub(crate) resource: usize,
+    pub(crate) desc: Option<D3D12_DEPTH_STENCIL_VIEW_DESC>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ClearTarget {
+    pub(crate) view: Rtv,
+    pub(crate) color: [f32; 4],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ClearDepth {
+    pub(crate) view: Dsv,
+    pub(crate) flags: i32,
+    pub(crate) depth: f32,
+    pub(crate) stencil: u8,
+}
+
+/// `OMSetRenderTargets` of views this thread makes now.
+///
+/// # Safety
+/// An open list this thread records into, and live textures.
+pub(crate) unsafe fn set_targets(l: &ID3D12GraphicsCommandList, rtvs: &[Rtv], depth: Option<&Dsv>) {
+    let Some(host) = crate::host::host() else { return };
+    let mut handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT as usize];
+    let n = rtvs.len().min(handles.len());
+    // SAFETY: as the caller promises (the textures by their interface
+    // pointers); the views are made before the call that names them.
+    unsafe {
+        for (i, (handle, v)) in handles.iter_mut().zip(rtvs).enumerate() {
+            let resource = v.resource as *mut std::ffi::c_void;
+            *handle = host.rtv(i as u32, ID3D12Resource::from_raw_borrowed(&resource), v.desc.as_ref());
+        }
+        let dsv = depth.and_then(|d| {
+            let resource = d.resource as *mut std::ffi::c_void;
+            Some(host.dsv(ID3D12Resource::from_raw_borrowed(&resource)?, d.desc.as_ref()))
+        });
+        l.OMSetRenderTargets(n as u32, (n > 0).then_some(handles.as_ptr()), false, dsv.as_ref().map(std::ptr::from_ref));
+    }
+}
+
+/// `ClearRenderTargetView` of a view this thread makes now.
+///
+/// # Safety
+/// As [`set_targets`].
+pub(crate) unsafe fn clear_target(l: &ID3D12GraphicsCommandList, clear: &ClearTarget, rects: &[windows::Win32::Foundation::RECT]) {
+    let Some(host) = crate::host::host() else { return };
+    let resource = clear.view.resource as *mut std::ffi::c_void;
+    // SAFETY: as [`set_targets`].
+    unsafe {
+        let rtv = host.rtv(0, ID3D12Resource::from_raw_borrowed(&resource), clear.view.desc.as_ref());
+        l.ClearRenderTargetView(rtv, &clear.color, (!rects.is_empty()).then_some(rects));
+    }
+}
+
+/// `ClearDepthStencilView` of a view this thread makes now.
+///
+/// # Safety
+/// As [`set_targets`].
+pub(crate) unsafe fn clear_depth(l: &ID3D12GraphicsCommandList, clear: &ClearDepth, rects: &[windows::Win32::Foundation::RECT]) {
+    let Some(host) = crate::host::host() else { return };
+    let resource = clear.view.resource as *mut std::ffi::c_void;
+    // SAFETY: as [`set_targets`].
+    unsafe {
+        let Some(texture) = ID3D12Resource::from_raw_borrowed(&resource) else { return };
+        let dsv = host.dsv(texture, clear.view.desc.as_ref());
+        l.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear.flags), clear.depth, clear.stencil, (!rects.is_empty()).then_some(rects));
+    }
 }
 
 /// An `ExecuteIndirect`'s arguments, objects by interface pointer (the
@@ -236,6 +325,15 @@ impl Sink for Card {
                         let Some(signature) = ID3D12CommandSignature::from_raw_borrowed(&signature) else { continue };
                         let Some(arguments) = ID3D12Resource::from_raw_borrowed(&arguments) else { continue };
                         l.ExecuteIndirect(signature, i.max, arguments, i.offset, ID3D12Resource::from_raw_borrowed(&counter), i.counter_offset);
+                    }
+                    Command::Targets(rtvs, depth) => {
+                        set_targets(l, chunk.items::<Rtv>(rtvs), chunk.items::<Dsv>(depth).first());
+                    }
+                    Command::ClearTarget(clear, rects) => {
+                        clear_target(l, &chunk.items::<ClearTarget>(clear)[0], chunk.items(rects));
+                    }
+                    Command::ClearDepth(clear, rects) => {
+                        clear_depth(l, &chunk.items::<ClearDepth>(clear)[0], chunk.items(rects));
                     }
                 }
             }

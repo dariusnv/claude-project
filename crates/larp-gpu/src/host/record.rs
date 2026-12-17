@@ -478,6 +478,36 @@ impl HostList {
         unsafe { self.raw.ExecuteIndirect(signature, max, arguments, offset, counter.map(|(c, _)| c), counter.map_or(0, |(_, at)| at)) };
     }
 
+    /// Render targets and depth, as views the thread that issues the call
+    /// makes ([`crate::record::Rtv`]).
+    pub(crate) fn targets(&self, rtvs: &[crate::record::Rtv], depth: Option<crate::record::Dsv>) {
+        if self.stream.capture(|chunk| Command::Targets(chunk.stash(rtvs), chunk.stash(depth.as_slice()))) {
+            return;
+        }
+        // SAFETY: an open list and live textures.
+        unsafe { crate::record::set_targets(&self.raw, rtvs, depth.as_ref()) };
+    }
+
+    /// A render target cleared, whole where no rectangles are given.
+    pub(crate) fn clear_target(&self, clear: crate::record::ClearTarget, rects: &[RECT]) {
+        self.contents_may_change();
+        if self.stream.capture(|chunk| Command::ClearTarget(chunk.stash(&[clear]), chunk.stash(rects))) {
+            return;
+        }
+        // SAFETY: an open list and a live texture.
+        unsafe { crate::record::clear_target(&self.raw, &clear, rects) };
+    }
+
+    /// A depth target cleared, whole where no rectangles are given.
+    pub(crate) fn clear_depth(&self, clear: crate::record::ClearDepth, rects: &[RECT]) {
+        self.contents_may_change();
+        if self.stream.capture(|chunk| Command::ClearDepth(chunk.stash(&[clear]), chunk.stash(rects))) {
+            return;
+        }
+        // SAFETY: an open list and a live texture.
+        unsafe { crate::record::clear_depth(&self.raw, &clear, rects) };
+    }
+
     pub(crate) fn topology(&self, topology: i32) {
         if self.stream.capture(|_| Command::Topology(topology)) {
             return;

@@ -639,8 +639,9 @@ struct Scratch {
     /// constants.
     addresses: Vec<u64>,
     constants: Vec<u32>,
-    /// [`State::set_targets`]: the host's render target views.
-    rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    /// [`State::set_targets`]: the targets' views, which the thread that
+    /// issues the call makes.
+    rtvs: Vec<crate::record::Rtv>,
     /// [`State::table_lists`]'s, made at the first bind with tables: a bind
     /// moves the box out and back, not its five vectors.
     tables: Option<Box<TableScratch>>,
@@ -3185,9 +3186,6 @@ impl State {
     /// The targets the title set last, set on `list`: host views of the
     /// views its handles named then.
     fn targets_viewed(&mut self, list: &HostList) {
-        let Some(host) = crate::host::host() else {
-            return;
-        };
         self.targets_noted = None;
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
@@ -3204,12 +3202,12 @@ impl State {
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
                 if let Some(desc) = null {
-                    rtvs.push(host.rtv(rtvs.len() as u32, None, Some(&desc)));
+                    rtvs.push(crate::record::Rtv { resource: 0, desc: Some(desc) });
                 }
                 continue;
             };
             self.targets.push(record.resource as usize);
-            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+            rtvs.push(crate::record::Rtv { resource: texture.as_raw() as usize, desc: record.desc() });
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
@@ -3218,17 +3216,10 @@ impl State {
             self.depth = record.resource as usize;
             let desc = record.depth_desc();
             self.depth_state = depth_state(texture, desc.as_ref());
-            Some(host.dsv(texture, desc.as_ref()))
+            Some(crate::record::Dsv { resource: texture.as_raw() as usize, desc })
         });
-        // SAFETY: an open list; the views were just made.
-        unsafe {
-            list.list().OMSetRenderTargets(
-                rtvs.len() as u32,
-                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
-                false,
-                dsv.as_ref().map(std::ptr::from_ref),
-            )
-        };
+        // (The views are made by the thread that issues the call.)
+        list.targets(&rtvs, dsv);
         self.scratch.rtvs = rtvs;
     }
 
@@ -3356,8 +3347,7 @@ impl State {
         } else {
             // The title set none: none of ours stays set (the depth target
             // of the pass that draws a twin into its depth plane).
-            // SAFETY: an open list.
-            unsafe { list.list().OMSetRenderTargets(0, None, false, None) };
+            list.targets(&[], None);
         }
         if self.topology_set {
             emit_topology(list, self.topology);
