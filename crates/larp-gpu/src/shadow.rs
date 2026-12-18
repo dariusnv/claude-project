@@ -4118,6 +4118,39 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
+/// How a copy's first upload goes ([`lookup`]): queued, with [`OWNED_SENDS`]
+/// held and the piece of upload memory cut for it ([`first_sends`]); or
+/// written in place ([`first_in_place`]), with [`OWNED_SENDS`] held.
+enum First {
+    Queued((std::sync::MutexGuard<'static, Sends>, crate::staging::Piece)),
+    InPlace(std::sync::MutexGuard<'static, Sends>),
+}
+
+/// A copy's first upload ([`Shadow::first_upload`]) written straight into
+/// its buffer in card memory the CPU maps (`Shadow::direct`), with
+/// [`OWNED_SENDS`] held (`sends`, taken before the copy could be found, with
+/// `OWNED_WAITING` set) and the copy's upload lock held by the caller: a
+/// submission that took the copy's list waits for the lock in
+/// [`owned_sends`] until the bytes are in, as it waits for a queued first
+/// upload to be queued. Nothing is queued or in flight for a new copy, so
+/// the write is the copy's first; its mark says which submission is the
+/// first to see it, as [`in_place`]'s does for a close.
+fn first_in_place(sends: std::sync::MutexGuard<'static, Sends>, shadow: &Arc<Shadow>) {
+    let Some(direct) = &shadow.direct else { return };
+    // SAFETY: the copy is mapped whole at `map` (its size on 64 KiB, at
+    // least `first_upload`); nobody else writes it before the locks go.
+    let into = unsafe { std::slice::from_raw_parts_mut(direct.map as *mut u8, shadow.first_upload() as usize) };
+    let (into, past) = into.split_at_mut(shadow.len as usize);
+    past.fill(0);
+    if !crate::host::read_title(shadow.start as *const u8, into) {
+        into.fill(0);
+    }
+    // SAFETY: a plain store fence, as for a close written in place.
+    unsafe { core::arch::x86_64::_mm_sfence() };
+    direct.marks[1].fetch_max(CUT.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    drop(sends);
+}
+
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of the bytes
 /// of the copy's first upload at least, [`Shadow::first_upload`]): the bytes
@@ -4587,28 +4620,37 @@ fn lookup(address: u64, end: u64) -> Option<Arc<Shadow>> {
                 // yet): a close's upload of it, once it is found, takes it
                 // before [`OWNED_SENDS`] too.
                 let order = copy.upload_order.lock().unwrap_or_else(|e| e.into_inner());
-                match first_sends(copy.first_upload(), &mut upload) {
-                    Ok(sends) => Some((order, sends)),
-                    Err(want) => {
-                        // Nothing stored: the locks let go while it is made.
-                        drop(order);
-                        drop(map);
-                        drop(upload.take());
-                        match want.make() {
-                            Some(made) => upload = Some(made),
-                            None => {
-                                no_memory = true;
-                                // Stored with no upload, a piece that is not
-                                // zeroed would show what it held before: a
-                                // zeroed buffer in its place, as before.
-                                if copy.unzeroed
-                                    && let Some(object) = copy.uploaded.clone()
-                                {
-                                    lost(std::mem::replace(&mut copy, Arc::new(Shadow::uploaded_copy(object, false)?)));
+                // In card memory the CPU maps: written there in place, with
+                // [`OWNED_SENDS`] held from here until it is
+                // ([`first_in_place`]), no upload memory cut.
+                if copy.direct.is_some() {
+                    let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+                    OWNED_WAITING.store(true, Ordering::Release);
+                    Some((order, First::InPlace(sends)))
+                } else {
+                    match first_sends(copy.first_upload(), &mut upload) {
+                        Ok(sends) => Some((order, First::Queued(sends))),
+                        Err(want) => {
+                            // Nothing stored: the locks let go while it is made.
+                            drop(order);
+                            drop(map);
+                            drop(upload.take());
+                            match want.make() {
+                                Some(made) => upload = Some(made),
+                                None => {
+                                    no_memory = true;
+                                    // Stored with no upload, a piece that is not
+                                    // zeroed would show what it held before: a
+                                    // zeroed buffer in its place, as before.
+                                    if copy.unzeroed
+                                        && let Some(object) = copy.uploaded.clone()
+                                    {
+                                        lost(std::mem::replace(&mut copy, Arc::new(Shadow::uploaded_copy(object, false)?)));
+                                    }
                                 }
                             }
+                            continue;
                         }
-                        continue;
                     }
                 }
             } else {
@@ -4625,8 +4667,12 @@ fn lookup(address: u64, end: u64) -> Option<Arc<Shadow>> {
             drop(map);
             // (Moved in whole: the copy's lock goes before the copy does.)
             match { sends } {
-                Some((order, (sends, piece))) => {
+                Some((order, First::Queued((sends, piece)))) => {
                     owned_upload_held(sends, piece, &copy);
+                    drop(order);
+                }
+                Some((order, First::InPlace(sends))) => {
+                    first_in_place(sends, &copy);
                     drop(order);
                 }
                 None if first => no_upload(&copy),
