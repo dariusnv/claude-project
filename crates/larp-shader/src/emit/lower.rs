@@ -10128,6 +10128,14 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         if pick.iter().all(|&q| q == pick[0]) {
+            // (`opt::fold_quad_derivatives`; a block split from another can run for some lanes
+            // of a quad alone, even where its console block runs for whole quads)
+            if self.s.pixel
+                && self.block[self.cur_ir] == Some(c)
+                && self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st)).as_ref().is_some_and(|w| w[self.cur_ir])
+            {
+                self.s.m.mark_whole_quad(c);
+            }
             let k = self.s.m.i32(pick[0]);
             return self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[x, k]);
         }

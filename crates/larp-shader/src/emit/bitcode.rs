@@ -317,9 +317,14 @@ pub(crate) struct Module {
     /// The thread group's size, if the program has one (`opt::ranges` bounds the thread's
     /// index in the group by it).
     pub(crate) threads: Option<[u32; 3]>,
+    /// Pixel blocks the lowering proved to run for whole quads (`opt::fold_quad_derivatives`).
+    whole_quad: std::collections::HashSet<usize>,
 }
 
 impl Module {
+    pub fn mark_whole_quad(&mut self, block: usize) {
+        self.whole_quad.insert(block);
+    }
     /// Notes `v` as the compare of an iteration limit (see `loop_limit_guards`).
     pub(crate) fn mark_loop_limit_guard(&mut self, v: V) {
         if let V::Inst(i) = v {
