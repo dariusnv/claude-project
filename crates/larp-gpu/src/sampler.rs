@@ -13,10 +13,31 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// title gave `title`: 16 for every anisotropic filter (with or without a
 /// comparison or reduction), where the title asks 1 to 16, for sharper
 /// textures at grazing angles; `title` for every other filter. Game samplers
-/// ([`console`]) and the translation's static samplers
+/// ([`world`]) and the translation's static samplers
 /// (`crate::pipeline::samplers`, the host root signatures) all take it.
 pub(crate) fn max_anisotropy(filter: u32, title: u32) -> u32 {
     if filter & 0x7f == 0x55 { 16 } else { title }
+}
+
+/// The host's filtering for a sampler the title makes in a heap (its own
+/// D3D12 description or the console's, [`console`]): a plain trilinear
+/// sampler with mips that wraps or mirrors on U or V (the world's surfaces)
+/// becomes anisotropic, and every anisotropic one takes
+/// [`max_anisotropy`]. Comparison and minimum/maximum samplers, point and
+/// bilinear ones, and trilinear ones without mips or clamped on both axes
+/// (screen passes, interface, lookup tables) stay as the title made them.
+/// The translation's static samplers are not changed.
+pub(crate) fn world(desc: &mut D3D12_SAMPLER_DESC) {
+    let repeats = |m: D3D12_TEXTURE_ADDRESS_MODE| {
+        m == D3D12_TEXTURE_ADDRESS_MODE_WRAP || m == D3D12_TEXTURE_ADDRESS_MODE_MIRROR
+    };
+    if desc.Filter == D3D12_FILTER_MIN_MAG_MIP_LINEAR
+        && desc.MaxLOD > desc.MinLOD
+        && (repeats(desc.AddressU) || repeats(desc.AddressV))
+    {
+        desc.Filter = D3D12_FILTER_ANISOTROPIC;
+    }
+    desc.MaxAnisotropy = max_anisotropy(desc.Filter.0 as u32, desc.MaxAnisotropy);
 }
 
 /// The fields both forms share.
@@ -73,13 +94,13 @@ impl Fields {
         // level is never under the least.
         let lod = |v: f32, or: f32| if v.is_nan() { or } else { v.clamp(-D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX) };
         let min_lod = lod(self.min_lod, 0.0);
-        D3D12_SAMPLER_DESC {
+        let mut desc = D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
             AddressU: address_mode(self.address[0]),
             AddressV: address_mode(self.address[1]),
             AddressW: address_mode(self.address[2]),
             MipLODBias: self.bias,
-            MaxAnisotropy: max_anisotropy(filter, 1),
+            MaxAnisotropy: 1,
             // Read by a comparison sampler only; never, for the others,
             // whatever the word holds.
             ComparisonFunc: if compares { D3D12_COMPARISON_FUNC(self.compare as i32) } else { D3D12_COMPARISON_FUNC_NEVER },
@@ -87,7 +108,9 @@ impl Fields {
             MinLOD: min_lod,
             // Without a mip filter the console samples mip 0 only.
             MaxLOD: if self.mip == 0 { min_lod } else { lod(self.max_lod, min_lod).max(min_lod) },
-        }
+        };
+        world(&mut desc);
+        desc
     }
 }
 
@@ -192,7 +215,7 @@ pub(crate) fn written(handle: u64, words: &[u32; 27]) {
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words. The
 /// anisotropy (word 13) only tells a single point tap from an anisotropic
-/// filter: [`max_anisotropy`] sets the host's.
+/// filter: [`world`] sets the host's.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
@@ -211,3 +234,37 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     .host()
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_world_s_trilinear_samplers_become_anisotropic() {
+        let base = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxAnisotropy: 1,
+            MaxLOD: 13.0,
+            ..Default::default()
+        };
+        let made = |d: D3D12_SAMPLER_DESC| {
+            let mut d = d;
+            world(&mut d);
+            (d.Filter, d.MaxAnisotropy)
+        };
+        assert_eq!(made(base), (D3D12_FILTER_ANISOTROPIC, 16));
+        let mirrored = D3D12_SAMPLER_DESC { AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP, AddressV: D3D12_TEXTURE_ADDRESS_MODE_MIRROR, ..base };
+        assert_eq!(made(mirrored), (D3D12_FILTER_ANISOTROPIC, 16));
+        let clamped = D3D12_SAMPLER_DESC { AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP, ..base };
+        assert_eq!(made(clamped), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1));
+        let no_mips = D3D12_SAMPLER_DESC { MaxLOD: 0.0, ..base };
+        assert_eq!(made(no_mips), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1));
+        for kept in [D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR, D3D12_FILTER_MINIMUM_MIN_MAG_MIP_LINEAR] {
+            assert_eq!(made(D3D12_SAMPLER_DESC { Filter: kept, ..base }), (kept, 1));
+        }
+        assert_eq!(made(D3D12_SAMPLER_DESC { Filter: D3D12_FILTER_COMPARISON_ANISOTROPIC, MaxAnisotropy: 4, ..base }), (D3D12_FILTER_COMPARISON_ANISOTROPIC, 16));
+    }
+}
