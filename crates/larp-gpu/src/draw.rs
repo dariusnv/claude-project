@@ -238,6 +238,10 @@ pub(crate) struct State {
     /// own that its tables' lists name (views not staged, unsigned twins):
     /// held until the list has run.
     held: Vec<HeldResource>,
+    /// The buffers of the raw views [`State::raw_view`] put in `held` lately
+    /// (by pointer, four of them in turn), so a buffer most raw views of a
+    /// list show is held once.
+    held_raw: ([usize; 4], usize),
     /// The state's place in the order of lists
     /// (`crate::descriptor::stage::Live`): live from its first bind of
     /// tables through lists until the list has run or is reset, so the
@@ -2657,6 +2661,7 @@ impl State {
             heap_tables,
             dynamic,
             held,
+            held_raw,
             live,
             seen,
             root_uav_slots,
@@ -2720,6 +2725,7 @@ impl State {
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         held.reuse();
+        *held_raw = Default::default();
         live.end();
         seen.clear();
         root_uav_slots.reuse();
@@ -2798,6 +2804,7 @@ impl State {
             heap_tables: _,
             dynamic,
             held,
+            held_raw: _,
             live: _,
             seen,
             root_uav_slots,
@@ -5384,7 +5391,7 @@ impl State {
                 let view = self.single(heap_key, host)?;
                 // SAFETY: a live buffer.
                 let width = unsafe { buffer.GetDesc() }.Width;
-                host.raw_at(view, &buffer, 0, width);
+                self.raw_view(host, view, &buffer, 0, width);
                 self.list_views.insert((heap_key, chunk), view);
                 view
             }
@@ -5648,6 +5655,23 @@ impl State {
         Some(index)
     }
 
+    /// Makes single slot `index` of the list a raw view of `len` bytes of
+    /// `buffer` from `offset` (`HostHeap::raw_view_at`), the buffer held by
+    /// the list's state until the list has run, with the slot, in place of
+    /// by the slot: no lock of the slot's, and no buffer the slot showed
+    /// before let go (`crate::host::retire`, the submit window's lock) on
+    /// the recording thread.
+    fn raw_view(&mut self, host: &crate::descriptor::host::HostHeap, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        let id = buffer.as_raw() as usize;
+        let (ids, next) = &mut self.held_raw;
+        if !ids.contains(&id) {
+            self.held.push(HeldResource(buffer.clone()));
+            ids[*next] = id;
+            *next = (*next + 1) & 3;
+        }
+        host.raw_view_at(index, buffer, offset, len);
+    }
+
     /// Returns a dynamic raw SRV slot in `heap_key` for `buffer[offset..+256B-aligned(size)]`,
     /// deduplicating identical bindings across tables within the open command list.
     fn const_at_slot(
@@ -5668,7 +5692,7 @@ impl State {
         let index = self.single_pair(heap_key, host)?;
         // SAFETY: a buffer lent by `Constants::At`, alive for this call.
         let buffer = unsafe { windows::core::InterfaceRef::<ID3D12Resource>::from_raw(buffer) };
-        host.raw_at(index, &buffer, offset, aligned_size);
+        self.raw_view(host, index, &buffer, offset, aligned_size);
         // The same bytes as a constant buffer view, in the slot behind: what
         // rows at fixed offsets are read through.
         host.constants_at(index + 1, &buffer, offset, size);
