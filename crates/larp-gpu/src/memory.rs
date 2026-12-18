@@ -301,6 +301,7 @@ impl Memory {
                 // shortcut: a page of a title buffer inside this one that
                 // has a copy of its own is given this copy too.
                 let mut pages = Vec::new();
+                let mut offsets = Vec::new();
                 let (first, len) = {
                     let (first, len) = shadow.span();
                     section.map_or((first, len), |(at, n)| (first + at, n))
@@ -308,15 +309,16 @@ impl Memory {
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
                     if self.copy_number(at / PAGE) == 0 {
-                        self.fill(
-                            at / PAGE,
-                            CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                            directory_offset(at - first),
-                        );
                         pages.push((at / PAGE) as u32);
+                        offsets.push(directory_offset(at - first));
                     }
                     at += PAGE;
                 }
+                self.fill(
+                    &pages,
+                    &offsets,
+                    CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
+                );
                 self.copies[n] = Some(Numbered {
                     shadow: shadow.clone(),
                     id: self.handed,
@@ -330,9 +332,9 @@ impl Memory {
         let offset = shadow.offset_in(start).unwrap_or(0) - section.map_or(0, |s| s.0);
         if self.copy_number(page) == 0 {
             self.fill(
-                page,
+                &[page as u32],
+                &[directory_offset(offset)],
                 CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                directory_offset(offset),
             );
             if let Some(Some(c)) = self.copies.get_mut(n) {
                 c.pages.push(page as u32);
@@ -361,35 +363,25 @@ impl Memory {
         self.copy_numbers[page as usize]
     }
 
-    /// Fills directory entry `page`: the offset first, then the number, so
-    /// that a shader that sees the number sees the offset too (the fence
-    /// keeps the order for a directory in the card's memory, whose mapping
-    /// combines writes).
-    fn fill(&mut self, page: u64, n: CopyNumber, offset: u32) {
-        let page = page as usize;
-        let at = page * 2;
-        self.copy_numbers[page] = n;
-        // SAFETY: inside the directory's mapping.
-        unsafe {
-            let entry = self.directory.1.add(at);
-            entry.add(1).write_volatile(offset);
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            entry.write_volatile(u32::from(n));
+    /// Fills the directory entries of `pages` with copy number `n`, each
+    /// with its offset of `offsets`: every offset first, then every number,
+    /// so that a shader that sees a number sees its offset too (the one
+    /// fence keeps the order for a directory in the card's memory, whose
+    /// mapping combines writes).
+    fn fill(&mut self, pages: &[u32], offsets: &[u32], n: CopyNumber) {
+        if pages.is_empty() {
+            return;
         }
-    }
-
-    /// Empties directory entry `page`: the number first, so that a shader
-    /// that sees no number reads no offset.
-    fn empty(&mut self, page: u64) {
-        let page = page as usize;
-        let at = page * 2;
-        self.copy_numbers[page] = 0;
         // SAFETY: inside the directory's mapping.
         unsafe {
-            let entry = self.directory.1.add(at);
-            entry.write_volatile(0);
+            for (&page, &offset) in pages.iter().zip(offsets) {
+                self.directory.1.add(page as usize * 2 + 1).write_volatile(offset);
+            }
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            entry.add(1).write_volatile(0);
+            for &page in pages {
+                self.copy_numbers[page as usize] = n;
+                self.directory.1.add(page as usize * 2).write_volatile(u32::from(n));
+            }
         }
     }
 
@@ -429,9 +421,21 @@ impl Memory {
     fn take_back(&mut self, n: usize) -> Option<Numbered> {
         let c = self.copies.get_mut(n).and_then(Option::take)?;
         let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
-        for &page in &c.pages {
-            if self.copy_number(u64::from(page)) == number {
-                self.empty(u64::from(page));
+        // Every number first, then every offset, so that a shader that sees
+        // no number reads no offset (one fence, as in [`Self::fill`]).
+        let pages: Vec<usize> =
+            c.pages.iter().map(|&p| p as usize).filter(|&p| self.copy_numbers[p] == number).collect();
+        if !pages.is_empty() {
+            // SAFETY: inside the directory's mapping.
+            unsafe {
+                for &page in &pages {
+                    self.copy_numbers[page] = 0;
+                    self.directory.1.add(page * 2).write_volatile(0);
+                }
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                for &page in &pages {
+                    self.directory.1.add(page * 2 + 1).write_volatile(0);
+                }
             }
         }
         self.by_shadow.remove(&c.key());
