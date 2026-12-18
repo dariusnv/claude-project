@@ -33,6 +33,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod late;
 mod store;
 
 
@@ -483,6 +484,10 @@ struct Job {
     staging: u64,
     /// The queues were pressed when it started ([`pressed`]).
     pressed: bool,
+    /// How long it waited from its Submit until it started, and the reads
+    /// still queued then ([`late`]).
+    waited: std::time::Duration,
+    waiting: usize,
 }
 
 // SAFETY: as for `Lane`.
@@ -622,6 +627,7 @@ fn work(scheduler: &'static Scheduler, pace: Pace) {
         if pace == Pace::Raised && job.pressed != raised && set_priority(job.pressed) {
             raised = job.pressed;
         }
+        let started = std::time::Instant::now();
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
@@ -644,6 +650,8 @@ fn work(scheduler: &'static Scheduler, pace: Pace) {
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion.
         job.request.release_file();
+        let bytes = u64::from(job.request.destination_size.max(job.request.source_size));
+        late::read(job.waited, started.elapsed(), bytes, job.waiting);
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
@@ -730,7 +738,8 @@ impl Lanes {
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (seq, request, into, at) = lane.reads.pop_front()?;
-        let pressed = pressed(waiting, at.elapsed());
+        let waited = at.elapsed();
+        let pressed = pressed(waiting, waited);
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -746,6 +755,8 @@ impl Lanes {
             into,
             staging,
             pressed,
+            waited,
+            waiting,
         })
     }
 
