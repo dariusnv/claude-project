@@ -2048,10 +2048,18 @@ pub(crate) fn compute_pipeline(
 impl PlanePass {
     /// The root signature and pipeline for a twin of 16-bit steps (`steps`)
     /// or of floats and the depth format `format`.
+    ///
+    /// Made outside the lock: the pipelines are made ahead on a thread of
+    /// their own ([`warm_plane_pipelines`]), and a title thread that needs
+    /// one of them must not wait behind that thread making another. Two
+    /// threads that need the same one at once may both make it; the first
+    /// kept is used.
     fn pipeline(&self, steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (steps, format.0)) {
-            return pipeline.clone();
+        let find = |made: &[(bool, i32, Option<PlanePipeline>)]| {
+            made.iter().find(|m| (m.0, m.1) == (steps, format.0)).map(|m| m.2.clone())
+        };
+        if let Some(pipeline) = find(&self.made.lock().unwrap_or_else(|e| e.into_inner())) {
+            return pipeline;
         }
         let pipeline = match Self::make(steps, format) {
             Ok(pipeline) => Some(pipeline),
@@ -2065,6 +2073,10 @@ impl PlanePass {
                 None
             }
         };
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(kept) = find(&made) {
+            return kept;
+        }
         made.push((steps, format.0, pipeline.clone()));
         pipeline
     }
@@ -5065,7 +5077,31 @@ fn late_threads() {
         if let Err(e) = std::thread::Builder::new().name("larp-relay".into()).spawn(relay_worker) {
             fail(format_args!("no thread to land submissions sent ahead: {e}"));
         }
+        if let Err(e) = std::thread::Builder::new().name("larp-plane-warm".into()).spawn(warm_plane_pipelines) {
+            tracing::warn!(error = %e, "depth planes: no thread to make their pipelines ahead; made at first use");
+        }
     });
+}
+
+/// Makes the depth-plane pass's pipelines ([`PlanePass::pipeline`]) for both
+/// kinds of twin and the depth formats [`record_plane_pass`] names, on a
+/// thread of its own once the title first submits. Made at first use
+/// instead, each one compiled its shaders with FXC (never cached) and made
+/// its pipeline on the title's recording thread.
+fn warm_plane_pipelines() {
+    let Some(pass) = plane_pass() else { return };
+    let t = std::time::Instant::now();
+    // D24_UNORM_S8_UINT, D32_FLOAT_S8X24_UINT, D32_FLOAT, D16_UNORM: the
+    // depth-stencil formats `record_plane_pass` names.
+    let mut made = 0;
+    for steps in [false, true] {
+        for format in [45, 20, 40, 55] {
+            if pass.pipeline(steps, DXGI_FORMAT(format)).is_some() {
+                made += 1;
+            }
+        }
+    }
+    tracing::info!(made, ms = t.elapsed().as_secs_f64() * 1000.0, "depth planes: pipelines made ahead, off the title's threads");
 }
 
 /// With [`Host::execute_late`]: waits until `done` says so of the line, looked at each
