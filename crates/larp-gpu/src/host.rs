@@ -9356,22 +9356,13 @@ impl HostList {
         }
         let at = *used;
         *used += room;
-        // Read as a constant buffer (a root view) and through a raw view (a
-        // table's constants): every read state a shader's buffer takes.
-        let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         let _pass = self.pass_own(crate::gpuprof::CONSTANTS);
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
-            if *readable {
-                self.list().ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            }
-            crate::barriers::copy_source(self, &shadow.buffer, true);
+            crate::barriers::card_copy_before(self, &shadow.buffer, buffer, *readable);
             self.list().CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
-            crate::barriers::copy_source(self, &shadow.buffer, false);
-            self.list().ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            crate::barriers::card_copy_after(self, &shadow.buffer, buffer);
             *readable = true;
             self.card_reads.push((
                 std::ptr::from_ref(shadow) as usize,

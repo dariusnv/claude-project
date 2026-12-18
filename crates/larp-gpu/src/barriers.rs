@@ -89,6 +89,7 @@ use crate::host::HostList;
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+const SYNC_DRAW: u32 = 0x2;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
@@ -955,41 +956,96 @@ pub(crate) fn wait_buffers(
     unsafe { list.list7().Barrier(&[group]) };
 }
 
-/// Records one `D3D12_BARRIER_TYPE_BUFFER` barrier on the whole of `buffer`
-/// for a copy that reads it: before the copy (`before`), everything earlier
-/// (a shader's unordered writes among them) is made visible to the copy's
-/// read; after it, the read is ordered before whatever comes next. A legacy
-/// UAV barrier orders only unordered accesses, not a copy's read, and left
-/// the title's GPU-written counters (its weather and rain among them) read
-/// as stale zeros (VODKA 17b0a519).
-pub(crate) fn copy_source(list: &HostList, buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, before: bool) {
-    #[repr(C)]
-    struct BufferBarrier {
-        sync: [u32; 2],
-        access: [u32; 2],
-        resource: *mut std::ffi::c_void,
-        offset: u64,
-        size: u64,
-    }
-    const _: () = assert!(
-        std::mem::size_of::<BufferBarrier>()
-            == std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_BARRIER>()
-    );
-    let (sync, access) = if before {
-        ([SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_SOURCE])
-    } else {
-        ([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_SOURCE, ACCESS_COMMON])
-    };
-    let entry = BufferBarrier { sync, access, resource: buffer.as_raw(), offset: 0, size: u64::MAX };
+/// What can write a title buffer's host copy inside a submission: shaders
+/// through unordered views (draws, mesh and compute dispatches, indirect
+/// ones; the layer records no ray dispatch and no stream output), the
+/// clears of unordered views, and copies (buffer to buffer, texture to
+/// buffer, a structure's build sizes). Render targets and depth are
+/// textures, and no texture is placed over a copy's memory; the queries'
+/// answers go to read-back buffers of ours. Other queues and the CPU are
+/// ordered by fences and the submission's start.
+const COPY_WRITERS_SYNC: u32 = SYNC_ALL_SHADING | SYNC_CLEAR_UNORDERED_ACCESS_VIEW | SYNC_COPY;
+/// The accesses of [`COPY_WRITERS_SYNC`]'s writers.
+const COPY_WRITERS_ACCESS: u32 = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+/// What reads a list's constants on the card: its draws' and dispatches'
+/// root constant buffers (`DATA_STATIC_WHILE_SET_AT_EXECUTE`, which takes
+/// `SYNC_DRAW` besides the shader stages) and raw views. Every host list is
+/// a direct list (`crate::queues::COMPUTE_TYPE`).
+const CARD_CONSTANTS_SYNC: u32 = SYNC_DRAW | SYNC_ALL_SHADING;
+const CARD_CONSTANTS_ACCESS: u32 = ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE;
+
+/// The `D3D12_BUFFER_BARRIER` layout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BufferBarrier {
+    sync: [u32; 2],
+    access: [u32; 2],
+    resource: *mut std::ffi::c_void,
+    offset: u64,
+    size: u64,
+}
+const _: () = assert!(
+    std::mem::size_of::<BufferBarrier>() == std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_BARRIER>()
+);
+
+/// One group of whole-buffer barriers into `list`.
+fn buffer_barriers(list: &HostList, barriers: &[BufferBarrier]) {
     let group = D3D12_BARRIER_GROUP {
         Type: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_TYPE_BUFFER,
-        NumBarriers: 1,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: (&raw const entry).cast() },
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: barriers.as_ptr().cast() },
     };
     list.noted_barrier();
     // SAFETY: an open list; `BufferBarrier` matches `D3D12_BUFFER_BARRIER`
-    // (checked at compile time) and `buffer` outlives the call.
+    // (checked at compile time) and the buffers outlive the call.
     unsafe { list.list7().Barrier(&[group]) };
+}
+
+/// The barriers before a copy from the title buffer's host copy `src` into
+/// the list's constants buffer `dst`: `src`'s writes ([`COPY_WRITERS_SYNC`])
+/// are made visible to the copy's read, and, when the list's shaders may
+/// already read `dst` (`dst_readable`), those reads end before the copy
+/// writes it. A legacy UAV barrier orders only unordered accesses, not a
+/// copy's read, and left the title's GPU-written counters (its weather and
+/// rain among them) read as stale zeros; waiting for the writers alone, not
+/// `SYNC_ALL`/`ACCESS_COMMON`, leaves the targets and depth draining on.
+pub(crate) fn card_copy_before(list: &HostList, src: &ID3D12Resource, dst: &ID3D12Resource, dst_readable: bool) {
+    let source = BufferBarrier {
+        sync: [COPY_WRITERS_SYNC, SYNC_COPY],
+        access: [COPY_WRITERS_ACCESS, ACCESS_COPY_SOURCE],
+        resource: src.as_raw(),
+        offset: 0,
+        size: u64::MAX,
+    };
+    let dest = BufferBarrier {
+        sync: [CARD_CONSTANTS_SYNC, SYNC_COPY],
+        access: [CARD_CONSTANTS_ACCESS, ACCESS_COPY_DEST],
+        resource: dst.as_raw(),
+        offset: 0,
+        size: u64::MAX,
+    };
+    if dst_readable { buffer_barriers(list, &[dest, source]) } else { buffer_barriers(list, &[source]) }
+}
+
+/// The barriers after that copy: `dst` readable by the list's shaders, and
+/// `src`'s later writers wait for the copy's read.
+pub(crate) fn card_copy_after(list: &HostList, src: &ID3D12Resource, dst: &ID3D12Resource) {
+    buffer_barriers(list, &[
+        BufferBarrier {
+            sync: [SYNC_COPY, CARD_CONSTANTS_SYNC],
+            access: [ACCESS_COPY_DEST, CARD_CONSTANTS_ACCESS],
+            resource: dst.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        },
+        BufferBarrier {
+            sync: [SYNC_COPY, COPY_WRITERS_SYNC],
+            access: [ACCESS_COPY_SOURCE, COPY_WRITERS_ACCESS],
+            resource: src.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        },
+    ]);
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
