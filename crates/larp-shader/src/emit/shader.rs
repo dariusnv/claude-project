@@ -913,6 +913,12 @@ impl Shader {
             self.m.pixel = self.pixel;
             self.m.threads = self.threads;
             self.m.optimise(passes);
+            // A compute program whose every read of its group-shared memory folded away: no
+            // stores to it and none declared.
+            if self.threads.is_some() && self.mesh.is_none() && self.lds.is_some() && self.m.strip_write_only_lds() {
+                self.lds = None;
+                self.lds_dwords = 0;
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),

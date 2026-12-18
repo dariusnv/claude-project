@@ -5814,7 +5814,66 @@ impl Module {
     /// validator refuses an internal declaration nothing uses). Shared
     /// memory stays declared whether it is read or not.
     fn drop_unused_tables(&mut self) {
-        let mut used: Vec<bool> = self.globals.iter().map(|g| g.init.is_none()).collect();
+        self.drop_unused_globals(|g| g.init.is_none());
+    }
+
+    /// Group-shared memory the program only ever stores to (every read of it folded away):
+    /// the stores and the memory leave the module, which then declares none. True if it did.
+    /// Only one block of shared memory, addressed by element pointers alone, each of them
+    /// only a store's address.
+    pub(crate) fn strip_write_only_lds(&mut self) -> bool {
+        let lds: Vec<usize> = (0..self.globals.len()).filter(|&g| self.globals[g].space == 3 && self.globals[g].init.is_none()).collect();
+        let &[g] = &lds[..] else { return false };
+        let gv = V::Global(g as u32);
+        if self.mds.iter().any(|md| matches!(md, MdDef::Value(_, v) if *v == gv)) {
+            return false;
+        }
+        let mut geps = std::collections::HashSet::new();
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                let mut names = false;
+                for_each_operand(&self.insts[i as usize].op, |v| names |= v == gv);
+                if !names {
+                    continue;
+                }
+                match &self.insts[i as usize].op {
+                    Op::Gep(_, base, _) if *base == gv => {
+                        geps.insert(i);
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        let gep = |v: V| matches!(v, V::Inst(u) if geps.contains(&u));
+        let mut stores = std::collections::HashSet::new();
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                let op = &self.insts[i as usize].op;
+                let mut uses = false;
+                for_each_operand(op, |v| uses |= gep(v));
+                if !uses {
+                    continue;
+                }
+                match op {
+                    Op::Store(at, value) if gep(*at) && !gep(*value) => {
+                        stores.insert(i);
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        for blk in &mut self.blocks {
+            blk.body.retain(|i| !stores.contains(i));
+        }
+        self.drop_dead();
+        self.drop_unused_globals(|_| false);
+        !self.globals.iter().any(|g| g.space == 3 && g.init.is_none())
+    }
+
+    /// The globals not named by an instruction or metadata leave the module, but for those
+    /// `kept` keeps.
+    fn drop_unused_globals(&mut self, kept: impl Fn(&super::Global) -> bool) {
+        let mut used: Vec<bool> = self.globals.iter().map(kept).collect();
         if used.iter().all(|&u| u) {
             return;
         }
