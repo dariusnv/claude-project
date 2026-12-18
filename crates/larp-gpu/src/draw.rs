@@ -517,9 +517,11 @@ struct Memo {
     slots: Vec<Option<(u64, u64, std::sync::Arc<crate::shadow::Shadow>)>>,
     /// Slots that hold an answer.
     filled: usize,
-    /// The count of changes and the frame the answers were given at.
+    /// The count of changes and the frame the answers were given at, and
+    /// the count of changes of memory ([`crate::descriptor::stage::memory_seq`]).
     seq: u64,
     frame: u64,
+    memory: u64,
 }
 
 impl Memo {
@@ -530,16 +532,17 @@ impl Memo {
         }
     }
 
-    /// The count of changes moved from `self.seq` to `seq` in the same frame:
-    /// drops only the answers whose `[address, address + len.max(1))` a change
-    /// told in `(self.seq, seq]` met; drops all when there are many or the log
-    /// no longer holds every change since.
-    fn forget(&mut self, seq: u64) {
+    /// The count of changes of memory moved from `self.memory` to `memory`
+    /// in the same frame: drops only the answers whose
+    /// `[address, address + len.max(1))` a change told in `(self.seq, seq]`
+    /// met (a mip handle's meets none); drops all when there are many or
+    /// the log no longer holds every change since.
+    fn forget(&mut self, seq: u64, memory: u64) {
         const MOST: u64 = 16;
         if self.filled == 0 {
             return;
         }
-        if seq.wrapping_sub(self.seq) > MOST {
+        if memory.wrapping_sub(self.memory) > MOST {
             self.clear();
             return;
         }
@@ -588,15 +591,18 @@ impl Memo {
     /// [`Memo::find`] of bytes outside the fed heap.
     fn kept(&mut self, address: u64, len: u64) -> Option<&std::sync::Arc<crate::shadow::Shadow>> {
         // Before the find: a change it does not see moves the count after.
+        // The count of memory first: every change it shows, `seq` shows. While
+        // it stands (only mip handles changed), `self.seq` stays where it was,
+        // so the changes `forget` reads later begin there.
+        let memory = crate::descriptor::stage::memory_seq();
         let seq = crate::descriptor::stage::seq();
         let frame = crate::frame::current();
         if frame != self.frame {
             self.clear();
-            self.seq = seq;
-            self.frame = frame;
-        } else if seq != self.seq {
-            self.forget(seq);
-            self.seq = seq;
+            (self.seq, self.memory, self.frame) = (seq, memory, frame);
+        } else if memory != self.memory {
+            self.forget(seq, memory);
+            (self.seq, self.memory) = (seq, memory);
         }
         if self.slots.is_empty() {
             self.slots.resize_with(MEMO_SLOTS, || None);
@@ -3580,7 +3586,7 @@ impl State {
             return true;
         }
         // Before the finds: a change they do not see moves the count after.
-        let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
+        let at = (list.refresh_key(), crate::descriptor::stage::memory_seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
         let index_key = (at.0, at.1, at.2, 0);
         let vertex_stands = self.input_vertex == Some(vertex_key);
@@ -5628,7 +5634,7 @@ impl State {
     /// slot is free.
     fn shown_slot(&mut self, host: &crate::descriptor::host::HostHeap, heap_key: usize, shown: &View) -> Option<u32> {
         // Before the making: a change it does not see moves the count after.
-        let key = shown.is_buffer().then(|| (heap_key, shown.clone(), crate::descriptor::stage::seq()));
+        let key = shown.is_buffer().then(|| (heap_key, shown.clone(), crate::descriptor::stage::memory_seq()));
         if let Some(&index) = key.as_ref().and_then(|k| self.shown_slots.get(k)) {
             return Some(index);
         }

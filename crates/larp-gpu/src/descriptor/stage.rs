@@ -737,6 +737,10 @@ impl Drop for Live {
 /// the last [`LOG`] of them as (count after it, start, end).
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
+/// Of [`SEQ`]'s changes, those of title memory: not those told for a mip
+/// handle, whose bit 62 no address has (`crate::mips::HANDLE`). Counted
+/// after [`SEQ`], under the same lock.
+static MEMORY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The host copy that answers for addresses in `[start, end)` may be
 /// another from now on (`crate::shadow`): the staged buffer views there
@@ -753,6 +757,9 @@ pub(crate) fn changed(start: u64, end: u64) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
+        if !crate::mips::is_handle(start) {
+            MEMORY_SEQ.fetch_add(1, SeqCst);
+        }
         if log.len() == LOG {
             log.pop_front();
         }
@@ -855,6 +862,16 @@ pub(crate) fn moved() -> u64 {
 /// is.
 pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
+}
+
+/// The count an answer for title memory (a vertex, index or other buffer's
+/// copy, found by its address) stands by: [`seq`] without the changes told
+/// for mip handles. Such a change is of one texture in the place of another:
+/// no range of memory meets it. The title's streaming tells some tens a
+/// frame, and each emptied what every recording thread had kept. A change
+/// this count shows, [`seq`] read after it shows too.
+pub(crate) fn memory_seq() -> u64 {
+    MEMORY_SEQ.load(SeqCst)
 }
 
 /// The changes told with counts in `(after, upto]` as (start, end); `None`
