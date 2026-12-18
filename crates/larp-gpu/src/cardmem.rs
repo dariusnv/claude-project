@@ -244,12 +244,20 @@ pub(crate) fn over_target() -> u64 {
 }
 
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
-/// what those heaps grew by since the frame's look, stays at or under the
-/// target. With no figures, they may.
+/// what those heaps grew by since the frame's look and the copies of title
+/// memory allowed since it or in flight ([`admit_in`]), stays at or under
+/// the target. Heaps and copies of one frame come out of the same room. With
+/// no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
+    let Some(host) = crate::host::host_if_initialized() else { return true };
+    let (figures, at_look, copies) = {
+        let mut l = lock_look();
+        refresh(&mut l, host);
+        (l.figures, l.heaps, l.placed_since.saturating_add(l.in_flight))
+    };
+    let Some(f) = figures else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    f.used.saturating_add(grown).saturating_add(copies).saturating_add(bytes) <= f.target()
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
