@@ -399,7 +399,7 @@ pub fn emit(
 
 thread_local! {
     /// The digests (bytes 4..20 of the container) of the forms finished on this thread since
-    /// [`emit_forms`] began that have `lower::Lowered::split_counters`.
+    /// [`emit_forms`] began that have `lower::Lowered::split_counters` or `loop_barriers`.
     static SPLIT_COUNTER_FORMS: std::cell::RefCell<Vec<[u8; 16]>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -447,7 +447,10 @@ fn same_bindings(a: &HostShader, b: &HostShader) -> bool {
 /// [`emit`]: the forms tried ([`tried_forms`]), and the program as lane pairs
 /// ([`lane_pairs`]) where the form taken runs a group of one console wave as two host waves
 /// that each take old values from more than one counter of group memory
-/// (`lower::Lowered::split_counters`). The console's one wave draws from every counter in the
+/// (`lower::Lowered::split_counters`), or runs a console wave as two host waves that meet at a group barrier in a loop each lane
+/// leaves on its own (`lower::Lowered::loop_barriers`: each host wave goes around as often as
+/// its own lanes do, so one waits there for the other for ever or pairs its barrier with
+/// another). The console's one wave draws from every counter in the
 /// same lane order; two host waves draw in whichever order they get to each. CS_Visibility
 /// (369cbe906ea72764) gives each visible particle emitter its rank from one counter (0x390)
 /// and the start of its particles from the next (0x3a8) and packs both into one sort key
@@ -1168,7 +1171,7 @@ fn emit_program_as(
         mesh_stride,
     };
     let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
-    if l.split_counters
+    if (l.split_counters || l.loop_barriers)
         && let Some(digest) = l.dxil.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok())
     {
         SPLIT_COUNTER_FORMS.with_borrow_mut(|all| all.push(digest));

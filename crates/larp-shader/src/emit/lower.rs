@@ -64,8 +64,15 @@ pub(crate) struct Lowered {
     /// A group of one console wave as two host waves that share its group memory, with more
     /// than one `ds_add_rtn_u32` / `ds_sub_rtn_u32`: the console's one wave draws from every
     /// counter in the same lane order, the two host waves in whichever order they get to each
-    /// (`super::emit_forms`).
+    /// (`super::emit_forms`). Also one such counter in a block that can run again: the
+    /// halves may then take turns at it in either order on each round.
     pub split_counters: bool,
+    /// A console wave run as two host waves that meet at a group barrier in a loop each lane
+    /// leaves on its own ([`own_loop_blocks`]): the two pass it as often as their own lanes go
+    /// around, a different number of times, and one waits there for the other for ever or
+    /// pairs its barrier with a different one (`super::emit_forms`). With loops that cannot be
+    /// told (an indirect exit), any meeting counts.
+    pub loop_barriers: bool,
     pub dxil: Vec<u8>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
@@ -3537,6 +3544,38 @@ pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
     Some(tests)
 }
 
+/// Per IR block: the test of a loop each lane leaves on its own ([`own_loop_tests`]), or a block
+/// of its region, which only the lanes still going around run (the loop's other blocks). The
+/// threads of a group pass through each of them a different number of times. None with an
+/// indirect exit.
+pub(super) fn own_loop_blocks(st: &Structured) -> Option<Vec<bool>> {
+    let tests = own_loop_tests(st)?;
+    let mut blocks = tests.clone();
+    for (d, region) in lane_regions(st)? {
+        if tests[d] {
+            for (b, &inside) in region.iter().enumerate() {
+                blocks[b] |= inside;
+            }
+        }
+    }
+    Some(blocks)
+}
+
+/// Whether IR block `start` can run again after itself.
+fn runs_again(p: &crate::ir::Program, start: usize) -> bool {
+    let mut seen = vec![false; p.blocks.len()];
+    let mut stack = p.blocks[start].exit.successors().to_vec();
+    while let Some(b) = stack.pop() {
+        if b == start {
+            return true;
+        }
+        if !std::mem::replace(&mut seen[b], true) {
+            stack.extend(p.blocks[b].exit.successors());
+        }
+    }
+    false
+}
+
 /// Per IR block: the lanes of a quad are in it together, all of them or none, so quad reads
 /// there see the whole quad. No per-lane branch whose lanes can differ within a quad
 /// separates the block from the entry: branches on uniform conditions, those the wave takes
@@ -6881,12 +6920,23 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
+        // the blocks with a counter, one for each
         let counters = || {
-            let insts = self.x.p.blocks.iter().flat_map(|b| &b.insts);
-            insts.filter(|i| matches!(i.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32")).count()
+            let p = self.x.p;
+            let at = |b: &crate::ir::Block| b.insts.iter().filter(|i| matches!(i.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32")).count();
+            let blocks: Vec<usize> = (0..p.blocks.len()).flat_map(|b| std::iter::repeat_n(b, at(&p.blocks[b]))).collect();
+            blocks.len() >= 2 || blocks.first().is_some_and(|&b| runs_again(p, b))
         };
         let split_counters =
-            self.halves.is_some() && self.split_lds && super::one_console_wave(self.x.native) && counters() >= 2;
+            self.halves.is_some() && self.split_lds && super::one_console_wave(self.x.native) && counters();
+        let split_wave = self.halves.is_some()
+            || (self.x.native.wave64
+                && !LANE_PAIRS.get()
+                && self.s.wave_size != Some(64)
+                && matches!(self.x.native.io, StageIo::Cs(cs) if cs.group_threads() > 32));
+        let loop_barriers = split_wave
+            && !self.meets.is_empty()
+            && own_loop_blocks(self.x.st).is_none_or(|own| self.meets.iter().any(|&b| own.get(b) == Some(&true)));
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
@@ -6901,6 +6951,7 @@ impl<'a> Lower<'a> {
         };
         Ok(Lowered {
             split_counters,
+            loop_barriers,
             wave_size,
             cmp_samplers,
             root_srvs,
