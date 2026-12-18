@@ -5,12 +5,13 @@
 // bindings restored as the translation makes them (README "Bindings": heap views through
 // ResourceDescriptorHeap typed as the translation's handles, at the slots the translation reads
 // from the table lists, t252 space1; user data b0 space0 12 dwords, [WaveSize(32)]
-// [numthreads(32, 1, 1)]) and two changes, both marked where they are:
+// [numthreads(32, 1, 1)]) and three changes, all marked where they are:
 // - the walk of the console's ray-tracing structure (console 0x14A8-0x20B8) and the root load
 //   before it (header +48, 0x143C) are a host ray query of structure view 0, t248 space1
 //   (559d9f0184e15fe3.compute.views); the title memory by address (t254, u253) that only they
 //   read is not bound;
 // - group-shared bytes 2036-2051, which only the walk wrote, are set at the start.
+// - a group barrier before every lane reads the tile's atlas entry (dword 0) that lane 0 stored.
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
@@ -2094,6 +2095,12 @@ void comp_main()
             heap_rwtex2d(min(asuint(asfloat(_47.Load<uint>((min((((_96 + 384u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_5364, _5365)] = asfloat(_5613).xxxx;
         }
     }
+    // Lane 0 alone stored the tile's atlas entry to dword 0 above, and every lane reads it here.
+    // On the console the one wave runs that in order; the host need not (a group-memory store
+    // of one thread is seen by another only after a barrier), and a lane that reads early
+    // writes the atlas by a stale entry or skips it. No lane leaves the program before this
+    // point, so the group meets.
+    GroupMemoryBarrierWithGroupSync();
     uint _5692 = _67[0u];
     if (!(256u > _5692))
     {
