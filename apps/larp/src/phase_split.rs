@@ -721,7 +721,9 @@ fn redirect(boundary: Boundary, part: Part) -> Option<usize> {
         (LightBegin, Part::C) => Some(0x015B_63AB),
         (Depth, Part::A1) | (Marker49, Part::A2) | (LockRt, Part::B) => Some(0x015B_6D84),
         (WaterBegin, Part::WaterB) => Some(0x0125_90B2),
-        (Marker6d, Part::WaterA) => Some(0x0125_9375),
+        // The water's end without the second's 0x35984B0, but with the
+        // call that takes the thread's viewport back (0x200F610).
+        (Marker6d, Part::WaterA) => Some(0x0125_9370),
         _ => None,
     }
 }
@@ -746,6 +748,17 @@ extern "C" fn route(site: usize, object: usize) -> usize {
         signal(Part::A1);
     }
     let base = image();
+    if part == Part::WaterA
+        && let Some(block) = larp_loader::title_tls_block()
+    {
+        // What the water's end does first (0x1259366): 0x4ADDF0 ends the
+        // render targets on the part's context (clears its +0x1237C).
+        // SAFETY: the thread's graphics context, as the title passes it.
+        unsafe {
+            let end_targets: extern "system" fn(usize) = std::mem::transmute(base + 0x004A_DDF0);
+            end_targets(*((block + 0x12A8) as *const usize));
+        }
+    }
     if matches!(boundary, Boundary::LightBegin | Boundary::WaterBegin) {
         // SAFETY: the function's prologue has run on this thread, and the thunk passes its rdi.
         unsafe { bind_part(base, part, object) };
