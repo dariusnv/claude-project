@@ -959,6 +959,8 @@ struct Lower<'a> {
     /// A group of one host wave with LDS: per IR block, a group barrier at its start
     /// ([`one_wave_lds_meetings`]).
     wave_meet: Vec<bool>,
+    /// The same group's barriers after LDS writes under a lane guard ([`guarded_lds_fences`]).
+    wave_fences: WaveFences,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -4610,6 +4612,78 @@ fn one_wave_lds_meetings(p: &crate::ir::Program, st: &Structured, all: Option<&[
     meet
 }
 
+/// The group barriers of a group of one host wave with LDS after a write some lanes skip in a
+/// block every lane runs ([`guarded_lds_fences`]).
+#[derive(Default)]
+struct WaveFences {
+    /// Before these LDS accesses, by (IR block, instruction).
+    before: HashSet<(usize, usize)>,
+    /// Per IR block: before its exit.
+    exit: Vec<bool>,
+}
+
+/// [`one_wave_lds_meetings`] covers the writes of regions some lanes skip; a write under a
+/// lane guard in a block every lane runs once is the same race: the lanes the guard leaves
+/// out go on, and an LDS access of another lane's after it, in the same block or a later
+/// one, can come before the write (NVIDIA's lanes of one wave do not keep step). A group
+/// barrier goes before the first LDS access after such a write with no barrier between
+/// (`meet`, the program's own `s_barrier`), and before the exit of a block that leaves one
+/// standing into a region of blocks not every lane runs that accesses LDS. Not in a ray query
+/// site's candidate loop ([`super::sites::candidate_loops`]).
+fn guarded_lds_fences(p: &crate::ir::Program, st: &Structured, all: Option<&[bool]>, meet: &[bool]) -> WaveFences {
+    let (Some(all), Some(tests)) = (all, own_loop_tests(st)) else {
+        return WaveFences::default();
+    };
+    let n = st.exits.len();
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    let candidates = super::sites::candidate_loops(p);
+    let once: Vec<bool> = (0..n).map(|b| all[b] && !tests[b]).collect();
+    let fenced: Vec<bool> = (0..n).map(|b| once[b] && !candidates.get(b).copied().unwrap_or(false)).collect();
+    let regions = lds_regions(p, st, &once);
+    let accesses = |t: usize| !once[t] && (regions.reads[regions.of[t]] || regions.writes[regions.of[t]]);
+    let mut fences = WaveFences { before: HashSet::new(), exit: vec![false; n] };
+    let mut dirty_in = vec![false; n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 0..n {
+            let mut dirty = dirty_in[b] && !meet.get(b).copied().unwrap_or(false);
+            if fenced[b] {
+                for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                    let used = lds_use(inst);
+                    match used {
+                        LdsUse::Barrier => dirty = false,
+                        LdsUse::Read | LdsUse::Write => {
+                            if dirty {
+                                fences.before.insert((b, i));
+                            }
+                            dirty = used == LdsUse::Write && st.guards[b].get(i).is_some_and(|g| g.is_some());
+                        }
+                        LdsUse::None => {}
+                    }
+                }
+                if dirty && succ(b).into_iter().any(accesses) {
+                    fences.exit[b] = true;
+                    dirty = false;
+                }
+            }
+            for t in succ(b) {
+                if dirty && !dirty_in[t] {
+                    dirty_in[t] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    fences
+}
+
 /// [`lds_meetings`] for one IR block that every lane runs.
 #[derive(Clone, Copy, Default)]
 struct Meetings {
@@ -5579,6 +5653,7 @@ impl<'a> Lower<'a> {
         // with `split_lds`, the meetings left out (`lds_left_out`)
         let mut lds_left = LdsLeft::default();
         let mut wave_meet = Vec::new();
+        let mut wave_fences = WaveFences::default();
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
@@ -5772,6 +5847,7 @@ impl<'a> Lower<'a> {
             }
             if group <= 32 && lds_guest > 0 && !own_barriers && !LANE_PAIRS.get() {
                 wave_meet = one_wave_lds_meetings(p, x.st, fixed.whole_blocks(x.st));
+                wave_fences = guarded_lds_fences(p, x.st, fixed.whole_blocks(x.st), &wave_meet);
             }
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
@@ -5937,6 +6013,7 @@ impl<'a> Lower<'a> {
             lds_meet,
             lds_left,
             wave_meet,
+            wave_fences,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -6737,6 +6814,11 @@ impl<'a> Lower<'a> {
                     self.emit_mesh_alloc(&plan)
                         .map_err(|w| unsupported(offset, w))?;
                 }
+                let end = self.sections.get(&b).and_then(|s| s.get(&i)).map_or(i + 1, |s| s.end);
+                if (i..end).any(|j| self.wave_fences.before.contains(&(b, j))) {
+                    self.close_span();
+                    self.lds_meeting();
+                }
                 self.inst(b, i)?;
                 self.early_after(b, i)?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
@@ -6752,6 +6834,9 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             self.close_span();
+            if self.wave_fences.exit.get(b).copied().unwrap_or(false) {
+                self.lds_meeting();
+            }
             if let Some(why) = self.early.failed.take() {
                 return Err(unsupported(0, why));
             }
