@@ -256,7 +256,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// The copies waiting for the next submission and the upload bytes counted.
 /// Locked alone, or inside `STATE` (a copy is queued while its piece is
 /// known live), never the other way round.
-static PENDING: Mutex<Pending> = Mutex::new(Pending { copies: Vec::new(), bytes: 0 });
+static PENDING: Mutex<Pending> = Mutex::new(Pending { copies: Vec::new(), bytes: 0, refills: false });
 /// Lock-free mirrors of `Pending::copies` non-empty and the earliest
 /// `State::resting` submission number so [`take`] skips both locks when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
@@ -269,6 +269,10 @@ struct Pending {
     /// Their bytes, and those of uploads still being prepared with no lock
     /// held ([`wait_for_room`]).
     bytes: u64,
+    /// Whether one of `copies` writes a live piece's bytes again (a vertex
+    /// copy's fill, [`filled`]), which lists already sent may still read
+    /// ([`Taken::refills`]).
+    refills: bool,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pending {}
@@ -903,7 +907,7 @@ pub fn make(object: usize, system: usize, len: usize) -> Option<u64> {
         crate::host::reap_now(0, settled_drop);
     }
     let (address, id) = made?;
-    go_up(address, id, system, len, 0);
+    go_up(address, id, system, len, 0, false);
     Some(address)
 }
 
@@ -932,8 +936,9 @@ pub fn ended(object: usize) {
 
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
-/// piece is gone by then.
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+/// piece is gone by then. `refill`: the piece's bytes were up before
+/// ([`filled`]).
+fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, refill: bool) {
     if len == 0 {
         return;
     }
@@ -965,13 +970,16 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let (to, offset_in) = to;
     // Queued with the table still held: a release of the piece comes before
     // the check above or after the copy is queued.
-    pending().copies.push(crate::host::CopyUp {
+    let mut p = pending();
+    p.copies.push(crate::host::CopyUp {
         to,
         from: buffer,
         offset,
         at: offset_in + at,
         len: len as u64,
     });
+    p.refills |= refill;
+    drop(p);
     HAS_COPIES.store(true, Ordering::Release);
     drop(g);
 }
@@ -1008,9 +1016,22 @@ fn release_room(len: u64) {
     DRAINED.notify_all();
 }
 
+/// What [`take`] hands a submission.
+#[derive(Default)]
+pub(crate) struct Taken {
+    pub(crate) copies: Vec<crate::host::CopyUp>,
+    /// Whether a copy writes bytes of a live piece again (a vertex copy's
+    /// fill): host lists sent before may still read them, on either host
+    /// queue, so the copy queue goes behind them first
+    /// (`Host::pieces_behind_queues`). A piece's first bytes need no such
+    /// wait: its space is free only once the submissions started before
+    /// its last release have finished.
+    pub(crate) refills: bool,
+}
+
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
-pub(crate) fn take() -> Vec<crate::host::CopyUp> {
+pub(crate) fn take() -> Taken {
     // What rests is settled only where the table is free: a making or a
     // release holding it settles itself, or the next submission does.
     if NEXT_REST.load(Ordering::Acquire) <= crate::host::submissions().1 {
@@ -1024,10 +1045,11 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
         }
     }
     if !HAS_COPIES.load(Ordering::Acquire) {
-        return Vec::new();
+        return Taken::default();
     }
     let mut p = pending();
     let copies = std::mem::take(&mut p.copies);
+    let refills = std::mem::take(&mut p.refills);
     HAS_COPIES.store(false, Ordering::Release);
     // Only the copies taken: the bytes of uploads still being prepared
     // (counted, not queued yet) stay counted until their copies are taken
@@ -1038,7 +1060,7 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     if taken != 0 {
         DRAINED.notify_all();
     }
-    copies
+    Taken { copies, refills }
 }
 
 /// The title finished writing a vertex copy whose vertex buffer uses `len`
@@ -1064,7 +1086,7 @@ pub(crate) fn filled(system: usize, len: usize) {
             .collect()
     };
     for (address, id, from, n, at) in found {
-        go_up(address, id, from, n, at);
+        go_up(address, id, from, n, at, true);
     }
 }
 

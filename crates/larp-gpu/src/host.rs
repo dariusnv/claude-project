@@ -5532,7 +5532,7 @@ impl Host {
     /// copies into a single `copy_send_refs` submission with zero
     /// per-copy COM clones and batched retirement.
     fn small_and_heap_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
-        let pieces = crate::pieces::take();
+        let crate::pieces::Taken { copies: pieces, refills } = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
         } else {
@@ -5564,6 +5564,9 @@ impl Host {
             }
             let total = pieces.len() + up.len();
             if total > 0 {
+                if refills {
+                    self.pieces_behind_queues();
+                }
                 let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
                 for c in &pieces {
                     copies.push(CopyRef {
@@ -5767,6 +5770,44 @@ impl Host {
                 fail(format_args!("{FAILED} ({e})"));
             }
             self.copy_sent.store(value, Ordering::Release);
+        }
+    }
+
+    /// Ahead of a send that writes a live piece's bytes again (a vertex
+    /// copy's fill, `crate::pieces::Taken::refills`): the copy queue runs
+    /// nothing sent to it from here on before each host queue has run the
+    /// lists sent to it so far, which may read those bytes: a wait on the
+    /// copy queue for the queue's own fence at the value last signalled,
+    /// unless it waits for that much already or the fence has reached it.
+    /// Otherwise the copy may land while a list still reads the piece (a
+    /// vertex buffer a draw or a structure build reads half old and half
+    /// new). A piece's first bytes, and the buffer objects' uploads, go into
+    /// memory no list sent before reads, and run beside the host queues as
+    /// before, so streaming is not held behind the frame when nothing is
+    /// refilled.
+    ///
+    /// Under the submission lock, as the sends and every signal of the host
+    /// queues' fences are: the value waited for is already on its queue, and
+    /// a host queue waits only for copy signals sent before this, so no
+    /// queue waits for one behind its own wait.
+    fn pieces_behind_queues(&self) {
+        static WAITED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+        for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            let value = self.signalled[queue].load(Ordering::Acquire);
+            if value <= WAITED[queue].load(Ordering::Relaxed) {
+                continue;
+            }
+            WAITED[queue].store(value, Ordering::Relaxed);
+            // SAFETY: a plain query.
+            if unsafe { self.fences[queue].GetCompletedValue() } >= value {
+                continue;
+            }
+            // SAFETY: the copy queue and a host queue's fence, at a value
+            // whose signal is on that queue.
+            const FAILED: &str = "the copy queue could not be told to wait for a host queue";
+            if let Err(e) = unsafe { crate::calls::wait(&self.copy_queue, &self.fences[queue], value, FAILED) } {
+                fail(format_args!("{FAILED} ({e})"));
+            }
         }
     }
 
