@@ -102,7 +102,7 @@ impl Module {
 
             // Phis: union incoming ranges when all incoming values already have
             // known ranges (acyclic joins); loop phis stay full-width unless
-            // refined by a dominating guard.
+            // counted ([`Module::counted_range`]) or refined by a dominating guard.
             let phis = self.blocks[b].phis.clone();
             for p in phis {
                 let Some(bits) = self.int_bits(self.insts[p as usize].ty) else {
@@ -128,7 +128,7 @@ impl Module {
                 let r = if all_known {
                     acc.unwrap_or_else(|| URange::full(bits))
                 } else {
-                    URange::full(bits)
+                    self.counted_range(p, b, bits).unwrap_or_else(|| URange::full(bits))
                 };
                 set_range(&mut ranges, V::Inst(p), r);
             }
@@ -200,6 +200,55 @@ impl Module {
             self.apply_rewrites(&repl);
         }
         changed
+    }
+
+    /// The range of loop phi `p` of block `header` of `bits` bits where it counts: it starts at
+    /// a constant, its next value is it plus a constant step, and the one back edge's block
+    /// leaves the loop when that next value equals a constant end (a compare EQ or NE) that
+    /// the steps reach from the start. The phi then holds the start up to the end less a step
+    /// (an exit elsewhere only stops it earlier).
+    fn counted_range(&self, p: u32, header: usize, bits: u32) -> Option<URange> {
+        let Op::Phi(inc) = &self.insts[p as usize].op else {
+            return None;
+        };
+        let &[x, y] = &inc[..] else {
+            return None;
+        };
+        [(x, y), (y, x)].into_iter().find_map(|((start, _), (next, latch))| {
+            let (_, first) = self.int_k(start)?;
+            let V::Inst(n) = next else {
+                return None;
+            };
+            let Op::Bin(Bin::Add, a, k) = self.insts[n as usize].op else {
+                return None;
+            };
+            let step = if a == V::Inst(p) {
+                self.int_k(k)?.1
+            } else if k == V::Inst(p) {
+                self.int_k(a)?.1
+            } else {
+                return None;
+            };
+            let Some(Term::CondBr(V::Inst(c), taken, not_taken)) = self.blocks[latch].term else {
+                return None;
+            };
+            let Op::Cmp(pr, l, r) = self.insts[c as usize].op else {
+                return None;
+            };
+            let (_, end) = self.int_k(r)?;
+            let (leaves, stays) = match pr {
+                pred::EQ => (taken, not_taken),
+                pred::NE => (not_taken, taken),
+                _ => return None,
+            };
+            let counts = l == next
+                && stays == header
+                && leaves != header
+                && step > 0
+                && end > first
+                && (end - first).is_multiple_of(step);
+            counts.then(|| URange::interval(bits, first, end - step))
+        })
     }
 
     fn range_of(&self, v: V, ranges: &HashMap<V, URange>) -> Option<URange> {
