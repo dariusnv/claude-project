@@ -969,11 +969,12 @@ pub fn landed(into: Destination, ok: bool) {
 /// Has `hosted`'s host texture made ahead of the drain that records its
 /// upload (`Host::mips_send`), which would otherwise make it on the submit
 /// thread in the middle of recording its list: tens of microseconds each,
-/// thousands at once while the city streams in. Made on one thread of its
-/// own ([`Ahead`]), not here: the threads that detile reads are the
-/// storage threads, sixteen of them, and all making textures at once they
-/// wait on the allocator's lock (`crate::texheap`) about five times as
-/// long as one alone.
+/// thousands at once while the city streams in. Made on a few threads of
+/// their own ([`Ahead`], [`AHEAD_THREADS`]), not here: the threads that
+/// detile reads are the storage threads, sixteen of them, and all making
+/// textures at once they wait on the allocator's lock (`crate::texheap`)
+/// about five times as long as one alone. One thread alone left a burst of
+/// large textures waiting behind one another (Clancy d64a0b8).
 ///
 /// Each is given once, and at most [`EARLY_MOST`] wait to be made, or
 /// wait for their drain once made early; past that, and if there is no
@@ -985,7 +986,7 @@ fn made_ahead(hosted: &Arc<Hosted>) {
         return;
     }
     static MAKER: OnceLock<Option<Ahead<Arc<Hosted>>>> = OnceLock::new();
-    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-textures", EARLY_MOST as usize, make_early));
+    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-textures", *AHEAD_THREADS, EARLY_MOST as usize, make_early));
     let given = maker.as_ref().map_or(Given::Stopped, |maker| maker.give(hosted.clone()));
     if given != Given::Queued {
         hosted.not_given_early();
@@ -1002,8 +1003,9 @@ fn make_early(hosted: Arc<Hosted>) {
     }
     // (As many, or as many bytes, made early wait for their drain already,
     // or its size is not known: the drain makes this one, as it would
-    // with none made early. Only this thread adds to them: what it lets
-    // in stays within both.)
+    // with none made early. Only the [`AHEAD_THREADS`] threads add to them:
+    // what they let in stays within both but for the textures the others
+    // are making at the same time.)
     let room = hosted
         .bytes_estimate()
         .is_some_and(|bytes| crate::texevents::early_has_room(bytes, EARLY_MOST, EARLY_BYTES_MOST));
@@ -1038,36 +1040,55 @@ enum Given {
     Stopped,
 }
 
-/// Work given from any thread and done on one thread of its own, in the
-/// order given, with at most a set number waiting ([`made_ahead`]).
+/// Threads that make textures early ([`made_ahead`]): one per four logical
+/// processors, at least one and at most four (four on 16), so the title's
+/// own threads keep theirs.
+static AHEAD_THREADS: std::sync::LazyLock<usize> =
+    std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(1, |n| n.get() / 4).clamp(1, 4));
+
+/// Work given from any thread and done on `threads` threads of its own
+/// that share one queue, taken in the order given, with at most a set
+/// number waiting ([`made_ahead`]).
 struct Ahead<T> {
     to: std::sync::mpsc::SyncSender<T>,
 }
 
 impl<T: Send + 'static> Ahead<T> {
-    /// The thread, named `name`, doing `work` with each thing given, at
-    /// most `most` waiting; `None` if it could not be started. The first
-    /// panic in `work` is logged, and the thread goes on to the next thing.
-    fn start(name: &'static str, most: usize, work: impl Fn(T) + Send + 'static) -> Option<Ahead<T>> {
+    /// The threads, named `name`, doing `work` with each thing given, at
+    /// most `most` waiting; `None` if not one could be started. The first
+    /// panic in `work` on a thread is logged, and it goes on to the next
+    /// thing.
+    fn start(name: &'static str, threads: usize, most: usize, work: impl Fn(T) + Send + Sync + 'static) -> Option<Ahead<T>> {
         let (to, from) = std::sync::mpsc::sync_channel::<T>(most);
-        let run = move || {
-            let mut said = false;
-            while let Ok(thing) = from.recv() {
-                let _span = crate::prof::span(crate::prof::Site::Ahead);
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err()
-                    && !std::mem::replace(&mut said, true)
-                {
-                    tracing::error!("{name}: its work panicked; it goes on with the next");
+        let from = Arc::new(Mutex::new(from));
+        let work = Arc::new(work);
+        let mut started = 0;
+        for i in 0..threads {
+            let (from, work) = (from.clone(), work.clone());
+            let run = move || {
+                let mut said = false;
+                loop {
+                    // (The queue's lock is held only to take one thing.)
+                    let Ok(thing) = from.lock().unwrap_or_else(|e| e.into_inner()).recv() else { break };
+                    let _span = crate::prof::span(crate::prof::Site::Ahead);
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err()
+                        && !std::mem::replace(&mut said, true)
+                    {
+                        tracing::error!("{name}: its work panicked; it goes on with the next");
+                    }
                 }
-            }
-        };
-        match std::thread::Builder::new().name(name.into()).spawn(run) {
-            Ok(_) => Some(Ahead { to }),
-            Err(e) => {
-                tracing::warn!(error = %e, "{name}: no thread of its own: its work is left undone");
-                None
+            };
+            let thread_name = if threads == 1 { name.to_owned() } else { format!("{name}-{i}") };
+            match std::thread::Builder::new().name(thread_name).spawn(run) {
+                Ok(_) => started += 1,
+                Err(e) => tracing::warn!(error = %e, "{name}: thread {i} of {threads} could not be started"),
             }
         }
+        if started == 0 {
+            tracing::warn!("{name}: no thread of its own: its work is left undone");
+            return None;
+        }
+        Some(Ahead { to })
     }
 
     /// `thing` is done after what was given before it, if it was taken.
