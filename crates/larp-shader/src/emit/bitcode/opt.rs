@@ -118,8 +118,8 @@ pub const REUSE: u32 = 4;
 pub const FACTS: u32 = 8;
 /// One read for one place within a block, while nothing is stored.
 pub const LOADS: u32 = 16;
-/// One read for one place of a buffer the program cannot change, over the
-/// blocks above it.
+/// One read for one place of a buffer the program cannot change, or of a
+/// texture where it stores to none, over the blocks above it.
 pub const FIXED: u32 = 64;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
@@ -2719,6 +2719,51 @@ impl Module {
         })
     }
 
+    /// Whether the program holds a store to a texture or an atomic.
+    fn stores_to_textures(&self) -> bool {
+        self.blocks.iter().flat_map(|blk| &blk.body).any(|&i| {
+            let Op::Call(f, _) = self.insts[i as usize].op else {
+                return false;
+            };
+            let name = &self.funcs[f as usize].name;
+            let name = name.strip_prefix("dx.op.").unwrap_or(name);
+            name.starts_with("textureStore") || name.starts_with("atomic")
+        })
+    }
+
+    /// [`FIXED`] for textures, where the program stores to none: whether `i` is a texture read
+    /// with its coordinates given (no implicit derivatives) through a shader resource view.
+    /// D3D12 has no view of a resource read and written in one draw or dispatch, so such a read
+    /// gives the same values wherever it is made.
+    fn fixed_texture_read(&self, i: u32) -> bool {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        let name = &self.funcs[*f as usize].name;
+        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+        let texture = ["textureLoad.", "sampleLevel.", "sampleGrad.", "sampleCmpLevelZero.", "textureGather."];
+        texture.iter().any(|t| name.starts_with(t)) && args.get(1).is_some_and(|&h| self.is_annotated_srv(h))
+    }
+
+    /// Whether `handle` is annotated as a shader resource view (neither the UAV bit `0x1000`
+    /// nor the ROV bit `0x2000` of its properties).
+    fn is_annotated_srv(&self, handle: V) -> bool {
+        let V::Inst(a) = handle else { return false };
+        let Op::Call(f, args) = &self.insts[a as usize].op else {
+            return false;
+        };
+        if self.funcs[*f as usize].name != "dx.op.annotateHandle" {
+            return false;
+        }
+        let Some(&V::Const(props)) = args.get(2) else {
+            return false;
+        };
+        let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
+            return false;
+        };
+        fields.first().and_then(|&w| self.int_k(V::Const(w))).is_some_and(|(_, kind)| kind & 0x3000 == 0)
+    }
+
     fn fixed_funcs(&self) -> FixedFuncs {
         let mut buf_load = Vec::with_capacity(self.funcs.len());
         let mut annotate = None;
@@ -3923,6 +3968,7 @@ impl Module {
         let tree = self.dominator_tree();
         let fixed_ctx =
             (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
+        let fixed_textures = passes & FIXED != 0 && !self.stores_to_textures();
         // [`LOADS`] over the blocks below a read: a raw SRV read gives the
         // result of the same read above it in the same stretch of memory (no
         // instruction with an effect on any way between them). Not needed
@@ -4136,9 +4182,10 @@ impl Module {
                 let unchanging = match class {
                     Effect::Pure => passes & REUSE != 0,
                     Effect::Reads => passes & FIXED != 0
-                        && fixed_ctx
+                        && (fixed_ctx
                             .as_ref()
-                            .is_some_and(|(every, ff)| self.fixed_read(i, *every, ff)),
+                            .is_some_and(|(every, ff)| self.fixed_read(i, *every, ff))
+                            || fixed_textures && self.fixed_texture_read(i)),
                     _ => false,
                 };
                 let raw = if has_raw_load && class == Effect::Reads {
