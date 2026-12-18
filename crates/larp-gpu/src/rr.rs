@@ -290,7 +290,7 @@ enum Miss {
     Gbuffer,
     /// The G-buffer was not set again since the last dispatch.
     NotRedrawn,
-    /// A target of it is not in a layout shaders read.
+    /// A target of it the title left UNDEFINED, or in layouts not known.
     Unreadable,
 }
 
@@ -329,9 +329,10 @@ fn report_misses() {
     tracing::info!("DLSS Ray Reconstruction: dispatches without fresh guides {seconds}: {why}; the last guides stood in for {stale}");
 }
 
-/// The G-buffer for dispatch `d`, its targets readable where `list` stands
-/// and noted as read by it.
-fn sources(list: &HostList, d: &Dispatch) -> Result<[Arc<HostTexture>; 3], Miss> {
+/// The G-buffer for dispatch `d`, noted as read by `list`, and the barriers that take a target
+/// the title's barriers left in a layout shaders do not read (a target, say) to one they do for
+/// the guides' pass and back after it. A target the title left UNDEFINED holds nothing to read.
+fn sources(list: &HostList, d: &Dispatch) -> Result<Sources, Miss> {
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     let seen = held(&SEEN);
     let candidates: Vec<Candidate> = seen.iter().map(|s| s.candidate).collect();
@@ -341,19 +342,35 @@ fn sources(list: &HostList, d: &Dispatch) -> Result<[Arc<HostTexture>; 3], Miss>
         return Err(Miss::NotRedrawn);
     }
     // The layouts the title's barriers have them in here: those of the
-    // lists submitted, with this list's own on top. A target one of them
-    // left for writing is not read.
-    let readable = s.copies.iter().all(|copy| {
-        copy.rest().is_none()
-            && list.layouts_now(copy).layout_of(0).is_some_and(|layout| crate::barriers::holds(layout, ACCESS_SHADER_RESOURCE))
-    });
-    if !readable {
-        return Err(Miss::Unreadable);
+    // lists submitted, with this list's own on top. (A texture of the
+    // layer's own is moved for the read by `HostList::uses`.)
+    let mut there = Vec::new();
+    let mut back = Vec::new();
+    for copy in s.copies.iter().filter(|copy| copy.rest().is_none()) {
+        let layout = list.layouts_now(copy).layout_of(0).ok_or(Miss::Unreadable)?;
+        if layout == crate::barriers::LAYOUT_UNDEFINED {
+            return Err(Miss::Unreadable);
+        }
+        if !crate::barriers::holds(layout, ACCESS_SHADER_RESOURCE) {
+            let [to, from] = crate::barriers::around(&copy.texture, FIRST_SUBRESOURCE, layout, ACCESS_SHADER_RESOURCE);
+            there.push(to);
+            back.push(from);
+        }
     }
     for (target, copy) in s.targets.iter().zip(&s.copies) {
         list.uses(*target as This, copy, NON_PIXEL_SHADER_RESOURCE);
     }
-    Ok(s.copies.clone())
+    Ok(Sources { copies: s.copies.clone(), there, back })
+}
+
+/// Mip 0 of array slice 0 of plane 0: what the guides' pass reads of a G-buffer target.
+const FIRST_SUBRESOURCE: [u32; 6] = [0, 1, 0, 1, 0, 1];
+
+/// What [`sources`] found.
+struct Sources {
+    copies: [Arc<HostTexture>; 3],
+    there: Vec<crate::barriers::Texture>,
+    back: Vec<crate::barriers::Texture>,
 }
 
 // ---------------------------------------------------------------------------
@@ -806,8 +823,9 @@ fn guide_barrier(texture: &ID3D12Resource, to_write: bool) -> crate::barriers::T
     }
 }
 
-/// Records the guides' pass into `list`: `sources`' first `render` pixels
-/// read (in a layout shaders read), the guides written and left readable.
+/// Records the guides' pass into `list`: `found`'s first `render` pixels
+/// read (taken to a layout shaders read and back where they are not in one),
+/// the guides written and left readable.
 /// The hit distance guide is filled from this frame's capture of the
 /// reflections' (`crate::rrhit`), weighed by `d`'s depth where that is a
 /// texture shaders read (`crate::dlss` took it to that layout). The specular
@@ -819,11 +837,12 @@ fn guide_barrier(texture: &ID3D12Resource, to_write: bool) -> crate::barriers::T
 /// ([`transparency_snapshot`]): then that copy.
 fn record(
     list: &HostList,
-    sources: &[Arc<HostTexture>; 3],
+    found: &Sources,
     d: &Dispatch,
     m: &Matrices,
 ) -> Result<([ID3D12Resource; GUIDES_MADE], Matrices, bool, Option<ID3D12Resource>), String> {
     let render = d.render;
+    let sources = &found.copies;
     let pass = pass()?;
     let host = crate::host::host().ok_or("no host device")?;
     let guides = textures_for(render)?;
@@ -961,6 +980,7 @@ fn record(
         for (i, guide) in guides.iter().enumerate() {
             host.device.CreateUnorderedAccessView(guide, None::<&ID3D12Resource>, Some(&write(i)), cpu(READS + i as u32));
         }
+        crate::barriers::record_textures(l, &found.there);
         crate::barriers::record_textures(l, &guides.each_ref().map(|g| guide_barrier(g, true)));
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
@@ -969,6 +989,7 @@ fn record(
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         l.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
         crate::barriers::record_textures(l, &guides.each_ref().map(|g| guide_barrier(g, false)));
+        crate::barriers::record_textures(l, &found.back);
     }
     for g in &guides {
         list.keep(g);
