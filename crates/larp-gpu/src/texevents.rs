@@ -2882,6 +2882,27 @@ fn lock_written(resource: crate::object::This) {
     feed(address, vec![t], true, true, 0);
 }
 
+/// Texture `resource` (a resource object of ours) is zeroed where the
+/// console's CPU and card share its memory: the title's clear of water set
+/// A through the targets' CPU pointers, which here point at readback
+/// buffers (`crate::copyback::buffers`) and so never reach the card. Its
+/// memory is zeroed and goes up whole into its host copy ahead of the next
+/// submission's lists, as at a lock that writes it ([`lock_written`]); a
+/// host copy made later is filled from it. Without this the card's texture
+/// keeps whatever its memory held (a placed texture shares a heap that
+/// other textures used before it), and the water simulation that reads it
+/// back starts from that. From GIMZZY larp V4 (GPL-3.0-or-later).
+pub fn zeroed(resource: usize) {
+    let this = resource as crate::object::This;
+    let Some((memory, desc)) = crate::resource::texture_memory(this) else { return };
+    let Some(layout) = crate::resource::texture_layout(&desc) else { return };
+    // SAFETY: the texture's console memory, its layout's size (no larger
+    // than the console's: the layout leaves out the metadata planes); the
+    // title writes these bytes through the CPU pointer on the console.
+    unsafe { std::ptr::write_bytes(memory.cast_mut(), 0, layout.size as usize) };
+    lock_written(this);
+}
+
 /// The host copy `host` of texture `resource`, whose contents come from the
 /// title's events, was just made (`crate::resource` `hosted`, under its
 /// lock): it is filled whole from the texture's memory, which holds what
