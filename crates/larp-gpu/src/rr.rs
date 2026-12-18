@@ -59,14 +59,15 @@ pub(crate) const DENOISE_MODE_UNIFIED: i32 = 1;
 pub(crate) const ROUGHNESS_PACKED: u32 = 1;
 /// `NVSDK_NGX_DLSS_Depth_Type_HW`.
 pub(crate) const DEPTH_HARDWARE: u32 = 1;
-/// The preset asked for ([`ask_preset`]): 0 the layer's choice by mode, else NGX's number of
+/// The preset asked for ([`ask_preset`]): 0 the layer's choice (F), else NGX's number of
 /// the preset (4 D, 5 E, 6 F).
 static PRESET_ASKED: AtomicU32 = AtomicU32::new(0);
-const PRESET_E: u32 = 5;
+/// `NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F`: the second-generation transformer model
+/// (DLSS 4.5 Ray Reconstruction, NGX 310.9), NVIDIA's default.
 const PRESET_F: u32 = 6;
 
 /// Asks for a preset of the model: 4 (D), 5 (E) or 6 (F); any other number for the layer's
-/// choice by mode. The feature is made again with it at the next dispatch.
+/// choice (F). The feature is made again with it at the next dispatch.
 pub fn ask_preset(preset: u32) {
     PRESET_ASKED.store(if matches!(preset, 4..=6) { preset } else { 0 }, Relaxed);
 }
@@ -76,18 +77,20 @@ pub(crate) fn preset_asked() -> u32 {
     PRESET_ASKED.load(Relaxed)
 }
 
-/// The preset hints a feature is made with for what was asked (`asked`). Left to itself the
-/// model takes preset F at every mode; the layer's choice is E from balanced up, which is the
-/// one made for those modes, and F at performance and ultra performance.
+/// The preset hints a feature is made with for what was asked (`asked`): the layer's choice is F
+/// at every mode. E is the first-generation transformer (D with the depth of field guide), which
+/// loses texture detail under a moving camera and sharpens only once the camera stops; F keeps
+/// more of it in motion, ghosts less, and is the only preset that reads the responsivity mask
+/// (DLSS-RR Integration Guide 3.4.14, 3.13).
 pub(crate) fn preset_hints(asked: u32) -> [(&'static std::ffi::CStr, u32); 6] {
-    let (high, low) = if asked == 0 { (PRESET_E, PRESET_F) } else { (asked, asked) };
+    let preset = if asked == 0 { PRESET_F } else { asked };
     [
-        (c"RayReconstruction.Hint.Render.Preset.DLAA", high),
-        (c"RayReconstruction.Hint.Render.Preset.UltraQuality", high),
-        (c"RayReconstruction.Hint.Render.Preset.Quality", high),
-        (c"RayReconstruction.Hint.Render.Preset.Balanced", high),
-        (c"RayReconstruction.Hint.Render.Preset.Performance", low),
-        (c"RayReconstruction.Hint.Render.Preset.UltraPerformance", low),
+        (c"RayReconstruction.Hint.Render.Preset.DLAA", preset),
+        (c"RayReconstruction.Hint.Render.Preset.UltraQuality", preset),
+        (c"RayReconstruction.Hint.Render.Preset.Quality", preset),
+        (c"RayReconstruction.Hint.Render.Preset.Balanced", preset),
+        (c"RayReconstruction.Hint.Render.Preset.Performance", preset),
+        (c"RayReconstruction.Hint.Render.Preset.UltraPerformance", preset),
     ]
 }
 

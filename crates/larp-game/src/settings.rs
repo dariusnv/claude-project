@@ -49,7 +49,7 @@ pub enum Target {
     /// dispatches where it can (`larp_gpu::rr::ask`): 0 not, 1 it does.
     RayReconstruction,
     /// The preset of DLSS Ray Reconstruction's model (`larp_gpu::rr::ask_preset`): 0 the
-    /// layer's choice by mode, 4 D, 5 E, 6 F.
+    /// layer's choice (F), 4 D, 5 E, 6 F.
     RayReconstructionPreset,
     /// How far the title's texture bias for its upscaler is eased toward none
     /// (`larp_gpu::sampler::ask_bias_offset`): 0 the title's own, a negative
@@ -411,7 +411,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "dlss_rr_preset",
         page: Page::Picture,
         label: "Ray Reconstruction preset",
-        about: "Which of the Ray Reconstruction model's presets answers. Auto asks E at native, ultra quality, quality and balanced and F at performance and ultra performance; left to itself the model takes F at every mode. D, E and F ask that one at every mode. A change makes the feature again at the next frame.",
+        about: "Which of the Ray Reconstruction model's presets answers. Auto asks F, the newest model (DLSS 4.5), at every mode; it keeps more detail while the camera moves than E. D, E and F ask that one at every mode. A change makes the feature again at the next frame.",
         target: Target::RayReconstructionPreset,
         choices: &[c("auto", 0.0), c("d", 4.0), c("e", 5.0), c("f", 6.0)],
         when: When::Now,
