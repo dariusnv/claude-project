@@ -41,9 +41,10 @@
 //! (`gbuf_release_parts` at entry) takes its entry out however it was
 //! registered; lists and waiting uploads keep its copy.
 //!
-//! **Leaving the class** ([`Leave`]): a read lock on it, shader writes a
-//! list declares on its copy, a copy of the title's into it, a write of the
-//! layer's into its title memory. The object is mirrored from then on: its
+//! **Leaving the class** ([`Leave`]): a read lock on it, a view shaders may
+//! write made of it or a root view a shader writes bound at it
+//! ([`shader_writable`]), shader writes a list declares on its copy, a copy
+//! of the title's into it, a write of the layer's into its title memory. The object is mirrored from then on: its
 //! entry gets a mirrored copy at the next lookup (`crate::shadow::lookup`).
 //! What the operation that found it wrote into the uploaded copy is in
 //! neither title memory nor that mirrored copy.
@@ -680,6 +681,21 @@ pub(crate) fn layer_writes(at: usize, len: usize) {
 #[inline]
 pub(crate) fn destination(at: usize, len: usize) {
     leave_over(at, len, Leave::CopyDest);
+}
+
+/// A view shaders may write is about to be made of `[at, at + len)`, or a
+/// root view a shader writes bound at `at` (`len` 1): the objects of the
+/// class there leave it first ([`Leave::ShaderWrites`]), as a copy's
+/// destination does ([`destination`]), so the lookup that follows finds
+/// their mirrored copies, whose writes are declared and copied back. Left
+/// to the list's declaration (`crate::shadow::Shadow::gpu_writes`), the
+/// view would show the uploaded copy: the dispatch writes it, the object
+/// leaves then, and every later lookup answers with a mirrored copy made
+/// from title memory, so what that dispatch wrote reached neither title
+/// memory nor any later reader.
+#[inline]
+pub(crate) fn shader_writable(at: usize, len: usize) {
+    leave_over(at, len, Leave::ShaderWrites);
 }
 
 /// Write locks opened on objects so far, counted after the object's own

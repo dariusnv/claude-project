@@ -2095,6 +2095,10 @@ fn buffer_uav(
     desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
+    // Shaders may write through it: a buffer object of the uploaded class
+    // there leaves it now, so the view shows the copy later readers find
+    // (`crate::bufobj::shader_writable`).
+    crate::bufobj::shader_writable(address as usize, len as usize);
     let shadow = crate::shadow::found(address, len)?;
     buffer_uav_of(&shadow, address, desc, at)
 }
@@ -2612,6 +2616,9 @@ fn make_with(
             // to the buffer it pads ([`buffer_extent`]).
             let (address, len) = buffer_extent(view)?;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+            if *unordered {
+                crate::bufobj::shader_writable(address as usize, len as usize);
+            }
             let shadow = crate::shadow::found(address, len)?;
             let made = if *unordered {
                 buffer_uav_of(&shadow, address, uav_desc(words), at)
