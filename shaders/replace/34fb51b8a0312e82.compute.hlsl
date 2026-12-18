@@ -25,7 +25,8 @@
 // The early clear zeroes the translucent target the packed-specular flag (tonemap constants +672) picks, as the
 // stores below do, not the one the diffuse pack flag picks (skuza-oss/vodka#4006).
 // Not the console's, on purpose (skuza-oss/vodka#3801): a pixel with no history of its own, or a young one, is
-// started from what is close by on the same surface (look_nearby), not from its one raw sample.
+// started from what is close by on the same surface (look_nearby), not from its one raw sample. Both cases call
+// look_nearby from one site, and each tap's reads are made together (our own; the same math and order).
 
 #include "view_heap_layout.hlsli"
 cbuffer UserData : register(b0, space0)
@@ -189,6 +190,7 @@ Nearby look_nearby(uint2 pix, float4 screenParams, float3 pos, float3 N, float l
     const float turn = 6.2831853f * frac(52.9829189f * frac(dot(float2(pix), float2(0.06711056f, 0.00583715f))));
     const uint taps = history ? 16u : 8u;
     const float share = history ? 0.0625f : 0.125f;
+    [loop]
     for (uint i = 0u; i < taps; ++i)
     {
         float r = sqrt(((float)i + 0.5f) * share);
@@ -196,9 +198,17 @@ Nearby look_nearby(uint2 pix, float4 screenParams, float3 pos, float3 N, float l
         sincos(turn + 2.39996323f * (float)i, sn, cs);
         int2 q = int2(round(float2(pix) + radius * r * float2(cs, sn)));
         if (any(q < 0) | any(q > last)) continue;
-        float dq = depthTex.Load(int3(q, 0)).x;
-        if (dq == 0.0f) continue;
+        // The tap's reads are made together, ahead of the tests that use them, so their waits overlap
+        // instead of following one another (the values and the sums are the same).
+        const int3 q3 = int3(q, 0);
         float2 uvq = (float2(q) + 0.5f) * screenParams.zw;
+        float dq = depthTex.Load(q3).x;
+        uint matq = gbufMatTex.Load(q3).y;
+        float3 normq = gbufNormTex.Load(q3).xyz;
+        float3 diffq = curDiffTex.Load(q3).xyz;
+        float2 mvq = 0.0f;
+        if (history) mvq = mvTex.SampleLevel(s0, uvq, 0.0f).xy;
+        if (dq == 0.0f) continue;
         float zq = cam8.x / ((cam8.y + 1.0f) - dq);
         float2 ndcq = float2(mad(uvq.x, 2.0f, -1.0f), mad(uvq.y, -2.0f, 1.0f));
         float3 posq = zq * float3(
@@ -211,7 +221,7 @@ Nearby look_nearby(uint2 pix, float4 screenParams, float3 pos, float3 N, float l
             if (history & (zq < 0.97f * linearZ))
             {
                 // In front: does it move in the world, or only with the camera?
-                float2 went = mad(mvScale, mvTex.SampleLevel(s0, uvq, 0.0f).xy, uvq);
+                float2 went = mad(mvScale, mvq, uvq);
                 float3 c = posq.x * v.r0.xyw + posq.y * v.r1.xyw + posq.z * v.r2.xyw + v.r3.xyw;
                 float2 stood = float2(mad(0.5f, c.x / c.z, 0.5f), mad(-0.5f, c.y / c.z, 0.5f));
                 // Behind the camera of the frame before, there is nothing to compare with: taken as moving.
@@ -220,25 +230,28 @@ Nearby look_nearby(uint2 pix, float4 screenParams, float3 pos, float3 N, float l
             continue;
         }
         // Neither this frame's light nor the last one's from another kind of surface.
-        if (surface_class(gbufMatTex.Load(int3(q, 0)).y) != surfaceClass) continue;
-        float nd = dot(decode_gbuf_normal(gbufNormTex.Load(int3(q, 0)).xyz), N);
+        if (surface_class(matq) != surfaceClass) continue;
+        float nd = dot(decode_gbuf_normal(normq), N);
         if (nd < 0.85f) continue;
         float near = (1.15f - r) * nd * nd;
-        o.fresh += near * curDiffTex.Load(int3(q, 0)).xyz * exposure;
+        o.fresh += near * diffq * exposure;
         o.freshWeight += near;
         if (!history) continue;
-        float2 prevq = mad(mvScale, mvTex.SampleLevel(s0, uvq, 0.0f).xy, uvq);
+        float2 prevq = mad(mvScale, mvq, uvq);
         if (any(prevq <= 0.0f) | any(prevq >= 1.0f)) continue;
         int3 pq = int3(min(int2(prevq * screenParams.xy), last), 0);
         float pz = abs(prevDepthTex.Load(pq).x);
-        if ((pz == 0.0f) | (abs(pz - zq) > 0.05f * zq)) continue;
         uint meta = asuint(prevMetaTex.Load(pq).x);
+        float3 pdiff = prevDiffTex.Load(pq).xyz;
+        float3 pspec = prevSpecTex.Load(pq).xyz;
+        uint phalf = prevHalfTex.Load(int3(pq.xy >> 1, 0)).x;
+        if ((pz == 0.0f) | (abs(pz - zq) > 0.05f * zq)) continue;
         uint seen = meta & 15u;
         if (((meta >> 6u) != surfaceClass) | (seen < 3u)) continue;
         float w = (float)seen * near;
-        o.diff += w * prevDiffTex.Load(pq).xyz;
-        o.spec += w * prevSpecTex.Load(pq).xyz;
-        o.half655 += w * unpack_655(prevHalfTex.Load(int3(pq.xy >> 1, 0)).x);
+        o.diff += w * pdiff;
+        o.spec += w * pspec;
+        o.half655 += w * unpack_655(phalf);
         o.weight += w;
     }
     if (o.weight > 0.0f)
@@ -390,6 +403,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float  negMaxPrevDepth = asfloat(0x80000000u);
     float  prevExp = 0.0f;
     bool   noHistory = true;
+    bool   young = false;           // a history of 5 frames or fewer: this frame's light is averaged nearby (5b)
+    float3 prevComp = 0.0f;         // the diffuse history, compressed, for that blend
 
     NearbyViews nv;
     nv.depth = table_word_at(t0Base, 2752u); nv.mv = table_word_at(t0Base, 2080u); nv.mat = table_word_at(t0Base, 1856u);
@@ -554,50 +569,64 @@ void main(uint3 dtid : SV_DispatchThreadID)
             int clampedHist = min(select(isMat1Or2, maxHistB, maxHistA), effHistCount);
             blendFactor = 1.0f - (1.0f / (float)clampedHist);
 
-            // Perceptually compressed HDR temporal blend for diffuse GI.
-            float3 now = curDiff;
-            if (histCount <= 5)
-            {
-                // Young history: this frame's light averaged over the same surface, for fewer specks and no lag.
-                Nearby by = look_nearby(pix, screenParams, pos, N, linearZ, surfaceClass, cam8, cam24, cam40, mvScale, expCur.x, false, nv);
-                if (by.freshWeight > 1.0f) now = lerp(curDiff, by.fresh, 0.85f);
-            }
-            float3 prevComp = select(prevDiff > 1.0f, sqrt(prevDiff), prevDiff);
-            float3 curComp  = select(now > 1.0f, sqrt(now), now);
+            // Perceptually compressed HDR temporal blend for diffuse GI. A young history's is made again
+            // in 5b from this frame's light averaged over the same surface.
+            young = histCount <= 5;
+            prevComp = select(prevDiff > 1.0f, sqrt(prevDiff), prevDiff);
+            float3 curComp  = select(curDiff > 1.0f, sqrt(curDiff), curDiff);
             float3 blended  = lerp(curComp, prevComp, blendFactor);
             diffOut = select(blended > 1.0f, blended * blended, blended);
         }
     }
 
-    // 5b. No history of its own.
+    // 5b. A young history, or none of its own: what is close by, from one site of look_nearby's (one copy
+    // of its loop in the program, and its tap count not a constant there).
     float fillBlend = 0.0f;
     float3 fillSpec = 0.0f;
     float3 fillHalf = 0.0f;
-    if ((enableReproj != 0u) & noHistory)
+    const bool fill = (enableReproj != 0u) & noHistory;
+    if (young | fill)
     {
-        uint cbPrevVPBase;
-        ByteAddressBuffer cbPrevVP = open_cbv_word(tab1_768.w, cbPrevVPBase);
-        nv.r0 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 416u, RAW_MAX_OFFSET)));
-        nv.r1 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 432u, RAW_MAX_OFFSET)));
-        nv.r2 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 448u, RAW_MAX_OFFSET)));
-        nv.r3 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 464u, RAW_MAX_OFFSET)));
-        Nearby by = look_nearby(pix, screenParams, pos, N, linearZ, surfaceClass, cam8, cam24, cam40, mvScale, expCur.x, true, nv);
-        if (by.freshWeight > 1.0f) diffOut = lerp(curDiff, by.fresh, 0.85f);
-        if (by.still & (by.weight > 4.0f))
+        if (fill)
         {
-            // The converged light close by, as if nine frames had been seen here.
-            uint prevExpBase;
-            ByteAddressBuffer prevExpBuf = open_raw_word(table_word_at(t0Base, 1216u), prevExpBase);
-            prevExp = asfloat(prevExpBuf.Load(raw_off(prevExpBase, 0u)));
-            fillBlend = 0.9f;
-            float3 from = by.diff * prevExp;
-            float3 prevComp = select(from > 1.0f, sqrt(from), from);
-            float3 curComp  = select(diffOut > 1.0f, sqrt(diffOut), diffOut);
-            float3 blended  = lerp(curComp, prevComp, fillBlend);
-            diffOut = select(blended > 1.0f, blended * blended, blended);
-            fillSpec = by.spec * prevExp;
-            fillHalf = by.half655;
-            effHistCount = 9;
+            uint cbPrevVPBase;
+            ByteAddressBuffer cbPrevVP = open_cbv_word(tab1_768.w, cbPrevVPBase);
+            nv.r0 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 416u, RAW_MAX_OFFSET)));
+            nv.r1 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 432u, RAW_MAX_OFFSET)));
+            nv.r2 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 448u, RAW_MAX_OFFSET)));
+            nv.r3 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 464u, RAW_MAX_OFFSET)));
+        }
+        Nearby by = look_nearby(pix, screenParams, pos, N, linearZ, surfaceClass, cam8, cam24, cam40, mvScale, expCur.x, fill, nv);
+        if (young)
+        {
+            // Young history: this frame's light averaged over the same surface, for fewer specks and no lag.
+            if (by.freshWeight > 1.0f)
+            {
+                float3 now = lerp(curDiff, by.fresh, 0.85f);
+                float3 curComp  = select(now > 1.0f, sqrt(now), now);
+                float3 blended  = lerp(curComp, prevComp, blendFactor);
+                diffOut = select(blended > 1.0f, blended * blended, blended);
+            }
+        }
+        else
+        {
+            if (by.freshWeight > 1.0f) diffOut = lerp(curDiff, by.fresh, 0.85f);
+            if (by.still & (by.weight > 4.0f))
+            {
+                // The converged light close by, as if nine frames had been seen here.
+                uint prevExpBase;
+                ByteAddressBuffer prevExpBuf = open_raw_word(table_word_at(t0Base, 1216u), prevExpBase);
+                prevExp = asfloat(prevExpBuf.Load(raw_off(prevExpBase, 0u)));
+                fillBlend = 0.9f;
+                float3 from = by.diff * prevExp;
+                float3 fromComp = select(from > 1.0f, sqrt(from), from);
+                float3 curComp  = select(diffOut > 1.0f, sqrt(diffOut), diffOut);
+                float3 blended  = lerp(curComp, fromComp, fillBlend);
+                diffOut = select(blended > 1.0f, blended * blended, blended);
+                fillSpec = by.spec * prevExp;
+                fillHalf = by.half655;
+                effHistCount = 9;
+            }
         }
     }
 
