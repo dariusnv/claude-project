@@ -226,6 +226,12 @@ pub(crate) fn targets_set(list: &HostList, views: &[crate::descriptor::RtvRecord
     seen.push(Seen { candidate, bound, targets, copies: [c0, c1, c2] });
 }
 
+/// Whether title texture `resource` is a guide target of a G-buffer seen, while the G-buffer is
+/// looked for (`crate::barriers` keeps its layout where the title leaves it UNDEFINED).
+pub(crate) fn guide_target(resource: usize) -> bool {
+    WATCH.load(Relaxed) && held(&SEEN).iter().any(|s| s.targets.contains(&resource))
+}
+
 /// The candidate for a dispatch with depth target `depth` at `render`: the
 /// one drawn with that depth target, else the largest that holds the size.
 fn pick(candidates: &[Candidate], depth: usize, render: [u32; 2], now: u64, epoch: u64) -> Option<usize> {

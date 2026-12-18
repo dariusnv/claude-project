@@ -754,7 +754,19 @@ impl Read {
             }
         };
         let before = before_side(side(r.layout[0], r.access[0], r.sync[0], depth_unordered));
-        let after = after_side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
+        let mut after = after_side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
+        // An entry that takes a texture to UNDEFINED with no discard leaves the host texture's
+        // contents as they were (its memory is its own, not the title's). A guide target of
+        // Ray Reconstruction's stays in its layout, so the guides' pass reads what the title
+        // drew this frame: taken to UNDEFINED, the dispatch found the G-buffer "not readable"
+        // and ran without fresh guides.
+        if r.flags & FLAG_DISCARD == 0
+            && r.layout[0] != LAYOUT_UNDEFINED
+            && r.layout[1] == LAYOUT_UNDEFINED
+            && crate::rr::guide_target(r.resource)
+        {
+            after = (before.0, ACCESS_NO_ACCESS, SYNC_NONE);
+        }
         // A range whose first mip is ALL_SUBRESOURCES and whose mip count is 0 names every
         // subresource, whatever its slice and plane fields hold (D3D12's enhanced barriers
         // ignore them then). Taken as [`WHOLE`], so the twin copies and their proofs see the
