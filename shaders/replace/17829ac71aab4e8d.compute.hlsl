@@ -50,7 +50,9 @@ float4 table_cbv(uint e, uint row)
     ByteAddressBuffer b = ResourceDescriptorHeap[min(placed ? HEAP_VIEW_SLOT : e, NULL_SLOT)];
     return asfloat(b.Load4((placed ? (e << 4u) : 0u) + (row << 4u)));
 }
-RWBuffer<float4> heap_rwbuf(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
+// The tile list (table 0 +0x780) is an R32_UINT view of packed words: read as they are, as the
+// writer b8f3f7979d6bbc50, the counter eae3498e6553afa8 and the classifier 191ecaed66eea3b1 do.
+RWBuffer<uint> heap_rwbuf(uint i) { RWBuffer<uint> r = ResourceDescriptorHeap[i]; return r; }
 RWTexture2D<float4> heap_rwtex2d(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 // The host top levels of structure views 0 and 1 (17829ac71aab4e8d.compute.views: table slot 1
 // +0x60, site 1; table slot 1 +0x20, site 2).
@@ -123,8 +125,7 @@ void comp_main()
         float _223 = asfloat(heap_srv_raw(_182).Load<uint>(shifted(_182, (_218 >> 2u) * 4 + 0)));
         uint _224 = min(80u, 2147483584u);
         float _229 = asfloat(heap_srv_raw(_182).Load<uint>(shifted(_182, (_224 >> 2u) * 4 + 0)));
-        float4 _232 = heap_rwbuf(min(asuint(asfloat(_39.Load<uint>((min((((_147 + 1920u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[min((asuint(asfloat(heap_srv_raw(_164).Load<uint>(shifted(_164, (min(_137, 2147483584u) >> 2u) * 4 + 0)))) + _117), 134217727u)].xxxx;
-        uint _234 = asuint(_232.x);
+        uint _234 = heap_rwbuf(min(asuint(asfloat(_39.Load<uint>((min((((_147 + 1920u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[min((asuint(asfloat(heap_srv_raw(_164).Load<uint>(shifted(_164, (min(_137, 2147483584u) >> 2u) * 4 + 0)))) + _117), 134217727u)];
         uint _240 = ((_234 & 255u) << 4u) | (12u & (((_91 & 1u) | (6u & _111)) << 2u));
         uint _242 = (((_234 >> 8u) & 255u) << 4u) | (12u & (_91 << 1u));
         float _243 = float(_240);

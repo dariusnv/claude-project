@@ -101,8 +101,9 @@ A buffer in the view heap is viewed as the translation reads it, and must be rea
 typed-format loads, and indexed ones at index x the console descriptor's stride); `Buffer<float4>` /
 `RWBuffer<float4>` for `buffer_load_format` / `buffer_store_format`, except a view the title makes
 `R32_UINT` and fills with packed words, read and written as `Buffer<uint>` / `RWBuffer<uint>` so the
-bits pass unconverted: the tile list at table 0 +0x780 in `191ecaed66eea3b1`, `b8f3f7979d6bbc50` and
-`eae3498e6553afa8`. The translations of the shadow and raster classifiers that share this list read it as
+bits pass unconverted: the tile list at table 0 +0x780 in `191ecaed66eea3b1`, `b8f3f7979d6bbc50`,
+`eae3498e6553afa8` and the four tiled distant-shadow traces (`a1b20bc47e3c9597`, `17829ac71aab4e8d`,
+`e8c962358d862e3f`, `afeea48bbb9913ad`). The translations of the shadow and raster classifiers that share this list read it as
 uint too (`uint_buffer` in `crates/larp-shader/src/emit/by_hash.rs`). A raw view begins on the 16 bytes at or
 below the console view's start: add the slot's shift from `t253` to every byte offset through it, unless the
 sum passes 2^32, and take it from a size (`shifted(slot, offset)` in the files here). Texture atomics: `R32_UINT`
