@@ -234,6 +234,15 @@ fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
 
+/// The layout a title texture entry leaves its subresources in, if it changes it: an entry
+/// from UNDEFINED to UNDEFINED is an access-only barrier (D3D12's enhanced barriers), which
+/// leaves the layout as it was. Taken as UNDEFINED, the texture was tracked as holding
+/// nothing to read while it still held what the title drew (Ray Reconstruction's guides
+/// then counted "not readable"), and the layer's own uses of it started from UNDEFINED.
+fn stated_layout(layout: [u32; 2]) -> Option<u32> {
+    (layout != [LAYOUT_UNDEFINED, LAYOUT_UNDEFINED]).then_some(layout[1])
+}
+
 /// One side of a title texture entry on the host: the layout, access and
 /// sync of the title's `(layout, access, sync)` (the module's notes say why
 /// each). `depth_unordered`: the texture is a depth texture the title also
@@ -1168,7 +1177,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> Ve
         if !read.textures.is_empty() {
             let copies = &read.copies;
             list.stated_all(
-                read.textures.iter().zip(&read.says).map(|(texture, &(at, says))| (&copies[at], texture.sub, texture.layout[1], says)),
+                read.textures.iter().zip(&read.says).map(|(texture, &(at, says))| (&copies[at], texture.sub, stated_layout(texture.layout), says)),
             );
         }
         read.drop_ordered();

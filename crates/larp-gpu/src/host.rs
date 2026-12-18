@@ -9001,14 +9001,15 @@ impl HostList {
 
     /// A barrier call of the title's just read for this list leaves, for
     /// each of `stated`, the subresources `sub` of host texture `copy` in
-    /// host layout `layout` (`crate::barriers` `title_groups`); `written`:
+    /// host layout `layout` (none: as they were; `crate::barriers`
+    /// `title_groups`); `written`:
     /// the title writes the texture in the layout the entry goes to. Kept
     /// for the list's submission ([`HostList::layouts_submitted`]); the
     /// list names the textures for the order between the host queues
     /// ([`Touch`]), as written where the entry says so.
     pub(crate) fn stated_all<'a>(
         &self,
-        stated: impl Iterator<Item = (&'a std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, bool)> + Clone,
+        stated: impl Iterator<Item = (&'a std::sync::Arc<crate::resource::HostTexture>, [u32; 6], Option<u32>, bool)> + Clone,
     ) {
         self.touch(touched::NAMED | touched::ENTRIES);
         {
@@ -9020,7 +9021,7 @@ impl HostList {
             }
         }
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries.extend(stated.map(|(copy, sub, layout, _)| (copy.clone(), sub, layout)));
+        entries.extend(stated.filter_map(|(copy, sub, layout, _)| Some((copy.clone(), sub, layout?))));
     }
 
     /// The list is submitted, in the title's order: its textures are in
