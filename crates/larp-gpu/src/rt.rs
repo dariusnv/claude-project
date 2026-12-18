@@ -3475,7 +3475,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                     lease,
                     span,
                     top: job.top,
-                    updatable: flags & 0x1 != 0,
+                    // Not with decoded positions: a garbage vertex is written as NaN (an inactive
+                    // triangle) on the card, and an update must keep its build's active triangles.
+                    updatable: flags & 0x1 != 0 && job.positions.is_empty(),
                     flags: flags & !0x20,
                     holds,
                     range,
@@ -3608,9 +3610,10 @@ fn standing<'a>(m: Option<&'a BTreeMap<u64, Structure>>, jobs: &[Job], index: us
 }
 
 /// Whether `j` decodes its packed indices into the buffer kept with its structure ([`Kept`]):
-/// a bottom level built with `ALLOW_UPDATE` that took none from the structure it updates.
+/// a bottom level built with `ALLOW_UPDATE` that took none from the structure it updates and
+/// decodes no positions (such a structure is never updated in place).
 fn keeps(j: &Job) -> bool {
-    j.kept.is_none() && !j.top && j.flags & 0x1 != 0 && !j.decodes.is_empty()
+    j.kept.is_none() && !j.top && j.flags & 0x1 != 0 && !j.decodes.is_empty() && j.positions.is_empty()
 }
 
 /// Whether a build with `flags` is given its compacted size (D3D12 post-build information,
