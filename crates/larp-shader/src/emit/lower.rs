@@ -18257,13 +18257,16 @@ impl<'a> Lower<'a> {
         // 63083c777948927a: a fire-heat waterfall past 256 rounds where many fires burn); a
         // pixel lane is discarded (`PS_MapFires` 4af5fbd951bb410a, past 128 in a big fire:
         // holes in its map). A loop holding a whole-wave section ends by its lanes' own
-        // values, so it gets the compute limit in every stage.
+        // values, so it gets the compute limit in every stage. The fire volume list walks stop
+        // far sooner (`by_hash::FIRE_LISTS`).
         let limit = if self.wave_loops.contains(&to) {
             1 << 12
         } else if self.s.pixel {
             1 << 7
         } else if self.s.mesh.is_some() || self.s.threads.is_none() {
             1 << 8
+        } else if super::by_hash::current_lowering().fire_list {
+            super::by_hash::FIRE_ROUNDS
         } else {
             1 << 12
         };

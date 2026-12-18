@@ -481,6 +481,27 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// The entity fire programs of the fire visibility buffer (`firevbuffer`, `firevbuffer_emissive`:
+/// what draws the fire on a burning car, object or person) and the fire volumes' setup, whose
+/// uncounted loops walk a linked list of fire volumes for every pixel of a fire tile: a node is
+/// a 16-bit record number and the next node's number, the walk ends at record 0xFFFF or once the
+/// pixel's intensity reaches 1, and each round loads the node and a 48-byte record. Nothing in
+/// the code bounds the walk: on the console the list ends. On a host a list that does not end
+/// (a node buffer the card has not got yet or holds zeros in: node 0 names record 0 and itself
+/// as the next) is walked to the compute limit of 4,096 rounds by every pixel of every fire
+/// tile, each round giving what the first gave (the intensity is a running maximum): tens of
+/// milliseconds of card time a frame while something burns (dilih issue #409: the card at 45 to
+/// 89 ms a frame for as long as a car burned). Their walks stop after [`FIRE_ROUNDS`] rounds
+/// (`lower::Lower::count_iteration`); a lane the limit stops leaves the program, as at the
+/// compute limit.
+// shortcut: a bound, not the reason the list does not end; a place with more fire volumes on
+// its list than the bound loses the lane's result. Take it away once that reason is found.
+const FIRE_LISTS: &[u64] = include!("by_hash/fire_lists.rs");
+
+/// The rounds the walks of [`FIRE_LISTS`] stop after: far above the fire volumes one place
+/// holds, a sixty-fourth of the compute stage's limit.
+pub(super) const FIRE_ROUNDS: u32 = 64;
+
 /// [`Rule::WaveWide`] programs with a range of code `[from, to)` (byte offsets of block
 /// starts) where each host wave of 32 takes the counts and ballots of lane masks and the
 /// lane reads and writes of its own lanes (`Lower::in_local_body`): no exchange and no group
@@ -517,6 +538,8 @@ pub(super) struct Lowering {
     pub local_wave_body: Option<(usize, usize)>,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// [`FIRE_LISTS`].
+    pub fire_list: bool,
 }
 
 /// The lowering details of the program in `c`.
@@ -539,6 +562,7 @@ fn lowering_of(h: u64) -> Lowering {
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
+        fire_list: FIRE_LISTS.contains(&h),
     }
 }
 
@@ -557,6 +581,7 @@ thread_local! {
             bounded_scalar_reads: false,
             local_wave_body: None,
             uint_buffer: None,
+            fire_list: false,
         }) };
 }
 
@@ -695,7 +720,7 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, local_wave_body, uint_buffer,
+            bounded_scalar_reads, local_wave_body, uint_buffer, fire_list,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -724,6 +749,10 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
             f.u64(13);
             f.usize(from);
             f.usize(to);
+        }
+        if fire_list {
+            f.u64(18);
+            f.u32(FIRE_ROUNDS);
         }
     }
     if idle_lds_reads_of(h) {
