@@ -1077,6 +1077,10 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Loop headers (of [`Self::counters`]) whose loop holds a whole-wave section: a
+    /// waterfall over the wave's values, which ends once each value is served. They get the
+    /// compute iteration limit in every stage ([`Self::count_iteration`]).
+    wave_loops: HashSet<usize>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -1245,6 +1249,25 @@ struct Span {
     /// What the loads wrote, with what a wave that did not run them holds instead: the
     /// register's old value for a VGPR (its lanes keep it), zero for a scalar.
     written: Vec<(Value, V)>,
+}
+
+/// The blocks of the natural loop of `header`: the header and every block that reaches one
+/// of its back edges' sources (`back(q)`: `q` is a predecessor of `header` behind it) without
+/// passing the header. Blocks `reachable` does not take are left out.
+fn loop_body(
+    blocks: &[crate::ir::Block],
+    header: usize,
+    back: impl Fn(usize) -> bool,
+    reachable: impl Fn(usize) -> bool,
+) -> HashSet<usize> {
+    let mut body = HashSet::from([header]);
+    let mut work: Vec<usize> = blocks[header].preds.iter().copied().filter(|&q| back(q)).collect();
+    while let Some(b) = work.pop() {
+        if reachable(b) && body.insert(b) {
+            work.extend(blocks[b].preds.iter().copied());
+        }
+    }
+    body
 }
 
 /// Iterations after which a loop is left (per entry into it). The console runs a loop as long as
@@ -5971,6 +5994,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            wave_loops: HashSet::new(),
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -6597,7 +6621,17 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.find_sections();
-        if let Some((b, Some(mut idx))) = self.mesh_alloc.as_ref().map(|p| p.alloc_at) {
+        if !self.sections.is_empty() {
+            let headers: Vec<usize> = self.counters.keys().copied().collect();
+            for b in headers {
+                let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
+                let reachable = |q: usize| self.block[q].is_some();
+                if loop_body(&p.blocks, b, back, reachable).iter().any(|q| self.sections.contains_key(q)) {
+                    self.wave_loops.insert(b);
+                }
+            }
+        }
+        if let Some((b, Some(mut idx)))= self.mesh_alloc.as_ref().map(|p| p.alloc_at) {
             // Never let a whole-wave section skip silently disable M1: advance `idx`
             // past any skipped section `(start, sec.end)` containing `idx`.
             if let Some(secs) = self.sections.get(&b) {
@@ -18218,7 +18252,15 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = if self.s.pixel {
+        // A vertex or mesh lane the limit stops leaves without writing its vertex (long slabs
+        // across the screen from distant burning trees, `MS_VS_OctaSLODWindFire`
+        // 63083c777948927a: a fire-heat waterfall past 256 rounds where many fires burn); a
+        // pixel lane is discarded (`PS_MapFires` 4af5fbd951bb410a, past 128 in a big fire:
+        // holes in its map). A loop holding a whole-wave section ends by its lanes' own
+        // values, so it gets the compute limit in every stage.
+        let limit = if self.wave_loops.contains(&to) {
+            1 << 12
+        } else if self.s.pixel {
             1 << 7
         } else if self.s.mesh.is_some() || self.s.threads.is_none() {
             1 << 8
