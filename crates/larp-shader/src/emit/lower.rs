@@ -9691,7 +9691,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Mesh: the declared limits checked, and the maxima clamped to the lane count
-    /// (updating `self.s.mesh`) when the outputs pass D3D12's 32 KiB cap.
+    /// (updating `self.s.mesh`).
     fn mesh_validate_and_clamp(
         &mut self,
         mut mesh: super::shader::Mesh,
@@ -9703,19 +9703,18 @@ impl<'a> Lower<'a> {
         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
-        // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
-        // writes only vertex n and primitive n, so maxima past the lanes are
-        // never reached: they come down to the lane count when the outputs
-        // do not fit.
-        use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
-        let outputs = &self.s.outputs;
-        let fits = |m: super::shader::Mesh| mesh_output_bytes(outputs, m.max_vertices) <= MESH_OUTPUT_LIMIT;
-        if !fits(mesh) {
-            mesh.max_vertices = mesh.max_vertices.min(threads);
-            mesh.max_primitives = mesh.max_primitives.min(threads);
-            // shortcut: outputs past the cap even at the lane count are
-            // still emitted with the lower maxima (drivers take them);
-            // refuse them here if one hangs.
+        // Lane n writes only vertex n and primitive n (`emit_indices` culls a
+        // vertex index past the lanes, and the program's own counts are taken
+        // no higher than the maxima), so maxima past the lanes are never
+        // reached: they come down to the lane count. The host then reserves
+        // less output per group, so more groups run at once, and no primitive
+        // past the lanes is culled one by one. D3D12's cap of 32 KiB of
+        // outputs at the declared maxima is met more often too.
+        // shortcut: outputs past that cap even at the lane count are still
+        // emitted (drivers take them); refuse them here if one hangs.
+        let clamped = (mesh.max_vertices.min(threads), mesh.max_primitives.min(threads));
+        if clamped != (mesh.max_vertices, mesh.max_primitives) {
+            (mesh.max_vertices, mesh.max_primitives) = clamped;
             self.s.mesh = Some(mesh);
         }
         Ok(mesh)

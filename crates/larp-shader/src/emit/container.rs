@@ -115,18 +115,6 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     out
 }
 
-/// The most a mesh shader's outputs may take, in bytes (D3D12).
-pub(crate) const MESH_OUTPUT_LIMIT: u64 = 32 * 1024;
-
-/// A mesh shader's output size as the DXIL validator measures it against
-/// [`MESH_OUTPUT_LIMIT`]: 4 bytes per component of every vertex element,
-/// times the vertex maximum rounded up to a multiple of 32 (the programs
-/// translated have no per-primitive outputs).
-pub(crate) fn mesh_output_bytes(vertex: &[SigElement], max_vertices: u32) -> u64 {
-    let scalars: u64 = vertex.iter().map(|e| u64::from(e.cols)).sum();
-    4 * scalars * u64::from(max_vertices).next_multiple_of(32)
-}
-
 /// A resource bound by register, as `PSV0` lists it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Binding {
