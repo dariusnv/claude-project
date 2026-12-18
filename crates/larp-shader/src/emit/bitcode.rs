@@ -834,6 +834,38 @@ impl Module {
         let t = self.int(1);
         self.push(block, t, Op::Cmp(pred, a, b))
     }
+    /// Whether tests `a` and `b` are the same: one value, or the `and` of the same two.
+    fn same_test(&self, a: V, b: V) -> bool {
+        match (a, b) {
+            _ if a == b => true,
+            (V::Inst(x), V::Inst(y)) => match (&self.insts[x as usize].op, &self.insts[y as usize].op) {
+                (Op::Bin(Bin::And, p, q), Op::Bin(Bin::And, r, s)) => p == r && q == s,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The constant `v` is wherever `guard` holds, if it is one: a constant, a select on
+    /// `guard` of one, or a sum of such (no wrap), at most eight deep.
+    pub(crate) fn fixed_when(&self, guard: V, v: V) -> Option<u32> {
+        self.fixed_when_within(guard, v, 8)
+    }
+
+    fn fixed_when_within(&self, guard: V, v: V, depth: u32) -> Option<u32> {
+        if let Some((_, k)) = self.int_k(v) {
+            return u32::try_from(k).ok();
+        }
+        let (V::Inst(i), true) = (v, depth > 0) else { return None };
+        match self.insts[i as usize].op {
+            Op::Select(when, held, _) if self.same_test(guard, when) => self.fixed_when_within(guard, held, depth - 1),
+            Op::Bin(Bin::Add, a, b) => {
+                self.fixed_when_within(guard, a, depth - 1)?.checked_add(self.fixed_when_within(guard, b, depth - 1)?)
+            }
+            _ => None,
+        }
+    }
+
     pub fn select(&mut self, block: usize, c: V, t: V, f: V) -> V {
         let ty = self.type_of(t);
         self.push(block, ty, Op::Select(c, t, f))

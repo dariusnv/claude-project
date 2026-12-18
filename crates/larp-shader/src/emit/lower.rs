@@ -10846,6 +10846,26 @@ impl<'a> Lower<'a> {
                     stores.push((off + 4 * k as u32, x));
                 }
             }
+            // A write under a guard whose address is a constant wherever the guard holds (the
+            // guarded lanes set the register to it): the stores at constant dwords in one
+            // guarded block, with no index made or bounded per dword, those past the group
+            // memory left out as the bound leaves them out.
+            if let Some(g) = guard
+                && let Some(base) = self.s.m.fixed_when(g, a)
+                && let Some(fixed) = stores.iter().map(|&(off, x)| Some((base.checked_add(off)? / 4, x))).collect::<Option<Vec<_>>>()
+            {
+                let fixed: Vec<_> = fixed.into_iter().filter(|&(index, _)| index < bound).collect();
+                if !fixed.is_empty() {
+                    let at = self.begin_guarded(guard);
+                    for (index, x) in fixed {
+                        let (index, lds) = (self.s.m.i32(index), self.s.lds());
+                        let p = self.s.m.element(self.cur, lds, index);
+                        self.s.m.store(self.cur, p, x);
+                    }
+                    self.end_guarded(at, &[]);
+                }
+                return Ok(());
+            }
             for (off, x) in stores {
                 let (p, ok) = dword(self, off);
                 let g = both(self, ok);
