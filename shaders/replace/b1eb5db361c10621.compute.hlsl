@@ -1569,8 +1569,9 @@ void comp_main()
     }
     precise float _5347 = asfloat(_5309) + asfloat(_5303);
     // The wide class-0 path (_4913) stores the nine taps' sum; the atlas holds a visibility in [0, 1], so the sum is
-    // averaged before round(63 v) packs it (VODKA #3847). The half-width atlas (_175 bit 0) and _4852 keep theirs.
-    if ((_175 & 1u) == 0u) _5347 = saturate(_5347 * (1.0f / 9.0f));
+    // averaged before round(63 v) packs it, on both atlas widths (_175 bit 0 only scales the reads) (VODKA #3847,
+    // #4057). _4852 keeps its value.
+    _5347 = saturate(_5347 * (1.0f / 9.0f));
     uint _5349 = _4913 ? asuint(_5347) : _4852;
     precise float _5355 = 0.5f + asfloat(_1102 ? (_4850 ? _1074 : (_1102 ? asuint((_4837 || (_4843 == 0.0f)) ? 0.0f : _4844) : _4805)) : _4805);
     uint _5369 = _1102 ? ((_925 ? false : (0.0f == asfloat(_4824))) ? 0u : (_1102 ? uint(asfloat(_1102 ? asuint(_5355) : _5349)) : _5349)) : _5349;
