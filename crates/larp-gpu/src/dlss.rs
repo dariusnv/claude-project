@@ -838,13 +838,43 @@ impl Run {
 /// last frame the next one would otherwise be blended with.
 const HISTORY_KEPT_MS: u64 = 1000;
 
+/// The history resets since the last report, of Super Resolution's features and of Ray
+/// Reconstruction's: the title's passed on, the title's kept through ([`Run`]), after a skipped
+/// dispatch or a feature's first (a new one, or a hand-over between the two), and after
+/// [`HISTORY_KEPT_MS`] without an evaluation. When the last report was made (`crate::host::now_ms`).
+static RESETS: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
+static RESETS_REPORTED_MS: AtomicU64 = AtomicU64::new(0);
+/// Reports are this far apart at least.
+const RESETS_REPORT_MS: u64 = 10_000;
+
+/// Says how often each feature's history was reset and why, at most every [`RESETS_REPORT_MS`]
+/// and only where it was.
+fn report_resets() {
+    let now = crate::host::now_ms();
+    let last = RESETS_REPORTED_MS.load(Relaxed);
+    if now.saturating_sub(last) < RESETS_REPORT_MS || RESETS_REPORTED_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let seconds = if last == 0 { String::from("so far") } else { format!("in the last {} s", now.saturating_sub(last) / 1000) };
+    for (counts, name) in RESETS.iter().zip(["Super Resolution", "Ray Reconstruction"]) {
+        let [passed, kept, first, idle] = counts.each_ref().map(|c| c.swap(0, Relaxed));
+        if passed + kept + first + idle > 0 {
+            tracing::info!(
+                "DLSS {name}: history resets {seconds}: {passed} the title asked, {kept} the title asked and kept through, \
+                 {first} at a feature's first or a skipped dispatch, {idle} after a second without an evaluation"
+            );
+        }
+    }
+}
+
 impl History {
     /// Called under the NGX lock, together with the evaluation. `run`: what this dispatch
     /// is for a run of the title's resets ([`Run`]), asked only where the title's reset is the
     /// one reason for a reset; `None` where the dispatch is not one a run is kept through.
-    fn needs_reset(&self, dispatch: u64, title_reset: bool, run: impl FnOnce() -> Option<Run>) -> bool {
-        let own = self.next_dispatch.load(Relaxed) != dispatch
-            || crate::host::now_ms().saturating_sub(self.last_ms.load(Relaxed)) > HISTORY_KEPT_MS;
+    fn needs_reset(&self, kind: Kind, dispatch: u64, title_reset: bool, run: impl FnOnce() -> Option<Run>) -> bool {
+        let first = self.next_dispatch.load(Relaxed) != dispatch;
+        let idle = crate::host::now_ms().saturating_sub(self.last_ms.load(Relaxed)) > HISTORY_KEPT_MS;
+        let own = first || idle;
         let mut last = self.run.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = if title_reset && !own { run() } else { None };
         if let Some(now) = &mut next {
@@ -855,6 +885,11 @@ impl History {
         }
         let kept = next.as_ref().is_some_and(|run| run.length > RUN_WARMUP);
         *last = next;
+        let counts = &RESETS[usize::from(kind == Kind::Reconstruction)];
+        for (count, happened) in counts.iter().zip([title_reset && !kept, kept, first, idle && !first]) {
+            count.fetch_add(u64::from(happened), Relaxed);
+        }
+        report_resets();
         (title_reset || own) && !kept
     }
 
@@ -1476,7 +1511,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // exposure, mask or transparency texture, a pre-exposure of 1, motion vectors in
             // render pixels, and no frame generation (which takes the reset as the title
             // gave it).
-            let reset = feature.history.needs_reset(dispatch, reset, || {
+            let reset = feature.history.needs_reset(feature.kind, dispatch, reset, || {
                 let plain = feature.flags == FFX_HDR | FFX_DEPTH_INVERTED | FFX_AUTO_EXPOSURE
                     && read::<u32>(desc, 0x1AC) == 0
                     && pre_exposure == 1.0

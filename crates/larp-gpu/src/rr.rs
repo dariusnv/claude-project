@@ -279,15 +279,66 @@ pub(crate) fn cut(depth: usize, render: [u32; 2]) {
     });
 }
 
+/// Why a dispatch had no fresh guides ([`MISSES`]).
+#[derive(Clone, Copy)]
+enum Miss {
+    /// The title's camera was not read.
+    Camera,
+    /// Its camera's axes, planes or field of view are not the dispatch's ([`matrices`]).
+    Matrices,
+    /// No G-buffer of the size seen within the last frames since the last cut ([`pick`]).
+    Gbuffer,
+    /// The G-buffer was not set again since the last dispatch.
+    NotRedrawn,
+    /// A target of it is not in a layout shaders read.
+    Unreadable,
+}
+
+const MISS_NAMES: [&str; 5] =
+    ["camera not read", "camera not the dispatch's", "no G-buffer seen", "G-buffer not drawn again", "G-buffer not readable"];
+
+/// Dispatches without fresh guides since the last report, by [`Miss`], and those the last guides
+/// stood in for; when the last report was made (`crate::host::now_ms`).
+static MISSES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static STALE: AtomicU64 = AtomicU64::new(0);
+static REPORTED_MS: AtomicU64 = AtomicU64::new(0);
+/// Reports are this far apart at least.
+const REPORT_MS: u64 = 10_000;
+
+/// Says how many dispatches had no fresh guides and why, at most every [`REPORT_MS`] and only
+/// where some had none.
+fn report_misses() {
+    let now = crate::host::now_ms();
+    let last = REPORTED_MS.load(Relaxed);
+    if now.saturating_sub(last) < REPORT_MS || REPORTED_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let misses = MISSES.each_ref().map(|m| m.swap(0, Relaxed));
+    let stale = STALE.swap(0, Relaxed);
+    if misses.iter().all(|&m| m == 0) {
+        return;
+    }
+    let why = misses
+        .iter()
+        .zip(MISS_NAMES)
+        .filter(|(m, _)| **m > 0)
+        .map(|(m, name)| format!("{m} {name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let seconds = if last == 0 { String::from("so far") } else { format!("in the last {} s", now.saturating_sub(last) / 1000) };
+    tracing::info!("DLSS Ray Reconstruction: dispatches without fresh guides {seconds}: {why}; the last guides stood in for {stale}");
+}
+
 /// The G-buffer for dispatch `d`, its targets readable where `list` stands
 /// and noted as read by it.
-fn sources(list: &HostList, d: &Dispatch) -> Option<[Arc<HostTexture>; 3]> {
+fn sources(list: &HostList, d: &Dispatch) -> Result<[Arc<HostTexture>; 3], Miss> {
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     let seen = held(&SEEN);
     let candidates: Vec<Candidate> = seen.iter().map(|s| s.candidate).collect();
-    let s = &seen[pick(&candidates, d.depth as usize, d.render, crate::frame::current(), EPOCH.load(Relaxed))?];
+    let picked = pick(&candidates, d.depth as usize, d.render, crate::frame::current(), EPOCH.load(Relaxed));
+    let s = &seen[picked.ok_or(Miss::Gbuffer)?];
     if s.bound <= BOUND_AT_DISPATCH.load(Relaxed) {
-        return None;
+        return Err(Miss::NotRedrawn);
     }
     // The layouts the title's barriers have them in here: those of the
     // lists submitted, with this list's own on top. A target one of them
@@ -297,12 +348,12 @@ fn sources(list: &HostList, d: &Dispatch) -> Option<[Arc<HostTexture>; 3]> {
             && list.layouts_now(copy).layout_of(0).is_some_and(|layout| crate::barriers::holds(layout, ACCESS_SHADER_RESOURCE))
     });
     if !readable {
-        return None;
+        return Err(Miss::Unreadable);
     }
     for (target, copy) in s.targets.iter().zip(&s.copies) {
         list.uses(*target as This, copy, NON_PIXEL_SHADER_RESOURCE);
     }
-    Some(s.copies.clone())
+    Ok(s.copies.clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -504,6 +555,9 @@ enum Step {
     Fresh,
     Stale,
     Super,
+    /// Super Resolution answers from this dispatch on, for [`PAUSE_FRAMES`] frames or, past
+    /// [`HAND_OVERS_MOST`], for the run.
+    HandOver,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -529,6 +583,7 @@ impl Follow {
         if running {
             self.hand_overs += 1;
             self.until = now + PAUSE_FRAMES;
+            return Step::HandOver;
         }
         Step::Super
     }
@@ -978,13 +1033,33 @@ pub(crate) fn ready(list: &HostList, d: &Dispatch) -> Option<Ready> {
     if held(&FOLLOW).waits(now) {
         return None;
     }
-    let camera = crate::dlssfg::camera_now().and_then(|c| matrices(&c, d.planes, d.fov, d.depth_inverted));
-    let found = camera.and_then(|m| sources(list, d).map(|s| (m, s)));
+    let found = crate::dlssfg::camera_now()
+        .ok_or(Miss::Camera)
+        .and_then(|c| matrices(&c, d.planes, d.fov, d.depth_inverted).ok_or(Miss::Matrices))
+        .and_then(|m| sources(list, d).map(|s| (m, s)));
     BOUND_AT_DISPATCH.store(BOUND.load(Relaxed), Relaxed);
     let kept = held(&GUIDES).as_ref().is_some_and(|g| g.render == d.render);
     let continuing = d.running && held(&LAST_MATRICES).is_some();
-    let step = held(&FOLLOW).step(found.is_some(), continuing, kept, now);
-    let (guides, matrices, spec_motion, before) = match (step, found) {
+    let (step, hand_overs, missing) = {
+        let mut follow = held(&FOLLOW);
+        let step = follow.step(found.is_ok(), continuing, kept, now);
+        (step, follow.hand_overs, follow.missing)
+    };
+    if let Err(miss) = &found {
+        MISSES[*miss as usize].fetch_add(1, Relaxed);
+        STALE.fetch_add(u64::from(step == Step::Stale), Relaxed);
+        if step == Step::HandOver {
+            let how_long =
+                if hand_overs > HAND_OVERS_MOST { String::from("for the rest of the run") } else { format!("for {PAUSE_FRAMES} frames") };
+            tracing::info!(
+                "DLSS Ray Reconstruction: no fresh guides for {missing} dispatches in a row (the last: {}); DLSS Super Resolution \
+                 answers {how_long} (hand-over {hand_overs})",
+                MISS_NAMES[*miss as usize]
+            );
+        }
+    }
+    report_misses();
+    let (guides, matrices, spec_motion, before) = match (step, found.ok()) {
         (Step::Fresh, Some((matrices, sources))) => match record(list, &sources, d, &matrices) {
             Ok((guides, matrices, spec_motion, before)) => {
                 *held(&LAST_MATRICES) = Some(matrices);
@@ -1039,4 +1114,23 @@ pub(crate) fn evaluated(result: u32) {
 /// NGX would not make the feature.
 pub(crate) fn refused(result: u32) {
     end_for_the_run(format_args!("NGX refused to make the feature ({result:#x})"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn misses_stand_in_then_hand_over_once() {
+        let mut f = Follow::default();
+        assert!(f.step(true, true, true, 1) == Step::Fresh);
+        for now in 2..2 + u64::from(STALE_MOST) {
+            assert!(f.step(false, true, true, now) == Step::Stale);
+        }
+        let at = 2 + u64::from(STALE_MOST);
+        assert!(f.step(false, true, true, at) == Step::HandOver);
+        assert!(f.step(false, true, true, at + 1) == Step::Super);
+        assert!(f.step(true, true, true, at + PAUSE_FRAMES) == Step::Fresh);
+        assert_eq!(f.hand_overs, 1);
+    }
 }
