@@ -287,12 +287,17 @@ struct Runs {
     /// that had none; `u64::MAX` when none is known. A take only shortens the runs; a give
     /// forgets it.
     none_from: u64,
+    /// Every free run before `resume` is at most `prefix_max` bytes: a take of more starts
+    /// its search there, past the short runs a long-fragmented range has at its front, and
+    /// finds the run a search from the start would.
+    resume: u64,
+    prefix_max: u64,
 }
 
 impl Runs {
     /// `len` bytes, all free.
     fn new(len: u64) -> Runs {
-        Runs { free: BTreeMap::from([(0, len)]), none_from: u64::MAX }
+        Runs { free: BTreeMap::from([(0, len)]), none_from: u64::MAX, resume: 0, prefix_max: 0 }
     }
 
     /// The first free run of `len` bytes.
@@ -300,10 +305,23 @@ impl Runs {
         if len >= self.none_from {
             return None;
         }
-        let Some((&at, &free)) = self.free.iter().find(|e| *e.1 >= len) else {
+        if len <= self.prefix_max {
+            (self.resume, self.prefix_max) = (0, 0);
+        }
+        let (resume, prefix_max) = (&mut self.resume, &mut self.prefix_max);
+        let found = self.free.range(*resume..).find(|&(&at, &free)| {
+            if free >= len {
+                return true;
+            }
+            *resume = at + 1;
+            *prefix_max = (*prefix_max).max(free);
+            false
+        });
+        let Some((&at, &free)) = found else {
             self.none_from = len;
             return None;
         };
+        self.resume = at;
         self.free.remove(&at);
         if free > len {
             self.free.insert(at + len, free - len);
@@ -324,6 +342,9 @@ impl Runs {
         }
         if let Some(l) = self.free.remove(&(at + len)) {
             n += l;
+        }
+        if from < self.resume && n > self.prefix_max {
+            self.resume = from;
         }
         self.free.insert(from, n);
     }
