@@ -9265,7 +9265,9 @@ impl HostList {
         let recorded = unsafe {
             self.open_side(LEASE_PRELUDE, list).and_then(|()| {
                 let timed = crate::gpuprof::own(list, crate::gpuprof::FILLS, false);
-                scoped_uav_barriers(list, fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer));
+                // The fills read what shaders wrote: a buffer barrier names
+                // those writes and the copy (`crate::barriers::copy_reads`).
+                crate::barriers::copy_reads(list, fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer));
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
@@ -11502,19 +11504,6 @@ impl Host {
             Ok(()) => buffer,
             Err(_) => None,
         }
-    }
-}
-
-pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                // SAFETY: a borrowed pointer; the barrier never releases it.
-                pResource: unsafe { std::mem::transmute_copy(resource) },
-            }),
-        },
     }
 }
 
