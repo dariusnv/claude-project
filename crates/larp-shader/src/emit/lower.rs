@@ -8174,6 +8174,46 @@ impl<'a> Lower<'a> {
         self.s.m.cmp(c, pred::IUGT, abs, inf)
     }
 
+    /// A float for a target of 16-bit floats (or the packed 11/10-bit ones) kept finite: a NaN
+    /// becomes 0 and the value is clamped to ±60000, which `R11G11B10_FLOAT` holds too. A NaN
+    /// or infinity stored there turns into a black block once TAA or the upscaler reads it.
+    /// From Clancy's CLAMP_HDR (`sanitize_hdr_f32`, `clamp_fp16`).
+    fn finite_fp16(&mut self, x: V) -> V {
+        let c = self.cur;
+        let nan = self.is_nan_f32(x);
+        let zero = self.s.m.f32(0);
+        let x = self.s.m.select(c, nan, zero, x);
+        let lo = self.s.m.f32((-60000.0f32).to_bits());
+        let hi = self.s.m.f32(60000.0f32.to_bits());
+        let under = self.s.m.cmp(c, pred::OLT, x, lo);
+        let x = self.s.m.select(c, under, lo, x);
+        let over = self.s.m.cmp(c, pred::OGT, x, hi);
+        self.s.m.select(c, over, hi, x)
+    }
+
+    /// A float for a 32-bit float target or UAV kept finite: an arithmetic NaN becomes 0 and
+    /// ±infinity ±FLT_MAX, while the all-ones sentinels `0xFFFF_FFFF` and `0x7FFF_FFFF` pass
+    /// unchanged. From Clancy's CLAMP_HDR (`sanitize_hdr_f32`, `classify_uav_f32`).
+    fn finite_f32(&mut self, x: V) -> V {
+        let c = self.cur;
+        let bits = self.as_int(x);
+        let mask = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mask);
+        let inf = self.s.m.i32(0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, abs, inf);
+        let not_sentinel = self.s.m.cmp(c, pred::NE, abs, mask);
+        let is_arith_nan = self.s.m.bin(c, Bin::And, is_nan, not_sentinel);
+        let is_inf = self.s.m.cmp(c, pred::EQ, abs, inf);
+        let sign_mask = self.s.m.i32(0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, bits, sign_mask);
+        let max_abs = self.s.m.i32(0x7F7F_FFFF);
+        let max_bits = self.s.m.bin(c, Bin::Or, sign, max_abs);
+        let max = self.as_float(max_bits);
+        let x = self.s.m.select(c, is_inf, max, x);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, is_arith_nan, zero, x)
+    }
+
     /// The median of three. With a NaN among them the hardware gives the
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
@@ -16105,8 +16145,15 @@ impl<'a> Lower<'a> {
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
                     let f32t = self.s.t.f32;
-                    self.s
-                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                    let f = self
+                        .s
+                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    self.finite_fp16(f)
+                } else if self.floats.contains_key(&v) {
+                    // A float made by float arithmetic (HDR, RT and post-FX targets) is kept
+                    // finite; bits stored as they are (integers, masks) stay exact.
+                    let f = self.float_of(v)?;
+                    self.finite_f32(f)
                 } else {
                     self.float_of(v)?
                 });
@@ -17710,13 +17757,19 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
-            // A float for a target of 16-bit floats: as the console stores it
-            // ([`with_fp16_exports`]). (An f16 export is one already.)
-            let fp16 = FP16_EXPORTS.get();
-            let x = if suffix == ".f32" && half.is_none() && !mesh && kind == 16 && slot < 8 && fp16 >> slot & 1 != 0 {
-                self.f16_rtz_widened(x)
-            } else {
+            // A float for a render target is kept finite ([`Self::finite_fp16`],
+            // [`Self::finite_f32`]); one for a target of 16-bit floats is then made as the
+            // console stores it ([`with_fp16_exports`]; an f16 export is one already).
+            let fp16 = suffix == ".f32" && kind == 16 && slot < 8 && FP16_EXPORTS.get() >> slot & 1 != 0;
+            let x = if suffix != ".f32" || mesh || kind != 16 {
                 x
+            } else if !fp16 {
+                self.finite_f32(x)
+            } else if half.is_some() {
+                self.finite_fp16(x)
+            } else {
+                let x = self.finite_fp16(x);
+                self.f16_rtz_widened(x)
             };
             let mut args = vec![
                 self.s.m.i32(id as u32),
