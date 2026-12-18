@@ -1522,6 +1522,19 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], f: impl FnOnce(&
             let Some(piece) = bytes.get_mut(at..at + len) else { continue };
             let from = address + at as u64;
             if !crate::host::read_title(from as *const u8, piece) {
+                // How often a texture's bytes are read with pages not there
+                // (shown as zeros, black, until the title's next event at
+                // the address): said at powers of two.
+                static UNREAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = UNREAD.fetch_add(1, Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(
+                        reads = n,
+                        address = format_args!("{from:#x}"),
+                        len,
+                        "textures: a read found title pages not there; they are shown as zeros"
+                    );
+                }
                 // The piecewise copy skips what is not there: zeros first,
                 // not the bytes of an earlier read of this thread's.
                 piece.fill(0);
