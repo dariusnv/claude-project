@@ -9,7 +9,12 @@
 //! sleep before the jobs were queued stay asleep meanwhile, with the jobs
 //! in the queues. The join's detour looks at both pools first and calls the
 //! title's own signal for as many workers as there are jobs ready, no more
-//! than the pool has.
+//! than the pool has. The frame thread's wait for a descriptor another
+//! thread is making does the same, and jobs of the first pool past its
+//! workers are asked of the pool its workers also take jobs for (from
+//! clearfieldswimming.com/leonida/mandy@a37d3872f and 33471335a,
+//! `apps/leonida/src/join_wake.rs`, without its count mode, report lines and
+//! main thread priority).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -22,12 +27,20 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 const STRIDE: usize = 0x40;
 const RING_BYTES: usize = 0x6008;
 const CAPACITY: u32 = 2048;
+/// In the first pool's descriptor, the descriptor of the pool its workers
+/// also take jobs for (one of the four, 0x40 apart).
+const LINK: usize = 0x28;
+/// The jobs ready counted in a pool at most: what it and the pool linked to
+/// it can have workers for.
+const MOST_READY: u32 = 128;
 
 struct Binding {
     /// Where the frame function's call of the join returns to.
     frame_return: usize,
     pools: usize,
     signal: unsafe extern "system" fn(usize, u32),
+    /// The title's wait for an event, which the descriptor wait calls.
+    event_wait: unsafe extern "system" fn(usize) -> u32,
 }
 
 static BINDING: OnceLock<Binding> = OnceLock::new();
@@ -45,7 +58,7 @@ struct Pool {
 
 /// A pool as it is now, or an empty one when a field is not what the layout
 /// says: its workers, how many are busy, and how many jobs are ready in its
-/// queues (counted up to the workers).
+/// queues (counted up to [`MOST_READY`]).
 ///
 /// # Safety
 /// `base` is the title's pool table. Both descriptors and what they point
@@ -85,7 +98,7 @@ unsafe fn snapshot(base: usize, index: usize) -> Pool {
         if count > CAPACITY {
             continue;
         }
-        for offset in 0..count.min(workers - ready) {
+        for offset in 0..count.min(MOST_READY - ready) {
             let ticket = head.wrapping_add(offset);
             let slot = (ticket % CAPACITY) as usize;
             if word(queue + 8 + slot * 4) != ticket.wrapping_add(1) {
@@ -93,11 +106,64 @@ unsafe fn snapshot(base: usize, index: usize) -> Pool {
             }
             ready += 1;
         }
-        if ready == workers {
+        if ready == MOST_READY {
             break;
         }
     }
     Pool { workers, busy, ready }
+}
+
+/// The pool the first pool's workers also take jobs for, and its index (not
+/// the first).
+///
+/// # Safety
+/// As [`snapshot`]; the four descriptors lie side by side from `base`.
+unsafe fn linked(base: usize) -> Option<(usize, Pool)> {
+    let link = unsafe { ((base + LINK) as *const usize).read_volatile() };
+    let index = (1..4).find(|i| base + i * STRIDE == link)?;
+    Some((index, unsafe { snapshot(base, index) }))
+}
+
+/// Where a pool has jobs ready and workers asleep, the title's signal for
+/// it, as long as `wanted` says so: each of the two pools for its own jobs,
+/// and the pool the first is linked to for the jobs the first has no worker
+/// left for.
+///
+/// # Safety
+/// The binding's table was checked at install.
+unsafe fn wake(binding: &Binding, wanted: impl Fn() -> bool) {
+    let pools = unsafe { [snapshot(binding.pools, 0), snapshot(binding.pools, 1)] };
+    let mut plan: [Option<(usize, u32)>; 3] = [None; 3];
+    for (index, pool) in pools.iter().enumerate() {
+        let target = (pool.busy + pool.ready).min(pool.workers);
+        if target > pool.busy {
+            plan[index] = Some((index, target));
+        }
+    }
+    let rest = (pools[0].busy + pools[0].ready).saturating_sub(pools[0].workers);
+    if rest > 0
+        && let Some((index, pool)) = unsafe { linked(binding.pools) }
+    {
+        let target = (pool.busy + rest).min(pool.workers);
+        if target > pool.busy {
+            match &mut plan[1] {
+                Some((_, own)) if index == 1 => *own = (*own).max(target),
+                _ => plan[2] = Some((index, target)),
+            }
+        }
+    }
+    if plan.iter().all(Option::is_none) {
+        return;
+    }
+    // The signal sets events: the title's last error is kept.
+    let saved = unsafe { GetLastError() };
+    for (index, target) in plan.into_iter().flatten() {
+        if wanted() {
+            // SAFETY: the title's own signal, with its pool and a count no more than its workers.
+            unsafe { (binding.signal)(binding.pools + index * STRIDE, target) };
+        }
+    }
+    unsafe { SetLastError(saved) };
 }
 
 /// In place of the join: [`joining`], given the join's caller (the return
@@ -127,21 +193,22 @@ unsafe extern "system" fn joining(graph: usize, caller: usize) -> usize {
     let unfinished = || unsafe { AtomicU32::from_ptr((graph + 0x48) as *mut u32) }.load(Ordering::Acquire) as i32 > 0;
     if unfinished() {
         // SAFETY: the table checked at install.
-        let pools = unsafe { [snapshot(binding.pools, 0), snapshot(binding.pools, 1)] };
-        if pools.iter().any(|pool| pool.ready != 0 && pool.busy < pool.workers) {
-            // The signal sets events: the title's last error is kept.
-            let saved = unsafe { GetLastError() };
-            for (index, pool) in pools.into_iter().enumerate() {
-                let target = (pool.busy + pool.ready).min(pool.workers);
-                if target > pool.busy && unfinished() {
-                    // SAFETY: the title's own signal, with its pool and a count no more than its workers.
-                    unsafe { (binding.signal)(binding.pools + index * STRIDE, target) };
-                }
-            }
-            unsafe { SetLastError(saved) };
-        }
+        unsafe { wake(binding, unfinished) };
     }
     unsafe { original(graph) }
+}
+
+/// In place of the title's wait for an event, at the one call that waits for
+/// a descriptor another thread is making: on the frame's thread, the wake of
+/// [`joining`] first.
+unsafe extern "system" fn descriptor_wait(event: usize) -> u32 {
+    let binding = BINDING.get().expect("placed after the binding");
+    if FRAME_THREAD.load(Ordering::Relaxed) == unsafe { GetCurrentThreadId() } {
+        // SAFETY: the table checked at install.
+        unsafe { wake(binding, || true) };
+    }
+    // SAFETY: the function the call named, its code compared at install, with its own argument.
+    unsafe { (binding.event_wait)(event) }
 }
 
 /// Detours the title's job graph join in the image at `base`, if it is a
@@ -152,7 +219,9 @@ pub fn install(blake3_hex: &str, base: usize) {
         return;
     };
     const WITHOUT: &str = "the frame's thread joins its job graphs with workers asleep, as before";
-    let ranges = [table.finish, table.frame_call, table.signal].into_iter().chain(table.layout);
+    let ranges = [table.finish, table.frame_call, table.signal, (table.descriptor_wait.0, &table.descriptor_wait.1[..]), table.event_wait]
+        .into_iter()
+        .chain(table.layout);
     for (rva, bytes) in ranges {
         // SAFETY: the table is for this exact image (its hash), mapped at `base`.
         if unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) } != bytes {
@@ -165,11 +234,18 @@ pub fn install(blake3_hex: &str, base: usize) {
         pools: base + table.pools,
         // SAFETY: the title's signal, its code compared above.
         signal: unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, u32)>(base + table.signal.0) },
+        // SAFETY: the title's wait, its code compared above.
+        event_wait: unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> u32>(base + table.event_wait.0) },
     };
     let _ = BINDING.set(binding);
     // SAFETY: as above, and no title code runs yet. The first five bytes
     // are `push rsi` and `sub rsp, 20h`.
     if let Err(e) = unsafe { larp_loader::detour(base + table.finish.0, &table.finish.1[..5], &[], entry as *const () as usize, &ORIGINAL) } {
         tracing::warn!("hook: the job graph join at title+{:#x} not placed: {e}; {WITHOUT}", table.finish.0);
+        return;
+    }
+    // SAFETY: as above; the call's five bytes are one instruction.
+    if let Err(e) = unsafe { larp_loader::call_site(base + table.descriptor_wait.0, table.descriptor_wait.1, descriptor_wait as *const () as usize) } {
+        tracing::warn!("hook: the descriptor wait at title+{:#x} not placed: {e}", table.descriptor_wait.0);
     }
 }

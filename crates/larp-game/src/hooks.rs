@@ -1372,6 +1372,11 @@ pub struct TaskGraph {
     /// The title's own `(pool, workers wanted awake)`: wakes sleeping workers until that many
     /// are busy.
     pub signal: (usize, &'static [u8]),
+    /// The one call by which a thread waits for a descriptor another thread is making: a
+    /// `call` of `event_wait`.
+    pub descriptor_wait: (usize, &'static [u8; 5]),
+    /// The title's `(event) -> u32` wait without end (`mov edx, -1`, then the system's wait).
+    pub event_wait: (usize, &'static [u8]),
     /// Code that fixes the layout above.
     pub layout: [(usize, &'static [u8]); 5],
 }
@@ -2261,6 +2266,8 @@ const HOOKS: &[Hooks] = &[Hooks {
             0x73, 0x0B, 0x48, 0xFF, 0xC7, 0x48, 0x83, 0xC3, 0x40, 0x85, 0xD2, 0x7F, 0xC4, 0x48, 0x83, 0xC4, 0x20, 0x5B,
             0x5D, 0x5F, 0x5E, 0x41, 0x5E, 0xC3,
         ]),
+        descriptor_wait: (0x5D_F640, &[0xE8, 0x8B, 0x8E, 0xB9, 0xFF]),
+        event_wait: (0x17_84D0, &[0xBA, 0xFF, 0xFF, 0xFF, 0xFF, 0x48, 0xFF, 0x25, 0x44, 0xB6, 0x61, 0x06]),
         layout: [
             // The pool of an index: the table's address and 40h a descriptor.
             (0x582_CAB0, &[
