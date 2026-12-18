@@ -1024,9 +1024,9 @@ const EARLY_MOST: u64 = 512;
 
 /// Bytes of textures made early and waiting for their drain, at most
 /// ([`made_ahead`]): what making early may put on the card ahead of the
-/// drain, whatever their sizes. The only bound on them: `cardmem::may_grow`
-/// is a hint the texture heaps may pass, and these are textures the drain
-/// would make anyway, only earlier.
+/// drain, whatever their sizes. The only bound on them: the texture heaps
+/// make a heap for a texture that finds no room, and these are textures the
+/// drain would make anyway, only earlier.
 const EARLY_BYTES_MOST: u64 = 256 << 20;
 
 /// What [`Ahead::give`] did with a thing.

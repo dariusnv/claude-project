@@ -13,13 +13,13 @@
 //! one size), and a piece taken back when the host destroys the texture
 //! placed in it (the piece is the texture's private data).
 //!
-//! Whether a heap may be made for a texture is the budget's word
-//! (`crate::cardmem::may_grow`): while the card's use with one more heap is
-//! at or under the target, it may; from there a texture takes free space of
-//! the heaps there are, which `crate::mips` holds free by dropping kept
-//! textures. A texture that finds no room there has a heap made all the
-//! same: it is one the title shows. A texture larger than a heap has a heap
-//! of its own.
+//! A texture takes free space of the heaps there are, which `crate::mips`
+//! holds free by dropping kept textures past the budget; one that finds no
+//! room there has a heap made: it is one the title shows. (Each placement
+//! asked the budget whether its pool might grow, a lock and a look at the
+//! card's figures, and the answer made no difference: refused, a texture
+//! with no room had its heap made all the same.) A texture larger than a
+//! heap has a heap of its own.
 //!
 //! A texture that takes 128 KiB or less at the default 64 KiB is placed
 //! on 4 KiB instead where the host allows it and it then takes less
@@ -69,7 +69,6 @@ unsafe extern "C" {
         device: *mut c_void,
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
-        grow: i32,
         small_candidate: i32,
         texture: *mut *mut c_void,
         bytes: *mut u64,
@@ -148,7 +147,6 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -157,7 +155,6 @@ pub(crate) fn texture(
             host.device.as_raw(),
             desc,
             state.0,
-            grow.into(),
             small_candidate(&*desc).into(),
             &mut texture,
             &mut bytes,
