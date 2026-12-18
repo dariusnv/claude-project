@@ -1303,6 +1303,9 @@ struct Seen {
     read: Bits,
     write: Bits,
     texture: Bits,
+    /// Texture views with nothing to make readable at any read in the list
+    /// ([`Steady::Kept`]).
+    kept_texture: Bits,
     /// Buffer views of a copy whose card buffer is the layer's, held by the
     /// list: ready for a read, for any use (the fed heap's, whose shader
     /// writes stay in it).
@@ -1327,7 +1330,10 @@ struct Seen {
 /// ([`Steady::Held`]: a copy whose card buffer is the layer's, which the
 /// list holds); nothing until a write lock on a buffer object opens, for a
 /// read ([`Steady::Object`]); nothing until a texture of the list is
-/// written, for a read ([`Steady::Texture`]).
+/// written, for a read ([`Steady::Texture`]); nothing while the list stands,
+/// for a read of a placed texture view whose staged view settled what there
+/// is to it ([`Steady::Kept`]: no copy of the list's to use or bring up to
+/// date).
 #[derive(Clone, Copy)]
 enum Steady {
     Read,
@@ -1335,13 +1341,14 @@ enum Steady {
     Held { writes: bool },
     Object,
     Texture,
+    Kept,
 }
 
 impl Steady {
     fn lasts(self) -> Lasts {
         match self {
             Steady::Read | Steady::Any | Steady::Texture => Lasts::Counts,
-            Steady::Held { .. } => Lasts::List,
+            Steady::Held { .. } | Steady::Kept => Lasts::List,
             Steady::Object => Lasts::Opening,
         }
     }
@@ -1359,6 +1366,7 @@ impl Seen {
         self.read.clear();
         self.write.clear();
         self.texture.clear();
+        self.kept_texture.clear();
         self.owned_read.clear();
         self.owned_write.clear();
         self.object_read.clear();
@@ -1387,6 +1395,9 @@ impl Seen {
     /// `texture`: it views a texture.
     fn ready(&mut self, list: &HostList, n: usize, kind: ResourceType, texture: bool) -> Option<Lasts> {
         if texture {
+            if kind == ResourceType::Srv && self.kept_texture.test(n) {
+                return Some(Lasts::List);
+            }
             (kind == ResourceType::Srv && {
                 self.textures_now(list);
                 self.texture.test(n)
@@ -1420,6 +1431,7 @@ impl Seen {
                 }
             }
             Steady::Object => self.object_read.set(n),
+            Steady::Kept => self.kept_texture.set(n),
             Steady::Read | Steady::Any => {
                 self.refreshes_now(list);
                 self.read.set(n);
@@ -6531,14 +6543,15 @@ fn readable(
     // to note a use of, no alias, no cast), at this read or a later one:
     // what it is found to be stands while its staged view answers, and an
     // event that makes it another makes that view again
-    // (`crate::descriptor::host::TextureUse`). Answered as a texture read
-    // that stands, so its entry is not asked again at every bind.
+    // (`crate::descriptor::host::TextureUse`). Answered as a read that
+    // stands while the list does (a texture written in the list changes
+    // nothing of it), so its entry is not asked again at any later bind.
     const PLACED_BUFFER: u32 = 1;
     if kind == ResourceType::Srv
         && kept.is_some()
         && matches!(view, View::Placed(false, resource, _) if resource[0] != PLACED_BUFFER)
     {
-        return Some(Steady::Texture);
+        return Some(Steady::Kept);
     }
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
