@@ -5894,7 +5894,8 @@ impl State {
     /// it the records' stride, the host signature made for them and the most
     /// records) with
     /// the title signature's records (`stride` bytes apart) at title address
-    /// `arguments`, and the record count at `count` if the title gives one:
+    /// `arguments` of the title's buffer starting at `start`, and the record
+    /// count at `count` if the title gives one:
     /// the GPU reads them from the buffer's host copy, where earlier
     /// dispatches may have written them. If it cannot run on the host, why
     /// (for the caller's one warning a signature).
@@ -5902,7 +5903,7 @@ impl State {
         &mut self,
         list: &HostList,
         signature: IndirectRecords,
-        arguments: u64,
+        (arguments, start): (u64, u64),
         count: Option<u64>,
     ) -> Result<(), &'static str> {
         if crate::pipeline::is_builder(self.pipeline as This) {
@@ -5911,7 +5912,7 @@ impl State {
         let Some(p) = self.pipeline_taken() else {
             return Err("the bound pipeline has no host pipeline (yet)");
         };
-        let ran = self.execute_indirect_with(list, &p, signature, arguments, count);
+        let ran = self.execute_indirect_with(list, &p, signature, (arguments, start), count);
         self.pipeline_back(p);
         ran
     }
@@ -5946,13 +5947,79 @@ impl State {
         Some((source as This, said, camera))
     }
 
+    /// For CS_TemporalResolve2_Water (9a33a94e28209a2f) dispatched from one
+    /// record at title address `arguments`: where the title's buffer (from
+    /// `start`) holds the full-resolution record, 64 bytes before it, and the
+    /// host copy (`span`) holds both, that record's address while the traced
+    /// reflection it reads (root table 1, the view at dword 104) is as large
+    /// as what it writes (dword 128), with whether its groups can pass
+    /// `crate::indirect::PART`. That record has four 8x8 groups for each
+    /// 16x16 tile, as the shader's full-resolution rules take
+    /// (`larp_shader`'s `by_hash/code.rs`); the title passes the
+    /// half-resolution one at either resolution, so at full resolution no
+    /// group ran and the water kept an earlier frame's reflection.
+    /// Source: recompdev/tequila 09c4d972 `draw/water.rs` (VODKA #533 by
+    /// aqu1nex, from Nerr f73e22b).
+    fn water_record(&self, p: &HostPipeline, arguments: u64, start: u64, span: (u64, u64)) -> Option<(u64, bool)> {
+        const RESOLVE: &str = "9a33a94e28209a2f";
+        const RECORD_DISTANCE: u64 = 64;
+        // (D3D12_{SRV,UAV}_DIMENSION_TEXTURE2D)
+        const TEXTURE2D: u32 = 4;
+        let stage = p.stages.first()?;
+        if stage.shader.hash != RESOLVE {
+            return None;
+        }
+        let heap = match self.heaps[0] {
+            0 => return None,
+            h => crate::descriptor::heap(h as This),
+        };
+        let Root::Table(table) = self.roots_ref(true).get(1)? else { return None };
+        let extent = |dwords: u32, kind: ResourceType| -> Option<(u64, u32)> {
+            let read = stage.translated().used.iter().any(|u| {
+                u.root == RootType::Table && u.slot == 1 && u.kind == kind && u.table_offset_dwords == dwords
+            });
+            let handle = table.checked_add(u64::from(dwords) * 4)?;
+            // (a whole slot of the heap)
+            if !read || heap.handle(heap.index(handle)?)? != handle {
+                return None;
+            }
+            let view = crate::descriptor::view(handle)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            // (SRV MostDetailedMip and UAV MipSlice)
+            let (resource, mip) = match (kind, view) {
+                (ResourceType::Srv, View::Shader(r, None)) | (ResourceType::Uav, View::Unordered(r, _, None)) => (r, 0),
+                (ResourceType::Srv, View::Shader(r, Some(d))) if d[1] == TEXTURE2D => (r, d[4]),
+                (ResourceType::Uav, View::Unordered(r, _, Some(d))) if d[1] == TEXTURE2D => (r, d[2]),
+                _ => return None,
+            };
+            let copy = crate::resource::host_copy(resource as This)?;
+            // SAFETY: a live host texture, held by `copy` for the call.
+            let desc = unsafe { copy.texture.GetDesc() };
+            if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || mip >= u32::from(desc.MipLevels) {
+                return None;
+            }
+            Some(((desc.Width >> mip).max(1), (desc.Height >> mip).max(1)))
+        };
+        let written = extent(128, ResourceType::Uav)?;
+        if extent(104, ResourceType::Srv)? != written {
+            return None;
+        }
+        // Never into a title buffer before this one, even where one copy
+        // holds both.
+        let at = arguments.checked_sub(RECORD_DISTANCE).filter(|&at| at >= start && at >= span.0)?;
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!(?written, "water reflections: the temporal resolve runs from its full-resolution record"));
+        let tiles = written.0.div_ceil(16) * u64::from(written.1.div_ceil(16));
+        Some((at, tiles > u64::from(crate::indirect::PART / 4)))
+    }
+
     /// [`State::execute_indirect`] with `p`, the bound pipeline's.
     fn execute_indirect_with(
         &mut self,
         list: &HostList,
         p: &HostPipeline,
         (kind, stride, host_signature_of, max): IndirectRecords,
-        arguments: u64,
+        (arguments, start): (u64, u64),
         count: Option<u64>,
     ) -> Result<(), &'static str> {
         const DRAW: u32 = 0;
@@ -6003,6 +6070,14 @@ impl State {
         let Some(signature) = host_signature_of else {
             return Err("the host made no signature for it");
         };
+        // The water reflections' temporal resolve at full resolution runs
+        // from the record before the title's ([`State::water_record`]).
+        let water = if kind == DISPATCH && max == 1 && count.is_none() {
+            self.water_record(p, arguments, start, args.span())
+        } else {
+            None
+        };
+        let arguments = water.map_or(arguments, |(at, _)| at);
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -6010,8 +6085,11 @@ impl State {
         // (`crate::indirect::bounded` says no, or says the render size
         // bounds it and the render sizes of this run so far do not), else
         // as the title made it.
+        // A redirected water resolve whose grid can pass that is split.
         let (based, exempt) = match p.group {
-            Some((base, bound)) if kind == DISPATCH && max == 1 && count.is_none() => (Some(base), bound),
+            Some((base, bound)) if kind == DISPATCH && max == 1 && count.is_none() => {
+                (Some(base), bound.filter(|_| !water.is_some_and(|(_, split)| split)))
+            }
             _ => (None, None),
         };
         let parts = based

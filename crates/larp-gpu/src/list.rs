@@ -2677,7 +2677,7 @@ mod state {
             const MESH: u32 = 10;
             with_draw(this, Count::Draws, |list, s| {
                 let records = (MESH, 12, crate::draw::host_signature_made(MESH, 12), 1);
-                let ran = s.execute_indirect(list, records, indirect, None);
+                let ran = s.execute_indirect(list, records, (indirect, indirect), None);
                 s.queried(list, ran.is_ok());
                 if let Err(why) = ran {
                     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2770,9 +2770,10 @@ extern "system" fn execute_indirect(
         return;
     };
     let (stride, args) = (layout.stride, layout.arguments.as_slice());
+    // (the records' title address, and their buffer's)
     let address = indirect_record_bytes(args, stride, max).and_then(|bytes| {
         crate::resource::buffer_bytes(arguments)
-            .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
+            .and_then(|(p, width)| Some((indirect_buffer_address(p as u64, width, offset, bytes)?, p as u64)))
     });
     let counter = crate::resource::buffer_bytes(count)
         .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4));
@@ -2805,7 +2806,7 @@ extern "system" fn execute_indirect(
             stride,
             ?args,
             max,
-            address = ?address.map(|a| format!("{a:#x}")),
+            address = ?address.map(|(a, _)| format!("{a:#x}")),
             counted = !count.is_null(),
             "indirect execution: dropped (said once per signature)"
         );
