@@ -2669,13 +2669,112 @@ fn make_event_found(
     let Some(texture) = hosted.texture() else {
         return None;
     };
-    let mut desc = srv_desc(&words);
-    if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+    let create = |at: D3D12_CPU_DESCRIPTOR_HANDLE| {
+        let mut desc = srv_desc(&words);
+        if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+            return false;
+        }
+        // SAFETY: a live texture and a slot of a heap of ours.
+        unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+        true
+    };
+    let made = TOGETHER.with_borrow_mut(|together| match together {
+        Some(together) => together.view(&host.device, texture, &words, &hosted, at, create),
+        None => create(at),
+    });
+    if !made {
         return None;
     }
-    // SAFETY: a live texture and a slot of our heap.
-    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     Some((Some(texture.clone()), hosted))
+}
+
+/// The most views [`Together`] keeps.
+const TOGETHER_MOST: u32 = 256;
+
+/// The views of placed textures made on this thread while it makes slots
+/// again together ([`remade_together`]), by texture and view words, in a
+/// CPU-only heap of ours (the thread's, kept): the slots that show one mip
+/// handle mostly ask for the same view of the same texture, made once and
+/// copied to each. Each holds its entry, so its texture's address names no
+/// other texture meanwhile.
+#[derive(Default)]
+struct Together {
+    /// The heap's first slot and the step between slots.
+    heap: Option<(ID3D12DescriptorHeap, usize, usize)>,
+    made: crate::host::FastMap<(usize, [u32; 10]), (usize, std::sync::Arc<crate::texevents::Hosted>)>,
+}
+
+thread_local! {
+    /// [`Together`], while this thread makes slots again together.
+    static TOGETHER: std::cell::RefCell<Option<Together>> = const { std::cell::RefCell::new(None) };
+    /// [`Together`] between them: its heap kept, its views let go.
+    static TOGETHER_SPARE: std::cell::Cell<Option<Together>> = const { std::cell::Cell::new(None) };
+}
+
+impl Together {
+    /// The view `words` of `texture` at `at`: copied from the one made
+    /// before, or made by `create` in the heap and copied (made at `at`
+    /// directly where the heap is full or could not be made). Whether there
+    /// is a view; one refused is not kept.
+    fn view(
+        &mut self,
+        device: &ID3D12Device,
+        texture: &ID3D12Resource,
+        words: &[u32; 10],
+        hosted: &std::sync::Arc<crate::texevents::Hosted>,
+        at: D3D12_CPU_DESCRIPTOR_HANDLE,
+        create: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> bool,
+    ) -> bool {
+        use windows::core::Interface;
+        let key = (texture.as_raw() as usize, *words);
+        let from = match self.made.get(&key) {
+            Some(&(from, _)) => from,
+            None => {
+                let next = self.made.len() as u32;
+                if next >= TOGETHER_MOST {
+                    return create(at);
+                }
+                if self.heap.is_none() {
+                    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                    let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: TOGETHER_MOST, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 };
+                    // SAFETY: a CPU-only heap of this thread's alone, which no title slot or staged write names.
+                    self.heap = unsafe { device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&desc) }.ok().map(|heap| {
+                        // SAFETY: a live heap.
+                        let (first, step) = unsafe { (heap.GetCPUDescriptorHandleForHeapStart().ptr, device.GetDescriptorHandleIncrementSize(kind)) };
+                        (heap, first, step as usize)
+                    });
+                }
+                let Some((_, first, step)) = &self.heap else {
+                    return create(at);
+                };
+                let from = first + next as usize * step;
+                if !create(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: from }) {
+                    return false;
+                }
+                self.made.insert(key, (from, hosted.clone()));
+                from
+            }
+        };
+        // SAFETY: a slot of a heap of ours, and one of the CPU-only heap this thread alone writes.
+        unsafe { device.CopyDescriptorsSimple(1, at, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: from }, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        true
+    }
+}
+
+/// Runs `make` with the views of placed textures it makes on this thread
+/// made once each and copied to the slots that show the same one
+/// ([`Together`]; a drain's slots made again, `crate::host`'s `make_slots`).
+/// The title can write a slot of its own again once its making lets the
+/// slot's lock go, so views are copied only from the heap of this thread's,
+/// never from a slot made before.
+pub(crate) fn remade_together(make: impl FnOnce()) {
+    let together = TOGETHER_SPARE.take().unwrap_or_default();
+    TOGETHER.set(Some(together));
+    make();
+    if let Some(mut together) = TOGETHER.take() {
+        together.made.clear();
+        TOGETHER_SPARE.set(Some(together));
+    }
 }
 
 /// Builds the 10-dword `D3D12_UNORDERED_ACCESS_VIEW_DESC` words for a placed

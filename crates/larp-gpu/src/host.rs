@@ -1027,20 +1027,29 @@ const SLOTS_SHARED_FEWEST: usize = 64;
 /// is made before anything the submission sends after, as before. Each is
 /// made from its record under its slot's lock, as any thread's making is
 /// (`crate::descriptor::host::HostHeap::make_from`).
+///
+/// The views a thread makes of placed textures for them are made once each
+/// and copied to the slots that show the same one
+/// (`crate::descriptor::host::remade_together`): the slots that show one
+/// mip handle mostly ask for the same view of the same texture.
 fn make_slots(handles: Vec<u64>, make: fn(u64)) {
     if handles.len() < SLOTS_SHARED_FEWEST {
-        for handle in handles {
-            make(handle);
-        }
+        crate::descriptor::host::remade_together(|| {
+            for handle in handles {
+                make(handle);
+            }
+        });
         return;
     }
     let shared = std::sync::Arc::new((handles, std::sync::atomic::AtomicUsize::new(0)));
     let job = || {
         let shared = shared.clone();
         Box::new(move || {
-            while let Some(&handle) = shared.0.get(shared.1.fetch_add(1, Ordering::Relaxed)) {
-                make(handle);
-            }
+            crate::descriptor::host::remade_together(|| {
+                while let Some(&handle) = shared.0.get(shared.1.fetch_add(1, Ordering::Relaxed)) {
+                    make(handle);
+                }
+            });
         }) as Box<dyn FnOnce() + Send>
     };
     // (This thread runs the first and, if no kept thread took it, the second.)
