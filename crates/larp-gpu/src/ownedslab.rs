@@ -150,8 +150,8 @@ impl Pool {
             CopyKind::Mirrored if size <= LARGEST => Pool::Shared,
             CopyKind::Mirrored => Pool::SharedLarge,
             CopyKind::Owned => Pool::Card,
-            CopyKind::Uploaded if size <= LARGEST => Pool::MappedCard,
-            CopyKind::Uploaded => Pool::MappedCardLarge,
+            CopyKind::Uploaded | CopyKind::Taken if size <= LARGEST => Pool::MappedCard,
+            CopyKind::Uploaded | CopyKind::Taken => Pool::MappedCardLarge,
             CopyKind::CardSide => Pool::CardLarge,
         }
     }
@@ -290,12 +290,14 @@ struct Slabs<H> {
 }
 
 /// Whose copy is placed: of memory the GPU owns (`Shadow::owned_copy`), of
-/// a buffer object (`Shadow::uploaded_copy`), a title buffer's mirrored
+/// a taken buffer the CPU writes (`Shadow::owned_copy`, in card memory the
+/// CPU maps), of a buffer object (`Shadow::uploaded_copy`), a title buffer's mirrored
 /// copy in the PC's memory (`crate::shadow`'s `mirrored`), or the card's side
 /// of a big title buffer's (`crate::shadow`'s `card_for`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum CopyKind {
     Owned,
+    Taken,
     Uploaded,
     Mirrored,
     CardSide,

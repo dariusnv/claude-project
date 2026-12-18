@@ -1895,19 +1895,41 @@ impl Shadow {
     /// A copy of 1 MiB or less is placed in a heap shared with other such
     /// copies, in a range never placed before (`crate::ownedslab`), so it
     /// is still zeroed.
+    ///
+    /// A taken buffer's copy (not a readback's) is placed so in card memory
+    /// the CPU maps, as a buffer object's is ([`Shadow::uploaded_copy`]):
+    /// its first bytes and a close of a write lock on it are then written
+    /// there in place where that is as safe as the queued upload
+    /// ([`first_in_place`], [`in_place`]). Where it does not fit there it is
+    /// placed as any other.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let readback = if taken { crate::copyback::readbacks::of(start as usize, len as usize) } else { None };
+        let host = host()?;
         // Placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
-        let placed = crate::ownedslab::place(size, crate::ownedslab::CopyKind::Owned).and_then(|(heap, offset, place)| {
-            let buffer = host()?.owned_title_buffer(size, Some((&heap.heap, offset))).filter(|buffer| heap.hold(buffer))?;
-            slab = Some(place);
-            Some(buffer)
+        let mut direct = None;
+        let mapped = (taken && readback.is_none())
+            .then(|| crate::ownedslab::place(size, crate::ownedslab::CopyKind::Taken))
+            .flatten()
+            .and_then(|(heap, offset, place)| {
+                let buffer = host.uav_buffer_from(&heap.heap, offset, size).filter(|b| heap.hold(b))?;
+                slab = Some(place);
+                direct = heap.mapped(offset).map(Direct::new);
+                Some(buffer)
+            });
+        let placed = mapped.or_else(|| {
+            crate::ownedslab::place(size, crate::ownedslab::CopyKind::Owned).and_then(|(heap, offset, place)| {
+                let buffer = host.owned_title_buffer(size, Some((&heap.heap, offset))).filter(|buffer| heap.hold(buffer))?;
+                slab = Some(place);
+                Some(buffer)
+            })
         });
         let buffer = match placed {
             Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
+            None => host.owned_title_buffer(size, None)?,
         };
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -1916,10 +1938,9 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
-        if shadow.taken {
-            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
-        }
+        shadow.taken = taken;
+        shadow.readback = readback;
+        shadow.direct = direct;
         Some(shadow)
     }
 
@@ -3985,8 +4006,8 @@ fn owned_upload(shadow: &Arc<Shadow>) {
         Some(parts) => parts.iter().map(|part| part.1).sum(),
         None => shadow.len,
     };
-    // A buffer object's copy in card memory the CPU maps: written there
-    // now, where nothing queued or in flight is in the way.
+    // A buffer object's or a taken buffer's copy in card memory the CPU
+    // maps: written there now, where nothing queued or in flight is in the way.
     if let Some(direct) = &shadow.direct
         && in_place(direct)
     {
@@ -4046,8 +4067,8 @@ fn owned_upload(shadow: &Arc<Shadow>) {
     }
 }
 
-/// A buffer object's copy in card memory the CPU maps
-/// (`Shadow::uploaded_copy`): a close of a write lock on the object writes
+/// A buffer object's or a taken buffer's copy in card memory the CPU maps
+/// (`Shadow::uploaded_copy`, `Shadow::owned_copy`): a close of a write lock on it writes
 /// its bytes there in place, on the closing thread, instead of queueing an
 /// upload for the copy queue that every submission then waits for
 /// ([`in_place`]).
