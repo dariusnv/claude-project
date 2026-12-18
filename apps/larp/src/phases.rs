@@ -35,7 +35,7 @@
 //!   (`larp_gpu`'s `list::recording_priority`), so this only acts on a
 //!   thread that has not reset a list yet.
 //!
-//! The lights' phase and the water's are queued in parts
+//! The lights' phase is queued in parts
 //! (`crate::phase_split`, from LarpCity): a part has a time of its own,
 //! and the job's call says which part its thread records.
 
@@ -436,8 +436,8 @@ extern "system" fn run_job(job: usize, context: usize, async_context: usize) -> 
     // SAFETY: this thread's own priority.
     let before = if critical { unsafe { GetThreadPriority(GetCurrentThread()) } } else { UNREAD };
     let raised = before != UNREAD && before < RAISED && unsafe { SetThreadPriority(GetCurrentThread(), RAISED) } != 0;
-    // The part of a split phase this thread records; the water's second
-    // part waits here for its first, outside the time kept.
+    // The part of a split phase this thread records; a lights' part waits
+    // here for the one before it, outside the time kept.
     let timed = phase.map(|p| b.timed_as(&p, crate::phase_split::part_of(p.at)).0);
     let part = phase.map(|p| crate::phase_split::enter(p.at));
     let started = std::time::Instant::now();
