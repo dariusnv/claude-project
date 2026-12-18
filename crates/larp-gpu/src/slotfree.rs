@@ -65,6 +65,13 @@ const FRAMES: u64 = 3;
 /// Ready slots from which [`send`] hands the batch to [`returner`]'s thread.
 const AWAY: usize = 64;
 
+/// Ready slots a free ([`defer`], on the title's thread) pushes back at most: twice the
+/// rate the title frees them, while [`send`] takes the rest at the next submission (a large
+/// batch on [`returner`]'s thread). Taking all, the first free after a submission finished
+/// ended the holds of and pushed every slot that had become ready with it, on the title's
+/// thread.
+const DEFER_MOST: usize = 2;
+
 struct Waiting {
     slot: u64,
     /// The frame of the free.
@@ -95,9 +102,9 @@ impl Queue {
         self.entries.push_back(Waiting { slot, frame, stamp: 0 });
     }
 
-    /// Stamps newly eligible entries starting at `self.stamped` and drains all
-    /// entries whose wait is over.
-    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> Vec<u64> {
+    /// Stamps newly eligible entries starting at `self.stamped` and drains up
+    /// to `most` entries whose wait is over.
+    fn take_ready(&mut self, frame: u64, started: u64, finished: u64, most: usize) -> Vec<u64> {
         if self.entries.is_empty() {
             return Vec::new();
         }
@@ -112,7 +119,7 @@ impl Queue {
         }
         let mut ready = Vec::new();
         while let Some(w) = self.entries.front() {
-            if w.stamp == 0 || finished < w.stamp {
+            if ready.len() == most || w.stamp == 0 || finished < w.stamp {
                 break;
             }
             ready.push(w.slot);
@@ -211,7 +218,7 @@ pub fn defer(slot: u64) {
         q.push(slot, frame);
         let out = if push != 0 {
             let (started, finished) = crate::host::submissions();
-            q.take_ready(frame, started, finished)
+            q.take_ready(frame, started, finished, DEFER_MOST)
         } else {
             Vec::new()
         };
@@ -242,7 +249,7 @@ pub(crate) fn send() {
         }
         let frame = crate::frame::current();
         let (started, finished) = crate::host::submissions();
-        let out = q.take_ready(frame, started, finished);
+        let out = q.take_ready(frame, started, finished, usize::MAX);
         if q.entries.is_empty() {
             HAS_WAITING.store(false, Release);
         }
