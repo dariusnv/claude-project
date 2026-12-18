@@ -46,16 +46,15 @@
 // The interface is the translation's: user data b0 space0, 8 dwords (4: table 0, root parameter 0; 5: table 1,
 // root parameter 1; 6: the first group, Other(260)); t252, t253 space1; views from the heap at the slots the lists
 // give, typed as the translation's handles (table 1 +0x0 a raw view whose entry may name a constant view, +0x40 a
-// raw UAV, +0x60 a constant view read as raw bytes, table 0 +0x780 RWBuffer<float4>; README "Descriptors").
+// raw UAV, +0x60 a constant view read as raw bytes, table 0 +0x780 RWBuffer<uint>, the R32_UINT tile list, so its
+// packed words reach the shader unchanged (a float view of it would convert them); README "Descriptors").
 //
 // Not established:
 // - the classes' meaning: the names here say only which bits make them;
 // - the console's LDS slots of the waves that ended early: thread 0 cleared them before the first barrier and no
 //   wave writes them, so they read 0; that rests on a console wave's index being tid >> 6 (0xf3c), the hardware's;
 // - the estimate's conversion of +inf (d == 0) to 0xffffffff, which the translation's float-to-integer conversion
-//   gives on the host as here;
-// - the typed buffer is read as the translation types it, RWBuffer<float4>, the word as the bits of x: that the
-//   bits reach the shader unchanged rests on the format of the host's view.
+//   gives on the host as here.
 
 // From fablinoo/kelvaroq 0.3.1-test.46 (engine/shaders/replace/eae3498e6553afa8.compute.hlsl), with the view heap's
 // constants from view_heap_layout.hlsli. The classes are those of the list writer b8f3f7979d6bbc50, which fills
@@ -177,8 +176,8 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     uint mask = 0u;
     if (taken(n, count, d, z, w, h))
     {
-        RWBuffer<float4> words = ResourceDescriptorHeap[min(table_entry(ud[1].x, 0x780u), NULL_SLOT)];   // 0x118
-        uint v = asuint(words[min((count << 1u) + n, MAX_ELEMENT)].x);                                    // 0x110, 0x128
+        RWBuffer<uint> words = ResourceDescriptorHeap[min(table_entry(ud[1].x, 0x780u), NULL_SLOT)];     // 0x118
+        uint v = words[min((count << 1u) + n, MAX_ELEMENT)];                                              // 0x110, 0x128
         mask = classes_of(v, f);
     }
 
