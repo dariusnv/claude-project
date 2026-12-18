@@ -694,6 +694,7 @@ impl Module {
             if passes & (HEAP_SIGN | TABLE_BASE) != 0 {
                 self.table_words(passes);
             }
+            self.dedup_discards();
             self.drop_dead();
             self.dedup_barriers();
         }
@@ -806,6 +807,33 @@ impl Module {
                 }
                 body.push(i);
             }
+            self.blocks[b].body = body;
+        }
+    }
+
+    /// Drops a `dx.op.discard` of a condition a discard before it in its block already took,
+    /// and one of constant `false`: a lane once discarded stays discarded. The first keeps its
+    /// place among the side effects. (VODKA's `dedup_discards`, #2512.)
+    fn dedup_discards(&mut self) {
+        let Some(discard) = self.funcs.iter().position(|f| f.name == "dx.op.discard") else {
+            return;
+        };
+        let mut seen = Vec::new();
+        for b in 0..self.blocks.len() {
+            seen.clear();
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            body.retain(|&id| {
+                let Op::Call(f, args) = &self.insts[id as usize].op else { return true };
+                if *f as usize != discard {
+                    return true;
+                }
+                let cond = args[1];
+                if self.int_k(cond) == Some((1, 0)) || seen.contains(&cond) {
+                    return false;
+                }
+                seen.push(cond);
+                true
+            });
             self.blocks[b].body = body;
         }
     }
