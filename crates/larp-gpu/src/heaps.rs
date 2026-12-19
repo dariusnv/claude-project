@@ -629,30 +629,31 @@ fn put_back_locked<H>(
     pool: &mut Pool<H>,
     kind: usize,
     heap: usize,
-    mut at: u64,
+    at: u64,
     mut len: u64,
     now: impl FnOnce() -> std::time::Instant,
 ) -> Vec<Heap<H>> {
     let Some(Some(h)) = pool.heaps.get_mut(heap) else { return Vec::new() };
     h.free_bytes += len;
-    if let Some((&before, &n)) = h.free.range(..at).next_back()
-        && before + n == at
+    // The free piece after joined by one removal, the one before grown in
+    // place (no removal and insertion of the joined piece).
+    if let Some(n) = h.free.remove(&(at + len)) {
+        if n >= MOST {
+            h.big -= 1;
+        }
+        len += n;
+    }
+    if let Some((&before, n)) = h.free.range_mut(..at).next_back()
+        && before + *n == at
     {
-        h.free.remove(&before);
-        if n >= MOST {
+        if *n >= MOST {
             h.big -= 1;
         }
-        at = before;
-        len += n;
+        *n += len;
+        len = *n;
+    } else {
+        h.free.insert(at, len);
     }
-    if let Some(&n) = h.free.get(&(at + len)) {
-        h.free.remove(&(at + len));
-        if n >= MOST {
-            h.big -= 1;
-        }
-        len += n;
-    }
-    h.free.insert(at, len);
     if len >= MOST {
         h.big += 1;
     }

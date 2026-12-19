@@ -789,19 +789,19 @@ fn take_units(free: &mut BTreeMap<u32, u32>, max_free: &mut u32, n: u32) -> Opti
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, max_free: &mut u32, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
-        && a + len == first
+fn give(free: &mut BTreeMap<u32, u32>, max_free: &mut u32, first: u32, mut n: u32) {
+    // The run after joined by one removal, the one before grown in place.
+    if let Some(len) = free.remove(&(first + n)) {
+        n += len;
+    }
+    if let Some((&a, len)) = free.range_mut(..first).next_back()
+        && a + *len == first
     {
-        free.remove(&a);
-        first = a;
-        n += len;
+        *len += n;
+        n = *len;
+    } else {
+        free.insert(first, n);
     }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
-        n += len;
-    }
-    free.insert(first, n);
     *max_free = (*max_free).max(n);
 }
 
