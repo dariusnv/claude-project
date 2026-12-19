@@ -183,6 +183,11 @@ impl FenceWait {
     pub(crate) fn met(&self) -> bool {
         value(self.fence.as_this()) >= self.target || self.reached.get().is_some()
     }
+
+    /// The fence and the value waited for.
+    pub(crate) fn asked(&self) -> (This, u64) {
+        (self.fence.as_this(), self.target)
+    }
 }
 
 impl Drop for FenceWait {

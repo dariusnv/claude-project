@@ -211,8 +211,10 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
 /// through `Host::execute_late` as soon as it is prepared. Splits only while
 /// the target host queue has nothing in flight: with work already in flight the
 /// card is not idle waiting for the first draws, so splitting would only
-/// multiply the per-submit cost.
-pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
+/// multiply the per-submit cost. The first group goes behind the flights
+/// `after` names (`Host::execute_late`), and the others behind it on the same
+/// host queue: whether one went to the card (the lists have a host list).
+pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize, after: [u64; 2]) -> bool {
     let n = lists.len();
     // Whether the submission names a list twice: by a scan for a few lists,
     // by a sorted copy for many (up to hundreds a submission).
@@ -225,8 +227,9 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     };
     if n < 2 || dup || host.has_flights(queue, 0) || !reaches_min_weight(lists) {
         let (taken, order) = crate::list::detach(lists, !dup);
-        host.execute_late(taken, order, queue, [0; 2]);
-        return;
+        let sent = !order.is_empty();
+        host.execute_late(taken, order, queue, after);
+        return sent;
     }
     // The flights' written ranges as they are now, in this thread's two
     // lists kept from call to call (not two new ones at every call).
@@ -246,9 +249,12 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     by_copy.clear();
     RANGES.set((written, by_copy));
     let bounds = plan_bounds(&sums);
-    for pair in bounds.windows(2) {
+    // (A group has a host list: its weight counts them, and a cut is made
+    // only behind some.)
+    for (i, pair) in bounds.windows(2).enumerate() {
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]], !dup);
-        host.execute_late(taken, order, queue, [0; 2]);
+        host.execute_late(taken, order, queue, if i == 0 { after } else { [0; 2] });
     }
+    true
 }
 

@@ -29,6 +29,8 @@
 //! round for both queues where the reason is what both lists touch:
 //! - a value wait of the title's that a flight's bottom-of-pipe write
 //!   meets;
+//! - a fence wait of the title's that a signal behind flights in the air
+//!   meets: behind those flights (`crate::host::late_fence_met`);
 //! - a title list with a wait for earlier work: behind everything sent to
 //!   the other queue before it;
 //! - a texture or a range of a host copy both touch, one writing it, or
@@ -61,8 +63,8 @@
 //!   it go behind it, so that it never reads a piece a later flight is
 //!   writing.
 //!
-//! Settles and the title's fence waits order the queues on the CPU: what
-//! they wait for has run.
+//! Settles and the title's other fence waits order the queues on the CPU:
+//! what they wait for has run.
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
 

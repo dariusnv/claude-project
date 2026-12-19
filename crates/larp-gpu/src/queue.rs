@@ -37,13 +37,34 @@ struct Queue {
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     held: std::sync::Mutex<std::collections::VecDeque<Held>>,
+    /// Per host queue (`crate::queues`) the fence value the queue's next
+    /// submission goes behind: the order of a wait that was met by flights
+    /// in the air while the queue held no submission to take it
+    /// ([`drain_held`]).
+    behind: [AtomicU64; 2],
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
+
+impl Queue {
+    /// The queue's next submission goes behind `after` as well.
+    fn go_behind(&self, after: [u64; 2]) {
+        for (behind, a) in self.behind.iter().zip(after) {
+            behind.fetch_max(a, Ordering::Relaxed);
+        }
+    }
+
+    /// What the queue's next submission goes behind: taken.
+    fn take_behind(&self) -> [u64; 2] {
+        [self.behind[0].swap(0, Ordering::Relaxed), self.behind[1].swap(0, Ordering::Relaxed)]
+    }
+}
 
 /// One thing a waiting queue holds back.
 enum Held {
     /// The queue waits for the fence to reach a value (or to have reached
-    /// it since the wait was made: a later signal may rewind it).
+    /// it since the wait was made: a later signal may rewind it), or for a
+    /// signal that gets it there to stand behind flights in the air
+    /// (`crate::host::late_fence_met`).
     Wait(crate::fence::FenceWait),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
@@ -51,7 +72,8 @@ enum Held {
     /// (which it may reset meanwhile), and the order they run in; and per
     /// host queue (`crate::queues`) the fence value from which the card has
     /// run what came before the bottom-of-pipe write that met a wait before
-    /// it ([`value_met`]; 0: none).
+    /// it ([`value_met`]) and the flights ahead of the signal that met a
+    /// fence wait before it (`crate::host::late_fence_met`; 0: none).
     Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
     /// A signal of the queue's, due after what it holds before it.
     Signal(crate::fence::FenceRef, u64),
@@ -233,7 +255,13 @@ fn submit_cut(this: This, lists: &[This]) {
         // and come back, with their tables' slots, when they are settled.
         // Large submissions are split into closed groups (`sendprep`) so the
         // GPU starts executing earlier groups while later groups prepare.
-        crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
+        // They go behind what a wait before them was met by
+        // ([`Queue::behind`]); if none of them has a host list, what the
+        // queue is given next does.
+        let after = queue(this).take_behind();
+        if !crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind), after) {
+            queue(this).go_behind(after);
+        }
     }
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
@@ -241,7 +269,9 @@ fn submit_cut(this: This, lists: &[This]) {
             let mut held = lock(&queue(this).held);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push_back(Held::Run(taken, order, [0; 2]));
+                // (The first part takes the order; the others follow it on
+                // the same host queue.)
+                held.push_back(Held::Run(taken, order, queue(this).take_behind()));
             }
         }
         let mut waiting = lock(waiting_queues());
@@ -285,14 +315,17 @@ fn drain_held(presenting: Option<usize>) {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
-            let held = unsafe { &(*(q as *const Queue)).held };
-            let mut held = lock(held);
+            let queue = unsafe { &*(q as *const Queue) };
+            let mut held = lock(&queue.held);
             loop {
                 let met = match held.front() {
                     None => break,
-                    Some(Held::Wait(wait)) if !force && !wait.met() => {
-                        break;
-                    }
+                    // A fence not there yet that a signal behind flights in
+                    // the air gets there: the queue goes on, behind them.
+                    Some(Held::Wait(wait)) if !force && !wait.met() => match crate::host::late_fence_met(wait) {
+                        None => break,
+                        met => met,
+                    },
                     Some(Held::Value(wait)) => match value_met(wait) {
                         None if !force => {
                             at_value = true;
@@ -304,24 +337,26 @@ fn drain_held(presenting: Option<usize>) {
                 };
                 let Some(first) = held.pop_front() else { break };
                 match first {
-                    Held::Wait(..) => {}
-                    Held::Value(_) => {
-                        // The part behind the wait goes behind the write
-                        // that meets it, on whichever host queue.
-                        if let Some(after) = met
-                            && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
-                        {
-                            for (b, a) in behind.iter_mut().zip(after) {
-                                *b = (*b).max(a);
+                    Held::Wait(..) | Held::Value(_) => {
+                        // What is behind the wait goes behind what meets
+                        // it, on whichever host queue: the write of a
+                        // flight, or the flights ahead of a fence's signal.
+                        // With no submission held, the queue's next one.
+                        if let Some(after) = met {
+                            match held.iter_mut().find(|h| matches!(h, Held::Run(..))) {
+                                Some(Held::Run(_, _, behind)) => {
+                                    for (b, a) in behind.iter_mut().zip(after) {
+                                        *b = (*b).max(a);
+                                    }
+                                }
+                                _ => queue.go_behind(after),
                             }
                         }
                     }
                     Held::Run(mut lists, mut order, mut after) => {
                         if let Some(host) = crate::host::host()
                         {
-                            // SAFETY: a live queue, as above.
-                            let kind = unsafe { (*(q as *const Queue)).kind };
-                            let hq = crate::queues::for_kind(kind);
+                            let hq = crate::queues::for_kind(queue.kind);
                             let other = 1 - hq;
                             // Coalesce consecutive `Held::Run` parts separated only by already-met
                             // `Held::Wait` / `Held::Value` gates (never across `Held::Signal`,
@@ -514,6 +549,7 @@ pub(crate) extern "system" fn create(
         kind: desc.kind,
         desc,
         held: Default::default(),
+        behind: Default::default(),
     });
     object::hand_out(queue, iid, &QUEUE_IIDS, out)
 }
@@ -665,8 +701,10 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
-    // fence is set when they are settled.
+    // fence is set when they are settled. A queue that waits for it goes
+    // on now, behind them (`crate::host::late_fence_met`).
     if crate::host::late_signal(fence, value) {
+        release_held(Releaser::Queue);
         return S_OK;
     }
     crate::fence::signal(fence, value)

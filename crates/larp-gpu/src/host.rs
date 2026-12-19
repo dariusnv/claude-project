@@ -4930,6 +4930,30 @@ pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
     true
 }
 
+/// A queue stands at `wait` for a title fence that is not there yet
+/// ([`Host::execute_late`]): whether a signal of that fence in the line
+/// gets it there. The signal is set once every flight ahead of it in the
+/// line has landed, so what the queue holds behind the wait goes to the
+/// card behind those flights and is not kept for the landing: per host
+/// queue (`crate::queues`) the fence value behind the last of them (0:
+/// none; the flights of a landing under way have run). On the queue's own
+/// host queue that is the queue's order, on the other a wait for that
+/// value of its fence. The fence itself is still set by the landing, in
+/// the line's order, and what the queue sends and signals now joins the
+/// line behind the signal.
+pub(crate) fn late_fence_met(wait: &crate::fence::FenceWait) -> Option<[u64; 2]> {
+    let (fence, value) = wait.asked();
+    let mut after = [0; 2];
+    for item in &line().line {
+        match item {
+            Late::Run(f) => after[f.queue] = after[f.queue].max(f.fence),
+            Late::Signal(f, v) if f.as_this() == fence && *v >= value => return Some(after),
+            Late::Write(..) | Late::Signal(..) => {}
+        }
+    }
+    None
+}
+
 /// A queue stands at `wait`, which memory does not meet now ([`Host::execute_late`]):
 /// whether it is met once the flights in the air have run. A flight's
 /// bottom-of-pipe write of a value that meets it says yes without a wait
@@ -7621,7 +7645,9 @@ impl Host {
     /// more. One wait, for the furthest of
     /// - `title`, the graphics queue's fence value behind the list that
     ///   ends at the bottom-of-pipe write that met the title's value waits
-    ///   before them (the flight's own if the write did not end its list);
+    ///   before them (the flight's own if the write did not end its list),
+    ///   or behind the last graphics flight ahead of the signal that met
+    ///   its fence wait before them ([`late_fence_met`]);
     /// - with `setup` (a title list with a wait for earlier work), all sent
     ///   to the graphics queue so far;
     /// - the layer's last sends ([`Host::sends_signal`]): its own, or an
@@ -7697,11 +7723,12 @@ impl Host {
     /// host lists `lists`, taken from the title's, go to the card in `order`
     /// on host queue `queue` (`crate::queues`), behind the flights whose
     /// fence values `after` names per host queue (the title's value waits
-    /// before them met by those flights' bottom-of-pipe writes), and are not
-    /// waited for. They join the line of flights and are settled, with the
-    /// others in the air, at the next point where what they do can be
-    /// observed (listed below); their host lists are reset and kept for
-    /// reuse then, as a queue does for the lists it ran.
+    /// before them met by those flights' bottom-of-pipe writes, its fence
+    /// waits by signals behind those flights), and are not waited for. They
+    /// join the line of flights and are settled, with the others in the air,
+    /// at the next point where what they do can be observed (listed below);
+    /// their host lists are reset and kept for reuse then, as a queue does
+    /// for the lists it ran.
     ///
     /// Every submission was prepared, sent, waited for and copied back before
     /// the next one was looked at, so the card stood idle while we prepared
@@ -7748,7 +7775,10 @@ impl Host {
     /// bottom-of-pipe write satisfies counts as met: the waiting part goes to
     /// the card behind the fence signal right after the list that ends at the
     /// write (the flight's own signal for a write no wait had named when it
-    /// was recorded), which is the order the wait asks for.
+    /// was recorded), which is the order the wait asks for. So does a
+    /// queue's wait for a fence whose signal stands in the line: what the
+    /// queue holds behind it goes to the card behind the flights ahead of
+    /// the signal ([`late_fence_met`]).
     ///
     /// With every settle done on the thread that holds the submission lock
     /// (wait for everything in the air, copy back with the card standing, only
