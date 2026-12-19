@@ -19,6 +19,7 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod calls;
+mod cardtime;
 pub mod cpuprof;
 mod cullfirst;
 mod ahead;

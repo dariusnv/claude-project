@@ -10930,6 +10930,8 @@ impl Host {
             copy.reset();
             copy.pass(crate::gpuprof::PRESENT);
             let list = copy.own();
+            // The card's stamps of the frame for the frame log.
+            let stamped = crate::cardtime::begin(list);
             let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
             let mut read = Vec::new();
             let mut unread = Vec::new();
@@ -10979,6 +10981,9 @@ impl Host {
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
+            if let Some(at) = stamped {
+                crate::cardtime::end(list, at);
+            }
             copy.close();
             match slot {
                 Some(i) => {
@@ -10993,6 +10998,9 @@ impl Host {
             crate::reflex::submit_end();
             // (Behind every call lined up for the queue, `crate::calls`.)
             crate::calls::drain();
+            if let Some(at) = stamped {
+                crate::cardtime::sent(at);
+            }
             let frame = crate::reflex::present_start();
             let start = crate::cpuprof::now();
             let _ = p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);

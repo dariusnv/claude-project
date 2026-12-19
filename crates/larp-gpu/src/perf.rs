@@ -6,7 +6,9 @@
 //! frame: the process times Windows keeps move in 15.6 ms steps); and the
 //! layer's own CPU time by kind of work ([`Work`]), summed over the threads
 //! that did it, each timer's time without that of the timers that ran inside
-//! it; with the frame's counts ([`Count`]).
+//! it; with the frame's counts ([`Count`]); last the card's time for the
+//! frame and how far it was behind (`gpu_ms`, `gpu_lag_ms`:
+//! `crate::cardtime`), a row waiting up to [`HOLD`] rows for them.
 //!
 //! One CSV row per frame goes to `perf-<date>-<time>.csv` in the folder
 //! [`start`] is given (the launcher's `logs\`). Every 10 seconds a line sums
@@ -317,6 +319,51 @@ struct Sums {
     cpu: f64,
     work: [f64; WORKS],
     counts: [u64; COUNTED_NAMES.len()],
+    /// Of the frames with the card's figures (`crate::cardtime`): their
+    /// count, the sums of `gpu_ms` and `gpu_lag_ms`, and those the card held
+    /// back ([`CARD_BOUND_MS`]).
+    carded: u64,
+    gpu: f64,
+    lag: f64,
+    card_bound: u64,
+}
+
+/// A frame whose present the card came to this long after its list was
+/// sent or later was held back by the card (`gpu_lag_ms`).
+const CARD_BOUND_MS: f64 = 1.0;
+/// Rows that wait for their frame's card figures at most.
+const HOLD: usize = 8;
+
+/// Writes the rows held for their card figures: those whose figures are
+/// back, in order, and all of them where `all` or more than [`HOLD`] wait.
+fn release(held: &mut std::collections::VecDeque<(u64, Vec<u8>)>, card: &mut crate::cardtime::Reader, out: &mut impl Write, stretch: &mut Sums, all: bool) {
+    while let Some((index, _)) = held.front() {
+        let figures = match card.read(*index) {
+            crate::cardtime::Read::Waiting if !all && held.len() <= HOLD => break,
+            crate::cardtime::Read::Card(Some(c)) => Some(c),
+            _ => None,
+        };
+        let (_, mut line) = held.pop_front().expect("a front");
+        match figures {
+            Some(c) => {
+                if c.gpu.is_nan() {
+                    line.push(b',');
+                } else {
+                    num(&mut line, c.gpu, 2);
+                }
+                num(&mut line, c.lag, 2);
+                if !c.gpu.is_nan() {
+                    stretch.carded += 1;
+                    stretch.gpu += c.gpu;
+                    stretch.lag += c.lag;
+                    stretch.card_bound += u64::from(c.lag >= CARD_BOUND_MS);
+                }
+            }
+            None => line.extend_from_slice(b",,"),
+        }
+        line.push(b'\n');
+        let _ = out.write_all(&line);
+    }
 }
 
 fn write(path: &Path, rows: mpsc::Receiver<Message>) {
@@ -342,8 +389,11 @@ fn write(path: &Path, rows: mpsc::Receiver<Message>) {
     let mut threads = crate::cpuprof::Threads::new(path);
     let mut out = std::io::BufWriter::with_capacity(BUFFER, file);
     let layer: Vec<String> = LAYER.iter().map(|(_, name)| format!("{name}_ms")).collect();
-    let _ = writeln!(out, "frame,t_s,frame_ms,pace_ms,busy_ms,cpu_ms,{},{}", layer.join(","), COUNTED_NAMES.join(","));
+    let _ = writeln!(out, "frame,t_s,frame_ms,pace_ms,busy_ms,cpu_ms,{},{},gpu_ms,gpu_lag_ms", layer.join(","), COUNTED_NAMES.join(","));
     let mut stretch = Sums::default();
+    // Rows waiting for their frame's card figures, and the reader of those.
+    let mut held = std::collections::VecDeque::new();
+    let mut card = crate::cardtime::Reader::new();
     // Frame and busy times of the session, ms (reordered by each session line).
     let (mut session, mut session_busy): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
     let mut began = None;
@@ -352,6 +402,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Message>) {
         let row = match rows.recv_timeout(Duration::from_secs(1)) {
             Ok(Message::Row(row)) => row,
             Ok(Message::End) => {
+                release(&mut held, &mut card, &mut out, &mut stretch, true);
                 let _ = out.flush();
                 spikes.flush();
                 passes.flush();
@@ -365,6 +416,8 @@ fn write(path: &Path, rows: mpsc::Receiver<Message>) {
                 return;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                // (No frames come: the last rows go without waiting.)
+                release(&mut held, &mut card, &mut out, &mut stretch, true);
                 if flushed.elapsed() >= WRITE_EVERY {
                     let _ = out.flush();
                     spikes.flush();
@@ -392,17 +445,19 @@ fn write(path: &Path, rows: mpsc::Receiver<Message>) {
         if let Some(counters) = counters.as_mut() {
             counters.row(at.as_secs_f64());
         }
-        let _ = write!(out, "{}", session.len() + 1);
+        let mut line = Vec::with_capacity(160);
+        let _ = write!(line, "{}", session.len() + 1);
         for v in [at.as_secs_f64(), frame, work[Work::Pace as usize], busy, cpu] {
-            num(&mut out, v);
+            num(&mut line, v, 3);
         }
         for (w, _) in LAYER {
-            num(&mut out, work[w as usize]);
+            num(&mut line, work[w as usize], 3);
         }
         for n in row.counts {
-            let _ = write!(out, ",{n}");
+            let _ = write!(line, ",{n}");
         }
-        let _ = writeln!(out);
+        held.push_back((row.index, line));
+        release(&mut held, &mut card, &mut out, &mut stretch, false);
         session.push(frame);
         session_busy.push(busy);
         stretch.frames.push(frame);
@@ -435,13 +490,13 @@ fn write(path: &Path, rows: mpsc::Receiver<Message>) {
     }
 }
 
-/// `,` and `v` with three decimals at most and none of their zeros at the
-/// end ("16.7", "0"): the file is a tenth smaller than with all three.
-fn num(out: &mut impl Write, v: f64) {
+/// `,` and `v` with `decimals` decimals at most and none of their zeros at
+/// the end ("16.7", "0"): the file is a tenth smaller than with all three.
+fn num(out: &mut impl Write, v: f64, decimals: usize) {
     let mut text = [0u8; 40];
     let left = {
         let mut at = &mut text[..];
-        let _ = write!(at, ",{v:.3}");
+        let _ = write!(at, ",{v:.decimals$}");
         at.len()
     };
     let mut n = text.len() - left;
@@ -474,13 +529,23 @@ fn stretch_line(s: &Sums) -> String {
     let n = s.frames.len() as f64;
     let frames = sorted(s.frames.iter().copied());
     let mut line = format!(
-        "10 s: {:.1} fps, 1% low {:.1}, worst {:.1} ms; per frame: busy {:.1} ms, cpu {:.1} ms; layer ms",
+        "10 s: {:.1} fps, 1% low {:.1}, worst {:.1} ms; per frame: busy {:.1} ms, cpu {:.1} ms",
         n * 1e3 / frames.iter().sum::<f64>(),
         1e3 / percentile(&frames, 0.99),
         frames[frames.len() - 1],
         s.busy / n,
         s.cpu / n,
     );
+    if s.carded > 0 {
+        let carded = s.carded as f64;
+        line += &format!(
+            ", card {:.1} ms, lag {:.1} ms, card-bound {:.0}%",
+            s.gpu / carded,
+            s.lag / carded,
+            s.card_bound as f64 * 100.0 / carded
+        );
+    }
+    line += "; layer ms";
     for (w, name) in LAYER {
         line += &format!(" {name} {:.2}", s.work[w as usize] / n);
     }
