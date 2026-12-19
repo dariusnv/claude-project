@@ -180,29 +180,47 @@ impl Lower<'_> {
     }
 
     /// `regs[m0]`, or 0 when `M0` names no register of `regs` (`v_movrels_b32`): a tree of selects
-    /// on `M0`'s bits, `log2(regs.len())` deep, rather than a linear compare-and-select chain.
-    pub(super) fn indexed_read(&mut self, c: usize, m0: V, regs: Vec<V>) -> V {
+    /// on `M0`'s bits, `log2` of the registers `M0` can name deep, rather than a linear
+    /// compare-and-select chain. A constant `M0` is its register; the registers past the
+    /// largest `M0` can be ([`bitcode::Module::known_u32_max`]) are left out, a bit is tested
+    /// as `m0 & 1 << bit` (no shift), a select of two like arms is that arm, and the test that
+    /// `M0` is inside the tree goes when every `M0` it can be is.
+    pub(super) fn indexed_read(&mut self, c: usize, m0: V, mut regs: Vec<V>) -> V {
         let zero = self.s.m.i32(0);
+        if let Some((_, k)) = self.s.m.int_k(m0) {
+            return regs.get(k as usize).copied().unwrap_or(zero);
+        }
+        let max_m0 = self.s.m.known_u32_max(m0, 12);
+        regs.truncate((max_m0 as usize).saturating_add(1));
         if regs.is_empty() {
             return zero;
         }
         let levels = regs.len().next_power_of_two().trailing_zeros();
-        let (mut level, one) = (regs, self.s.m.i32(1));
+        let mut level = regs;
         for bit in 0..levels {
-            let at = self.s.m.i32(bit);
-            let shifted = self.s.m.bin(c, Bin::LShr, m0, at);
-            let low = self.s.m.bin(c, Bin::And, shifted, one);
-            let set = self.s.m.cmp(c, pred::NE, low, zero);
+            let mut set = None;
             level = level
                 .chunks(2)
                 .map(|pair| {
                     let hi = pair.get(1).copied().unwrap_or(zero);
+                    if hi == pair[0] {
+                        return hi;
+                    }
+                    let set = *set.get_or_insert_with(|| {
+                        let mask = self.s.m.i32(1 << bit);
+                        let masked = self.s.m.bin(c, Bin::And, m0, mask);
+                        self.s.m.cmp(c, pred::NE, masked, zero)
+                    });
                     self.s.m.select(c, set, hi, pair[0])
                 })
                 .collect();
         }
         // Past the last power of two the tree covers: no register.
-        let span = self.s.m.i32(1 << levels);
+        let span = 1u32 << levels;
+        if max_m0 < span || level[0] == zero {
+            return level[0];
+        }
+        let span = self.s.m.i32(span);
         let within = self.s.m.cmp(c, pred::IULT, m0, span);
         self.s.m.select(c, within, level[0], zero)
     }
