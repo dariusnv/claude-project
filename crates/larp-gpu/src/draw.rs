@@ -2573,10 +2573,11 @@ impl UserDataValues {
     }
 }
 
-/// One root parameter's argument as the host list has it.
+/// One root parameter's argument as the host list has it, while its bit
+/// in [`Sent::known`] is set.
 #[derive(Default)]
 struct Had {
-    /// 0 while not known, else the [`Arg`].
+    /// The [`Arg`].
     kind: u8,
     /// A view's address or a table's handle.
     value: u64,
@@ -2599,19 +2600,30 @@ struct Had {
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
+    /// By bind point, a bit for each root parameter whose [`Had`] is known
+    /// (a root signature has at most 64 parameters).
+    known: [u64; 2],
 }
 
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
     fn begin(&mut self, compute: bool) {
-        self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
+        self.known[usize::from(compute)] = 0;
     }
 
     fn forget(&mut self, compute: bool, param: u32) {
-        if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
-            h.kind = 0;
-        }
+        self.known[usize::from(compute)] &= !(1u64 << param);
+    }
+
+    /// Whether root parameter `param`'s [`Had`] is known, and from here on
+    /// it is (the caller sets it).
+    fn learn(&mut self, compute: bool, param: u32) -> bool {
+        let known = &mut self.known[usize::from(compute)];
+        let bit = 1u64 << param;
+        let was = *known & bit != 0;
+        *known |= bit;
+        was
     }
 
     fn at(&mut self, compute: bool, param: u32) -> &mut Had {
@@ -2630,8 +2642,9 @@ impl Sent {
     /// in memory that lives until the list has run, the handle in the bound
     /// heap.
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
+        let known = self.learn(compute, param);
         let had = self.at(compute, param);
-        if (had.kind, had.value) == (kind as u8, value) {
+        if known && (had.kind, had.value) == (kind as u8, value) {
             return;
         }
         (had.kind, had.value) = (kind as u8, value);
@@ -2650,12 +2663,15 @@ impl Sent {
     /// Update the same per-list state used by begin and forget, returning
     /// the word range the caller must write at this bind point.
     fn update_constants(&mut self, compute: bool, param: u32, values: &[u32]) -> std::ops::Range<usize> {
+        let known = self.known[usize::from(compute)] & 1u64 << param != 0;
         let had = self.at(compute, param);
-        let previous = (had.kind == Arg::Constants as u8).then_some(had.words.as_slice());
+        let previous = (known && had.kind == Arg::Constants as u8).then_some(had.words.as_slice());
         let range = constant_span(previous, values);
         if range.is_empty() {
             return range;
         }
+        self.known[usize::from(compute)] |= 1u64 << param;
+        let had = &mut self.had[usize::from(compute)][param as usize];
         had.kind = Arg::Constants as u8;
         let changed = &values[range.clone()];
         if had.words.len() == values.len() {
