@@ -387,6 +387,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Message>) {
     let mut passes = crate::gpuprof::Passes::new(path);
     let mut counters = crate::nvperf::Counters::new(path);
     let mut threads = crate::cpuprof::Threads::new(path);
+    let mut seconds = crate::persecond::Seconds::new(path);
     let mut out = std::io::BufWriter::with_capacity(BUFFER, file);
     let layer: Vec<String> = LAYER.iter().map(|(_, name)| format!("{name}_ms")).collect();
     let _ = writeln!(out, "frame,t_s,frame_ms,pace_ms,busy_ms,cpu_ms,{},{},gpu_ms,gpu_lag_ms", layer.join(","), COUNTED_NAMES.join(","));
@@ -407,6 +408,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Message>) {
                 spikes.flush();
                 passes.flush();
                 threads.flush();
+                seconds.flush();
                 if let Some(counters) = counters.as_mut() {
                     counters.flush();
                 }
@@ -423,6 +425,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Message>) {
                     spikes.flush();
                     passes.flush();
                     threads.flush();
+                seconds.flush();
                     flushed = Instant::now();
                 }
                 if let Some(counters) = counters.as_mut() {
@@ -442,6 +445,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Message>) {
         let late = spikes.row(row.index, row.end_tsc, frame, busy, at.as_secs_f64(), per_ms);
         passes.row(row.index, row.end_tsc, at.as_secs_f64(), frame, late);
         threads.row(row.index, row.end_tsc, at.as_secs_f64(), frame);
+        seconds.row(at.as_secs_f64(), session.len() as u64 + 1);
         if let Some(counters) = counters.as_mut() {
             counters.row(at.as_secs_f64());
         }
@@ -471,7 +475,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Message>) {
         }
         if at >= summed + Duration::from_secs(10) {
             summed = at;
-            println!("perf           {}", stretch_line(&std::mem::take(&mut stretch)));
+            println!("perf           {}{}", stretch_line(&std::mem::take(&mut stretch)), seconds.stretch());
             if at >= Duration::from_secs(60 * (minutes + 1)) {
                 minutes = at.as_secs() / 60;
                 println!("perf           {}", session_line(&mut session, &mut session_busy, at));
@@ -482,6 +486,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Message>) {
             spikes.flush();
             passes.flush();
             threads.flush();
+            seconds.flush();
             if let Some(counters) = counters.as_mut() {
                 counters.flush();
             }
