@@ -1201,6 +1201,47 @@ fn relocated(
     r
 }
 
+/// Level 0 of slice `part.slice` of `layout` detiled from `tiled` into a
+/// plain image of tight rows, whose rows are then copied into `upload` at
+/// the part's row pitch. None (nothing done) where the image and the part's
+/// footprint differ in shape: a volume, several samples, or rows of other
+/// lengths than the image's.
+fn cpu_mip0(
+    layout: &larp_formats::texture::Layout,
+    tiled: &[u8],
+    part: &crate::texture::Part,
+    row_bytes: u64,
+    upload: &mut [u8],
+) -> Option<Vec<u8>> {
+    let m = layout.mips.first()?;
+    let f = part.footprint.Footprint;
+    let pitch = f.RowPitch as usize;
+    let row = m.width as usize * layout.desc.element_bytes as usize;
+    if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d
+        || layout.desc.samples != 1
+        || f.Depth != 1
+        || part.rows != m.height
+        || row_bytes != row as u64
+        || pitch < row
+    {
+        return None;
+    }
+    // The footprint's size need not count the padding after the last row.
+    let rows = m.height as usize;
+    let dst = upload.get_mut(..(rows - 1) * pitch + row)?;
+    let mut image = vec![0; row * rows];
+    let len = image.len();
+    layout.detile(tiled, 0, part.slice, &mut image, row, len).ok()?;
+    if pitch == row {
+        dst.copy_from_slice(&image);
+    } else {
+        for (out, src) in dst.chunks_mut(pitch).zip(image.chunks_exact(row)) {
+            out[..row].copy_from_slice(src);
+        }
+    }
+    Some(image)
+}
+
 /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
 /// range's image from `offset` (`bytes`) into upload memory, as uploads into
 /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
@@ -1261,13 +1302,13 @@ fn detile(
         let Some(sub) = subresource(shape, hosted, level, slice) else {
             continue;
         };
-        let Some((mut f, rows, _, n)) = footprint(hosted.desc(), sub) else {
+        let Some((mut f, rows, row_bytes, n)) = footprint(hosted.desc(), sub) else {
             continue;
         };
         total = total.next_multiple_of(PLACEMENT);
         f.Offset = total;
         total += n;
-        parts.push((level, slice, sub, f, rows));
+        parts.push((level, slice, sub, f, rows, row_bytes, n));
     }
     if parts.is_empty() {
         return d;
@@ -1289,23 +1330,40 @@ fn detile(
             relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
             (&relocated_layout, 0)
         };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32)> =
+        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
             parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
+        // The title's CPU reads level 0 as a plain image of tight rows: that
+        // level is detiled once, into cached memory, and its rows copied to
+        // the upload memory from there (instead of detiled twice, once into
+        // the upload memory and once into the image).
+        let mut cpu_image = None;
+        let mut detile_parts = Vec::with_capacity(these.len());
+        for &&(level, _, _, footprint, rows, row_bytes, n) in &these {
+            let part = crate::texture::Part { mip: level - shift, slice: in_layout, footprint, rows };
+            if cpu && level == 0 {
+                // SAFETY: the upload memory holds n bytes at this part's
+                // offset, which no other part's footprint overlaps.
+                let upload = unsafe { std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize), n as usize) };
+                cpu_image = cpu_mip0(r, bytes, &part, row_bytes, upload);
+                if cpu_image.is_some() {
+                    continue;
+                }
+            }
+            detile_parts.push(part);
+        }
         if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             continue;
         }
-        for &&(level, slice, sub, f, _) in &these {
+        for &&(level, slice, sub, f, ..) in &these {
             d.done.push((level, slice));
             let mut f = f;
             f.Offset += at;
             copies.push((sub, f));
         }
-        // The title's CPU reads level 0: a plain image of it, tight rows.
-        if cpu && these.iter().any(|p| p.0 == 0) {
+        // (Kept until every other level of the slice was detiled.)
+        if let Some(image) = cpu_image {
+            d.cpu.push((slice, image));
+        } else if cpu && these.iter().any(|p| p.0 == 0) {
             let m = &layout.mips[0];
             let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
             let mut image = vec![0u8; row_bytes * m.height as usize];
