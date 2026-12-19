@@ -69,6 +69,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
+        include_str!("emit/exchanges.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/intersect.rs"),
         include_str!("emit/lower.rs"),
