@@ -311,6 +311,9 @@ pub(crate) struct Module {
     /// The compares of the iteration limit (`lower::LOOP_LIMIT`), which
     /// `opt::bounded_loops` may take off a loop whose own exit comes first.
     loop_limit_guards: Vec<u32>,
+    /// Reciprocals the lowerer corrected to the rounded result (`Lower::rcp_rounded`): result
+    /// to operand. `opt::udiv` knows a divide's reciprocal by it, not by the correction's shape.
+    exact_rcps: FxHashMap<u32, V>,
     /// Whether the module is a pixel program (helper lanes: `opt::bounded_loops` proves no
     /// first-lane loop bound there).
     pub(crate) pixel: bool,
@@ -329,6 +332,12 @@ impl Module {
     pub(crate) fn mark_loop_limit_guard(&mut self, v: V) {
         if let V::Inst(i) = v {
             self.loop_limit_guards.push(i);
+        }
+    }
+    /// Notes that `r` holds the rounded reciprocal of `a` (see `exact_rcps`).
+    pub(crate) fn mark_exact_rcp(&mut self, r: V, a: V) {
+        if let V::Inst(i) = r {
+            self.exact_rcps.insert(i, a);
         }
     }
 

@@ -14052,7 +14052,9 @@ impl<'a> Lower<'a> {
                 let r = if inst.name() == "v_rcp_f32"
                     && self.rcp_quantized(inst)
                 {
-                    self.rcp_rounded(a, r)
+                    let rounded = self.rcp_rounded(a, r);
+                    self.s.m.mark_exact_rcp(rounded, a);
+                    rounded
                 } else {
                     r
                 };

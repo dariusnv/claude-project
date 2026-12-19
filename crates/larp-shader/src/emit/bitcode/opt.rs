@@ -43,7 +43,9 @@
 //!   condition among them. An `i64` equality of two values built from
 //!   `i32` halves compares the halves. `waveReadLaneFirst` of a value the
 //!   same in every lane where it is read is the value, and a view taken from
-//!   the heap at such an index is not marked non-uniform.
+//!   the heap at such an index is not marked non-uniform. The console
+//!   compiler's reciprocal-built unsigned divide is `udiv`/`urem` again
+//!   ([`udiv`]).
 //! - [`REUSE`]: an instruction without an effect whose operands are those
 //!   of an earlier one that every path to it has run gives that one's
 //!   result (a descriptor handle made again in each block, an index clamped
@@ -99,6 +101,7 @@ mod guarded_facts;
 mod lanes;
 mod ranges;
 mod table;
+mod udiv;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
@@ -727,6 +730,7 @@ impl Module {
                     changed |= self.coalesce_raw_loads(&effects);
                 }
                 if passes & FOLD != 0 {
+                    changed |= self.revert_udiv();
                     changed |= self.retype_float_phis();
                     changed |= self.bitcast_selects();
                     changed |= self.split_i64_pairs();
