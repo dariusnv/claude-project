@@ -40,12 +40,19 @@ struct Summary {
     title_writes: Vec<(usize, usize)>,
 }
 
-fn summary<'a>(
+/// `s` made the summary of `hosts` (its lists emptied first, their room
+/// kept).
+fn summarize<'a>(
+    s: &mut Summary,
     hosts: impl IntoIterator<Item = &'a super::HostList>,
     line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
-) -> Summary {
+) {
     use super::Step;
-    let mut s = Summary::default();
+    s.weight = 0;
+    s.run = false;
+    s.reads.clear();
+    s.writes.clear();
+    s.title_writes.clear();
     for h in hosts {
         let d = h.deferred();
         s.weight += 1;
@@ -95,7 +102,6 @@ fn summary<'a>(
             }
         }
     }
-    s
 }
 
 #[derive(Default)]
@@ -106,9 +112,16 @@ struct Prefix {
 }
 
 impl Prefix {
-    fn take(&mut self, sums: &[Summary]) {
+    /// `sums` joined in. Their reads only if `reads`: they are checked
+    /// against later title writes alone ([`is_cut_safe`]), so once no later
+    /// summary has one they are not joined (a submission with many
+    /// refreshes has thousands).
+    fn take(&mut self, sums: &[Summary], reads: bool) {
         super::join_ranges(&mut self.written, sums.iter().flat_map(|s| s.writes.iter().map(|&(_, a, b)| (a, b))));
         super::join_copy_ranges(&mut self.by_copy, sums.iter().flat_map(|s| s.writes.iter().copied()));
+        if !reads {
+            return;
+        }
         super::join_ranges(&mut self.read, sums.iter().flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))));
     }
 }
@@ -177,6 +190,7 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
     // (the summaries before `taken` are in `prefix`)
     let mut taken = 0;
     let last_run = sums.iter().rposition(|s| s.run);
+    let last_title_write = sums.iter().rposition(|s| !s.title_writes.is_empty());
     let mut tries = 0;
     for j in 1..n {
         weight += sums[j - 1].weight;
@@ -184,7 +198,7 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
             continue;
         }
         let safe = !last_run.is_some_and(|r| r >= j) && {
-            prefix.take(&sums[taken..j]);
+            prefix.take(&sums[taken..j], last_title_write.is_some_and(|w| w >= j));
             taken = j;
             is_cut_safe(&prefix, &sums[j..])
         };
@@ -231,24 +245,42 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize, after: [
         host.execute_late(taken, order, queue, after);
         return sent;
     }
-    // The flights' written ranges as they are now, in this thread's two
-    // lists kept from call to call (not two new ones at every call).
-    type Ranges = (Vec<(usize, usize)>, Vec<(usize, usize, usize)>);
+    // The flights' written ranges as they are now and the lists' summaries,
+    // in this thread's lists kept from call to call (not new ones, and three
+    // new lists of ranges per list, at every call).
+    type Scratch = (Vec<(usize, usize)>, Vec<(usize, usize, usize)>, Vec<Summary>);
     thread_local! {
-        static RANGES: std::cell::RefCell<Ranges> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        static SCRATCH: std::cell::RefCell<Scratch> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
     }
-    let (mut written, mut by_copy) = RANGES.take();
+    let (mut written, mut by_copy, mut sums) = SCRATCH.take();
     {
         let line = super::line();
         written.extend_from_slice(&line.written);
         by_copy.extend_from_slice(&line.by_copy);
     }
-    let sums: Vec<Summary> =
-        lists.iter().map(|&l| summary(crate::list::host_lists_of(l), Some((&written, &by_copy)))).collect();
+    if sums.len() < n {
+        sums.resize_with(n, Summary::default);
+    }
+    for (&l, s) in lists.iter().zip(&mut sums) {
+        summarize(s, crate::list::host_lists_of(l), Some((&written, &by_copy)));
+    }
     written.clear();
     by_copy.clear();
-    RANGES.set((written, by_copy));
-    let bounds = plan_bounds(&sums);
+    let bounds = plan_bounds(&sums[..n]);
+    // The summaries' room kept up to [`super::KEEP_BYTES`] in all.
+    let kept: usize = sums.capacity() * size_of::<Summary>()
+        + sums
+            .iter()
+            .map(|s| {
+                s.reads.capacity() * size_of::<(usize, usize, usize, u8)>()
+                    + s.writes.capacity() * size_of::<(usize, usize, usize)>()
+                    + s.title_writes.capacity() * size_of::<(usize, usize)>()
+            })
+            .sum::<usize>();
+    if kept > super::KEEP_BYTES {
+        sums = Vec::new();
+    }
+    SCRATCH.set((written, by_copy, sums));
     // (A group has a host list: its weight counts them, and a cut is made
     // only behind some.)
     for (i, pair) in bounds.windows(2).enumerate() {
