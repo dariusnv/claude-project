@@ -160,6 +160,8 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // Last: other hooks compare the title's lock's first bytes when they are placed.
+    crate::title_patches::spin_fixes(&hash, image.base());
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { image.clone().spawn_main(dlls)? };
     main.join().map_err(|_| anyhow::anyhow!("title main thread panicked"))??;

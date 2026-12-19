@@ -2,7 +2,7 @@
 //! fewer cycles, for the one build they were read in. Placed before the
 //! title runs.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// The build these are for (1.0.2.1).
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -133,4 +133,274 @@ pub fn slot_sweep(blake3_hex: &str, base: usize) {
     // SAFETY: the function, compared above, and `sweep` does all it does
     // (its callers read no register it leaves); no title code runs yet.
     let _ = unsafe { larp_loader::replace(base + SWEEP, &SWEEP_CODE[..SWEEP_ENTRY], sweep as *const () as usize) };
+}
+
+/// `sysCriticalSectionToken::Lock(token)`, the title's recursive lock, and
+/// its first instructions (push r15, r14, rsi, rdi, rbp, rbx; sub rsp, 28h).
+/// The token: +0 the owner word (`LOCK_FREE`, or the owner's thread id in
+/// the high dword and the owner and its waiters counted in the low), +0x10
+/// the depth, +0x1C the spins before the wait (1000 in every token of the
+/// build). The thread id is cached at +0x1454 of the title's TLS block
+/// (`u32::MAX` before the first ask of `LOCK_TID`).
+const LOCK: usize = 0x4B40;
+const LOCK_ENTRY: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28];
+const LOCK_FREE: u64 = 0xFFFF_FFFF_0000_0000;
+const LOCK_TID_AT: usize = 0x1454;
+/// `() -> u32`: the thread's id (a jump through an import).
+const LOCK_TID: usize = 0x10D_65A0;
+/// `(token, tid, observed) -> al`: the lock's wait once its spins are
+/// spent: counts itself in the owner word's low dword by `lock cmpxchg`
+/// from `observed` (0 back when that fails), waits for the token and
+/// returns 1 owning it at depth 1.
+const LOCK_WAIT: usize = 0xA7_C330;
+
+static TLS_INDEX: AtomicUsize = AtomicUsize::new(0);
+static LOCK_TID_FN: AtomicUsize = AtomicUsize::new(0);
+static LOCK_WAIT_FN: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the title's lock: the same owner word, depth, thread id,
+/// spins and wait. Where the title's spin was a `lock cmpxchg` and a call
+/// of a `pause` each time round, this one reads the owner word and tries
+/// the `lock cmpxchg` only when it reads the token free, with one `pause`
+/// each time round, the token's count of times. A held token's cache line
+/// then stays shared among the spinning threads, rather than taken for
+/// writing by each of them each time round, which also slowed its owner's
+/// release.
+extern "system" fn lock(token: usize) {
+    // SAFETY: the title's token (aligned; +0 written only by `lock cmpxchg`,
+    // +0x10 only by its owner) and its thread's TLS block, through the slot
+    // the title's own loads of it read.
+    unsafe {
+        let owner = &*(token as *const AtomicU64);
+        let depth = (token + 0x10) as *mut u32;
+        let mut spins = ((token + 0x1C) as *const u32).read_volatile();
+        let mut observed = owner.load(Ordering::Relaxed);
+        let array: usize;
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags));
+        let cached = (*((array + TLS_INDEX.load(Ordering::Relaxed) * 8) as *const usize) + LOCK_TID_AT) as *mut u32;
+        let mut tid = cached.read();
+        if tid == u32::MAX {
+            let ask: extern "system" fn() -> u32 = std::mem::transmute(LOCK_TID_FN.load(Ordering::Relaxed));
+            tid = ask();
+            cached.write(tid);
+        }
+        if (observed >> 32) as u32 == tid {
+            depth.write(depth.read() + 1);
+            return;
+        }
+        let mine = (u64::from(tid) << 32) | 1;
+        while spins != 0 {
+            if observed == LOCK_FREE && owner.compare_exchange(LOCK_FREE, mine, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                depth.write(1);
+                return;
+            }
+            std::hint::spin_loop();
+            spins -= 1;
+            observed = owner.load(Ordering::Relaxed);
+        }
+        let wait: extern "system" fn(usize, u32, u64) -> u8 = std::mem::transmute(LOCK_WAIT_FN.load(Ordering::Relaxed));
+        loop {
+            while observed == LOCK_FREE {
+                match owner.compare_exchange(LOCK_FREE, mine, Ordering::Acquire, Ordering::Relaxed) {
+                    Ok(_) => {
+                        depth.write(1);
+                        return;
+                    }
+                    Err(now) => observed = now,
+                }
+            }
+            if wait(token, tid, observed) != 0 {
+                return;
+            }
+            observed = owner.load(Ordering::Relaxed);
+        }
+    }
+}
+
+/// The job queue's pop (`(queue) -> item`, 0 when empty): a bounded
+/// 2048-slot Vyukov ring, the dequeue position at +4, the slots' sequences
+/// at +8 and their items at +0x2008. A leaf; its first instructions (mov
+/// eax, [rcx+4]; mov r8d, eax; mov edx, eax).
+const POP: usize = 0x4D9_DA60;
+const POP_ENTRY: [u8; 8] = [0x8B, 0x41, 0x04, 0x41, 0x89, 0xC0, 0x89, 0xC2];
+
+/// In place of the title's pop: the same reads, swap and stores, with a
+/// `pause` before each retry where the title went round again at once
+/// (another thread took the slot first, or moved the position past it).
+extern "system" fn pop(queue: usize) -> u64 {
+    // SAFETY: the title's queue, laid out as above; slot `pos & 0x7FF` is
+    // this thread's from its won swap until its sequence store.
+    unsafe {
+        let position = &*((queue + 4) as *const AtomicU32);
+        let mut pos = position.load(Ordering::Relaxed);
+        loop {
+            let slot = (pos & 0x7FF) as usize;
+            let sequence = &*((queue + 8 + 4 * slot) as *const AtomicU32);
+            let next = pos.wrapping_add(1);
+            let seq = sequence.load(Ordering::Acquire);
+            if seq == next {
+                match position.compare_exchange(pos, next, Ordering::AcqRel, Ordering::Relaxed) {
+                    Ok(_) => {
+                        let item = ((queue + 0x2008 + 8 * slot) as *const u64).read();
+                        sequence.store(pos.wrapping_add(0x800), Ordering::Release);
+                        return item;
+                    }
+                    Err(now) => pos = now,
+                }
+            } else if (seq.wrapping_sub(next) as i32) < 0 {
+                return 0;
+            } else {
+                pos = position.load(Ordering::Relaxed);
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// `frameheap_alloc(size, reverse, class, align, heap) -> address`: a bump
+/// allocation in frame heap `heap` (its state eight bytes, the bottom
+/// cursor in the low dword and the top in the high, offsets from its base)
+/// at the least common multiple of the class's alignment and `align`, from
+/// the bottom or, `reverse`, from the top (the top first rounded down to
+/// 128 bytes), the offset aligned as the heap's base plus its bias less its
+/// first buffer, plus the offset; by `lock cmpxchg`, again on a lost swap.
+/// Its multiple takes up to three `div`s and the alignment two more. When
+/// the allocation does not fit, the title waits on a lock of its own and
+/// does not return. Its first instructions (push r15, r14, r13, r12, rsi,
+/// rdi, rbp, rbx; sub rsp, 38h).
+const HEAP_ALLOC: usize = 0x3_1E30;
+const HEAP_ALLOC_ENTRY: [u8; 16] =
+    [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38];
+/// The class alignments (u64 each, read-only data: 16 to 64), and per heap
+/// the bias (u32), the base, the buffers (24 bytes apart) and the state
+/// (u64 each).
+const HEAP_CLASS_ALIGN: usize = 0x620_85C0;
+const HEAP_BIAS: usize = 0x77A_E2A0;
+const HEAP_BASE: usize = 0x77A_E310;
+const HEAP_BUFFERS: usize = 0x77A_E1D0;
+const HEAP_STATE: usize = 0x77A_E340;
+
+static IMAGE: AtomicUsize = AtomicUsize::new(0);
+static HEAP_ALLOC_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+/// The title's multiple of two alignments, `a * b / gcd(a, b)` in wrapping
+/// 64-bit products: both powers of two, the larger when the product does
+/// not wrap; 48 and a power of two; any other pair by Euclid's divisions,
+/// as the title. `None` when either is 0 or the multiple is (where the
+/// title divides by 0).
+fn multiple(a: u64, b: u64) -> Option<u64> {
+    if a == 0 || b == 0 {
+        return None;
+    }
+    if a.is_power_of_two() && b.is_power_of_two() && a.trailing_zeros() + b.trailing_zeros() < 64 {
+        return Some(a.max(b));
+    }
+    if a == 0x30 && b.is_power_of_two() && b <= 1 << 57 {
+        return Some(if b <= 16 { 0x30 } else { 3 * b });
+    }
+    let (mut x, mut y) = (a.max(b), a.min(b));
+    while y != 0 {
+        (x, y) = (y, x % y);
+    }
+    Some(a.wrapping_mul(b) / x).filter(|&m| m != 0)
+}
+
+/// `x % m`, with a mask for a power of two and a constant divisor for the
+/// multiples 48 makes.
+fn rem(x: u64, m: u64) -> u64 {
+    match m {
+        _ if m.is_power_of_two() => x & (m - 1),
+        0x30 => x % 0x30,
+        0x60 => x % 0x60,
+        0xC0 => x % 0xC0,
+        _ => x % m,
+    }
+}
+
+/// In place of the title's frame heap allocation: the same multiple,
+/// alignment, fit and swap on the same state, without a `div` for the
+/// alignments the title uses, and a `pause` before a retried swap. An
+/// allocation that does not fit, or a pair of alignments with no multiple,
+/// goes to the title's.
+extern "system" fn heap_alloc(size: u64, reverse: u64, class: u64, align: u64, heap: u64) -> u64 {
+    let image = IMAGE.load(Ordering::Relaxed);
+    let (class, heap) = (class as u32 as usize, heap as u32 as usize);
+    // SAFETY: the title's class alignments and frame heap globals.
+    let base = (image + HEAP_BASE + 8 * heap) as *const u64;
+    let (class_align, delta, state) = unsafe {
+        let class_align = ((image + HEAP_CLASS_ALIGN + 8 * class) as *const u64).read();
+        let bias = u64::from(((image + HEAP_BIAS + 4 * heap) as *const u32).read_volatile());
+        let buffer = ((image + HEAP_BUFFERS + 24 * heap) as *const u64).read_volatile();
+        (class_align, bias.wrapping_add(base.read_volatile()).wrapping_sub(buffer), &*((image + HEAP_STATE + 8 * heap) as *const AtomicU64))
+    };
+    let size = size as u32;
+    let taken = multiple(class_align, align).and_then(|m| {
+        let mut now = state.load(Ordering::Relaxed);
+        loop {
+            let (offset, next) = if reverse as u8 == 0 {
+                let bottom = u64::from(now as u32);
+                let sum = delta.wrapping_add(bottom);
+                let offset = if rem(sum, m) == 0 {
+                    bottom
+                } else {
+                    m.wrapping_add(bottom).wrapping_sub(1).wrapping_sub(rem(m.wrapping_add(sum).wrapping_sub(1), m))
+                } as u32;
+                let end = offset.wrapping_add(size);
+                if end as i32 > (now >> 32) as i32 {
+                    return None;
+                }
+                (offset, (end as i32 as u64) | (now & 0xFFFF_FFFF_0000_0000))
+            } else {
+                let top = ((now >> 32) as u32).wrapping_sub(size) & 0xFFFF_FF80;
+                let offset = u64::from(top).wrapping_sub(rem(delta.wrapping_add(u64::from(top)), m)) as u32;
+                if now as i32 > offset as i32 {
+                    return None;
+                }
+                (offset, (now as i32 as u64) | (u64::from(offset) << 32))
+            };
+            match state.compare_exchange(now, next, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Some(offset),
+                Err(seen) => now = seen,
+            }
+            std::hint::spin_loop();
+        }
+    });
+    match taken {
+        // SAFETY: as above; the base read again, as the title does.
+        Some(offset) => u64::from(offset).wrapping_add(unsafe { base.read_volatile() }),
+        None => {
+            // SAFETY: the function as it was, stored before the detour was
+            // placed.
+            let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 =
+                unsafe { std::mem::transmute(HEAP_ALLOC_ORIGINAL.load(Ordering::Relaxed)) };
+            original(u64::from(size), reverse, class as u64, align, heap as u64)
+        }
+    }
+}
+
+/// From VIctory Suspect v1.0.1 (DKSus17, 3d0d921, after LARP More Better
+/// v0.7.0's `LARP_TTAS_SPINFIX`): replaces the title's lock entry (`LOCK`)
+/// and its job queue's pop (`POP`) and detours its frame heap allocation
+/// (`HEAP_ALLOC`), each with the same results in fewer cycles. All three
+/// run on many title threads every frame. Call last before the title runs:
+/// other hooks compare the lock's first bytes when they are placed.
+pub fn spin_fixes(blake3_hex: &str, base: usize) {
+    if !blake3_hex.eq_ignore_ascii_case(BUILD) {
+        return;
+    }
+    let Some(index) = larp_loader::title_tls_index() else {
+        return;
+    };
+    TLS_INDEX.store(index as usize, Ordering::Relaxed);
+    LOCK_TID_FN.store(base + LOCK_TID, Ordering::Relaxed);
+    LOCK_WAIT_FN.store(base + LOCK_WAIT, Ordering::Relaxed);
+    IMAGE.store(base, Ordering::Relaxed);
+    // SAFETY: the functions of the build, mapped at `base`, each entry
+    // compared before it is written over; what the replacements read is
+    // stored above, and no title code runs yet.
+    unsafe {
+        let _ = larp_loader::replace(base + LOCK, &LOCK_ENTRY, lock as *const () as usize);
+        let _ = larp_loader::replace(base + POP, &POP_ENTRY, pop as *const () as usize);
+        let _ = larp_loader::detour(base + HEAP_ALLOC, &HEAP_ALLOC_ENTRY, &[], heap_alloc as *const () as usize, &HEAP_ALLOC_ORIGINAL);
+    }
 }
