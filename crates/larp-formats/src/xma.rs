@@ -443,29 +443,38 @@ impl<'a> Bits<'a> {
     }
 }
 
-/// First-level VLC lookup width in bits (2048 entries x 4 bytes = 8 KiB/table).
+/// First-level VLC lookup width in bits (2048 entries x 2 bytes = 4 KiB/table:
+/// the seven tables' 28 KiB fit the decoder threads' 32 KiB L1 data cache).
 const VLC_PRIMARY_BITS: usize = 11;
-const VLC_SUBTABLE_FLAG: u32 = 0x8000_0000;
-const VLC_SYM_BIAS: i32 = 128;
+const VLC_SUBTABLE_FLAG: u16 = 0x8000;
+/// The tables' symbols are -60 (scale) to 271 (COEF0); vec4's are indices.
+const VLC_SYM_BIAS: i32 = 60;
 
 /// A two-level O(1) prefix code table built like FFmpeg's `ff_vlc_init_from_lengths`:
 /// codes are handed out in table order, each the next free one of its length.
-struct Vlc {
-    /// Packed primary entries: leaf `(len << 24) | ((sym + VLC_SYM_BIAS) & 0x00ff_ffff)`,
-    /// or subtable `VLC_SUBTABLE_FLAG | (sub_bits << 24) | (base & 0x00ff_ffff)`.
-    primary: [u32; 1 << VLC_PRIMARY_BITS],
+/// `VEC4`: the symbols are places in `VEC4_SYMS` (its packed vectors do not
+/// fit a leaf's ten symbol bits), and `read` gives the vector.
+struct Vlc<const VEC4: bool = false> {
+    /// Primary entries: a leaf `(len << 10) | (sym + VLC_SYM_BIAS)` (a code
+    /// that fits the eleven bits), or `VLC_SUBTABLE_FLAG | i` for the
+    /// longer codes of subtable `i` of `sub_meta`.
+    primary: [u16; 1 << VLC_PRIMARY_BITS],
+    /// Each subtable's start in `sub` and its width in bits.
+    sub_meta: Vec<(u32, u8)>,
+    /// Subtable leaves `(len << 24) | (sym + VLC_SYM_BIAS)`.
     sub: Vec<u32>,
 }
 
-impl Vlc {
-    fn new(entries: impl Iterator<Item = (i32, u8)>) -> Vlc {
+impl<const VEC4: bool> Vlc<VEC4> {
+    fn new(entries: impl Iterator<Item = (i32, u8)>) -> Self {
         let mut code = 0u64;
         let mut codes = Vec::new();
         for (symbol, len) in entries {
             codes.push((code as u32, len, symbol));
             code += 1 << (32 - len);
         }
-        let mut primary = [0u32; 1 << VLC_PRIMARY_BITS];
+        let mut primary = [0u16; 1 << VLC_PRIMARY_BITS];
+        let mut sub_meta = Vec::new();
         let mut sub = Vec::new();
         let pack_leaf = |sym: i32, len: u8| -> u32 {
             let biased = sym + VLC_SYM_BIAS;
@@ -486,7 +495,9 @@ impl Vlc {
                 1u64 << 32
             };
             if next_start >= hi {
-                *slot = pack_leaf(codes[idx].2, codes[idx].1);
+                // (One code over the whole bucket: at most eleven bits.)
+                let (_, len, symbol) = codes[idx];
+                *slot = (u16::from(len) << 10) | (symbol + VLC_SYM_BIAS) as u16;
                 continue;
             }
             let mut j = idx;
@@ -515,35 +526,42 @@ impl Vlc {
                 sub[base + a..base + b].fill(entry);
                 k += 1;
             }
-            *slot = VLC_SUBTABLE_FLAG | ((sub_bits as u32) << 24) | (base as u32);
+            *slot = VLC_SUBTABLE_FLAG | sub_meta.len() as u16;
+            sub_meta.push((base as u32, sub_bits as u8));
         }
-        Vlc {
-            primary,
-            sub,
-        }
+        Self { primary, sub_meta, sub }
     }
 
-    /// The leaf entry of the code at the top of `v`.
+    /// The length and symbol of a code longer than the primary's eleven
+    /// bits, at the top of `v`, from subtable `index`.
+    #[cold]
+    fn read_sub(&self, v: u32, index: usize) -> (u32, i32) {
+        let (base, width) = self.sub_meta[index];
+        let suffix = (v << VLC_PRIMARY_BITS) >> (32 - u32::from(width));
+        let e = self.sub[base as usize + suffix as usize];
+        (e >> 24, (e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS)
+    }
+
+    /// The length and symbol of the code at the top of `v`.
     #[inline(always)]
-    fn leaf(&self, v: u32) -> u32 {
-        let p = (v >> (32 - VLC_PRIMARY_BITS)) as usize;
-        let e = self.primary[p];
+    fn lookup(&self, v: u32) -> (u32, i32) {
+        let e = self.primary[(v >> (32 - VLC_PRIMARY_BITS)) as usize];
         if e & VLC_SUBTABLE_FLAG == 0 {
-            return e;
+            (u32::from(e >> 10), i32::from(e & 1023) - VLC_SYM_BIAS)
+        } else {
+            self.read_sub(v, usize::from(e & !VLC_SUBTABLE_FLAG))
         }
-        let sub_bits = (e >> 24) & 0x7f;
-        let base = (e & 0x00ff_ffff) as usize;
-        let idx = ((v << VLC_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
-        self.sub[base + idx]
     }
 
     #[inline(always)]
     fn read(&self, bits: &mut Bits) -> i32 {
-        let e = self.leaf(bits.peek32());
-        bits.pos += (e >> 24) as usize;
-        (e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS
+        let (len, sym) = self.lookup(bits.peek32());
+        bits.pos += len as usize;
+        if VEC4 { i32::from(VEC4_SYMS[sym as usize]) - 1 } else { sym }
     }
+}
 
+impl Vlc {
     /// A run-level code and, for a code above 1, the sign bit that follows
     /// it (true for negative), both from one peek: the coefficient tables'
     /// codes are at most 22 bits, so the sign lies in the same 32 bits.
@@ -551,9 +569,8 @@ impl Vlc {
     #[inline(always)]
     fn read_run(&self, bits: &mut Bits) -> (usize, bool) {
         let v = bits.peek32();
-        let e = self.leaf(v);
-        let len = e >> 24;
-        let code = ((e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS) as usize;
+        let (len, code) = self.lookup(v);
+        let code = code as usize;
         bits.pos += len as usize + usize::from(code > 1);
         (code, (v << len) >> 31 == 0)
     }
@@ -563,7 +580,7 @@ struct Codes {
     scale: Vlc,
     scale_rl: Vlc,
     coef: [Vlc; 2],
-    vec4: Vlc,
+    vec4: Vlc<true>,
     vec2: Vlc,
     vec1: Vlc,
 }
@@ -581,7 +598,7 @@ fn codes() -> &'static Codes {
                 Vlc::new(COEF0_SYMS.iter().zip(COEF0_LENS).map(|(&s, l)| (s as i32, l))),
                 pairs(&COEF1, 0),
             ],
-            vec4: Vlc::new(VEC4_SYMS.iter().zip(VEC4_LENS).map(|(&s, l)| (s as i32 - 1, l))),
+            vec4: Vlc::new(VEC4_LENS.into_iter().enumerate().map(|(i, l)| (i as i32, l))),
             vec2: pairs(&VEC2, -1),
             vec1: pairs(&VEC1, 0),
         }
