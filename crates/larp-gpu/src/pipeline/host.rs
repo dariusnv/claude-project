@@ -465,6 +465,14 @@ pub(crate) struct Plan {
     /// The tables whose user-data dword the stage reads or whose entries it
     /// names, by root parameter in order.
     pub(crate) tables: Vec<TablePlan>,
+    /// Its user data, where each dword goes and what fills it (the
+    /// translation's `host.user_data`): a bind reads it here, beside the
+    /// rest, instead of in the translation at every stage of every draw.
+    pub(crate) user_data: Box<[larp_shader::emit::UserData]>,
+    /// It stores (`Translated::stores`), and through title addresses
+    /// (`Translated::stores_by_address`).
+    pub(crate) stores: bool,
+    pub(crate) stores_by_address: bool,
 }
 
 /// One table of a [`Plan`].
@@ -570,6 +578,9 @@ impl Plan {
             structure_user,
             table_used,
             tables,
+            user_data: host.user_data.clone().into_boxed_slice(),
+            stores: t.stores,
+            stores_by_address: t.stores_by_address,
         }
     }
 

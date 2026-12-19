@@ -3753,14 +3753,13 @@ impl State {
         let shares = p.stages.len() > 1;
         let mut looked = StageViews::default();
         for stage in &p.stages {
-            let t = stage.translated();
             let plan = &stage.plan;
             // Structures it picks from the view heap: kept for the list, or the dispatch is
             // dropped before the host side is ready.
             if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
                 return false;
             }
-            STORES.set(t.stores);
+            STORES.set(plan.stores);
             // A stage that reads a view descriptor through a table reads
             // its view tables through lists (`t<SLOT_TABLES>`).
             let list_view = if plan.lists {
@@ -3775,13 +3774,13 @@ impl State {
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
-            let writes = t.stores;
+            let writes = plan.stores;
             // Title memory by address: what the shader finds it by.
             let memory = if plan.memory {
                 // A shader that stores only through its views declares no copy of title memory
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
-                let writes = writes && t.stores_by_address;
+                let writes = writes && plan.stores_by_address;
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
                     return false;
                 };
@@ -3792,7 +3791,7 @@ impl State {
             if let Some((param, dwords)) = stage.user_data {
                 let mut values_buf = UserDataValues::take(dwords as usize, &mut self.scratch.values);
                 let values = values_buf.as_mut_slice();
-                for u in &t.host.user_data {
+                for u in &plan.user_data {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
