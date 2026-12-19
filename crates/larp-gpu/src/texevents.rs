@@ -287,14 +287,15 @@ pub(crate) fn handle_shape(key: &[u32; 14], first: u32) -> Option<Arc<Shape>> {
 /// they meet.
 fn union(mut all: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     all.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(all.len());
-    for (at, len) in all {
-        match out.last_mut() {
-            Some((a, l)) if *a + *l >= at => *l = (*l).max(at + len - *a),
-            _ => out.push((at, len)),
+    // (Joined in place: no second list.)
+    all.dedup_by(|next, prev| {
+        if prev.0 + prev.1 < next.0 {
+            return false;
         }
-    }
-    out
+        prev.1 = prev.1.max(next.0 + next.1 - prev.0);
+        true
+    });
+    all
 }
 
 /// Shapes by description key, first level shown and whether the texture is
@@ -2737,7 +2738,9 @@ struct Filled {
 /// was worked out for.
 struct Fed {
     host: std::sync::Weak<crate::resource::HostTexture>,
-    layout: larp_formats::texture::Layout,
+    /// (Shared: a feed takes it under the objects' lock without copying
+    /// its levels.)
+    layout: Arc<larp_formats::texture::Layout>,
     /// By the first level uploaded (0: all).
     footprints: Vec<(u32, Arc<Footprints>)>,
 }
@@ -2943,7 +2946,7 @@ fn lock_written(resource: crate::object::This) {
         return;
     };
     let t = crate::resource::AtAddress { resource, placed: false, desc, host: Some(host) };
-    feed(address, vec![t], true, true, 0);
+    feed(address, [t], true, true, 0);
 }
 
 /// Texture `resource` (a resource object of ours) is zeroed where the
@@ -2991,7 +2994,7 @@ pub(crate) fn object_made(resource: crate::object::This, host: &Arc<crate::resou
         desc,
         host: Some(host.clone()),
     };
-    feed(memory as u64, vec![t], false, false, from);
+    feed(memory as u64, [t], false, false, from);
 }
 
 /// The texture memory at `address` (window B) goes up whole, read once,
@@ -3014,7 +3017,13 @@ pub(crate) fn object_made(resource: crate::object::This, host: &Arc<crate::resou
 /// recorded and with no lock of the objects' held: its making fills it from
 /// the statement ([`object_made`]) and notes it made, so the next submission
 /// makes those slots and then sends the fill, both ahead of its lists.
-fn feed(address: u64, found: Vec<crate::resource::AtAddress>, told: bool, host_wrote: bool, from: u32) {
+fn feed(
+    address: u64,
+    found: impl IntoIterator<Item = crate::resource::AtAddress>,
+    told: bool,
+    host_wrote: bool,
+    from: u32,
+) {
     let mut unmade = Vec::new();
     feed_made(address, found, told, host_wrote, from, &mut unmade);
     for resource in unmade {
@@ -3026,13 +3035,15 @@ fn feed(address: u64, found: Vec<crate::resource::AtAddress>, told: bool, host_w
 /// have none.
 fn feed_made(
     address: u64,
-    found: Vec<crate::resource::AtAddress>,
+    found: impl IntoIterator<Item = crate::resource::AtAddress>,
     told: bool,
     host_wrote: bool,
     from: u32,
     unmade: &mut Vec<crate::object::This>,
 ) {
-    let mut jobs = Vec::with_capacity(found.len());
+    let mut jobs = Vec::new();
+    // Every job's runs, in one list (the first job's own: most feeds have one).
+    let mut all_runs = Vec::new();
     for t in found {
         let Some(host) = t.host else {
             unmade.push(t.resource);
@@ -3054,7 +3065,7 @@ fn feed_made(
         });
         let (known, kept) = known.map_or((None, None), |(layout, kept)| (Some(layout), Some(kept)));
         let layout = known.or_else(|| {
-            let layout = crate::resource::texture_layout(&t.desc)?.planes.first()?.layout.clone();
+            let layout = Arc::new(crate::resource::texture_layout(&t.desc)?.planes.first()?.layout.clone());
             if layout.desc.swizzle.xor() {
                 return None;
             }
@@ -3096,17 +3107,22 @@ fn feed_made(
         let Some(footprints) = footprints else {
             continue;
         };
-        jobs.push((host, layout, footprints, runs));
+        if all_runs.is_empty() {
+            all_runs = runs;
+        } else {
+            all_runs.extend(runs);
+        }
+        jobs.push((host, layout, footprints));
     }
     if jobs.is_empty() {
         stated(address, told, from);
         return;
     }
-    let size = jobs.iter().map(|(_, layout, _, _)| layout.size as usize).max().unwrap_or(0);
-    let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
+    let size = jobs.iter().map(|(_, layout, _)| layout.size as usize).max().unwrap_or(0);
+    let runs = union(all_runs);
     let mut uploaded = false;
     with_runs(address, size, &runs, |tiled| {
-        for (host, layout, f, _) in jobs {
+        for (host, layout, f) in jobs {
             // A host copy fed already that misses an event keeps the last
             // one's contents.
             let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
