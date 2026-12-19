@@ -102,6 +102,7 @@ mod lanes;
 mod ranges;
 mod table;
 mod udiv;
+mod waterfall;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
@@ -675,6 +676,10 @@ impl Module {
             if self.fold_ranges() {
                 self.rounds(passes);
             }
+        }
+        // Waterfall loops, one pass each ([`waterfall`]); the rounds take what is left of them.
+        if passes & FOLD != 0 && self.collapse_waterfalls() {
+            self.rounds(passes);
         }
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 && passes & FOLD != 0 {
             if self.fold_simple_diamonds() {
