@@ -482,6 +482,79 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
     }
 }
 
+/// A build call's buffer that only its list holds (the call's decoded inputs, its top levels'
+/// instance arrays, its scratch), from [`TRANSIENT`]: held by the list ([`HostList::hold`]) until
+/// its last submission finished, then back to the pool, or released when the pool is full or
+/// the buffer too large for it. In steady play a call makes and releases no buffer.
+struct Transient {
+    resource: Option<ID3D12Resource>,
+    /// Its bytes.
+    len: u64,
+    /// Whether it goes back to the pool.
+    pooled: bool,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Transient {}
+
+impl std::ops::Deref for Transient {
+    type Target = ID3D12Resource;
+
+    fn deref(&self) -> &ID3D12Resource {
+        self.resource.as_ref().expect("a transient buffer is live until dropped")
+    }
+}
+
+impl Drop for Transient {
+    fn drop(&mut self) {
+        let Some(resource) = self.resource.take() else { return };
+        if !self.pooled {
+            return;
+        }
+        let mut spares = TRANSIENT.lock().unwrap_or_else(|e| e.into_inner());
+        if spares.0.len() < TRANSIENT_MOST && spares.1 + self.len <= TRANSIENT_BYTES {
+            spares.1 += self.len;
+            spares.0.push(Spare(resource, self.len));
+            return;
+        }
+        drop(spares);
+        drop(resource);
+    }
+}
+
+/// Idle [`Transient`] buffers with their bytes, and their bytes together. Each starts its next
+/// use in the common state, as a new one does (a buffer decays there after every execution,
+/// and one placed in a heap of ours is made there).
+static TRANSIENT: Mutex<(Vec<Spare>, u64)> = Mutex::new((Vec::new(), 0));
+struct Spare(ID3D12Resource, u64);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Spare {}
+const TRANSIENT_MOST: usize = 32;
+const TRANSIENT_BYTES: u64 = 64 << 20;
+/// The largest buffer the pool keeps (also the largest a heap of ours places).
+const TRANSIENT_LARGEST: u64 = 32 << 20;
+
+/// A [`Transient`] buffer of at least `size` bytes: the smallest idle one not over four times
+/// that (and at least 256 KiB), or a new one of a power of two of bytes, at least 64 KiB, so
+/// that near sizes share buffers.
+fn transient(size: u64) -> Option<Transient> {
+    let need = size.max(256).next_multiple_of(256);
+    {
+        let most = need.saturating_mul(4).max(256 << 10);
+        let mut spares = TRANSIENT.lock().unwrap_or_else(|e| e.into_inner());
+        let found =
+            spares.0.iter().enumerate().filter(|(_, s)| (need..=most).contains(&s.1)).min_by_key(|(_, s)| s.1).map(|(i, _)| i);
+        if let Some(i) = found {
+            let Spare(resource, len) = spares.0.swap_remove(i);
+            spares.1 -= len;
+            return Some(Transient { resource: Some(resource), len, pooled: true });
+        }
+    }
+    let cap = need.next_power_of_two().max(64 << 10);
+    let (len, pooled) = if cap > TRANSIENT_LARGEST { (need, false) } else { (cap, true) };
+    Some(Transient { resource: Some(buffer(len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?), len, pooled })
+}
+
 // ---- the map ----
 
 /// The layer's record of a host structure, by its name in [`MAP`].
@@ -2991,7 +3064,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     let positions =
         jobs.iter().flat_map(|j| j.positions.iter().map(|&(_, source, n, stride)| DecodeKey::Positions(source, n, stride)));
     let (decoded, plan) = decode_plan(indices.chain(positions));
-    let out = (decoded > 0).then(|| buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)).flatten();
+    let out = (decoded > 0).then(|| transient(decoded)).flatten();
     if decoded > 0 && out.is_none() {
         // No buffer: the structures with indices or quantised positions to decode in it get none.
         jobs.retain(|j| {
@@ -3087,10 +3160,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
         }
         passes = true;
     }
-    written.extend(out.into_iter().chain(own));
+    // (the call's buffer: held by the list through its last submission; the kept indices' buffer
+    // is kept with the structures too)
+    if let Some(out) = out {
+        written.push((*out).clone());
+        l.hold(Box::new(out));
+    }
+    if let Some(own) = own {
+        l.keep(&own);
+        written.push(own);
+    }
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array. Entries stay in job-index order for the cursor below.
-    type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
+    type InstanceTable = (u64, Arc<Holds>, Arc<Vec<Arc<Range>>>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
     // The bottom levels alive ([`live`]) and their table and offsets in upload memory the
     // list holds: one copy for the top levels of the call while no bottom level changes.
@@ -3100,6 +3182,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     // The instances pass is bound at the first top level that runs it: nothing between its
     // dispatches sets another root signature or pipeline.
     let mut instances_bound = false;
+    // What is left of the last instances' buffer (its next card address and bytes): the call's
+    // top levels write their instances one after another in a buffer while they fit.
+    let mut space = (0u64, 0u64);
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3109,10 +3194,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
         let Some((source, bias)) = job.instances else { continue };
         let Some(array) = job.array.clone() else {
             // No room for its instance array: the top level gets no host structure.
-            continue;
-        };
-        let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-        else {
             continue;
         };
         let live = live();
@@ -3130,6 +3211,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             shared = Some((live, table_gpu, offsets_gpu));
         }
         let Some((live, table_gpu, offsets_gpu)) = &shared else { continue };
+        let bytes = (u64::from(job.count) * 64).max(256).next_multiple_of(256);
+        if space.1 < bytes {
+            let Some(fresh) = transient(bytes) else { continue };
+            // SAFETY: a live buffer.
+            space = (unsafe { fresh.GetGPUVirtualAddress() }, fresh.len);
+            written.push((*fresh).clone());
+            l.hold(Box::new(fresh));
+        }
+        let out = space.0;
+        space = (space.0 + bytes, space.1 - bytes);
         let (table, holds, ranges) = (&live.table, live.holds.clone(), live.ranges.clone());
         let (table_gpu, offsets_gpu) = (*table_gpu, *offsets_gpu);
         if !instances_bound {
@@ -3154,7 +3245,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             l.list().SetComputeRootShaderResourceView(1, source - u64::from(bias));
             l.list().SetComputeRootShaderResourceView(2, table_gpu);
             l.list().SetComputeRootShaderResourceView(3, offsets_gpu);
-            l.list().SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
+            l.list().SetComputeRootUnorderedAccessView(4, out);
             l.list().SetComputeRootUnorderedAccessView(5, array_gpu);
             if order {
                 l.list().ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
@@ -3162,8 +3253,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             l.list().Dispatch(job.count.div_ceil(64), 1, 1);
         }
         passes = true;
-        tables.push((k, (out.clone(), holds, ranges)));
-        written.push(out);
+        tables.push((k, (out, holds, ranges)));
     }
     if !written.is_empty() {
         let mut barriers = Vec::with_capacity(written.len() + 1);
@@ -3177,7 +3267,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
         }));
         // SAFETY: an open list, live buffers in unordered access.
         unsafe { l.list().ResourceBarrier(&barriers) };
-        l.keep_resources(&written);
     }
     // The builds.
     let mut descs = Vec::new();
@@ -3258,8 +3347,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
                 }
                 None => flags &= !0x20,
             }
-            // SAFETY: a live buffer.
-            let instance_descs = instances.map_or(0, |t| unsafe { t.0.GetGPUVirtualAddress() });
+            let instance_descs = instances.map_or(0, |t| t.0);
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let updating = flags & 0x20 != 0;
             // An update leaves its structure as compactable as it was (a compacted one is not
@@ -3507,7 +3595,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     let scratch = if scratch_len == 0 {
         None
     } else {
-        let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) else {
+        let Some(scratch) = transient(scratch_len) else {
             // The structures stay mapped but unbuilt this time: they are taken out (and dropped
             // after the map's lock).
             let mut ended = Vec::new();
@@ -3582,8 +3670,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     }
     remember(l, to_keep);
     give_sizes(l, post.as_ref(), &jobs, &descs);
-    if let Some(scratch) = &scratch {
-        l.keep(scratch);
+    if let Some(scratch) = scratch {
+        l.hold(Box::new(scratch));
     }
     drop(jobs);
     passes

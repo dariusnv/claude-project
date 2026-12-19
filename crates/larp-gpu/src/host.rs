@@ -9987,19 +9987,6 @@ impl HostList {
         }
     }
 
-    /// Keeps `resources` alive until the list is reset, under one lock for
-    /// those new to the list lately.
-    pub(crate) fn keep_resources(&self, resources: &[ID3D12Resource]) {
-        let mut new = resources.iter().map(|r| r.as_raw()).filter(|&raw| !self.kept_lately_has(raw)).peekable();
-        if new.peek().is_none() {
-            return;
-        }
-        let mut deferred = self.deferred();
-        for raw in new {
-            self.keep_locked(&mut deferred, raw);
-        }
-    }
-
     /// Whether `raw` is in its place of `kept_lately`: kept by the list
     /// since its reset.
     fn kept_lately_has(&self, raw: *mut std::ffi::c_void) -> bool {
