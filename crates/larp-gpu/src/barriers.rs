@@ -742,13 +742,12 @@ impl Read {
                 }
                 let depth_unordered = crate::resource::depth_and_unordered(resource);
                 let host = copy.texture.as_raw();
-                let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, copy)) {
-                    Some(at) => at,
-                    None => {
-                        self.copies.push(copy.clone());
-                        self.copies.len() - 1
-                    }
-                };
+                // A place in `copies` is only the entry's handle to the
+                // host copy it keeps alive: runs of one texture reuse it
+                // (`last`), and another texture takes a new one, with no
+                // search of those before (quadratic in a call's textures).
+                self.copies.push(copy.clone());
+                let at = self.copies.len() - 1;
                 self.last = Some((r.resource, at, host, depth_unordered, twin.clone()));
                 (at, host, depth_unordered, twin.clone())
             }
