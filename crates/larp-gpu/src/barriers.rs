@@ -243,6 +243,35 @@ fn stated_layout(layout: [u32; 2]) -> Option<u32> {
     (layout != [LAYOUT_UNDEFINED, LAYOUT_UNDEFINED]).then_some(layout[1])
 }
 
+/// Subresource ranges `a` and `b` (`[first mip, mips, first slice, slices,
+/// first plane, planes]`) joined into one when `b` carries on from `a` in
+/// mips or in slices and matches it in the rest: exactly the subresources
+/// of the two. None for any other pair, and for a range by subresource
+/// index (no mip count) or with no planes.
+fn adjacent_range(a: [u32; 6], b: [u32; 6]) -> Option<[u32; 6]> {
+    if a[4..] != b[4..] || a[5] == 0 {
+        return None;
+    }
+    let mut joined = a;
+    let mut extended = false;
+    for i in [0, 2] {
+        let (x, n, y, m) = (a[i], a[i + 1], b[i], b[i + 1]);
+        if n == 0 || m == 0 {
+            return None;
+        }
+        if (x, n) == (y, m) {
+            continue;
+        }
+        if extended || x.checked_add(n)? != y {
+            return None;
+        }
+        y.checked_add(m)?;
+        joined[i + 1] = n.checked_add(m)?;
+        extended = true;
+    }
+    extended.then_some(joined)
+}
+
 /// One side of a title texture entry on the host: the layout, access and
 /// sync of the title's `(layout, access, sync)` (the module's notes say why
 /// each). `depth_unordered`: the texture is a depth texture the title also
@@ -576,10 +605,17 @@ pub(crate) struct Read {
     /// borrow.
     textures: Vec<Texture>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
-    /// What each of `textures` says of its texture to the list
-    /// (`crate::host::HostList::stated_all`): its place in `copies`, and
-    /// whether the entry goes to a layout the title writes it in.
-    says: Vec<(usize, bool)>,
+    /// What `textures` say of their textures to the list
+    /// (`crate::host::HostList::stated_all`), in order: the texture's place
+    /// in `copies`, the subresource range, the layout the entries leave it
+    /// in ([`stated_layout`]), and whether one goes to a layout the title
+    /// writes it in. Entries in a row on one texture that leave it in one
+    /// layout, on the same range or on ranges that join into one
+    /// ([`adjacent_range`]: a mip chain taken one mip at a time), are said
+    /// as one: the layouts they leave are the same, and the list takes one
+    /// lookup of its named textures, one reference and, at submission, one
+    /// update of the texture's layouts for them.
+    says: Vec<(usize, [u32; 6], Option<u32>, bool)>,
     /// The entries that take a depth texture with a colour twin into
     /// UNORDERED_ACCESS (true) or out of it: the texture's place in
     /// `copies`, its twin and the entry's subresource range. The twin is
@@ -828,7 +864,21 @@ impl Read {
             sub,
             flags: r.flags,
         });
-        self.says.push((at, written_layout(r.layout[1])));
+        let layout = stated_layout([before.0, after.0]);
+        let written = written_layout(r.layout[1]);
+        if let Some(last) = self.says.last_mut()
+            && last.0 == at
+            && last.2 == layout
+        {
+            // (With no layout stated, the range says nothing.)
+            let joined = if layout.is_none() || last.1 == sub { Some(last.1) } else { adjacent_range(last.1, sub) };
+            if let Some(joined) = joined {
+                last.1 = joined;
+                last.3 |= written;
+                return;
+            }
+        }
+        self.says.push((at, sub, layout, written));
     }
 
     /// Takes out of `textures` the entries that change no layout ([`Read::texture`]) and
@@ -1188,7 +1238,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> Ve
         if !read.textures.is_empty() {
             let copies = &read.copies;
             list.stated_all(
-                read.textures.iter().zip(&read.says).map(|(texture, &(at, says))| (&copies[at], texture.sub, stated_layout(texture.layout), says)),
+                read.says.iter().map(|&(at, sub, layout, written)| (&copies[at], sub, layout, written)),
             );
         }
         read.drop_ordered();
