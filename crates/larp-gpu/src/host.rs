@@ -1751,14 +1751,6 @@ pub(crate) struct HostList {
 /// of the top level, or a build of it, may read under it.
 pub(crate) type Under = std::sync::Arc<[(usize, usize)]>;
 
-/// [`Under`] of `bytes` (card address, length).
-pub(crate) fn under(bytes: impl IntoIterator<Item = (u64, u64)>) -> Under {
-    crate::shadow::joined(
-        bytes.into_iter().filter(|&(_, len)| len > 0).map(|(at, len)| (at as usize, at.saturating_add(len) as usize)).collect(),
-    )
-    .into()
-}
-
 /// What a list's commands do with ray-tracing structure bytes
 /// ([`HostList::structures`]): the card address ranges its builds, updates
 /// and copies write, those its traces and copies read, and the bottom
