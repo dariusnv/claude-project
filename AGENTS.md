@@ -34,6 +34,7 @@ This fork of larp is cut down to one supported setup. Keep it that way unless th
 - Skip what this setup does not need: AMD/Intel paths, 8 GB-card memory-pressure work (unless it also cuts hitches or CPU here), launchers, mouse, locales, photo mode, CI and test harnesses.
 - Fork code is read-only information: never build or run a downloaded fork. Verify each claim of a fork or a review against both trees before porting it.
 - Implementers work in plain clones (`E:\scratch\ft\lane-<x>\experiment`, cargo target `E:\cargo-target\lane-<x>`), one per area, never git worktrees and never two writers in one tree. Only one build runs at a time.
+- Agent roles: read-only fork sweeps run on Gemini Helium (`gemini-helium`, Antigravity; `antigravity_2` when the first account is out of quota), at most two at once, and never edit the repo. Implementation runs on Claude Opus 5.5, with Fable 5.2 kept for the really hard items.
 
 ## Build
 - Toolchain: from `rust-toolchain.toml` (1.98.1, `x86_64-pc-windows-msvc`).
