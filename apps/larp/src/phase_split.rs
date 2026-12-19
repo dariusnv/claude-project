@@ -650,6 +650,45 @@ unsafe fn bind_part(base: usize, part: Part, object: usize) {
                 bind();
             }
         }
+        if part == Part::WaterB && ctx != 0 {
+            scene_colour_uav(base, ctx);
+        }
+    }
+}
+
+/// On the water's second part, at its start: the request that puts the
+/// scene colour in its UAV state, as the title makes it at `0x1259248`
+/// (the view from `0x5425710`, its texture's range, through `0x4DBCE00`
+/// with code `0x105`). Whole, the phase's list has that request last
+/// before marker 0x6D (`0x93D998`, at the end of `0x3276190`); split, it
+/// ends the first part's list, and the sky's dispatch in the second
+/// (`0x1185F13`, `CS_SkyMain` 348e1e8c414c7eca), which writes the scene
+/// colour through a UAV with no request of its own, found it moved to a
+/// render target by the list's first tracked use: tiles of the sky read
+/// back as zero, small black squares flickering in the sky.
+///
+/// # Safety
+/// On the water's second recording thread, at its start, with its
+/// graphics context `ctx`.
+unsafe fn scene_colour_uav(base: usize, ctx: usize) {
+    // SAFETY: the build's getter, view, texture and context fields, as the
+    // title's own request at 0x1259248 reads and passes them.
+    unsafe {
+        let view: extern "system" fn() -> usize = std::mem::transmute(base + 0x0542_5710);
+        let view = view();
+        if view == 0 {
+            return;
+        }
+        let texture = *((view + 8) as *const usize);
+        let limit = *((base + 0x0A94_3AB8) as *const u16);
+        if (*((texture + 0x12) as *const u16)).wrapping_sub(1) >= limit {
+            return;
+        }
+        let mut range = [0u8; 8];
+        std::ptr::copy_nonoverlapping((view + 0x12) as *const u8, range.as_mut_ptr(), 6);
+        *((ctx + 0x121A4) as *mut u8) = 1;
+        let request: extern "system" fn(usize, u8, usize, *const u8, u16) = std::mem::transmute(base + 0x04DB_CE00);
+        request(ctx, 1, texture, range.as_ptr(), 0x105);
     }
 }
 
