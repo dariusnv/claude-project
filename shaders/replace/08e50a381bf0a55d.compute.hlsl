@@ -6011,97 +6011,33 @@ void comp_main()
         _18490 = 65535u;
     }
     uint _18494 = min((((_169 + 352u) >> 5u) << 2u), 2147483584u);
-    uint _18498;
-    uint _18495 = 0u;
-    uint _18497 = 1u;
-    bool _18499;
-    for (;;)
     {
-        _18499 = 0u != _18497;
-        if (_18499)
+        // Each bin's lanes in one match: the lowest adds their count ([WaveSize(32)]: x is the whole wave).
+        uint _18505_lanes = WaveMatch(_18490).x;
+        uint _18507 = countbits(_18505_lanes);
+        if ((65535u != _18490) && (firstbitlow(_18505_lanes) == WaveGetLaneIndex()))
         {
-            uint _18500 = WaveReadLaneFirst(_18490);
-            bool _18501 = 65535u != _18490;
-            bool _18502 = _18500 == _18490;
-            if (!(_18501 ? (!_18502) : true))
-            {
-                bool _18505 = _18501 && _18502;
-                // One ballot of the bin's lanes: its count is their sum ([WaveSize(32)]: x is the whole wave).
-                uint _18505_lanes = WaveActiveBallot(_18505).x;
-                uint _18507 = countbits(_18505_lanes);
-                if (firstbitlow(_18505_lanes) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
-                {
-                    uint _18519 = _18500 * 4u;
-                    uint _18524 = asuint(asfloat(table_lists.Load<uint>((_18494 >> 2u) * 4 + 0)));
-                    uint _18532 = asuint(asfloat(view_shifts.Load<uint>((min((min(_18524, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                    uint _18533 = _18519 + _18532;
-                    uint _18541;
-                    heap_RWByteAddressBuffer(min(_18524, NULL_SLOT)).InterlockedAdd((min(((_18533 < _18532) ? _18519 : _18533), 2147483584u) >> 2u) * 4 + 0, _18507, _18541);
-                }
-            }
-            _18498 = 1u ^ uint(_18502);
-        }
-        else
-        {
-            _18498 = 0u;
-        }
-        uint _18496 = _18495 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _18498).x) != 0u) && (_18496 < 4096u))
-        {
-            _18495 = _18496;
-            _18497 = _18498;
-            continue;
-        }
-        else
-        {
-            break;
+            uint _18519 = _18490 * 4u;
+            uint _18524 = asuint(asfloat(table_lists.Load<uint>((_18494 >> 2u) * 4 + 0)));
+            uint _18532 = asuint(asfloat(view_shifts.Load<uint>((min((min(_18524, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+            uint _18533 = _18519 + _18532;
+            uint _18541;
+            heap_RWByteAddressBuffer(min(_18524, NULL_SLOT)).InterlockedAdd((min(((_18533 < _18532) ? _18519 : _18533), 2147483584u) >> 2u) * 4 + 0, _18507, _18541);
         }
     }
     uint _18555 = min((((_169 + 480u) >> 5u) << 2u), 2147483584u);
-    uint _18559;
-    uint _18556 = 0u;
-    uint _18558 = 1u;
-    bool _18560;
-    for (;;)
     {
-        _18560 = 0u != _18558;
-        if (_18560)
+        // Each bin's lanes in one match: the lowest adds their count ([WaveSize(32)]: x is the whole wave).
+        uint _18566_lanes = WaveMatch(_18489).x;
+        uint _18568 = countbits(_18566_lanes);
+        if ((65535u != _18489) && (firstbitlow(_18566_lanes) == WaveGetLaneIndex()))
         {
-            uint _18561 = WaveReadLaneFirst(_18489);
-            bool _18562 = 65535u != _18489;
-            bool _18563 = _18561 == _18489;
-            if (!(_18562 ? (!_18563) : true))
-            {
-                bool _18566 = _18562 && _18563;
-                // One ballot of the bin's lanes: its count is their sum ([WaveSize(32)]: x is the whole wave).
-                uint _18566_lanes = WaveActiveBallot(_18566).x;
-                uint _18568 = countbits(_18566_lanes);
-                if (firstbitlow(_18566_lanes) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
-                {
-                    uint _18580 = _18561 * 4u;
-                    uint _18585 = asuint(asfloat(table_lists.Load<uint>((_18555 >> 2u) * 4 + 0)));
-                    uint _18593 = asuint(asfloat(view_shifts.Load<uint>((min((min(_18585, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                    uint _18594 = _18580 + _18593;
-                    uint _18602;
-                    heap_RWByteAddressBuffer(min(_18585, NULL_SLOT)).InterlockedAdd((min(((_18594 < _18593) ? _18580 : _18594), 2147483584u) >> 2u) * 4 + 0, _18568, _18602);
-                }
-            }
-            _18559 = 1u ^ uint(_18563);
-        }
-        else
-        {
-            _18559 = 0u;
-        }
-        uint _18557 = _18556 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _18559).x) != 0u) && (_18557 < 4096u))
-        {
-            _18556 = _18557;
-            _18558 = _18559;
-            continue;
-        }
-        else
-        {
-            break;
+            uint _18580 = _18489 * 4u;
+            uint _18585 = asuint(asfloat(table_lists.Load<uint>((_18555 >> 2u) * 4 + 0)));
+            uint _18593 = asuint(asfloat(view_shifts.Load<uint>((min((min(_18585, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+            uint _18594 = _18580 + _18593;
+            uint _18602;
+            heap_RWByteAddressBuffer(min(_18585, NULL_SLOT)).InterlockedAdd((min(((_18594 < _18593) ? _18580 : _18594), 2147483584u) >> 2u) * 4 + 0, _18568, _18602);
         }
     }
 }
