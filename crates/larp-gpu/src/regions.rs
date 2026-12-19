@@ -155,6 +155,7 @@ impl OwnedTable {
 
 #[derive(Clone, Copy)]
 struct OwnedSnapshot {
+    seq: u64,
     pool_count: usize,
     pool_min: usize,
     pool_max: usize,
@@ -215,6 +216,7 @@ impl OwnedFast {
             return None;
         }
         let snap = OwnedSnapshot {
+            seq: s1,
             pool_count: self.pool_count.load(Relaxed),
             pool_min: self.pool_min.load(Relaxed),
             pool_max: self.pool_max.load(Relaxed),
@@ -238,6 +240,28 @@ struct OwnedIndex {
     fast: OwnedFast,
 }
 
+/// The last owned range starting below a query's end, as a thread found it
+/// in the table published as `seq`: `[start, end)`, its owner, and `through`,
+/// the highest query end it was found for or its own end, whichever is
+/// higher. The ranges do not overlap, so it is the last range starting
+/// below any end in `(start, through]`: no other starts in that span. It
+/// answers whether a query is in a range, meets one, or meets a taken one.
+#[derive(Clone, Copy)]
+struct Predecessor {
+    seq: u64,
+    start: usize,
+    end: usize,
+    through: usize,
+    owner: Owner,
+}
+
+thread_local! {
+    /// This thread's last [`Predecessor`] in [`OWNED`]: the next query of
+    /// the same buffer (the same draw's or copy's addresses, asked again and
+    /// again) is answered without the table's lock and search.
+    static LAST_OWNED: std::cell::Cell<Option<Predecessor>> = const { std::cell::Cell::new(None) };
+}
+
 impl OwnedIndex {
     const fn new() -> Self {
         Self {
@@ -254,6 +278,31 @@ impl OwnedIndex {
         self.table.write().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The last range starting below `end` in the table published as
+    /// `seq` ([`Predecessor`]): this thread's last one if it still answers,
+    /// else looked up. None: no range starts below `end`, or the table
+    /// changed since `seq` (the exact lookup answers then).
+    #[inline]
+    fn predecessor(&self, seq: u64, end: usize) -> Option<Predecessor> {
+        LAST_OWNED.with(|last| {
+            if let Some(p) = last.get()
+                && p.seq == seq
+                && p.start < end
+                && end <= p.through
+            {
+                return Some(p);
+            }
+            let table = self.read();
+            if self.fast.seq.load(Relaxed) != seq {
+                return None;
+            }
+            let (&start, &(range_end, owner)) = table.map.range(..end).next_back()?;
+            let p = Predecessor { seq, start, end: range_end, through: end.max(range_end), owner };
+            last.set(Some(p));
+            Some(p)
+        })
+    }
+
     #[inline]
     fn owned(&self, at: usize, len: usize) -> bool {
         let end = at.saturating_add(len.max(1));
@@ -268,6 +317,9 @@ impl OwnedIndex {
             let maybe_taken = snap.taken_count > 1 && snap.taken_min <= at && end <= snap.taken_max;
             if !maybe_pool && !maybe_taken {
                 return false;
+            }
+            if let Some(p) = self.predecessor(snap.seq, end) {
+                return p.start <= at && end <= p.end;
             }
         }
         self.read().map.range(..=at).next_back().is_some_and(|(_, v)| end <= v.0)
@@ -288,6 +340,9 @@ impl OwnedIndex {
             if !maybe_pool && !maybe_taken {
                 return false;
             }
+            if let Some(p) = self.predecessor(snap.seq, end) {
+                return at < p.end;
+            }
         }
         meeting(&self.read().map, at, end).next().is_some()
     }
@@ -302,6 +357,17 @@ impl OwnedIndex {
             if snap.taken_count == 1 {
                 return true;
             }
+            if let Some(p) = self.predecessor(snap.seq, end) {
+                if p.owner == Owner::Taken {
+                    return at < p.end;
+                }
+                // A pool range from at or below `at`: nothing below it
+                // reaches `at`. One starting above `at` may have a taken
+                // range below it that does.
+                if p.start <= at {
+                    return false;
+                }
+            }
         }
         meeting(&self.read().map, at, end).any(|r| r.2 == Owner::Taken)
     }
@@ -315,6 +381,9 @@ impl OwnedIndex {
             }
             if snap.taken_count == 1 {
                 return true;
+            }
+            if let Some(p) = self.predecessor(snap.seq, end) {
+                return p.owner == Owner::Taken && p.start <= at && end <= p.end;
             }
         }
         self.read()
