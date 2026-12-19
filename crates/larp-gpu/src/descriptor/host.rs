@@ -220,33 +220,34 @@ pub(crate) fn is_texture_view(view: &View) -> bool {
     }
 }
 
-/// Bytes per element of a buffer view, as the console's descriptor holds
-/// them for indexed reads (structured: the stride; raw: 1, the index is the
-/// byte; typed: the format's); `None` if `view` is not a buffer view.
-fn view_stride(view: &View) -> Option<u32> {
+/// A buffer view's layout, from one read of its description; `None` if
+/// `view` is not a buffer view:
+///
+/// - bytes per element, as the console's descriptor holds them for indexed
+///   reads (structured: the stride; raw: 1, the index is the byte; typed:
+///   the format's);
+/// - what else the table of strides says of a typed buffer view of an
+///   integer format (`larp_shader::emit::VIEW_INTEGER`, `VIEW_SIGNED`),
+///   OR'ed into the stride; 0 for any other view. (VIctory 4243a96a, by
+///   cool_fox 9a6c829d6.)
+fn buffer_layout(view: &View) -> Option<(u32, u32)> {
+    use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
     let (stride, raw, format) = view_elements(view)?;
-    Some(if stride > 0 {
+    let bytes = if stride > 0 {
         stride
     } else if raw {
         1
     } else {
         crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
-    })
-}
-
-/// What else the table of strides says of a typed buffer view of an integer
-/// format (`larp_shader::emit::VIEW_INTEGER`, `VIEW_SIGNED`), OR'ed into
-/// the stride; 0 for any other view. (VIctory 4243a96a, by cool_fox
-/// 9a6c829d6.)
-fn view_kind(view: &View) -> u32 {
-    use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
-    match view_elements(view) {
+    };
+    let kind = match (stride, raw, format) {
         // R32G32B32A32, R32G32B32, R16G16B16A16, R32G32, R10G10B10A2,
         // R8G8B8A8, R16G16, R32, R8G8, R16, R8: UINT, then SINT.
-        Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
-        Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
+        (0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62) => VIEW_INTEGER,
+        (0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64) => VIEW_INTEGER | VIEW_SIGNED,
         _ => 0,
-    }
+    };
+    Some((bytes, kind))
 }
 
 /// A buffer view's structure stride, whether it is raw, and its format;
@@ -903,11 +904,12 @@ impl HostHeap {
         if self.sampler {
             return (None, 0, false);
         }
-        let stride = view.and_then(view_stride);
+        let layout = view.and_then(buffer_layout);
         // The stride, and in the bits above `VIEW_STRIDE_BITS` whether the
         // view is a typed one of an integer format (its d16 accesses move
         // bits); readers of the stride mask them off.
-        let stride_val = stride_table_word(view, stride);
+        let stride_val = stride_table_word(view, layout);
+        let stride = layout.map(|(bytes, _)| bytes);
         let write_wc = self.strides.is_some()
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
             && self
@@ -1492,10 +1494,10 @@ impl HostHeap {
             // buffers before overwriting with a non-buffer descriptor; publishing
             // writes the descriptor and shift, flushes WC buffers, then writes
             // the non-zero stride or `SLOT_STRIDE_CBV` sentinel.
-            let publishes_stride = view_stride(&view).is_some() || matches!(view, View::Constant(..));
             // (With no new stride to write, the fence orders nothing: the
             // unlock of the making lock drains the buffers.)
             let plan = self.stride_plan(index, Some(&view));
+            let publishes_stride = plan.0.is_some() || matches!(view, View::Constant(..));
             publish_slot_transition(
                 publishes_stride,
                 || self.note_planned(index, plan, tell),
@@ -3575,13 +3577,12 @@ fn publish_slot_transition(
 }
 
 /// Dword written to `t255` (`SLOT_STRIDES`) for a slot holding `view` (whose
-/// buffer element stride, if any, is `stride`): buffer views carry `stride |
-/// view_kind`, constant buffer views carry [`larp_shader::emit::SLOT_STRIDE_CBV`],
+/// [`buffer_layout`] is `layout`): buffer views carry the stride OR'ed with
+/// the kind, constant buffer views carry [`larp_shader::emit::SLOT_STRIDE_CBV`],
 /// and non-buffer / texture / null slots carry `0`.
-fn stride_table_word(view: Option<&View>, stride: Option<u32>) -> u32 {
-    match (stride, view) {
-        (Some(s), Some(v)) => s | view_kind(v),
-        (Some(s), None) => s,
+fn stride_table_word(view: Option<&View>, layout: Option<(u32, u32)>) -> u32 {
+    match (layout, view) {
+        (Some((stride, kind)), _) => stride | kind,
         (None, Some(View::Constant(..))) => larp_shader::emit::SLOT_STRIDE_CBV,
         _ => 0,
     }
