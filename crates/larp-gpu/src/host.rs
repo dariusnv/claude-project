@@ -8186,23 +8186,26 @@ impl Host {
             usize,
             Vec<(ID3D12Resource, u64, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
         )> = Vec::new();
-        let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
+        // The plan's CPU waits by list, taken once: the plan only is read
+        // from here on (`HostList::run_deferred` looks its steps up).
+        let mut waits: Vec<(usize, usize, usize)> = PLANNED.with(|p| {
+            p.borrow().values().filter_map(|v| match v {
+                &Planned::Wait(l, a, b) => Some((l, a, b)),
+                _ => None,
+            }).collect()
+        });
+        waits.sort_unstable_by_key(|w| w.0);
+        let mut waits = waits.as_slice();
         for (i, list) in runs.iter().enumerate() {
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
-            if any_waits {
-                let waits: Vec<(usize, usize)> = PLANNED.with(|p| {
-                    p.borrow().values().filter_map(|v| match v {
-                        &Planned::Wait(l, a, b) if l == i => Some((a, b)),
-                        _ => None,
-                    }).collect()
-                });
-                if !waits.is_empty() {
-                    let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
-                    if met(&line()) {
-                        relay_wait(|line| !met(line));
-                    }
+            let (mine, rest) = waits.split_at(waits.partition_point(|w| w.0 <= i));
+            waits = rest;
+            if !mine.is_empty() {
+                let met = |line: &Line| mine.iter().any(|&(_, a, b)| touches(&line.written, a, b));
+                if met(&line()) {
+                    relay_wait(|line| !met(line));
                 }
             }
             let had_deferred = list.run_deferred(&mut batch);
