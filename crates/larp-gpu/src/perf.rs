@@ -31,6 +31,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
+pub use crate::persecond::{Place, asks_for_place, place};
+
 /// What the layer spends its time on.
 #[derive(Clone, Copy)]
 pub(crate) enum Work {

@@ -22,7 +22,10 @@
 //! frame, on one script thread and only when the title's own code called the
 //! handler; once nothing waits the jump is aimed back.
 //! So while no key has been pressed and no toggle is on, nothing of this
-//! runs but the poll of the five keys with the others (`modules::gameinput`).
+//! runs but the poll of the five keys with the others (`modules::gameinput`)
+//! and, once a second, the player's place read for the frame log's record
+//! (asked by its thread, `larp_gpu::perf::asks_for_place`): the jump aimed
+//! at [`tail`] for one frame, five natives called, the jump aimed back.
 //! While god mode or the ignore toggle is on, they are applied again every
 //! half second, because the title's own scripts set those states back.
 //!
@@ -76,10 +79,14 @@ enum N {
     WaterHeight,
     Exists,
     Dead,
+    ClockHours,
+    ClockMinutes,
+    Speed,
+    Interior,
 }
 
 /// The natives' ids (ViceHook's SDK, `template/SDK/inc/natives.h`).
-const IDS: [u64; 31] = [
+const IDS: [u64; 35] = [
     0x26A8_372B_B81C_7A4F, // GET_PLAYER_INDEX
     0x2DFE_46C8_D8A0_DAA1, // GET_PLAYER_PED
     0x9410_969F_AAAD_A3CB, // GET_ID_OF_THIS_THREAD
@@ -111,6 +118,10 @@ const IDS: [u64; 31] = [
     0x5D9D_3FC0_230C_96F5, // GET_WATER_HEIGHT_NO_WAVES
     0xD1F0_E988_2BD4_2914, // DOES_ENTITY_EXIST
     0x18AF_B445_82A4_E077, // IS_ENTITY_DEAD
+    0x3D4E_6E66_37D3_0DF7, // GET_CLOCK_HOURS
+    0x47DC_2440_B1E9_DDCE, // GET_CLOCK_MINUTES
+    0x5ACC_207E_0494_5AEF, // GET_ENTITY_SPEED
+    0xA89B_909E_4BE8_9767, // GET_INTERIOR_FROM_ENTITY
 ];
 
 /// The handlers' addresses, in the order of [`IDS`], once the hook is ready.
@@ -139,6 +150,9 @@ const WANT_IGNORE: u32 = 2;
 const WANT_REPAIR: u32 = 4;
 const WANT_CLEAR: u32 = 8;
 const WANT_TELEPORT: u32 = 16;
+/// The player's place for the frame log (`larp_gpu::perf::place`), asked
+/// once a second.
+const WANT_PLACE: u32 = 32;
 
 /// The toggles as the keys left them.
 static GOD: AtomicBool = AtomicBool::new(false);
@@ -177,6 +191,12 @@ fn want(work: u32) {
     if !*armed {
         aim(&mut armed, true);
     }
+}
+
+/// Asks the script thread for the player's place, which it gives the frame
+/// log's once-a-second record (`larp_gpu::perf::place`).
+fn ask_place() {
+    want(WANT_PLACE);
 }
 
 /// The keys F1-F5 held at a poll of the keyboard (`modules::gameinput`),
@@ -459,9 +479,14 @@ impl State {
         let player = int(N::PlayerIndex, &[]);
         let ped = entity(call(N::PlayerPed, &[player as u64]));
         if !ped.valid() {
-            // No player yet (loading): asked again next frame.
-            WANT.fetch_or(work, Ordering::AcqRel);
+            // No player yet (loading): asked again next frame; the place
+            // at the next second.
+            WANT.fetch_or(work & !WANT_PLACE, Ordering::AcqRel);
+            self.aim_back_when_done();
             return;
+        }
+        if work & WANT_PLACE != 0 {
+            tell_place(ped);
         }
         if work & WANT_GOD != 0 {
             self.god(ped);
@@ -480,6 +505,11 @@ impl State {
         }
         self.stars_step(ped);
         self.trip_step();
+        self.aim_back_when_done();
+    }
+
+    /// The jump aimed back once nothing is left to do.
+    fn aim_back_when_done(&mut self) {
         let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
         if *armed && self.stars.is_none() && self.trip.is_none() && WANT.load(Ordering::Acquire) == 0 {
             aim(&mut armed, false);
@@ -702,6 +732,23 @@ fn cap(saved: i32) -> i32 {
     if saved > 0 { saved } else { 5 }
 }
 
+/// Where the player is, told the frame log.
+fn tell_place(ped: Entity) {
+    let at = coords(ped);
+    let vehicle = entity(call(N::VehicleUsing, &with(ped, &[0])));
+    let moving = if vehicle.valid() { vehicle } else { ped };
+    larp_gpu::perf::place(larp_gpu::perf::Place {
+        x: at.x,
+        y: at.y,
+        z: at.z,
+        speed: f32::from_bits(call(N::Speed, &moving.0)[0] as u32),
+        vehicle: vehicle.valid(),
+        interior: int(N::Interior, &ped.0) != 0,
+        hour: int(N::ClockHours, &[]) as u8,
+        minute: int(N::ClockMinutes, &[]) as u8,
+    });
+}
+
 /// F3: the vehicle the player is in, repaired and washed (Kerosene's
 /// Instant Repair and Fix Tires).
 fn repair(ped: Entity) {
@@ -770,5 +817,6 @@ unsafe fn ready(c: &larp_game::hooks::Cheats, base: usize, size: usize) -> Resul
     let _ = HANDLERS.set(handlers);
     let _ = IMAGE.set(base..base + size);
     let _ = TAIL.set(Tail { at, on: u64::from_le_bytes(on), off: u64::from_le_bytes(bytes) });
+    larp_gpu::perf::asks_for_place(ask_place);
     Ok(())
 }

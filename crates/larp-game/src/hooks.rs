@@ -2232,6 +2232,13 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x5D9D_3FC0_230C_96F5, 0x4A8_7930, 0x4F), // GET_WATER_HEIGHT_NO_WAVES
             (0xD1F0_E988_2BD4_2914, 0x3C0_7510, 0x4B), // DOES_ENTITY_EXIST
             (0x18AF_B445_82A4_E077, 0x3C0_DDB0, 0x4B), // IS_ENTITY_DEAD
+            // For the frame log's record of the player's place: the handlers
+            // from ViceHook's native table (`data/natives-1794606036.json`),
+            // their cold blocks our own reading of this image.
+            (0x3D4E_6E66_37D3_0DF7, 0x3CD_0E10, 0x3A), // GET_CLOCK_HOURS
+            (0x47DC_2440_B1E9_DDCE, 0x3CD_0E60, 0x3A), // GET_CLOCK_MINUTES
+            (0x5ACC_207E_0494_5AEF, 0x3C0_A900, 0x54), // GET_ENTITY_SPEED
+            (0xA89B_909E_4BE8_9767, 0x3E8_5E00, 0x4A), // GET_INTERIOR_FROM_ENTITY
         ],
     }),    reflections: Some(Reflections {
         shifts: [0x6B4_D780, 0x6B4_D880, 0x6B4_D980, 0x6B4_DA80],
