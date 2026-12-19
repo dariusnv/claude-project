@@ -7,9 +7,14 @@
 //! exchange has stored the value it read plus `d`, so its whole effect on
 //! memory is that of `lock add dword [m], d`, which is as ordered (both are
 //! locked read-modify-writes). What differs is what the loop leaves in its
-//! registers (`r`, `eax`, `n`) and in the flags: a loop is rewritten only
-//! where its code reads none of them before writing it, on every path from
-//! its end (below), and where no branch enters it but at its start.
+//! registers and flags: the value it added to in `eax` and `r`, that plus
+//! `d` in `n` (all three 32-bit writes), and the flags of comparing two
+//! equal values. Where its code reads none of them before writing it, on
+//! every path from its end (below), the loop becomes the locked add; where
+//! it does, the same add that leaves them all as the loop does: `mov eax,
+//! d; lock xadd [m], eax; mov r, eax; lea n, [rax + d]; cmp` as the loop
+//! compares (Bandaid's rage_opt.rs `XaddFull`). Either only where no branch
+//! enters the loop but at its start, and the rewrite fits in its bytes.
 
 use std::collections::HashMap;
 
@@ -40,12 +45,14 @@ const PATHS: u32 = 256;
 
 /// Each such loop of the image at `base` that can be rewritten: its offset
 /// in the image, its bytes, and the bytes in their place (the locked add,
-/// then no-ops). Where only the jump at its end branches to the loop, the
-/// load before it goes too.
+/// or the exchanging add that leaves what the loop leaves, then no-ops).
+/// Where only the jump at its end branches to the loop, the load before it
+/// goes too.
 ///
-/// What is left after a loop must be dead on every path from its end: read
-/// by no instruction before one writes all of it (a 32- or 64-bit write of a
-/// register, any write of a flag), within [`PATH`] instructions on each path.
+/// For the plain locked add, what is left after a loop must be dead on
+/// every path from its end: read by no instruction before one writes all of
+/// it (a 32- or 64-bit write of a register, any write of a flag), within
+/// [`PATH`] instructions on each path.
 /// A call reads no register but its arguments, which a direct call's
 /// callee is followed for (an indirect call keeps them read), and changes
 /// the volatile registers and the flags; a return reads `rax` and must
@@ -151,18 +158,22 @@ pub unsafe fn add_loops(base: usize) -> Vec<(u32, Vec<u8>, Vec<u8>)> {
         }
         for insns in &decoded {
             for k in 2..insns.len().saturating_sub(3) {
-                let Some((start, delta, base_reg)) = add_loop(insns, k, &targets) else {
+                let Some(found) = add_loop(insns, k, &targets) else {
                     continue;
                 };
                 let end = insns[k + 3].next_ip();
-                let lea = &insns[k - 2];
-                let kept = [lea.memory_base(), Register::RAX, lea.op0_register().full_register()];
+                let kept = [found.r, Register::RAX, found.n.full_register()];
                 let mut budget = PATHS;
-                if !dead(base, &layout, end, &kept, FLAGS, PATH, &mut budget, &mut factory) {
+                let add = if dead(base, &layout, end, &kept, FLAGS, PATH, &mut budget, &mut factory) {
+                    lock_add(found.word, found.delta)
+                } else {
+                    xadd(&found)
+                };
+                let start = found.start;
+                let span = (end - start) as usize;
+                if add.len() > span {
                     continue;
                 }
-                let span = (end - start) as usize;
-                let add = lock_add(base_reg, delta);
                 let mut new = vec![0; span];
                 new[..add.len()].copy_from_slice(&add);
                 nops(&mut new[add.len()..]);
@@ -173,11 +184,26 @@ pub unsafe fn add_loops(base: usize) -> Vec<(u32, Vec<u8>, Vec<u8>)> {
     rewrites
 }
 
+/// A loop [`add_loop`] found.
+struct Found {
+    /// Where its rewrite starts: the loop's load, or else the no-ops that
+    /// pad its head, when only its own jump branches to the loop and nothing
+    /// into them; else its `lea`.
+    start: u64,
+    /// The constant it adds.
+    delta: i32,
+    /// The register that addresses the word.
+    word: Register,
+    /// `r` (64-bit) and `n` (32-bit), as the module notes name them.
+    r: Register,
+    n: Register,
+    /// Its `cmp` takes `r` first (else `eax`).
+    r_first: bool,
+}
+
 /// Whether `insns[k]` is the `lock cmpxchg` of such a loop that no branch
-/// enters but at its start: then where its rewrite starts (the loop's load
-/// when only its own jump branches to the loop, else its `lea`), the
-/// constant, and the register that addresses the word.
-fn add_loop(insns: &[Instruction], k: usize, targets: &HashMap<u64, usize>) -> Option<(u64, i32, Register)> {
+/// enters but at its start, and what it is.
+fn add_loop(insns: &[Instruction], k: usize, targets: &HashMap<u64, usize>) -> Option<Found> {
     let [lea, mov, cmpxchg, cmp, back, jne] = &insns[k - 2..k + 4] else { return None };
     let r = lea.memory_base();
     let n = lea.op0_register();
@@ -203,6 +229,7 @@ fn add_loop(insns: &[Instruction], k: usize, targets: &HashMap<u64, usize>) -> O
         && cmpxchg.op1_kind() == OpKind::Register
         && cmpxchg.op1_register() == n
         && ![r, Register::RAX, n.full_register()].contains(&word)
+        && n != Register::EAX
         && r != Register::RAX
         && r != n.full_register()
         && cmp.mnemonic() == Mnemonic::Cmp
@@ -238,8 +265,22 @@ fn add_loop(insns: &[Instruction], k: usize, targets: &HashMap<u64, usize>) -> O
                 && targets.get(&lea.ip()) == Some(&1)
                 && !targets.keys().any(|&t| t > load.ip() && t < lea.ip())
         })
-        .map_or(lea.ip(), |load| load.ip());
-    Some((start, delta, word))
+        .map(|load| load.ip())
+        .or_else(|| {
+            // Else the no-ops that pad the loop's head, on the same terms:
+            // entered only at the first of them.
+            let mut i = k - 2;
+            while i > 0 && insns[i - 1].mnemonic() == Mnemonic::Nop {
+                i -= 1;
+            }
+            let first = insns[i].ip();
+            (i < k - 2
+                && targets.get(&lea.ip()) == Some(&1)
+                && !targets.keys().any(|&t| t > first && t < lea.ip()))
+            .then_some(first)
+        })
+        .unwrap_or(lea.ip());
+    Some(Found { start, delta, word, r, n, r_first: is_r(cmp.op0_register()) })
 }
 
 /// Whether `regs` (full registers) and `flags` are dead at `at` (see
@@ -320,12 +361,49 @@ fn dead(
 
 /// `lock add dword [base], delta`, 7 to 9 bytes.
 fn lock_add(base: Register, delta: i32) -> Vec<u8> {
+    let mut out = locked(&[0x81], base);
+    out.extend(delta.to_le_bytes());
+    out
+}
+
+/// What `found` leaves, from one locked add: `mov eax, d; lock xadd
+/// [word], eax; mov r32, eax; lea n, [rax + d]; cmp` (`r32, eax` or `eax,
+/// r32` as the loop's), 19 to 24 bytes.
+fn xadd(found: &Found) -> Vec<u8> {
+    let (r, n) = (found.r.number() as u8, found.n.number() as u8);
+    let mut out = vec![0xB8];
+    out.extend(found.delta.to_le_bytes());
+    out.extend(locked(&[0x0F, 0xC1], found.word));
+    // mov r32, eax (89 /r, eax in the reg field).
+    if r >= 8 {
+        out.push(0x41);
+    }
+    out.extend([0x89, 0xC0 | (r & 7)]);
+    // lea n, [rax + disp32].
+    if n >= 8 {
+        out.push(0x44);
+    }
+    out.extend([0x8D, 0x80 | (n & 7) << 3]);
+    out.extend(found.delta.to_le_bytes());
+    // cmp r/m32, r32 (39 /r).
+    match (found.r_first, r >= 8) {
+        (true, true) => out.extend([0x41, 0x39, 0xC0 | (r & 7)]),
+        (true, false) => out.extend([0x39, 0xC0 | r]),
+        (false, true) => out.extend([0x44, 0x39, 0xC0 | (r & 7) << 3]),
+        (false, false) => out.extend([0x39, 0xC0 | r << 3]),
+    }
+    out
+}
+
+/// A lock prefix, `op` and its dword operand `[base]`, `eax` (or /0) in the
+/// ModRM byte's reg field.
+fn locked(op: &[u8], base: Register) -> Vec<u8> {
     let number = base.number() as u8;
     let mut out = vec![0xF0];
     if number >= 8 {
         out.push(0x41);
     }
-    out.push(0x81);
+    out.extend(op);
     match number & 7 {
         // [rsp] and [r12] take a SIB byte.
         4 => out.extend([0x04, 0x24]),
@@ -333,7 +411,6 @@ fn lock_add(base: Register, delta: i32) -> Vec<u8> {
         5 => out.extend([0x45, 0x00]),
         low => out.push(low),
     }
-    out.extend(delta.to_le_bytes());
     out
 }
 

@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// Rewrites the title's compare-and-swap loops that add a constant to a
-/// word as one locked add (`larp_loader::add_loops`), each where what the
-/// loop leaves in registers and flags is not read after it. They take and
+/// word as one locked add (`larp_loader::add_loops`): a plain one where what
+/// the loop leaves in registers and flags is not read after it, else an
+/// exchanging one that leaves them as the loop does. They take and
 /// give back the count in the render context's lock word on every
 /// recording thread's draws. Call after `crate::subrender::recording_threads`
 /// and before the title runs.
