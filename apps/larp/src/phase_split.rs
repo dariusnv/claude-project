@@ -237,6 +237,17 @@ pub fn estimate(part: Part) -> Option<(usize, u32)> {
     })
 }
 
+/// The parts that wait, one after the other, for `part`: the lights' second
+/// for the first to be at its end, the fourth for the second to pass its
+/// marker.
+pub fn behind(part: Part) -> &'static [Part] {
+    match part {
+        Part::A1 => &[Part::A2, Part::C],
+        Part::A2 => &[Part::C],
+        _ => &[],
+    }
+}
+
 /// Whether a part cannot start yet: the water's second before its first
 /// has, the lights' fourth before the second is past its marker.
 pub fn waits(part: Part) -> bool {

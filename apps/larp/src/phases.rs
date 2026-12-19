@@ -37,7 +37,9 @@
 //!
 //! The lights' phase and the water's are queued in parts
 //! (`crate::phase_split`, from LarpCity): a part has a time of its own,
-//! and the job's call says which part its thread records.
+//! and the job's call says which part its thread records. The lights' first
+//! and second parts are weighed with the parts that wait on them in a chain,
+//! so the first goes ahead of the frame's other phases.
 
 use std::cell::Cell;
 use std::cmp::Reverse;
@@ -200,8 +202,19 @@ impl Bound {
         }
     }
 
-    /// The time kept for a phase, or its starting time while none is.
+    /// The time kept for a phase, or its starting time while none is. A
+    /// part the lights' later parts wait on in a chain carries their times
+    /// too (`crate::phase_split::behind`): the lights end that much after
+    /// it starts, so the first part goes ahead of every other phase (as in
+    /// LMB #245) and the second, once it can start, ahead of the third.
     fn weight(&self, p: &Phase, part: crate::phase_split::Part) -> u32 {
+        let own = self.own_weight(p, part);
+        crate::phase_split::behind(part).iter().fold(own, |sum, &after| sum + self.own_weight(p, after))
+    }
+
+    /// The time kept for a phase or part alone, or its starting time while
+    /// none is.
+    fn own_weight(&self, p: &Phase, part: crate::phase_split::Part) -> u32 {
         let (key, part_us) = self.timed_as(p, part);
         let measured = duration_slot(key, false).map_or(0, |slot| DURATIONS[slot].load(Ordering::Relaxed));
         if measured > 0 {
