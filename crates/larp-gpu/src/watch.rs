@@ -270,8 +270,12 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let mut found = ask();
     let mut j = journal_write();
     let j = &mut *j;
-    if j.ahead.is_empty() {
-        // `ask_ahead` asked nothing (fewer than two ranges).
+    if j.ahead.is_empty() || j.ahead_asked != j.asked {
+        // `ask_ahead` asked nothing (fewer than two ranges), or another
+        // asking came between ([`written_since`], [`writes`]): what is
+        // asked here is noted under a number newer than that one's, or a
+        // page it reset and its asker then compared by number would look
+        // written before it.
         j.asked += 1;
         j.ahead_asked = j.asked;
     }
@@ -571,6 +575,86 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Written)> {
         HAS_PENDING_GUARD_PAGES.store(false, Ordering::Release);
     }
     Some((now, Written::of(j, first, last)))
+}
+
+/// The parts of `[start, end)` written since asking `since` (a number
+/// [`written_since`] gave for this range before; 0: none) into `spans`, in
+/// order, apart, within the range: the kernel's 4 KiB pages written since
+/// its last reset, and the journal's pages that other askings found
+/// written after `since` (they reset the kernel's). Then this asking's
+/// number, newer than all of them; `None` if the range is not
+/// write-watched. With `since` 0 nothing is put in `spans`: it starts the
+/// watch, and the caller reads the whole range after it.
+///
+/// Always a kernel asking, never the submission's one ([`ask_once`]),
+/// which does not see writes made since. A write after the asking, while
+/// the caller reads, is named by the next one. It costs a microsecond or
+/// two for up to a few MiB (most of it the reset), where reading 1 MiB to
+/// compare costs about 40 (`crate::shadow`'s `changed`).
+pub(crate) fn written_since(start: usize, end: usize, since: u64, spans: &mut Vec<(usize, usize)>) -> Option<u64> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    spans.clear();
+    let (a, b) = (start / KERNEL_PAGE * KERNEL_PAGE, end.next_multiple_of(KERNEL_PAGE));
+    let mut found = ask();
+    let mut count = (b - a) / KERNEL_PAGE;
+    let room = count.max(found.len());
+    found.resize(room, 0);
+    let mut granularity = 0;
+    // SAFETY: the answer buffer holds `count` entries.
+    let failed = unsafe {
+        GetWriteWatch(
+            WRITE_WATCH_FLAG_RESET,
+            a as *const _,
+            b - a,
+            found.as_mut_ptr().cast(),
+            &mut count,
+            &mut granularity,
+        )
+    } != 0;
+    if failed {
+        return None;
+    }
+    let found = &found[..count];
+    let mut j = journal_write();
+    let j = &mut *j;
+    if since != 0 {
+        let pages = j.written.range(start / PAGE..end.div_ceil(PAGE)).filter(|&(_, &w)| w > since);
+        spans.extend(pages.map(|(&p, _)| ((p * PAGE).max(start), ((p + 1) * PAGE).min(end))));
+        spans.extend(found.iter().map(|&at| (at.max(start), (at + KERNEL_PAGE).min(end))));
+    }
+    j.asked += 1;
+    let now = j.asked;
+    if !found.is_empty() {
+        j.changes += 1;
+        let mut last_page = usize::MAX;
+        for &at in found {
+            let page = at / PAGE;
+            if page != last_page {
+                if page / CHUNK != last_page / CHUNK {
+                    j.chunks.insert(page / CHUNK, j.changes);
+                }
+                last_page = page;
+                j.written.insert(page, now);
+            }
+        }
+    }
+    spans.sort_unstable();
+    let mut n = 0;
+    for i in 0..spans.len() {
+        let (from, to) = spans[i];
+        if from >= to {
+            continue;
+        }
+        if n > 0 && from <= spans[n - 1].1 {
+            spans[n - 1].1 = spans[n - 1].1.max(to);
+        } else {
+            spans[n] = (from, to);
+            n += 1;
+        }
+    }
+    spans.truncate(n);
+    Some(now)
 }
 
 /// Dirty pages detected by `guard(...)` while `JOURNAL.write()` is released,
@@ -1277,6 +1361,7 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
 /// blocks are opened and nothing is told yet. [`kernel_wrote`] follows when
 /// the bytes are in.
 pub fn kernel_write_begins(at: usize, len: usize) {
+    crate::bufobj::kernel_writes(at, len);
     drop(write_begins(at, len));
 }
 

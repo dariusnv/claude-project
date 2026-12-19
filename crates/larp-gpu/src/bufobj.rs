@@ -25,12 +25,13 @@
 //! submission; at each close of a write lock on it (`tex_unlock` at entry,
 //! mode other than read), seen opened or not, the parts of it the title
 //! changed since its last upload go up again (`crate::shadow::changed`; the
-//! whole object at the first close): written in place into the copy, which
+//! whole object at the first close; of a large object only the pages the
+//! write watch names are read): written in place into the copy, which
 //! lies in card memory the CPU maps, where no queued upload of it is still
 //! to run and no submission on the card is the first to see its last such
 //! write (`crate::shadow`'s `in_place`), else through the copy queue
-//! ahead of the next submission. Nothing asks the write watch,
-//! refreshes, snapshots or writes back for it. Its range is not the GPU's: title memory stays the
+//! ahead of the next submission. Nothing refreshes, snapshots or writes back
+//! for it. Its range is not the GPU's: title memory stays the
 //! truth, for the title and for the layer's own readers of it. A list
 //! that reads it while a write lock on it is open is noted
 //! (`crate::host::HostList::note_open_use`), and the object's bytes as
@@ -50,7 +51,7 @@
 //! neither title memory nor that mirrored copy.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}, fence};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}, fence};
 use std::sync::{Arc, RwLock};
 
 /// The heap an object of the class lies in.
@@ -86,6 +87,11 @@ pub(crate) struct Object {
     left: AtomicU8,
     /// Write locks open on it now.
     open: AtomicU32,
+    /// The kernel or a storage request wrote into it ([`kernel_writes`]):
+    /// the write watch need not see such a write (a device's fill for an
+    /// unbuffered read), so its closes read it whole (`crate::shadow`'s
+    /// `changed`).
+    filled: AtomicBool,
     /// Its memory is the caller's (the creation's memory field), not
     /// allocated by the creation: its release is seen at `gbuf_release`,
     /// which names it, not at `gbuf_release_parts`.
@@ -107,6 +113,7 @@ impl Object {
             heap,
             left: AtomicU8::new(0),
             open: AtomicU32::new(0),
+            filled: AtomicBool::new(false),
             borrowed,
         })
     }
@@ -114,6 +121,12 @@ impl Object {
     /// Whether it is in the class still.
     pub(crate) fn in_class(&self) -> bool {
         self.left.load(Relaxed) == 0
+    }
+
+    /// Whether the write watch sees every write into it: none of the
+    /// kernel's or a storage request's ([`kernel_writes`]).
+    pub(crate) fn watchable(&self) -> bool {
+        !self.filled.load(Acquire)
     }
 
     /// Whether a write lock on it is open now.
@@ -445,6 +458,16 @@ impl ObjectIndex {
             || (coh.count > 0 && coh.min < end && at < coh.max)
     }
 
+    fn filled(&self, at: usize, len: usize) {
+        let end = at.saturating_add(len);
+        if len == 0 || !self.may_meet(at, end) {
+            return;
+        }
+        for o in meeting(&self.read().map, at, end) {
+            o.filled.store(true, Release);
+        }
+    }
+
     fn insert_replacing(&self, object: &Arc<Object>) -> Vec<Arc<Object>> {
         let mut table = self.write();
         let (stale, changed) = table.insert_replacing(object);
@@ -664,6 +687,13 @@ pub(crate) fn in_one(at: usize, len: usize) -> bool {
 #[inline]
 pub(crate) fn leave_over(at: usize, len: usize, why: Leave) {
     OBJECTS.leave_over(at, len, why);
+}
+
+/// The kernel or a storage request is about to write title memory `[at, at
+/// + len)` (`crate::watch::kernel_write_begins`): the objects there are read
+/// whole at their closes from then on ([`Object::watchable`]).
+pub(crate) fn kernel_writes(at: usize, len: usize) {
+    OBJECTS.filled(at, len);
 }
 
 /// The layer is about to write title memory `[at, at + len)` (a copy-back,

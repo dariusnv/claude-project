@@ -3823,7 +3823,15 @@ struct Last {
     bytes: Option<Vec<u8>>,
     /// The uploads in a row that found most of the object changed.
     whole: u8,
+    /// The write watch's asking at the last upload that read the object
+    /// (`crate::watch::written_since`): only the pages written since are
+    /// read at the next. [`UNWATCHED`]: the object is read whole.
+    asked: u64,
 }
+
+/// [`Last::asked`] of an object read whole at every upload: smaller than
+/// [`WATCH_LEAST`], its memory not write-watched, or the kernel wrote it.
+const UNWATCHED: u64 = u64::MAX;
 
 impl Last {
     /// The bytes are kept no more: the next upload sends the whole object.
@@ -3854,6 +3862,10 @@ const LAST_PARTS: usize = 32;
 /// After this many uploads in a row that found three quarters of an object
 /// changed, its bytes are kept no more: the title rewrites it whole.
 const LAST_WHOLE: u8 = 8;
+/// The smallest buffer object of which only the pages the write watch names
+/// are read ([`changed`]): an asking costs about 1 µs, reading and comparing
+/// 256 KiB about 7.5 on this PC (measured Dec 19, all cores busy).
+const WATCH_LEAST: usize = 256 << 10;
 
 /// What goes up of the copy `shadow` at this upload, `last` being what it
 /// keeps (its upload lock held): the parts of a buffer object the title
@@ -3875,6 +3887,17 @@ const LAST_WHOLE: u8 = 8;
 /// [`LAST_BLOCK`], and takes each block that differs into the bytes kept;
 /// blocks a block apart or less are one part. Nothing changed: no parts,
 /// and nothing goes up.
+///
+/// Of an object of [`WATCH_LEAST`] bytes or more only the pages the write
+/// watch names written since its last reading are read
+/// (`crate::watch::written_since`; Bandaid's BUFOBJ_DIFF_WATCH): reading
+/// was the cost. The asking resets the kernel's marks before any byte is
+/// read, so a page written after the last reading is named, by the kernel
+/// or by the journal of another asking that reset it; a write during the
+/// reading is named by the next. The class is written by the CPU alone;
+/// where the kernel or a storage request writes (the watch need not see a
+/// device's fill) the object is read whole from then on
+/// (`crate::bufobj::Object::watchable`).
 fn changed(shadow: &Shadow, last: &mut Last) -> Option<Vec<(u64, u64)>> {
     let object = shadow.uploaded.as_ref()?;
     if last.whole == LAST_WHOLE || !object.in_class() || !(LAST_LEAST..=LAST_MOST).contains(&shadow.len) {
@@ -3882,11 +3905,23 @@ fn changed(shadow: &Shadow, last: &mut Last) -> Option<Vec<(u64, u64)>> {
         return None;
     }
     let (start, len) = (shadow.start as *const u8, shadow.len as usize);
+    let end = start as usize + len;
+    thread_local! {
+        static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        static SPANS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let watch = len >= WATCH_LEAST && object.watchable();
     let Some(kept) = last.bytes.as_mut() else {
         if LAST_BYTES.fetch_add(len as u64, Ordering::Relaxed) + len as u64 > LAST_ALL {
             LAST_BYTES.fetch_sub(len as u64, Ordering::Relaxed);
             return None;
         }
+        // The watch starts before the bytes are read.
+        last.asked = match watch {
+            true => SPANS.with_borrow_mut(|spans| crate::watch::written_since(start as usize, end, 0, spans)),
+            false => None,
+        }
+        .unwrap_or(UNWATCHED);
         let mut bytes = Vec::new();
         if !crate::host::read_title_into(start, &mut bytes, len) {
             LAST_BYTES.fetch_sub(len as u64, Ordering::Relaxed);
@@ -3895,38 +3930,61 @@ fn changed(shadow: &Shadow, last: &mut Last) -> Option<Vec<(u64, u64)>> {
         last.bytes = Some(bytes);
         return Some(vec![(0, len as u64)]);
     };
-    thread_local! {
-        static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
     let mut parts: Vec<(u64, u64)> = Vec::new();
     let mut differ = 0;
-    let read = READ.with(|read| {
-        let mut read = read.borrow_mut();
-        read.resize(LAST_READ, 0);
-        for at in (0..len).step_by(LAST_READ) {
-            let n = (len - at).min(LAST_READ);
-            let (now, kept) = (&mut read[..n], &mut kept[at..at + n]);
-            if !crate::host::read_title(start.wrapping_add(at), now) {
-                return false;
-            }
-            if now == kept {
-                continue;
-            }
-            for from in (0..n).step_by(LAST_BLOCK) {
-                let to = (from + LAST_BLOCK).min(n);
-                if now[from..to] == kept[from..to] {
-                    continue;
+    let read = SPANS.with_borrow_mut(|spans| {
+        // What is read, as `[from, to)` in the object by whole blocks: the
+        // parts written since the last reading, or the whole object.
+        let asked = match watch && last.asked != UNWATCHED {
+            true => crate::watch::written_since(start as usize, end, last.asked, spans),
+            false => None,
+        };
+        match asked {
+            Some(now) => {
+                last.asked = now;
+                let mut done = 0;
+                for span in spans.iter_mut() {
+                    let from = ((span.0 - start as usize) / LAST_BLOCK * LAST_BLOCK).max(done);
+                    let to = (span.1 - start as usize).next_multiple_of(LAST_BLOCK).min(len).max(from);
+                    *span = (from, to);
+                    done = to;
                 }
-                kept[from..to].copy_from_slice(&now[from..to]);
-                differ += to - from;
-                let (from, to) = ((at + from) as u64, (at + to) as u64);
-                match parts.last_mut() {
-                    Some(part) if from <= part.0 + part.1 + LAST_BLOCK as u64 => part.1 = to - part.0,
-                    _ => parts.push((from, to - from)),
-                }
+            }
+            None => {
+                last.asked = UNWATCHED;
+                spans.clear();
+                spans.push((0, len));
             }
         }
-        true
+        READ.with_borrow_mut(|read| {
+            read.resize(LAST_READ, 0);
+            for &(span_from, span_to) in spans.iter() {
+                for at in (span_from..span_to).step_by(LAST_READ) {
+                    let n = (span_to - at).min(LAST_READ);
+                    let (now, kept) = (&mut read[..n], &mut kept[at..at + n]);
+                    if !crate::host::read_title(start.wrapping_add(at), now) {
+                        return false;
+                    }
+                    if now == kept {
+                        continue;
+                    }
+                    for from in (0..n).step_by(LAST_BLOCK) {
+                        let to = (from + LAST_BLOCK).min(n);
+                        if now[from..to] == kept[from..to] {
+                            continue;
+                        }
+                        kept[from..to].copy_from_slice(&now[from..to]);
+                        differ += to - from;
+                        let (from, to) = ((at + from) as u64, (at + to) as u64);
+                        match parts.last_mut() {
+                            Some(part) if from <= part.0 + part.1 + LAST_BLOCK as u64 => part.1 = to - part.0,
+                            _ => parts.push((from, to - from)),
+                        }
+                    }
+                }
+            }
+            true
+        })
     });
     if !read {
         // A page that cannot be read: the bytes kept are part new, part
