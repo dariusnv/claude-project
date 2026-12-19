@@ -478,7 +478,13 @@ fn write(path: &Path, rows: mpsc::Receiver<Message>) {
         }
         if at >= summed + Duration::from_secs(10) {
             summed = at;
-            println!("perf           {}{}", stretch_line(&std::mem::take(&mut stretch)), seconds.stretch());
+            println!(
+                "perf           {}{}{}{}",
+                stretch_line(&std::mem::take(&mut stretch)),
+                seconds.stretch(),
+                crate::dlss::resets_line(),
+                crate::rr::misses_line()
+            );
             if at >= Duration::from_secs(60 * (minutes + 1)) {
                 minutes = at.as_secs() / 60;
                 println!("perf           {}", session_line(&mut session, &mut session_busy, at));

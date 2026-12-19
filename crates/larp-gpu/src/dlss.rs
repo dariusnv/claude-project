@@ -838,33 +838,25 @@ impl Run {
 /// last frame the next one would otherwise be blended with.
 const HISTORY_KEPT_MS: u64 = 1000;
 
-/// The history resets since the last report, of Super Resolution's features and of Ray
-/// Reconstruction's: the title's passed on, the title's kept through ([`Run`]), after a skipped
-/// dispatch or a feature's first (a new one, or a hand-over between the two), and after
-/// [`HISTORY_KEPT_MS`] without an evaluation. When the last report was made (`crate::host::now_ms`).
+/// The history resets since the frame log's last 10 s line, of Super Resolution's features and
+/// of Ray Reconstruction's: the title's passed on, the title's kept through ([`Run`]), after a
+/// skipped dispatch or a feature's first (a new one, or a hand-over between the two), and after
+/// [`HISTORY_KEPT_MS`] without an evaluation.
 static RESETS: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
-static RESETS_REPORTED_MS: AtomicU64 = AtomicU64::new(0);
-/// Reports are this far apart at least.
-const RESETS_REPORT_MS: u64 = 10_000;
 
-/// Says how often each feature's history was reset and why, at most every [`RESETS_REPORT_MS`]
-/// and only where it was.
-fn report_resets() {
-    let now = crate::host::now_ms();
-    let last = RESETS_REPORTED_MS.load(Relaxed);
-    if now.saturating_sub(last) < RESETS_REPORT_MS || RESETS_REPORTED_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
-        return;
-    }
-    let seconds = if last == 0 { String::from("so far") } else { format!("in the last {} s", now.saturating_sub(last) / 1000) };
-    for (counts, name) in RESETS.iter().zip(["Super Resolution", "Ray Reconstruction"]) {
+/// The frame log's 10 s line's part: how often each feature's history was reset since the
+/// last, and why; empty where it was not.
+pub(crate) fn resets_line() -> String {
+    let mut line = String::new();
+    for (counts, name) in RESETS.iter().zip(["SR", "RR"]) {
         let [passed, kept, first, idle] = counts.each_ref().map(|c| c.swap(0, Relaxed));
         if passed + kept + first + idle > 0 {
-            tracing::info!(
-                "DLSS {name}: history resets {seconds}: {passed} the title asked, {kept} the title asked and kept through, \
-                 {first} at a feature's first or a skipped dispatch, {idle} after a second without an evaluation"
+            line += &format!(
+                "; {name} history resets: {passed} the title asked, {kept} asked and kept through, {first} at a first or skipped dispatch, {idle} after a second idle"
             );
         }
     }
+    line
 }
 
 impl History {
@@ -889,7 +881,6 @@ impl History {
         for (count, happened) in counts.iter().zip([title_reset && !kept, kept, first, idle && !first]) {
             count.fetch_add(u64::from(happened), Relaxed);
         }
-        report_resets();
         (title_reset || own) && !kept
     }
 

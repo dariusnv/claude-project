@@ -303,26 +303,20 @@ enum Miss {
 const MISS_NAMES: [&str; 5] =
     ["camera not read", "camera not the dispatch's", "no G-buffer seen", "G-buffer not drawn again", "G-buffer not readable"];
 
-/// Dispatches without fresh guides since the last report, by [`Miss`], and those the last guides
-/// stood in for; when the last report was made (`crate::host::now_ms`).
+/// Dispatches without fresh guides since the frame log's last 10 s line, by [`Miss`], those the
+/// last guides stood in for, and the hand-overs to Super Resolution.
 static MISSES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static STALE: AtomicU64 = AtomicU64::new(0);
-static REPORTED_MS: AtomicU64 = AtomicU64::new(0);
-/// Reports are this far apart at least.
-const REPORT_MS: u64 = 10_000;
+static HANDED_OVER: AtomicU64 = AtomicU64::new(0);
 
-/// Says how many dispatches had no fresh guides and why, at most every [`REPORT_MS`] and only
-/// where some had none.
-fn report_misses() {
-    let now = crate::host::now_ms();
-    let last = REPORTED_MS.load(Relaxed);
-    if now.saturating_sub(last) < REPORT_MS || REPORTED_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
-        return;
-    }
+/// The frame log's 10 s line's part: how many dispatches had no fresh guides since the last and
+/// why, what stood in for them; empty where all had.
+pub(crate) fn misses_line() -> String {
     let misses = MISSES.each_ref().map(|m| m.swap(0, Relaxed));
     let stale = STALE.swap(0, Relaxed);
+    let handed = HANDED_OVER.swap(0, Relaxed);
     if misses.iter().all(|&m| m == 0) {
-        return;
+        return String::new();
     }
     let why = misses
         .iter()
@@ -331,8 +325,13 @@ fn report_misses() {
         .map(|(m, name)| format!("{m} {name}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let seconds = if last == 0 { String::from("so far") } else { format!("in the last {} s", now.saturating_sub(last) / 1000) };
-    tracing::info!("DLSS Ray Reconstruction: dispatches without fresh guides {seconds}: {why}; the last guides stood in for {stale}");
+    let mut line = format!("; RR dispatches without fresh guides: {why}; the last guides stood in for {stale}");
+    if handed > 0 {
+        let to = held(&FOLLOW).hand_overs;
+        let how_long = if to > HAND_OVERS_MOST { String::from("for the rest of the run") } else { format!("{PAUSE_FRAMES} frames each") };
+        line += &format!(", {handed} handed to SR ({how_long}, {to} so far)");
+    }
+    line
 }
 
 /// The G-buffer for dispatch `d`, noted as read by `list`, and the barriers that take a target
@@ -1067,25 +1066,12 @@ pub(crate) fn ready(list: &HostList, d: &Dispatch) -> Option<Ready> {
     BOUND_AT_DISPATCH.store(BOUND.load(Relaxed), Relaxed);
     let kept = held(&GUIDES).as_ref().is_some_and(|g| g.render == d.render);
     let continuing = d.running && held(&LAST_MATRICES).is_some();
-    let (step, hand_overs, missing) = {
-        let mut follow = held(&FOLLOW);
-        let step = follow.step(found.is_ok(), continuing, kept, now);
-        (step, follow.hand_overs, follow.missing)
-    };
+    let step = held(&FOLLOW).step(found.is_ok(), continuing, kept, now);
     if let Err(miss) = &found {
         MISSES[*miss as usize].fetch_add(1, Relaxed);
         STALE.fetch_add(u64::from(step == Step::Stale), Relaxed);
-        if step == Step::HandOver {
-            let how_long =
-                if hand_overs > HAND_OVERS_MOST { String::from("for the rest of the run") } else { format!("for {PAUSE_FRAMES} frames") };
-            tracing::info!(
-                "DLSS Ray Reconstruction: no fresh guides for {missing} dispatches in a row (the last: {}); DLSS Super Resolution \
-                 answers {how_long} (hand-over {hand_overs})",
-                MISS_NAMES[*miss as usize]
-            );
-        }
+        HANDED_OVER.fetch_add(u64::from(step == Step::HandOver), Relaxed);
     }
-    report_misses();
     let (guides, matrices, spec_motion, before) = match (step, found.ok()) {
         (Step::Fresh, Some((matrices, sources))) => match record(list, &sources, d, &matrices) {
             Ok((guides, matrices, spec_motion, before)) => {
