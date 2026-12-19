@@ -12,7 +12,7 @@
 
 use std::io::Write;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -95,10 +95,25 @@ pub fn flush() {
 /// For whatever ends the process: from now on a line is written by the
 /// thread that logs it, and the queued ones are waited for as [`flush`]
 /// does. Safe to call again, from an exception filter, and after other
-/// threads were ended: it takes no lock and does not use the heap.
+/// threads were ended: but for the first call's [`at_shutdown`] it takes no
+/// lock and does not use the heap.
 pub fn shutdown() {
+    let then = AT_SHUTDOWN.swap(0, SeqCst);
+    if then != 0 {
+        // SAFETY: a `fn()` stored by `at_shutdown`.
+        unsafe { std::mem::transmute::<usize, fn()>(then)() };
+    }
     DIRECT.store(true, SeqCst);
     flush();
+}
+
+/// What [`shutdown`] runs first, once (0: nothing).
+static AT_SHUTDOWN: AtomicUsize = AtomicUsize::new(0);
+
+/// `then` runs at the first [`shutdown`], before the queued lines are
+/// waited for: the frame log's last rows are written there.
+pub fn at_shutdown(then: fn()) {
+    AT_SHUTDOWN.store(then as usize, SeqCst);
 }
 
 /// The writer's thread id (0: none). The exit code that ends the other

@@ -16,8 +16,11 @@
 //! Timers read the time-stamp counter, the cheapest clock, whose ticks are
 //! turned into time at the rate it ran over the frame. A thread keeps its
 //! own sums and adds them to the shared ones at most every [`FLUSH`] ticks,
-//! so a little of one frame's work can fall in the next. A thread of ours
-//! writes the file and the summaries.
+//! so a little of one frame's work can fall in the next. A thread of ours,
+//! below all others, writes the file and the summaries: its numbers with
+//! three decimals at most and no zeros at their end, into a buffer written
+//! out every [`WRITE_EVERY`] and when the process ends ([`end`]), so that
+//! the log takes little of the disk the title streams from.
 
 use std::cell::Cell;
 use std::io::Write;
@@ -189,7 +192,22 @@ struct Row {
     counts: [u64; COUNTED_NAMES.len()],
 }
 
-static LOG: OnceLock<mpsc::Sender<Row>> = OnceLock::new();
+/// What the frame log's thread is sent: a frame's row, or the process's
+/// end, after which it writes what it holds and says so.
+enum Message {
+    Row(Row),
+    End,
+}
+
+static LOG: OnceLock<mpsc::Sender<Message>> = OnceLock::new();
+/// Set by the frame log's thread once it has written everything at the end.
+static ENDED: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+/// How long the end waits for the frame log's thread at most.
+const END_WAIT: Duration = Duration::from_secs(1);
+/// The files' buffer, and how often they are written out at most: few and
+/// large writes while the title streams the city from the same disk.
+const BUFFER: usize = 256 << 10;
+const WRITE_EVERY: Duration = Duration::from_secs(5);
 /// The last frame's end, the process's cycles then and the time-stamp
 /// counter.
 static LAST: Mutex<Option<(Instant, u64, u64)>> = Mutex::new(None);
@@ -205,6 +223,18 @@ pub fn start(dir: &Path) {
         }
         Err(e) => tracing::warn!(error = %e, "frame log: no thread to write it"),
     }
+}
+
+/// The process ends: the frame log's thread writes the rows it holds, and
+/// this waits for it ([`END_WAIT`] at most).
+pub fn end() {
+    let Some(log) = LOG.get() else { return };
+    if log.send(Message::End).is_err() {
+        return;
+    }
+    let (ended, done) = &ENDED;
+    let ended = ended.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = done.wait_timeout_while(ended, END_WAIT, |ended| !*ended);
 }
 
 /// Ends a frame; the present calls it after its own work.
@@ -232,7 +262,7 @@ pub(crate) fn frame() {
             crate::hud::frame(now, sample(&row));
         }
         if let Some(log) = log {
-            let _ = log.send(row);
+            let _ = log.send(Message::Row(row));
         }
     }
 }
@@ -289,7 +319,7 @@ struct Sums {
     counts: [u64; COUNTED_NAMES.len()],
 }
 
-fn write(path: &Path, rows: mpsc::Receiver<Row>) {
+fn write(path: &Path, rows: mpsc::Receiver<Message>) {
     // Keep log formatting and symbol lookup below all title and layer threads.
     // SAFETY: pseudo-handle of the current thread.
     unsafe {
@@ -310,7 +340,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
     let mut passes = crate::gpuprof::Passes::new(path);
     let mut counters = crate::nvperf::Counters::new(path);
     let mut threads = crate::cpuprof::Threads::new(path);
-    let mut out = std::io::BufWriter::new(file);
+    let mut out = std::io::BufWriter::with_capacity(BUFFER, file);
     let layer: Vec<String> = LAYER.iter().map(|(_, name)| format!("{name}_ms")).collect();
     let _ = writeln!(out, "frame,t_s,frame_ms,pace_ms,busy_ms,cpu_ms,{},{}", layer.join(","), COUNTED_NAMES.join(","));
     let mut stretch = Sums::default();
@@ -320,12 +350,28 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
     let (mut flushed, mut summed, mut minutes) = (Instant::now(), Duration::ZERO, 0);
     loop {
         let row = match rows.recv_timeout(Duration::from_secs(1)) {
-            Ok(row) => row,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+            Ok(Message::Row(row)) => row,
+            Ok(Message::End) => {
                 let _ = out.flush();
                 spikes.flush();
                 passes.flush();
                 threads.flush();
+                if let Some(counters) = counters.as_mut() {
+                    counters.flush();
+                }
+                let (ended, done) = &ENDED;
+                *ended.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                done.notify_all();
+                return;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if flushed.elapsed() >= WRITE_EVERY {
+                    let _ = out.flush();
+                    spikes.flush();
+                    passes.flush();
+                    threads.flush();
+                    flushed = Instant::now();
+                }
                 if let Some(counters) = counters.as_mut() {
                     counters.idle();
                 }
@@ -346,9 +392,12 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
         if let Some(counters) = counters.as_mut() {
             counters.row(at.as_secs_f64());
         }
-        let _ = write!(out, "{},{:.3},{frame:.3},{:.3},{busy:.3},{cpu:.3}", session.len() + 1, at.as_secs_f64(), work[Work::Pace as usize]);
+        let _ = write!(out, "{}", session.len() + 1);
+        for v in [at.as_secs_f64(), frame, work[Work::Pace as usize], busy, cpu] {
+            num(&mut out, v);
+        }
         for (w, _) in LAYER {
-            let _ = write!(out, ",{:.3}", work[w as usize]);
+            num(&mut out, work[w as usize]);
         }
         for n in row.counts {
             let _ = write!(out, ",{n}");
@@ -373,7 +422,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
                 println!("perf           {}", session_line(&mut session, &mut session_busy, at));
             }
         }
-        if flushed.elapsed() >= Duration::from_secs(1) {
+        if flushed.elapsed() >= WRITE_EVERY {
             let _ = out.flush();
             spikes.flush();
             passes.flush();
@@ -384,6 +433,27 @@ fn write(path: &Path, rows: mpsc::Receiver<Row>) {
             flushed = Instant::now();
         }
     }
+}
+
+/// `,` and `v` with three decimals at most and none of their zeros at the
+/// end ("16.7", "0"): the file is a tenth smaller than with all three.
+fn num(out: &mut impl Write, v: f64) {
+    let mut text = [0u8; 40];
+    let left = {
+        let mut at = &mut text[..];
+        let _ = write!(at, ",{v:.3}");
+        at.len()
+    };
+    let mut n = text.len() - left;
+    if text[..n].contains(&b'.') {
+        while text[n - 1] == b'0' {
+            n -= 1;
+        }
+        if text[n - 1] == b'.' {
+            n -= 1;
+        }
+    }
+    let _ = out.write_all(if &text[..n] == b",-0" { b",0" } else { &text[..n] });
 }
 
 /// The value at fraction `p` of `sorted`.
