@@ -1299,7 +1299,7 @@ impl HostHeap {
     /// [`HostHeap::mirror_by`], with the record taken for changed
     /// ([`HostHeap::make_from`]'s `again`).
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
-        let _ = self.make_from(index, handle, by, true);
+        let _ = self.make_from(index, handle, by, true, &mut None);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -1329,11 +1329,25 @@ impl HostHeap {
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from(index, handle, by, false)
+        self.make_from(index, handle, by, false, &mut None)
+    }
+
+    /// [`HostHeap::mirror_by`] for the pass over the buffer views shaders
+    /// pick by index ([`By::Pass`]), with the table entry the record names
+    /// from the same read of it, if it names one: a view of a resource
+    /// object, which that resource's release ends (`super::forget`); a view
+    /// its record holds whole is of no resource object. The entry is known
+    /// only when a view is returned.
+    pub(crate) fn mirror_pass(&self, index: u32, handle: u64) -> (Option<View>, Option<u32>) {
+        let mut entry = None;
+        let view = self.make_from(index, handle, By::Pass, false, &mut entry);
+        (view, entry)
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
-    /// whether it is or not ([`HostHeap::remake`]).
+    /// whether it is or not ([`HostHeap::remake`]). `entry` is set to the
+    /// table entry the record names ([`HostHeap::mirror_pass`]) once it is
+    /// read.
     ///
     /// The record is read under the lock over `made` and judged under it
     /// to the end: a making that read it before the lock could make the
@@ -1347,7 +1361,7 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
-    fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+    fn make_from(&self, index: u32, handle: u64, by: By, again: bool, entry: &mut Option<u32>) -> Option<View> {
         let for_draw = matches!(by, By::Draw | By::Pass);
         let tell = by != By::Pass;
         if index >= self.count {
@@ -1357,6 +1371,7 @@ impl HostHeap {
         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = super::read_record::<3>(handle);
+        *entry = (tag == VIEW_TAG && generation >> super::KIND_SHIFT == 0).then_some(i);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();

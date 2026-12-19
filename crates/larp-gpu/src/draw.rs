@@ -4492,17 +4492,11 @@ impl State {
             if skip_stale_taken {
                 return None;
             }
-            let handle = heap_ref.handle(index);
-            let view = handle.and_then(|handle| host_ref.mirror_by(index, handle, crate::descriptor::host::By::Pass));
-            match (&view, handle) {
-                (Some(view), Some(handle)) => crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
-                    let copy = found.map(|((shadow, address, len), _)| {
-                        (shadow.shared(), address, address + len)
-                    });
-                    Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
-                }),
-                _ => None,
-            }
+            let (view, entry) = host_ref.mirror_pass(index, heap_ref.handle(index)?);
+            crate::descriptor::host::buffer_copy_watched(&view?).map(|(found, watch)| {
+                let copy = found.map(|((shadow, address, len), _)| (shadow.shared(), address, address + len));
+                Picked { copy, watch, entry }
+            })
         };
         // On the kept threads only when the slots are many (a heap's first
         // pass, a log overrun): a pass in play looks at a thousand or two,
