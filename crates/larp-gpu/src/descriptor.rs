@@ -324,6 +324,24 @@ pub(crate) fn release_dynamic(runs: &[(usize, u32, u32)]) {
     }
 }
 
+/// [`release_dynamic`] for the views of constants made once
+/// (`HostHeap::constants_once`) a list's state held: title heap, buffer,
+/// byte offset, bytes.
+pub(crate) fn constants_done(held: &[(usize, usize, u64, u32)]) {
+    if held.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(heap, buffer, offset, size) in held {
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.constants_done(buffer, offset, size);
+        }
+    }
+}
+
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;

@@ -154,7 +154,36 @@ pub(crate) struct HostHeap {
     /// write is in the pass that takes it or stays for the next; the title's
     /// threads share no lock at their writes.
     changed: Box<[std::sync::atomic::AtomicU64]>,
+    /// View heaps: the views of constants made once for every list
+    /// ([`HostHeap::constants_once`]).
+    constants: Mutex<ConstantsOnce>,
 }
+
+/// Views of constants in a host buffer that outlives the lists made once
+/// for all of them ([`HostHeap::constants_once`]): by the buffer, byte
+/// offset and room, a pair of dynamic slots (a raw view of the bytes, the
+/// slot keeping the buffer, and a constant buffer view of them behind), the
+/// lists' states that hold it, and the frame it was last asked for in; and
+/// the frame of the last sweep.
+#[derive(Default)]
+struct ConstantsOnce {
+    by: crate::host::FastMap<(usize, u64, u64), ConstantsMade>,
+    swept: u64,
+}
+
+struct ConstantsMade {
+    slot: u32,
+    users: u32,
+    last: u64,
+}
+
+/// The most views [`ConstantsOnce`] keeps (two dynamic slots each, of
+/// [`SINGLES`]: the lists take theirs from the same).
+const CONSTANTS_MOST: usize = 4096;
+/// Frames a view no list holds is kept for a later ask: one older goes at a
+/// sweep, which runs at most once in that many frames, or once a frame
+/// while the views are at their most.
+const CONSTANTS_AGE: u64 = 16;
 
 /// The key in `made` of a slot that shows a view made from its record while
 /// that record names another texture now ([`HostHeap::make_from`]): a key
@@ -449,6 +478,7 @@ impl HostHeap {
             changed: (0..(count as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
+            constants: Default::default(),
         };
         // A sampler heap's slots past the title's keep the plain sampler made
         // above: only the title's are made null.
@@ -1078,6 +1108,60 @@ impl HostHeap {
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         self.raw_view_at(index, buffer, offset, len);
         self.keep_shown(index, buffer);
+    }
+
+    /// The first of two dynamic slots that show `size` bytes of `buffer`
+    /// from byte `offset` (on 256 bytes, with that room in it) as a list's
+    /// single pair for a table's constant view does (a raw view, the slot
+    /// keeping the buffer, and a constant buffer view behind), made once for
+    /// every list that asks while one holds it or for [`CONSTANTS_AGE`]
+    /// frames after: `buffer` must outlive the lists (a host copy's). The
+    /// asking list's state holds it until it is cleared, after its
+    /// submission has run ([`HostHeap::constants_done`]). None with
+    /// [`CONSTANTS_MOST`] views held or no free slots.
+    pub(crate) fn constants_once(&self, buffer: &ID3D12Resource, offset: u64, size: u32) -> Option<u32> {
+        let room = u64::from(size).next_multiple_of(256);
+        let key = (windows::core::Interface::as_raw(buffer) as usize, offset, room);
+        let frame = crate::frame::current();
+        let mut once = self.constants.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(made) = once.by.get_mut(&key) {
+            made.users += 1;
+            made.last = frame;
+            return Some(made.slot);
+        }
+        let full = once.by.len() >= CONSTANTS_MOST;
+        if (full && frame > once.swept) || frame >= once.swept + CONSTANTS_AGE {
+            once.swept = frame;
+            let mut gone = Vec::new();
+            once.by.retain(|_, made| {
+                let keep = made.users != 0 || made.last + CONSTANTS_AGE > frame;
+                if !keep {
+                    gone.push(made.slot);
+                }
+                keep
+            });
+            gone.iter().for_each(|&slot| self.release(slot, 2));
+            if once.by.len() >= CONSTANTS_MOST {
+                return None;
+            }
+        } else if full {
+            return None;
+        }
+        let slot = self.dynamic(2)?;
+        self.raw_at(slot, buffer, offset, room);
+        self.constants_at(slot + 1, buffer, offset, size);
+        once.by.insert(key, ConstantsMade { slot, users: 1, last: frame });
+        Some(slot)
+    }
+
+    /// A list's state that held the view [`HostHeap::constants_once`]
+    /// made of these bytes lets it go: its list has run, or will not.
+    pub(crate) fn constants_done(&self, buffer: usize, offset: u64, size: u32) {
+        let key = (buffer, offset, u64::from(size).next_multiple_of(256));
+        let mut once = self.constants.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(made) = once.by.get_mut(&key) {
+            made.users -= 1;
+        }
     }
 
     /// [`Self::raw_at`] without the slot keeping `buffer`: for a caller that

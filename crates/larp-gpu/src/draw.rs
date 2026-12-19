@@ -259,6 +259,10 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
+    /// The views of constants made once for every list that the list's
+    /// tables name (`HostHeap::constants_once`): title heap, buffer, byte
+    /// offset, bytes; let go with its dynamic slots.
+    constants_held: Vec<(usize, usize, u64, u32)>,
     /// The host resources of the views made at single slots of the list's
     /// own that its tables' lists name (views not staged, unsigned twins):
     /// held until the list has run.
@@ -774,6 +778,7 @@ impl UploadBlocks {
 impl Drop for State {
     fn drop(&mut self) {
         crate::descriptor::release_dynamic(&self.dynamic);
+        crate::descriptor::constants_done(&self.constants_held);
     }
 }
 
@@ -1727,7 +1732,7 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
         let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
         Some(((buffer, offset), to))
     })?;
-    Some(Constants::At(lent(&buffer), offset))
+    Some(Constants::At(lent(&buffer), offset, false))
 }
 
 /// The `len` bytes at piece address `address` (`crate::pieces`), read now
@@ -1775,8 +1780,10 @@ enum Constants {
     /// the view: a raw view is made of them at a slot of the list's own.
     /// The buffer is lent, not counted: the memo's copy, the fed heap's, or
     /// the list's scratch or constants buffer, each alive until the list's
-    /// entry has its slot.
-    At(std::ptr::NonNull<std::ffi::c_void>, u64),
+    /// entry has its slot. True: the buffer is a host copy's, which
+    /// outlives the list (its view is made once for every list,
+    /// `HostHeap::constants_once`).
+    At(std::ptr::NonNull<std::ffi::c_void>, u64, bool),
 }
 
 /// Where a table's constant view of `size` bytes at `address` reads its
@@ -1816,7 +1823,7 @@ fn table_constants(
             && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
         {
             shadow.refresh(list, address, u64::from(size));
-            return Some(Constants::At(lent(&shadow.buffer), offset));
+            return Some(Constants::At(lent(&shadow.buffer), offset, true));
         }
     }
     // Memory whose bytes are in a buffer on the card (what flights' shaders
@@ -1842,9 +1849,9 @@ fn table_constants(
         } else if shadow.room(address) >= u64::from(size).next_multiple_of(256)
             && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
         {
-            return Some(Constants::At(lent(&shadow.buffer), offset));
+            return Some(Constants::At(lent(&shadow.buffer), offset, true));
         }
-        list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(lent(&buffer), at))
+        list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(lent(&buffer), at, false))
     };
     if crate::host::flights_write(address as usize, address as usize + size as usize)
         && let Some(shadow) = memo.find(address, u64::from(size))
@@ -1871,7 +1878,7 @@ fn table_constants(
         return piece_constants(list, address, size);
     }
     let (buffer, offset) = list.table_fill(address as *const u8, size as usize)?;
-    Some(Constants::At(lent(&buffer), offset))
+    Some(Constants::At(lent(&buffer), offset, false))
 }
 
 
@@ -2832,6 +2839,7 @@ impl State {
             host_heaps,
             heap_tables,
             dynamic,
+            constants_held,
             held,
             held_raw,
             live,
@@ -2868,6 +2876,8 @@ impl State {
         // them back here. `tables_done` drains the vec first, so a
         // submitted list's slots are already gone and this is a no-op.
         crate::descriptor::release_dynamic(dynamic.as_slice());
+        crate::descriptor::constants_done(constants_held.as_slice());
+        constants_held.clear();
         *pipeline = 0;
         *cached_pipeline = None;
         *heaps = [0; 2];
@@ -2979,6 +2989,7 @@ impl State {
             host_heaps: _,
             heap_tables: _,
             dynamic,
+            constants_held,
             held,
             held_raw: _,
             live: _,
@@ -3019,6 +3030,7 @@ impl State {
             + retained_vec_payload_bytes(viewports)
             + retained_vec_payload_bytes(scissors)
             + retained_vec_payload_bytes(dynamic)
+            + retained_vec_payload_bytes(constants_held)
             + retained_vec_payload_bytes(held)
             + retained_vec_payload_bytes(&sent.had[0])
             + retained_vec_payload_bytes(&sent.had[1])
@@ -5794,8 +5806,8 @@ impl State {
                 Some(Constants::InHeap(units)) => {
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
-                Some(Constants::At(buffer, offset)) => {
-                    let index = self.const_at_slot(heap_key, host, buffer, offset, size)?;
+                Some(Constants::At(buffer, offset, lasting)) => {
+                    let index = self.const_at_slot(heap_key, host, buffer, offset, size, lasting)?;
                     constants(index)
                 }
                 None => {
@@ -5902,7 +5914,9 @@ impl State {
     }
 
     /// Returns a dynamic raw SRV slot in `heap_key` for `buffer[offset..+256B-aligned(size)]`,
-    /// deduplicating identical bindings across tables within the open command list.
+    /// deduplicating identical bindings across tables within the open command list;
+    /// `lasting`: the buffer outlives the list, and the slots are those every list
+    /// reads (`HostHeap::constants_once`), held by the state until the list has run.
     fn const_at_slot(
         &mut self,
         heap_key: usize,
@@ -5910,6 +5924,7 @@ impl State {
         buffer: std::ptr::NonNull<std::ffi::c_void>,
         offset: u64,
         size: u32,
+        lasting: bool,
     ) -> Option<u32> {
         // (With the room a constant buffer view of them had:
         // each source holds them on 256 bytes.)
@@ -5918,9 +5933,14 @@ impl State {
         if let Some(&cached) = self.const_at_cache.get(&key) {
             return Some(cached);
         }
-        let index = self.single_pair(heap_key, host)?;
         // SAFETY: a buffer lent by `Constants::At`, alive for this call.
         let buffer = unsafe { windows::core::InterfaceRef::<ID3D12Resource>::from_raw(buffer) };
+        if lasting && let Some(index) = host.constants_once(&buffer, offset, size) {
+            self.constants_held.push((heap_key, key.1, offset, size));
+            self.const_at_cache.insert(key, index);
+            return Some(index);
+        }
+        let index = self.single_pair(heap_key, host)?;
         self.raw_view(host, index, &buffer, offset, aligned_size);
         // The same bytes as a constant buffer view, in the slot behind: what
         // rows at fixed offsets are read through.
