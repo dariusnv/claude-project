@@ -333,6 +333,9 @@ pub(crate) struct State {
     memo: Memo,
     /// The entries its lists found, by record ([`EntryCache`]).
     entry_cache: EntryCache,
+    /// The transient tables' lists its builds finished, by their records
+    /// ([`KeptLists`]).
+    kept_lists: KeptLists,
     /// What the host list's vertex buffers and its index buffer were recorded
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
@@ -906,7 +909,9 @@ const _: () = assert!(crate::tablefill::INDEX <= TableSlot::MAX as u32);
 /// memory): only constants the card reads in place are carried, since a
 /// fill is at another point of the list than the fill before. A single
 /// slot of the list's own is taken again for the same record, as at a walk
-/// again. A list no word of which changed keeps its place too.
+/// again. A list no word of which changed keeps its place too. Where the
+/// list before is of other records, a list a build finished for these
+/// records under the same stamp is the list before ([`KeptLists`]).
 #[derive(Default)]
 struct Built {
     /// It holds a list.
@@ -1277,6 +1282,148 @@ impl EntryCache {
             },
         };
         set[way] = CachedEntry { epoch, ..entry };
+    }
+}
+
+/// Sets of [`KeptLists`], two lists each.
+const KEPT_SETS: usize = 128;
+
+/// A transient table's list as a build finished it ([`KeptLists`]): the
+/// layout, the table's size, the counts it stood under, its entries, words
+/// and bytes' slots, the records its entries were found from, and where its
+/// words lie in the host list's scratch memory. `epoch` 0: empty.
+#[derive(Default)]
+struct KeptList {
+    epoch: u32,
+    layout: u64,
+    count: u32,
+    counts: Counts,
+    entries: Vec<u32>,
+    words: Vec<u32>,
+    bytes: Vec<TableSlot>,
+    records: Vec<Option<[u64; 4]>>,
+    chunk: usize,
+    offset: u64,
+}
+
+/// The transient tables' lists a state's builds finished, by the layout and
+/// the records at its entries: the title fills a root slot with a few sets
+/// of records in turn (A, B, A), so a fill's list before at the slot is of
+/// another set, where a list built a few fills ago is of this one. A kept
+/// list is the list before of such a fill ([`State::stand`]): its entries
+/// are carried by the rule that carries the list before's, which holds them
+/// under the same part of the title's list, host list, live serial and view
+/// heap ([`KeptLists::begin`]; anything else empties it) with no staged
+/// slot moved since. A list with a single slot of its own ([`Own::View`],
+/// [`Own::Refused`]) is not kept.
+#[derive(Default)]
+struct KeptLists {
+    at: (u64, u64, u64, usize),
+    epoch: u32,
+    /// Which list of a full set the next one takes.
+    turn: bool,
+    lists: Vec<KeptList>,
+}
+
+impl KeptLists {
+    fn empty(&mut self) {
+        self.at = Default::default();
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+            self.lists.iter_mut().for_each(|l| l.epoch = 0);
+        }
+    }
+
+    /// Before a build: what is kept stands at `at` (the part, the host
+    /// list, the live serial, the view heap).
+    fn begin(&mut self, at: (u64, u64, u64, usize)) {
+        if self.at != at || self.epoch == 0 {
+            self.empty();
+            self.at = at;
+        }
+    }
+
+    /// The set of the lists of `layout` with these records.
+    fn set(layout: u64, records: &[Option<[u64; 4]>]) -> usize {
+        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut h = layout.wrapping_mul(K);
+        for r in records {
+            match r {
+                Some(r) => {
+                    for &w in r {
+                        h = (h ^ w).wrapping_mul(K).rotate_left(29);
+                    }
+                }
+                None => h = (h ^ 1).wrapping_mul(K).rotate_left(29),
+            }
+        }
+        (h >> 40) as usize % KEPT_SETS * 2
+    }
+
+    /// The kept list of `layout`'s fill with `count` slots, the entries
+    /// `entries` and the records `records`, walked with no staged slot
+    /// moved since `moved`.
+    fn find(&self, set: usize, layout: u64, count: u32, moved: u64, entries: &[u32], records: &[Option<[u64; 4]>]) -> Option<&KeptList> {
+        self.lists.get(set..set + 2)?.iter().find(|l| {
+            l.epoch == self.epoch
+                && l.layout == layout
+                && l.count == count
+                && l.counts.moved == moved
+                && entries_shape_match(&l.entries, entries)
+                && l.records[..] == *records
+        })
+    }
+
+    /// Keeps `built`, a transient table's list a build just finished.
+    fn keep(&mut self, set: usize, built: &Built) {
+        if self.lists.is_empty() {
+            self.lists.resize_with(KEPT_SETS * 2, KeptList::default);
+        }
+        let epoch = self.epoch;
+        let ways = &mut self.lists[set..set + 2];
+        let way = match ways.iter().position(|l| l.epoch == epoch && l.layout == built.layout && l.records == built.records) {
+            Some(way) => way,
+            None => match ways.iter().position(|l| l.epoch != epoch) {
+                Some(way) => way,
+                None => {
+                    self.turn = !self.turn;
+                    usize::from(self.turn)
+                }
+            },
+        };
+        let l = &mut ways[way];
+        (l.epoch, l.layout, l.count, l.counts, l.chunk, l.offset) =
+            (epoch, built.layout, built.count, built.counts, built.chunk, built.offset);
+        l.entries.clone_from(&built.entries);
+        l.words.clone_from(&built.words);
+        l.bytes.clone_from(&built.bytes);
+        l.records.clone_from(&built.records);
+    }
+
+    /// Empties it, the room of oversized lists given back.
+    fn reuse(&mut self) {
+        self.empty();
+        for l in &mut self.lists {
+            reuse_built_vec(&mut l.entries);
+            reuse_built_vec(&mut l.words);
+            reuse_built_vec(&mut l.bytes);
+            reuse_built_vec(&mut l.records);
+        }
+    }
+
+    fn estimated_payload_bytes(&self) -> usize {
+        retained_vec_payload_bytes(&self.lists)
+            + self
+                .lists
+                .iter()
+                .map(|l| {
+                    retained_vec_payload_bytes(&l.entries)
+                        + retained_vec_payload_bytes(&l.words)
+                        + retained_vec_payload_bytes(&l.bytes)
+                        + retained_vec_payload_bytes(&l.records)
+                })
+                .sum::<usize>()
     }
 }
 
@@ -2705,6 +2852,7 @@ impl State {
             scratch,
             memo,
             entry_cache,
+            kept_lists,
             input_vertex,
             input_index,
             input_copies,
@@ -2781,6 +2929,7 @@ impl State {
         scratch.clear();
         memo.clear();
         entry_cache.empty();
+        kept_lists.reuse();
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
@@ -2846,6 +2995,7 @@ impl State {
             scratch,
             memo,
             entry_cache,
+            kept_lists,
             input_vertex: _,
             input_index: _,
             input_copies,
@@ -2882,6 +3032,7 @@ impl State {
             + retained_map_payload_bytes(list_views)
             + retained_vec_payload_bytes(&upload_blocks.blocks)
             + retained_vec_payload_bytes(&entry_cache.slots)
+            + kept_lists.estimated_payload_bytes()
             + retained_vec_payload_bytes(&scratch.values)
             + retained_vec_payload_bytes(&scratch.addresses)
             + retained_vec_payload_bytes(&scratch.constants)
@@ -5053,9 +5204,11 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
-            let from_before = from_before
+            let mut from_before = from_before
                 && count == built.count
                 && entries_shape_match(&built.entries, &built.before);
+            // The set of the kept lists of this fill's records ([`KeptLists`]).
+            let mut kept_set = None;
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -5065,7 +5218,27 @@ impl State {
                 // (vodka #664): another keeps no records.
                 built.records.clear();
                 if layout != 0 {
-                    built.records.resize(built.entries.len(), None);
+                    // The records as filled now: where a list of them was
+                    // kept, it is the list before, which it would have
+                    // been had no other fill come between.
+                    built.records.extend(built.entries.iter().map(|&e| {
+                        let k = e & tablefill::INDEX;
+                        // SAFETY: an entry of the table in the view heap, 32 bytes.
+                        title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() })
+                    }));
+                    self.kept_lists.begin((self.part, list.id(), self.live.serial(), heap_key));
+                    let set = KeptLists::set(layout, &built.records);
+                    kept_set = Some(set);
+                    if let Some(kept) = self.kept_lists.find(set, layout, count, now.moved, &built.entries, &built.records) {
+                        built.before.clone_from(&kept.entries);
+                        built.before_bytes.clone_from(&kept.bytes);
+                        built.words.clone_from(&kept.words);
+                        for (i, &e) in kept.entries.iter().enumerate() {
+                            built.at[(e & tablefill::INDEX) as usize] = i as u16 + 1;
+                        }
+                        (built.counts, built.chunk, built.offset) = (kept.counts, kept.chunk, kept.offset);
+                        from_before = true;
+                    }
                 }
             }
             // What lasted until a count that moved is owed again by a
@@ -5075,6 +5248,8 @@ impl State {
             // Whether a word is another than the list before had there (the
             // draws recorded before read that list where it lies).
             let mut changed = !from_before;
+            // Whether an entry was found anew (not carried).
+            let mut anew = !from_before;
             let mut next_bytes = 0;
             built.found.clear();
             if from_before {
@@ -5123,6 +5298,7 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
+                anew = true;
                 // Found before in this list from the same record, by this
                 // table or another ([`EntryCache`]).
                 let class = (e >> tablefill::CLASS_SHIFT & 3) as u8;
@@ -5164,6 +5340,16 @@ impl State {
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
             (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+            // Kept for a later fill of these records ([`KeptLists`]): a list
+            // all carried is the list before, kept already.
+            if layout != 0
+                && anew
+                && built.entries.iter().all(|&e| !matches!(Own::of(e), Own::View | Own::Refused))
+            {
+                self.kept_lists.begin((self.part, list.id(), self.live.serial(), heap_key));
+                let set = kept_set.unwrap_or_else(|| KeptLists::set(layout, &built.records));
+                self.kept_lists.keep(set, built);
+            }
             if !from_before {
                 return Some(());
             }
