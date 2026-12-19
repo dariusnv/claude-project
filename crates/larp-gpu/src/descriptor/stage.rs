@@ -846,6 +846,14 @@ pub(crate) fn changed(start: u64, end: u64) {
 /// kept by address let go as idle ([`sweep`]) ends uncounted: a slot a live
 /// list named shows the same view until the list ends ([`Live`]), and
 /// nothing met it, so the list's word for it stands.
+///
+/// An entry's kept view ([`Quick::of_entry`]) never ends uncounted: its key
+/// is cleared or replaced first, that is counted, and only then does the
+/// view wait ([`retire`]). So a list that was live before it read the count
+/// and reads the count another list's [`quick`] stood under has a serial at
+/// or below the stamp of any ending since: it may name the slot that
+/// `quick` gave with no look of its own (`crate::draw`'s `FrameSlots`). Not
+/// so a set's slot or a view kept by address, which end uncounted.
 static MOVED: AtomicU64 = AtomicU64::new(0);
 
 fn moved_now() {
@@ -1328,6 +1336,15 @@ pub(crate) struct Quick {
     pub(crate) index: u32,
     pub(crate) texture: bool,
     carried: Option<Carried>,
+}
+
+impl Quick {
+    /// Whether the slot is a kept view's, found by its entry's key
+    /// ([`TABLE`], [`PLACED_TABLE`]), not one the record carries of a set: a
+    /// view that ends only counted ([`MOVED`]).
+    pub(crate) fn of_entry(&self) -> bool {
+        self.carried.is_none()
+    }
 }
 
 /// The slot of the view record `r` names, if a kept view of the table

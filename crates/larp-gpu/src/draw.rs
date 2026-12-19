@@ -1180,6 +1180,27 @@ struct Entry {
     own: Own,
 }
 
+/// A hash of a record's 32 bytes and a class ([`EntryCache`],
+/// [`FrameSlots`]).
+#[inline]
+fn record_hash(record: &[u64; 4], class: u8) -> usize {
+    use std::arch::x86_64::{_mm_aesenc_si128, _mm_cvtsi128_si64, _mm_loadu_si128, _mm_set_epi64x};
+    const _: () = assert!(cfg!(target_feature = "aes"));
+    // SAFETY: `record` is 32 bytes (`[u64; 4]`), so two 16-byte unaligned loads stay in bounds.
+    unsafe {
+        let r0 = _mm_loadu_si128(record.as_ptr().cast());
+        let r1 = _mm_loadu_si128(record.as_ptr().add(2).cast());
+        let c = _mm_set_epi64x(0x9E37_79B9_7F4A_7C15u64 as i64, u64::from(class) as i64);
+        let k = _mm_set_epi64x(0xBF58_476D_1CE4_E5B9u64 as i64, 0x94D0_49BB_1331_11EBu64 as i64);
+        // Mix both 16-byte halves in parallel so every byte of `record[0..4]`
+        // and `class` undergoes >= 2 full AES rounds before extracting byte 0.
+        let s0 = _mm_aesenc_si128(r0, c);
+        let s1 = _mm_aesenc_si128(r1, k);
+        let m = _mm_aesenc_si128(s0, s1);
+        _mm_cvtsi128_si64(_mm_aesenc_si128(m, c)) as usize
+    }
+}
+
 /// Sets of an [`EntryCache`], two entries each.
 const ENTRY_SETS: usize = 256;
 
@@ -1244,23 +1265,8 @@ impl EntryCache {
 
     #[inline]
     fn set(record: &[u64; 4], class: u8) -> usize {
-        use std::arch::x86_64::{_mm_aesenc_si128, _mm_cvtsi128_si64, _mm_loadu_si128, _mm_set_epi64x};
-        const _: () = assert!(cfg!(target_feature = "aes"));
         const _: () = assert!(ENTRY_SETS.is_power_of_two());
-        // SAFETY: `record` is 32 bytes (`[u64; 4]`), so two 16-byte unaligned loads stay in bounds.
-        let h = unsafe {
-            let r0 = _mm_loadu_si128(record.as_ptr().cast());
-            let r1 = _mm_loadu_si128(record.as_ptr().add(2).cast());
-            let c = _mm_set_epi64x(0x9E37_79B9_7F4A_7C15u64 as i64, u64::from(class) as i64);
-            let k = _mm_set_epi64x(0xBF58_476D_1CE4_E5B9u64 as i64, 0x94D0_49BB_1331_11EBu64 as i64);
-            // Mix both 16-byte halves in parallel so every byte of `record[0..4]`
-            // and `class` undergoes >= 2 full AES rounds before extracting byte 0.
-            let s0 = _mm_aesenc_si128(r0, c);
-            let s1 = _mm_aesenc_si128(r1, k);
-            let m = _mm_aesenc_si128(s0, s1);
-            _mm_cvtsi128_si64(_mm_aesenc_si128(m, c)) as usize
-        };
-        (h & (ENTRY_SETS - 1)) * 2
+        (record_hash(record, class) & (ENTRY_SETS - 1)) * 2
     }
 
     fn get(&self, record: &[u64; 4], class: u8) -> Option<CachedEntry> {
@@ -1288,6 +1294,116 @@ impl EntryCache {
         };
         set[way] = CachedEntry { epoch, ..entry };
     }
+}
+
+/// Sets of a thread's [`FrameSlots`], two records each.
+const FRAME_SETS: usize = 1024;
+
+/// A record of [`FrameSlots`]: its words ([`record_words`]), the heap slot
+/// of its kept view and whether that views a texture, as
+/// `crate::descriptor::stage::quick` gave them. `epoch` 0: empty.
+#[derive(Clone, Copy, Default)]
+struct FrameSlot {
+    record: [u64; 4],
+    epoch: u32,
+    index: u32,
+    texture: bool,
+}
+
+/// The staged slots the lists a thread records found for their records
+/// (bandaid@c42c70b `persistent_placed`, a table's words kept from list to
+/// list, in our form: by the record, for the tables of every kind). A list's
+/// [`EntryCache`] begins empty, so every list paid a look for each record
+/// of each table it built (the slot's entry, its kept view, the mark of
+/// its use), read by a stage or not, and a frame's lists build the same
+/// tables. A list that finds a record here names the slot with no look: the
+/// work of making the view's memory readable is owed until a stage of the
+/// list reads the entry ([`State::list_entry`]).
+///
+/// Only the slot of an entry's kept view is kept (`stage::Quick::of_entry`),
+/// and it stands under `at`: the view heap, `stage::moved` and the frame,
+/// each read by a live state before the look that put the slot here and
+/// before a slot is taken from here. Such a view ends only after `moved`
+/// counted it, so a state that was live when it read the same count may
+/// name its slot (`stage::MOVED`); the slot of a set of views of per-frame
+/// memory and a view kept by address end uncounted and are found by each
+/// list's own look. The frame: a look marks the view used, and one never
+/// looked at again would go as idle while lists name it.
+struct FrameSlots {
+    at: (usize, u64, u64),
+    epoch: u32,
+    /// Which record of a full set the next one takes.
+    turn: bool,
+    slots: Vec<FrameSlot>,
+}
+
+thread_local! {
+    static FRAME_SLOTS: std::cell::RefCell<FrameSlots> = const {
+        std::cell::RefCell::new(FrameSlots { at: (0, 0, 0), epoch: 0, turn: false, slots: Vec::new() })
+    };
+}
+
+impl FrameSlots {
+    /// What it holds stands at `at`: under anything else it is emptied.
+    fn begin(&mut self, at: (usize, u64, u64)) {
+        if self.at != at || self.epoch == 0 {
+            self.at = at;
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                self.epoch = 1;
+                self.slots.iter_mut().for_each(|s| s.epoch = 0);
+            }
+        }
+    }
+
+    #[inline]
+    fn set(record: &[u64; 4]) -> usize {
+        const _: () = assert!(FRAME_SETS.is_power_of_two());
+        (record_hash(record, 0) & (FRAME_SETS - 1)) * 2
+    }
+
+    /// The slot kept for `record` under `at`, and whether its view is of a
+    /// texture.
+    fn get(&mut self, at: (usize, u64, u64), record: &[u64; 4]) -> Option<(u32, bool)> {
+        self.begin(at);
+        let i = Self::set(record);
+        let epoch = self.epoch;
+        let found = self.slots.get(i..i + 2)?.iter().find(|s| s.epoch == epoch && s.record == *record)?;
+        Some((found.index, found.texture))
+    }
+
+    /// `record`'s slot is `index` under `at`.
+    fn put(&mut self, at: (usize, u64, u64), record: [u64; 4], index: u32, texture: bool) {
+        self.begin(at);
+        if self.slots.is_empty() {
+            self.slots.resize(FRAME_SETS * 2, FrameSlot::default());
+        }
+        let i = Self::set(&record);
+        let epoch = self.epoch;
+        let set = &mut self.slots[i..i + 2];
+        let way = match set.iter().position(|s| s.epoch == epoch && s.record == record) {
+            Some(way) => way,
+            None => match set.iter().position(|s| s.epoch != epoch) {
+                Some(way) => way,
+                None => {
+                    self.turn = !self.turn;
+                    usize::from(self.turn)
+                }
+            },
+        };
+        set[way] = FrameSlot { record, epoch, index, texture };
+    }
+}
+
+/// A staged record's words as one key ([`FrameSlots`]).
+fn record_words(r: &crate::descriptor::Record) -> [u64; 4] {
+    let [a, b, c, d, e] = r.carried;
+    [
+        u64::from(r.i) | u64::from(r.generation) << 32,
+        u64::from(a) | u64::from(b) << 32,
+        u64::from(c) | u64::from(d) << 32,
+        u64::from(e),
+    ]
 }
 
 /// Sets of [`KeptLists`], two lists each.
@@ -5705,7 +5821,9 @@ impl State {
     /// work: its record's slot is found with one load
     /// (`crate::descriptor::stage::quick`). Otherwise the view is taken
     /// (found, or made now; nothing is held for it, [`State::live`]) and
-    /// made readable.
+    /// made readable. A slot another list of the thread found this frame
+    /// ([`FrameSlots`]) is known with no load, and where the stage does not
+    /// read the entry it is named with no look, its work owed.
     #[allow(clippy::too_many_arguments)]
     fn list_entry(
         &mut self,
@@ -5727,18 +5845,52 @@ impl State {
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         };
         let record = slot.staged();
-        let quick = if staged_here.is_some() && let Some(r) = &record { stage::quick(r) } else { None };
-        // Named by the list already, with nothing left to make readable (or
-        // nothing to make readable now: the stage does not read it).
-        if let Some(q) = quick
+        // The record's words and what the thread's slots stand under
+        // ([`FrameSlots`]), read before any look for the record's slot: the
+        // state is live (`stage_lists`).
+        let under = record
+            .as_ref()
+            .filter(|_| staged_here.is_some())
+            .map(|r| (record_words(r), (heap_key, stage::moved(), crate::frame::current())));
+        // The slot a list of the thread found for the record under these
+        // counts, else what one load gives.
+        let known = under.as_ref().and_then(|(words, at)| FRAME_SLOTS.with_borrow_mut(|s| s.get(*at, words)));
+        let quick = match &record {
+            Some(r) if known.is_none() && staged_here.is_some() => stage::quick(r),
+            _ => None,
+        };
+        // An entry's slot found by a look of this list's: kept for the
+        // thread's later lists.
+        let keep = |index: u32, texture: bool| {
+            if let Some(q) = &quick
+                && q.of_entry()
+                && q.index == index
+                && let Some((words, at)) = under
+            {
+                FRAME_SLOTS.with_borrow_mut(|s| s.put(at, words, index, texture));
+            }
+        };
+        if let Some((index, texture)) = known.or(quick.map(|q| (q.index, q.texture)))
             && let Some((base, slots)) = staged_here
-            && let Some(n) = stage::numbered_in(base, slots, q.index)
-            && self.seen.named.test(n)
+            && let Some(n) = stage::numbered_in(base, slots, index)
         {
-            let ready = self.seen.ready(list, n, kind, q.texture);
-            if ready.is_some() || !read {
-                let lasts = ready.unwrap_or(Lasts::Counts);
-                return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
+            if self.seen.named.test(n) {
+                // Named by the list already, with nothing left to make
+                // readable (or nothing to make readable now: the stage does
+                // not read it).
+                let ready = self.seen.ready(list, n, kind, texture);
+                if ready.is_some() || !read {
+                    keep(index, texture);
+                    let lasts = ready.unwrap_or(Lasts::Counts);
+                    return Some(Entry { word: index, owed: ready.is_none(), lasts, own: Own::None });
+                }
+            } else if known.is_some() && !read {
+                // Named now, with no look: the slot stands for this list as
+                // for the one that found it ([`FrameSlots`]), and no bit of
+                // the list's says its view is ready (none is set before the
+                // slot is named).
+                self.seen.named.set(n);
+                return Some(Entry { word: index, owed: true, lasts: Lasts::Counts, own: Own::None });
             }
         }
         // What follows a view's slot: its memory made readable if the stage
@@ -5760,6 +5912,7 @@ impl State {
                         }
                     }
                     let texture = taken.is_texture();
+                    keep(index, texture);
                     let first = n.and_then(|n| self.seen.ready(list, n, kind, texture));
                     let mut made = false;
                     if first.is_none()
