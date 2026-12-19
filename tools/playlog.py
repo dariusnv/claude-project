@@ -11,7 +11,8 @@ the frame log it reads, where they are there:
   python -I tools/playlog.py <session> [--worst N] [--stretch S]
 
 Prints the session line, then per minute: frame rate, 1% low, the frames over 33 ms, the share of frames the card
-held back (gpu_lag_ms of 1 ms or more), the card's and the processor's time per frame, the layer's time, the
+held back (gpu_lag_ms of 1 ms or more), the card's frame-to-frame time (its busy time only when it held frames
+back) and the processor's time per frame, the layer's time, the
 pipelines waited for and shaders translated, then from the record the player's place and speed, the most card
 memory in use, what streamed in and whose processor time it was. Each minute and stretch says what limited it (the card,
 the frame-rate cap, or whose processor time) and what its frames over 33 ms waited on (pipelines, the card,

@@ -38,7 +38,7 @@ Beside it, `perf-<date>-<time>.spikes.txt` holds a block for each late frame (lo
 | `translate_ms` | Translating shaders that were not in the cache. |
 | `wait_ms` | A submission or the present waiting for the card: for work sent ahead to finish, or for a submission that is waited for. Not counted in `submit_ms` or `present_ms`. |
 | `draws` … `translations` | Counts in the frame: draws (mesh dispatches among them), dispatches, indirect executions, lists closed, submissions, pipeline waits, shader translations. |
-| `gpu_ms` | The card's time for the frame: from the end of the previous frame's present list to the end of this one's, measured on the card. Empty for the first frame after a gap and for frames the card's clock could not be read for. |
+| `gpu_ms` | The card's time for the frame: from the end of the previous frame's present list to the end of this one's, measured on the card. Under the frame-rate cap the card idles between frames, so this is the frame's interval on the card, not how long it was busy; `gpu_lag_ms` says whether the card was the limit. Empty for the first frame after a gap and for frames the card's clock could not be read for. |
 | `gpu_lag_ms` | How long the present list waited on the card after it was sent, before the card started it. 1 ms or more means the card held the frame back (card-bound); near 0 means the card waited on the processor. |
 
 The `_ms` columns from `draw_ms` to `wait_ms` are larp's own time, summed over all the threads that did it (so they can add up to more than `frame_ms`), each without the time of the others inside it. A thread passes on its sums every few milliseconds, so a little of one frame's work can show in the next. Numbers are written without trailing zeros (`16.7`, `0`).
