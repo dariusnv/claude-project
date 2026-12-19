@@ -16,7 +16,10 @@
 //! and each other one, in the order the title gives them, blended over what
 //! is there by its alpha. The blend takes the plane's colours as already
 //! weighted by its alpha (one, one minus alpha): that is what blending
-//! interface elements into a cleared target leaves in it.
+//! interface elements into a cleared target leaves in it. A base plane with
+//! one interface plane over it, on a back buffer of 8 or 10 bits a channel,
+//! is drawn in one draw that does the blend's arithmetic itself
+//! ([`record_composite`]).
 //!
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture.
@@ -77,16 +80,51 @@ float4 fetch(Texture2D<float4> t, float2 uv) {
 float4 texel(Corner c) : SV_Target {
     return fetch(plane, c.uv);
 }
+// The picture and one interface plane over it in one draw (`record_composite`),
+// as the two would leave the target: the picture as it lands in it (each
+// texel read as it is where the picture has the target's size, as a copy
+// gives it; otherwise stretched and rounded to the target's levels, as the
+// draw of it writes it), and the interface blended over it by the plain
+// draw's blend (one, one minus alpha) after the clamp a blend makes of a
+// colour for a target of these formats.
+Texture2D<float4> interface_plane : register(t1);
+float4 composite(Corner c, float4 levels) {
+    uint w, h;
+    plane.GetDimensions(w, h);
+    uint2 target = uint2(round(1.0 / abs(float2(ddx(c.uv.x), ddy(c.uv.y)))));
+    float4 picture = all(target == uint2(w, h)) ? plane.Load(int3(int2(c.at.xy), 0)) : fetch(plane, c.uv);
+    picture = round(saturate(picture) * levels) / levels;
+    float4 ui = saturate(fetch(interface_plane, c.uv));
+    return ui + picture * (1.0 - ui.a);
+}
+float4 composite8(Corner c) : SV_Target {
+    return composite(c, 255.0);
+}
+float4 composite10(Corner c) : SV_Target {
+    return composite(c, float4(1023.0, 1023.0, 1023.0, 3.0));
+}
 "#;
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
 /// its list has run, and a present records one for each plane it draws.
+/// The heap has one more, so that the composite's second view after the
+/// ring's last is in it (every table is two views; a draw of one plane
+/// reads only the first).
 const VIEWS: u32 = 64;
 
+/// What a pipeline draws: one plane in place of the target, one blended
+/// over it, or the picture and an interface plane over it in one draw.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Plane,
+    Over,
+    Composite,
+}
+
 /// What the planes are drawn with: the heap of their views, the root
-/// signature, and a pipeline for each back buffer format, blending or not
+/// signature, and a pipeline for each back buffer format and kind of draw
 /// (`None`: the host refused), made from the vertex and pixel shader
-/// compiled once for all of them.
+/// compiled once for all of them (the composite's per format).
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -94,7 +132,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    made: Mutex<Vec<(i32, Kind, Option<ID3D12PipelineState>)>>,
     shaders: OnceLock<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -120,7 +158,7 @@ impl Pass {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 1,
+            NumDescriptors: 2,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -162,7 +200,7 @@ impl Pass {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
-                NumDescriptors: VIEWS,
+                NumDescriptors: VIEWS + 1,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
@@ -179,27 +217,26 @@ impl Pass {
         }
     }
 
-    /// The pipeline that draws into a target of `format`, blending over it
-    /// (`blend`) or not.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
+    /// The pipeline that draws `kind` into a target of `format`.
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, kind: Kind) -> Option<ID3D12PipelineState> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
+        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, kind)) {
             return pipeline.clone();
         }
-        let pipeline = match self.make(device, format, blend) {
+        let pipeline = match self.make(device, format, kind) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
-                tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
+                tracing::warn!(error = %e, format = format.0, "present planes: no pipeline to draw one, it is not shown");
                 None
             }
         };
-        made.push((format.0, blend, pipeline.clone()));
+        made.push((format.0, kind, pipeline.clone()));
         pipeline
     }
 
     /// Called under `made`'s lock, so the shaders are compiled once (again
     /// at the next make if that failed).
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, kind: Kind) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let (vs, ps) = match self.shaders.get() {
             Some(shaders) => shaders,
@@ -209,10 +246,19 @@ impl Pass {
                 self.shaders.get_or_init(|| (vs, ps))
             }
         };
+        let composite;
+        let ps = match kind {
+            Kind::Composite => {
+                let entry = if format == DXGI_FORMAT_R10G10B10A2_UNORM { s!("composite10") } else { s!("composite8") };
+                composite = crate::host::compile(SOURCE, entry, s!("ps_5_1"))?;
+                &composite
+            }
+            _ => ps,
+        };
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: blend.into(),
+            BlendEnable: (kind == Kind::Over).into(),
             SrcBlend: D3D12_BLEND_ONE,
             DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
             BlendOp: D3D12_BLEND_OP_ADD,
@@ -284,24 +330,67 @@ pub(crate) fn record_at(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
+    draw(host, list, back, at, format, &[(plane, viewed)], if blend { Kind::Over } else { Kind::Plane })
+}
+
+/// Whether [`record_composite`] draws into a back buffer of `format`: 8 or
+/// 10 bits a channel, whose levels it rounds the picture to.
+pub(crate) fn composes(format: DXGI_FORMAT) -> bool {
+    matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM)
+}
+
+/// The picture `picture` (viewed as `format`) and the interface plane
+/// `interface` over it in one draw over all of `back`, in place of the
+/// picture's copy or draw and the interface's blended draw: the same
+/// picture to within a level of rounding where the interface is partly
+/// transparent (the blend's arithmetic done in the shader), and one
+/// full-window pass less on the card. `format` is one that [`composes`];
+/// the draw leaves the list as [`record`] does. False if nothing was drawn.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_composite(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    picture: &ID3D12Resource,
+    interface: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+) -> bool {
+    draw(host, list, back, [0, 0, size[0], size[1]], format, &[(picture, format), (interface, viewed)], Kind::Composite)
+}
+
+/// The draw of `kind` from `planes` (one, or two for the composite, each
+/// with the format it is read in) into the part `at` of `back`.
+fn draw(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    at: [u32; 4],
+    format: DXGI_FORMAT,
+    planes: &[(&ID3D12Resource, DXGI_FORMAT)],
+    kind: Kind,
+) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
-    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
-    let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: viewed,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
-        },
-    };
-    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
+    let Some(pipeline) = pass.pipeline(&host.device, format, kind) else { return false };
+    let slot = pass.next.fetch_add(planes.len() as u32, Ordering::Relaxed) % VIEWS;
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
     let target = host.rtv(0, Some(back), None);
-    // SAFETY: an open list; a slot of our heap; live resources and objects
+    // SAFETY: an open list; slots of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {
-        host.device.CreateShaderResourceView(plane, Some(&view), cpu);
+        for (i, &(plane, viewed)) in planes.iter().enumerate() {
+            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: viewed,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                },
+            };
+            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + i as u32) * pass.step) as usize };
+            host.device.CreateShaderResourceView(plane, Some(&view), cpu);
+        }
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);

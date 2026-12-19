@@ -10989,6 +10989,11 @@ impl Host {
             let list = copy.own();
             // The card's stamps of the frame for the frame log.
             let stamped = crate::cardtime::begin(list);
+            // One interface plane over the picture (every frame below 4K):
+            // both in one draw, where the picture was copied (or drawn) first
+            // and the plane blended over it.
+            let composed = over.len() == 1 && crate::planes::composes(format);
+            let whole = whole && !composed;
             let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
             let mut read = Vec::new();
             let mut unread = Vec::new();
@@ -11010,11 +11015,15 @@ impl Host {
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
-                }
-                for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                let one_draw = composed
+                    && crate::planes::record_composite(self, list, &back, [width, height], format, texture, &over[0].0.texture, over[0].1);
+                if !one_draw {
+                    if !whole {
+                        crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    }
+                    for plane in &over {
+                        crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    }
                 }
             }
             // The performance panel, drawn over the frame (F9).
