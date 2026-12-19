@@ -15,11 +15,14 @@
 //!   the files it read through the layer (MB), the textures' and the
 //!   buffers' bytes the layer sent up to the card (MB); the pipelines made
 //!   and those loaded from the layer's store, and their time (ms);
+//! - the processor time per frame of the title's threads, the layer's,
+//!   the driver's and the others' (`crate::threadcpu`), ms;
 //! - the card's memory as the system accounts it to the process, MB: its
 //!   own in use and its budget, the PC's memory shared with the card in
 //!   use (`QueryVideoMemoryInfo`); the process's private bytes and working
 //!   set, and the system's commit charge and its limit, MB.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -150,6 +153,8 @@ fn placed() -> Option<Place> {
 }
 
 const MB: f64 = (1u64 << 20) as f64;
+/// The threads the 10 s line names, the busiest first.
+const BUSIEST: usize = 3;
 
 /// One second's reading.
 #[derive(Clone, Copy, Default)]
@@ -205,6 +210,15 @@ pub(crate) struct Seconds {
     readings: u32,
     /// What streamed in the stretch.
     flows: Flows,
+    threads: crate::threadcpu::Threads,
+    /// The frame at the last reading; the stretch's frames, its cycles per
+    /// class of thread and per thread.
+    frame: u64,
+    frames: u64,
+    classes: [u64; crate::threadcpu::CLASSES],
+    each: HashMap<u32, u64>,
+    /// The time-stamp counter's ticks per ms (thread cycles are its ticks).
+    per_ms: f64,
 }
 
 impl Seconds {
@@ -212,18 +226,32 @@ impl Seconds {
     pub(crate) fn new(csv: &Path) -> Self {
         let out = std::fs::File::create(csv.with_extension("sec.csv")).ok().map(|file| {
             let mut out = std::io::BufWriter::with_capacity(64 << 10, file);
-            let _ = writeln!(out, "t_s,frame,x,y,z,speed_kmh,vehicle,interior,clock,disk_mb,disk_reads,disk_late,file_mb,texture_up_mb,buffer_up_mb,pipelines_made,pipelines_loaded,pipeline_ms,vram_mb,vram_budget_mb,shared_mb,private_mb,working_mb,commit_mb,commit_limit_mb");
+            let _ = writeln!(out, "t_s,frame,x,y,z,speed_kmh,vehicle,interior,clock,disk_mb,disk_reads,disk_late,file_mb,texture_up_mb,buffer_up_mb,pipelines_made,pipelines_loaded,pipeline_ms,title_cpu_ms,layer_cpu_ms,driver_cpu_ms,other_cpu_ms,vram_mb,vram_budget_mb,shared_mb,private_mb,working_mb,commit_mb,commit_limit_mb");
             out
         });
-        Seconds { out, next: 0.0, last: Reading::default(), most_vram: 0, readings: 0, flows: Flows::default() }
+        Seconds {
+            out,
+            next: 0.0,
+            last: Reading::default(),
+            most_vram: 0,
+            readings: 0,
+            flows: Flows::default(),
+            threads: crate::threadcpu::Threads::new(),
+            frame: 0,
+            frames: 0,
+            classes: [0; crate::threadcpu::CLASSES],
+            each: HashMap::new(),
+            per_ms: 0.0,
+        }
     }
 
-    /// A frame's row, `at` seconds into the session: the second's reading
-    /// once a second.
-    pub(crate) fn row(&mut self, at: f64, frame: u64) {
+    /// A frame's row, `at` seconds into the session, with the time-stamp
+    /// counter's ticks per ms over it: the second's reading once a second.
+    pub(crate) fn row(&mut self, at: f64, frame: u64, per_ms: f64) {
         if at < self.next {
             return;
         }
+        self.per_ms = per_ms;
         self.next = at.floor() + 1.0;
         if let Some(&ask) = ASK.get() {
             // At the title's priority while it runs: it takes a lock the
@@ -240,6 +268,17 @@ impl Seconds {
         self.last = r;
         self.most_vram = self.most_vram.max(r.vram);
         self.flows.add(&r.flows);
+        let ran = self.threads.read();
+        let frames = frame.saturating_sub(self.frame).max(1);
+        self.frame = frame;
+        self.frames += frames;
+        for (sum, cycles) in self.classes.iter_mut().zip(ran.classes) {
+            *sum += cycles;
+        }
+        for (id, cycles) in ran.threads {
+            *self.each.entry(id).or_default() += cycles;
+        }
+        let per_frame = |cycles: u64| cycles as f64 / per_ms / frames as f64;
         self.readings += 1;
         let Some(out) = self.out.as_mut() else { return };
         let mb = |bytes: u64| (bytes as f64 / MB).round() as u64;
@@ -273,6 +312,9 @@ impl Seconds {
             f.pipelines[1],
             f.pipelines[2] as f64 / 1e3
         );
+        for cycles in ran.classes {
+            let _ = write!(out, "{:.1},", per_frame(cycles));
+        }
         let _ = writeln!(
             out,
             "{},{},{},{},{},{},{}",
@@ -340,6 +382,26 @@ impl Seconds {
             f.pipelines[1],
             f.pipelines[2] as f64 / 1e3
         );
+        let frames = self.frames.max(1) as f64;
+        let per_frame = |cycles: u64| cycles as f64 / self.per_ms / frames;
+        line += "; cpu per frame:";
+        for (cycles, name) in self.classes.iter().zip(crate::threadcpu::CLASS_NAMES) {
+            line += &format!(" {name} {:.1}", per_frame(*cycles));
+        }
+        let mut each: Vec<(u32, u64)> = self.each.drain().collect();
+        each.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        let busiest: Vec<String> = each
+            .iter()
+            .take(BUSIEST)
+            .map(|&(id, cycles)| {
+                let (name, class) = self.threads.name(id).unwrap_or(("", crate::threadcpu::Class::Other));
+                let name = if name.is_empty() { format!("thread {id}") } else { name.to_owned() };
+                format!("{name} ({}) {:.1}", crate::threadcpu::CLASS_NAMES[class as usize], per_frame(cycles))
+            })
+            .collect();
+        line += &format!(" ms; busiest: {} ms", busiest.join(", "));
+        self.classes = [0; crate::threadcpu::CLASSES];
+        self.frames = 0;
         self.most_vram = 0;
         self.readings = 0;
         line

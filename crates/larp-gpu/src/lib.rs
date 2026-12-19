@@ -64,6 +64,7 @@ pub mod object;
 pub mod overlay;
 pub mod perf;
 mod persecond;
+mod threadcpu;
 mod prof;
 mod output_mode;
 pub mod pipeline;

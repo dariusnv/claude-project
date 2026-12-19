@@ -238,11 +238,11 @@ pub fn freed() {
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
-    fn NtQueryInformationThread(thread: HANDLE, class: u32, information: *mut std::ffi::c_void, length: u32, returned: *mut u32) -> i32;
+    pub(crate) fn NtQueryInformationThread(thread: HANDLE, class: u32, information: *mut std::ffi::c_void, length: u32, returned: *mut u32) -> i32;
 }
 
 /// `ThreadQuerySetWin32StartAddress`.
-const START_ADDRESS: u32 = 9;
+pub(crate) const START_ADDRESS: u32 = 9;
 /// `ThreadSystemThreadInformation`: a [`SystemThread`].
 const SYSTEM_THREAD: u32 = 40;
 

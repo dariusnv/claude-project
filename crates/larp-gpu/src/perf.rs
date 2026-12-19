@@ -448,7 +448,7 @@ fn write(path: &Path, rows: mpsc::Receiver<Message>) {
         let late = spikes.row(row.index, row.end_tsc, frame, busy, at.as_secs_f64(), per_ms);
         passes.row(row.index, row.end_tsc, at.as_secs_f64(), frame, late);
         threads.row(row.index, row.end_tsc, at.as_secs_f64(), frame);
-        seconds.row(at.as_secs_f64(), session.len() as u64 + 1);
+        seconds.row(at.as_secs_f64(), session.len() as u64 + 1, per_ms);
         if let Some(counters) = counters.as_mut() {
             counters.row(at.as_secs_f64());
         }
