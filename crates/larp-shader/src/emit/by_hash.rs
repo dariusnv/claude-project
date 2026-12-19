@@ -520,6 +520,14 @@ const FOLDED_LIMITS: &[u64] = include!("by_hash/folded_limits.rs");
 /// bounded by numbers from outside.
 const LOCAL_WAVE_BODY: &[(u64, usize, usize)] = include!("by_hash/local_wave_body.rs");
 
+/// Programs whose sample of the console's 2D array dimension at a byte offset reads a cube
+/// array: the code works out a face (`v_cubeid`) and adds 8 times the slice, and the title
+/// binds a cube array view there. Read as a 2D array of the cube array's view the sample takes
+/// nothing of the profile, and the light of far street lamps is missing; it is lowered as a
+/// cube array sample (`lower::array_kind`, `Lower::cube_direction`). What each reads: with the
+/// entries.
+const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -549,6 +557,8 @@ pub(super) struct Lowering {
     pub fire_list: bool,
     /// [`FOLDED_LIMITS`].
     pub folded_limits: bool,
+    /// [`CUBE_ARRAYS`]: the sample's byte offset.
+    pub cube_array_sample: Option<usize>,
 }
 
 /// The lowering details of the program in `c`.
@@ -573,6 +583,7 @@ fn lowering_of(h: u64) -> Lowering {
             .then_some((4, 480)),
         fire_list: FIRE_LISTS.contains(&h),
         folded_limits: FOLDED_LIMITS.contains(&h),
+        cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h).map(|e| e.1),
     }
 }
 
@@ -593,6 +604,7 @@ thread_local! {
             uint_buffer: None,
             fire_list: false,
             folded_limits: false,
+            cube_array_sample: None,
         }) };
 }
 
@@ -731,7 +743,7 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, local_wave_body, uint_buffer, fire_list, folded_limits,
+            bounded_scalar_reads, local_wave_body, uint_buffer, fire_list, folded_limits, cube_array_sample,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -767,6 +779,10 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
         }
         if folded_limits {
             f.u64(19);
+        }
+        if let Some(offset) = cube_array_sample {
+            f.u64(20);
+            f.usize(offset);
         }
     }
     if idle_lds_reads_of(h) {
