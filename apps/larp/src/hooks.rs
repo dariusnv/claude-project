@@ -2141,6 +2141,72 @@ pub fn tex_job_limits(blake3_hex: &str, base: usize) {
     larp_hle::texjobs::install(base + limits);
 }
 
+/// How long a mip slot's drop waits after a raise of it passed.
+const DROP_HOLD_MS: u32 = 1000;
+/// `tex_mip_request_eligible_q` as it was.
+static DROP_HOLD_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// `g_tex_mip_slots` (absolute): the pointer to the 16-byte slots.
+static DROP_HOLD_SLOTS: AtomicUsize = AtomicUsize::new(0);
+/// Per mip slot index: when a raise of it last passed, in ms since the
+/// first ask + 1 (0: never).
+static RAISED: [std::sync::atomic::AtomicU32; 65536] = [const { std::sync::atomic::AtomicU32::new(0) }; 65536];
+
+/// In place of `tex_mip_request_eligible_q(class, slot, job, target, force)`
+/// (`mip_drop_hold`).
+extern "system" fn hold_eligible(class: u64, slot: u64, job: u64, target: u64, force: u64) -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = || START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u32 + 1;
+    // SAFETY: the function as it was, stored before the detour was placed.
+    let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(DROP_HOLD_ORIGINAL.load(Ordering::Relaxed)) };
+    let index = slot as u16 as usize;
+    let wanted = target as u8;
+    // SAFETY: the title's slot array and its slot of the title's own index,
+    // read in the title's call that reads the same slot.
+    let resident = unsafe {
+        let slots = (DROP_HOLD_SLOTS.load(Ordering::Relaxed) as *const usize).read_volatile();
+        (slots != 0).then(|| ((slots + 16 * index + 14) as *const u8).read_volatile())
+    };
+    match resident {
+        Some(r) if wanted < r && force as u8 == 0 => {
+            let raised = RAISED[index].load(Ordering::Relaxed);
+            if raised != 0 && now() < raised + DROP_HOLD_MS {
+                return 0;
+            }
+            original(class, slot, job, target, force)
+        }
+        Some(r) if wanted > r => {
+            let eligible = original(class, slot, job, target, force);
+            if eligible as u8 != 0 {
+                RAISED[index].store(now(), Ordering::Relaxed);
+            }
+            eligible
+        }
+        _ => original(class, slot, job, target, force),
+    }
+}
+
+/// From Ryuki (448152d, `LARP_DROP_HOLD_MS`, 1000 in its play launcher): a
+/// mip slot's drop (a request for fewer levels than it holds) is not
+/// eligible for a second after a raise of it (a request for more) passed,
+/// unless the title forces it; the title asks again at a later tick. The
+/// title's level targets flip finer and coarser within a second (about 25
+/// band changes each way a frame entering a house), and each flip costs a
+/// new mip handle and slot remakes in the layer on the stream tick's
+/// thread. Only drops wait: a texture keeps its finer levels a little
+/// longer, never fewer. Detours `tex_mip_request_eligible_q`
+/// (`larp_game::hooks::Hooks::mip_drop_hold`). Call before the title runs.
+pub fn mip_drop_hold(blake3_hex: &str, base: usize) {
+    let Some(h) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_drop_hold) else {
+        return;
+    };
+    DROP_HOLD_SLOTS.store(base + h.slots, Ordering::Relaxed);
+    let f = &h.eligible;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`,
+    // and no title code runs yet; the entry is compared before it is moved.
+    let _ = unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hold_eligible as *const () as usize, &DROP_HOLD_ORIGINAL) };
+}
+
 /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03):
 /// takes out the title's limit on the camera's turn between two frames,
 /// which made the motion vectors of fast turns far too short

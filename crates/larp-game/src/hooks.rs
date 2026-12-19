@@ -612,6 +612,23 @@ pub struct LodScale {
     pub metres: usize,
 }
 
+/// Where the layer holds a mip slot's drops after a raise of it.
+#[derive(Debug, Clone, Copy)]
+pub struct MipDropHold {
+    /// `tex_mip_request_eligible_q(class, slot, job, target, force) -> al`:
+    /// ecx the class key, dx the slot's index, r8 the job, r9b the target
+    /// level count, the fifth (force, a byte) on the stack. Forced, it
+    /// answers 1 unless the slot's +10 word is nonzero and the class allows
+    /// one job per texture; otherwise 0 when the slot requests nothing or
+    /// the class holds no more than the target and the job's fresh loads
+    /// reached their limit, or the job's entries or pages reached theirs;
+    /// then as forced. One caller, `tex_mip_job_fill_from_requests_q`.
+    pub eligible: Function,
+    /// Offset in the image of `g_tex_mip_slots`: a pointer to the 16-byte
+    /// slots (+14 the levels resident).
+    pub slots: usize,
+}
+
 /// The streaming pager's entry points, which the layer's allocator
 /// (`larp_gpu::pager`) replaces whole: every call the rest of the title
 /// makes into the pager for memory, and the readback's destination, which
@@ -1224,6 +1241,9 @@ pub struct Hooks {
     /// against all three); the title sets them when it starts. The layer
     /// keeps the first two in step with the frame rate (`larp_gpu::texjobs`).
     pub tex_job_limits: Option<usize>,
+    /// The title's mip eligibility test, where the layer holds a texture's
+    /// drops for a while after a raise (`apps/larp` `hooks.rs` `mip_drop_hold`).
+    pub mip_drop_hold: Option<MipDropHold>,
     pub copy_back: Option<CopyBack>,
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
@@ -1851,6 +1871,11 @@ const HOOKS: &[Hooks] = &[Hooks {
     // never clobbered: the hold does not write it.
     lod_scale: Some(LodScale { scale: 0x0A15_E200, metres: 0x06B5_20B0 }),
     tex_job_limits: Some(0x9C3_E1C0),
+    mip_drop_hold: Some(MipDropHold {
+        // push rsi; push rdi; and ecx, 0FFFh.
+        eligible: Function { rva: 0xF_CF00, entry: &[0x56, 0x57, 0x81, 0xE1, 0xFF, 0x0F, 0x00, 0x00], rip_relative: &[] },
+        slots: 0x9C3_E108,
+    }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
         view_init: Function { rva: 0x1FE_2E30, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
