@@ -523,19 +523,39 @@ impl Vlc {
         }
     }
 
+    /// The leaf entry of the code at the top of `v`.
+    #[inline(always)]
+    fn leaf(&self, v: u32) -> u32 {
+        let p = (v >> (32 - VLC_PRIMARY_BITS)) as usize;
+        let e = self.primary[p];
+        if e & VLC_SUBTABLE_FLAG == 0 {
+            return e;
+        }
+        let sub_bits = (e >> 24) & 0x7f;
+        let base = (e & 0x00ff_ffff) as usize;
+        let idx = ((v << VLC_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
+        self.sub[base + idx]
+    }
+
     #[inline(always)]
     fn read(&self, bits: &mut Bits) -> i32 {
-        let v = bits.peek32();
-        let p = (v >> (32 - VLC_PRIMARY_BITS)) as usize;
-        let mut e = self.primary[p];
-        if e & VLC_SUBTABLE_FLAG != 0 {
-            let sub_bits = (e >> 24) & 0x7f;
-            let base = (e & 0x00ff_ffff) as usize;
-            let idx = ((v << VLC_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
-            e = self.sub[base + idx];
-        }
+        let e = self.leaf(bits.peek32());
         bits.pos += (e >> 24) as usize;
         (e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS
+    }
+
+    /// A run-level code and, for a code above 1, the sign bit that follows
+    /// it (true for negative), both from one peek: the coefficient tables'
+    /// codes are at most 22 bits, so the sign lies in the same 32 bits.
+    /// Escape (0) and end of block (1) have no sign.
+    #[inline(always)]
+    fn read_run(&self, bits: &mut Bits) -> (usize, bool) {
+        let v = bits.peek32();
+        let e = self.leaf(v);
+        let len = e >> 24;
+        let code = ((e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS) as usize;
+        bits.pos += len as usize + usize::from(code > 1);
+        (code, (v << len) >> 31 == 0)
     }
 }
 
@@ -1507,11 +1527,10 @@ impl Decoder {
             let mask = subframe_len - 1;
             let mut offset = cur;
             while offset < subframe_len {
-                let code = codes.coef[table].read(b);
+                let (code, negative) = codes.coef[table].read_run(b);
                 if code > 1 {
-                    offset += run[code as usize] as usize;
-                    let negative = !b.bit();
-                    let v = level[code as usize];
+                    offset += run[code] as usize;
+                    let v = level[code];
                     ch.coeffs[offset & mask] = if negative { -v } else { v };
                 } else if code == 1 {
                     break;
