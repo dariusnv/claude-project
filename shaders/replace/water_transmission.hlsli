@@ -1,14 +1,5 @@
-// Water transmission shared by the full grid (6871d6e4b3ac9a10) and the indirect tiles: those with local
-// lights (6f225b641c5b0708, TV_TILED) and those without (5dc3b25986622949, CS_TV_Tiled, TV_TILED and
-// TV_NO_LIGHTS). The addresses below refer to the full grid. See the tiled entry point for its layout.
-//
-// The tiles without lights, compared with 6f225b641c5b0708's listing block by block with the registers renamed:
-// the same code but for the tile's list read forwards (the entry point), no cluster and no light loop (here
-// 0x2c44-0x4984; the program's views A+0xc0, A+0x2c0 and A+0x5a0 are not bound, and the light-only values the
-// setup makes go unused: bit 2 of the record, phk), and the step (0x29f4-0x2abc there): the ambient's factor
-// fused into the sum with the sun, fma(B+0x2c0 [0x8c], ambient, sun) (0x2a3c-0x2a44), and the red sum taken
-// as (scatter * (1 - x)) * light (0x2a64, 0x2a7c). Its first-scatter output (B+0x220) gets 0 (0x382c), as
-// here with no light.
+// Water transmission shared by the full grid and the indirect local-light tiles.
+// The addresses below refer to the full grid. See the tiled entry point for its layout.
 // 6871d6e4b3ac9a10, compute: CS_TransmissionVolumetrics, the in-scatter and transmittance of the water over
 // the half-size image, and the froxel slices they feed. Each group of 8 x 8 threads is one console wave of 64
 // over an 8 x 8 block of pixels (lane = y * 8 + x).
@@ -128,7 +119,7 @@
 
 #define P precise
 
-#ifdef TV_TILED
+#ifdef TV_TILED_LOCAL_LIGHTS
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
 #else
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
@@ -150,7 +141,7 @@ static const uint MAX_ELEMENT = 134217727u;
 // ---- views ----
 uint entry(uint table, uint b) { return table_lists.Load(((table + b) >> 5u) << 2u); }   // below 2^29: no bound
 uint tbl_a(uint b) { return entry(ud[1].x, b); }   // table 0 (user-data dword 4, s[4:5])
-#ifdef TV_TILED
+#ifdef TV_TILED_LOCAL_LIGHTS
 // The tile list at B+0x40 shifts the subsequent views by one descriptor.
 uint tbl_b(uint b) { return entry(ud[1].y, b < 0x40u ? b : b + 0x20u); }
 #else
@@ -325,18 +316,14 @@ void views_init()
     cB_2a0 = cbv(tbl_b(0x2a0u));
     cB_2c0 = cbv(tbl_b(0x2c0u));
     cB_2e0 = cbv(tbl_b(0x2e0u));
-#ifndef TV_NO_LIGHTS
     sA_c0 = min(tbl_a(0xc0u), NULL_SLOT);
     sA_2c0 = min(tbl_a(0x2c0u), NULL_SLOT);
-#endif
     sA_2e0 = min(tbl_a(0x2e0u), NULL_SLOT);
     sA_3e0 = min(tbl_a(0x3e0u), NULL_SLOT);
     sA_440 = min(tbl_a(0x440u), NULL_SLOT);
     sA_4a0 = min(tbl_a(0x4a0u), NULL_SLOT);
     sA_4e0 = min(tbl_a(0x4e0u), NULL_SLOT);
-#ifndef TV_NO_LIGHTS
     sA_5a0 = min(tbl_a(0x5a0u), NULL_SLOT);
-#endif
     sA_660 = min(tbl_a(0x660u), NULL_SLOT);
     sA_680 = min(tbl_a(0x680u), NULL_SLOT);
     sA_700 = min(tbl_a(0x700u), NULL_SLOT);
@@ -444,7 +431,7 @@ Sums group_sums(bool act, float3 s, float3 t)
 struct Setup
 {
     uint px, py;
-#ifdef TV_TILED
+#ifdef TV_TILED_LOCAL_LIGHTS
     bool front, dry;
 #endif
     float u, v;
@@ -517,7 +504,7 @@ Setup setup(uint lx, uint ly, uint3 gid)
     bool front = m18 > m19;                                       // 0x1b8: B+0x160 lies in front of B+0x100
     float4 g = front ? g160 : g100;                               // 0x1d8-0x1f0
 
-#ifdef TV_TILED
+#ifdef TV_TILED_LOCAL_LIGHTS
     k.front = front;
     k.dry = all(g == 0.0f);
 #endif
@@ -2464,11 +2451,6 @@ void run_copy(bool inc, uint lx, uint ly)
                 ab = mad(sb_, eb, ab);
             }
 
-#ifdef TV_NO_LIGHTS
-            // 5dc3b25986622949 0x29fc-0x2a14: the ambient without its factor B+0x2c0 [0x8c], which the step
-            // fuses into its sum.
-            amb = float3(lmul(asfloat(0x3ea2f983u), ar), lmul(asfloat(0x3ea2f983u), ag), lmul(asfloat(0x3ea2f983u), ab));
-#else
             // 0x2c44-0x2e50: the cluster of the sample, for samples within the clusters' range.
             Buffer<float4> tc0 = ResourceDescriptorHeap[sA_c0];
             P float ib = lmul(asfloat(0x3ea2f983u), ab);
@@ -2502,10 +2484,8 @@ void run_copy(bool inc, uint lx, uint ly)
                 uint cidx = y105 + zi + x106;                     // 0x2e40
                 c13 = cidx * 13u;                                 // 0x2e48, 0x2e50
             }
-#endif
         }
 
-#ifndef TV_NO_LIGHTS
         // 0x2e80-0x2f2c: the least first light and the greatest last light of the samples in range.
         uint2 mm = group_min_max(inr, lo, hi);
         uint mn = mm.x, mx = mm.y;
@@ -2545,52 +2525,35 @@ void run_copy(bool inc, uint lx, uint ly)
                 w++;
             }
         }
-#endif
 
         // 0x4a14-0x4afc: the step.
         P float3 Sn = 0.0f, Tn = 0.0f, Fn = 0.0f;
         P float Dn = 0.0f;
         if (alive) {
             P float k84 = lmul(asfloat(0xbfb8aa3bu), seg);
-#ifdef TV_NO_LIGHTS
-            P float lx_ = mad(K.amb, amb.x, sun.x);              // 5dc3b25986622949 0x2a44
-            P float ly_ = mad(K.amb, amb.y, sun.y);              // 0x2a3c
-            P float lz_ = mad(K.amb, amb.z, sun.z);              // 0x2a40
-#else
             P float lx_ = amb.x + sun.x;
             P float ly_ = amb.y + sun.y;
             P float lz_ = amb.z + sun.z;
-#endif
             P float tw = tt - D;                                  // 0x4a28
             P float x94 = lmul(k84, ext.x);
             P float x95 = lmul(k84, ext.y);
             P float x84 = lmul(k84, ext.z);
-#ifndef TV_NO_LIGHTS
             lx_ = lx_ + accP.x;
             ly_ = ly_ + accP.y;
-#endif
             x94 = exp2(x94);
-#ifndef TV_NO_LIGHTS
             lz_ = lz_ + accP.z;
-#endif
             P float m91 = max(asfloat(0x358637bdu), ext.x);
             P float m88 = max(asfloat(0x358637bdu), ext.y);
             P float m89 = max(asfloat(0x358637bdu), ext.z);
             x84 = exp2(x84);
             ly_ = lmul(sc.y, ly_);
             lz_ = lmul(sc.z, lz_);
-#ifndef TV_NO_LIGHTS
             lx_ = lmul(sc.x, lx_);
-#endif
             x95 = exp2(x95);
             P float o92 = 1.0f - x94;
             Fn.x = i == 0u ? accI.x : F.x;                        // 0x4a80
             P float r93 = rcp_c(m91);
-#ifdef TV_NO_LIGHTS
-            lx_ = lmul(lmul(sc.x, o92), lx_);                     // 5dc3b25986622949 0x2a64, 0x2a7c
-#else
             lx_ = lmul(lx_, o92);
-#endif
             P float o97 = 1.0f - x84;
             Tn.x = lmul(x94, T.x);
             Fn.y = i == 0u ? accI.y : F.y;                        // 0x4a98
@@ -2677,17 +2640,12 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     meet_set = 0u;
     views_init();
 
-#ifdef TV_TILED
-    // 0x30-0x8c (5dc3b25986622949: 0x2c-0x7c). The list's entries are pixel origins, with x in the low
-    // 16 bits. Dword 8 is the base of a split dispatch. The local-light tiles read their list backwards
-    // from its count, B+0x2c0 [0xbc]; the tiles without lights read it forwards from 0 (0x2c, 0x44).
+#ifdef TV_TILED_LOCAL_LIGHTS
+    // 0x30-0x8c. The list grows backwards. Its entries are pixel origins,
+    // with x in the low 16 bits. Dword 8 is the base of a split dispatch.
     Cbv frame = cB_2c0;
     Buffer<float4> tiles = ResourceDescriptorHeap[min(entry(ud[1].y, 0x40u), NULL_SLOT)];
-#ifdef TV_NO_LIGHTS
-    uint slot = gid.x + ud[2].x;
-#else
     uint slot = cbv_u(frame, 0xbcu) - 1u - (gid.x + ud[2].x);
-#endif
     uint origin = asuint(tiles.Load(int(min(slot, MAX_ELEMENT))).x);
     uint2 block = uint2(origin & 0xffffu, origin >> 16u) >> 3u;
     K = setup(lx, ly, uint3(block, 0u));

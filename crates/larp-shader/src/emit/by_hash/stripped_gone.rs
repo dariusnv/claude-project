@@ -12,7 +12,11 @@
     // values to the translation's limit of 4,096 iterations a loop
     // (CS_ProjDecalReduceClassification_Vectorized: the loop 0x14d8-0x1680, left only by the tests
     // at 0x1624 / 0x1644 behind its body). The offsets are the first branch each program has left
-    // out.
+    // out. CS_TV_Tiled (not its first): the skip at 0x2da8, taken when no lane of the march is
+    // the tile's max lane, in front of the `v_readfirstlane_b32` at 0x2e1c / 0x2e20 and the loop
+    // 0x2e60-0x2eb4, whose exit test at 0x2e8c lies behind the `s_cbranch_execz` at 0x2e6c; a
+    // wave with no lane that walked it could go round to the limit and leave the program before
+    // its stores at 0x3814-0x382c.
     0xe75ab410050ae3e0, // CSVegetationPtFxOBBGpuSpawn (without skips; 4 branches left out)
     0x5c6224a6bc3a4066, // CS_AlphaTransmissionDepthTileGenerationMip1 (without early-outs; 3 branches left out)
     0x9bdd33d77fb8ca0f, // CS_AlphaTransmissionDepthTileGenerationMip25 (without early-outs; 3 branches left out)
@@ -65,6 +69,7 @@
     0x65de113e23fa4fdd, // CS_ShadowRenderTiledMisc (without skips, scalars followed; 145 branches left out)
     0x0c028454b58543f0, // CS_ShadowUnifiedClearRaster (without skips; 5 branches left out)
     0xa1bf269d5b19f025, // CS_SortRayTiles (without skips; 6 branches left out)
+    0x5dc3b25986622949, // CS_TV_Tiled (wave-wide branches (last resort), without skips, scalars followed; 36 branches left out)
     0x2b17036bf3a1d615, // CS_TileClassificationNeighborhood3x3 (without skips; 5 branches left out)
     0xf8a6133bfedc5759, // CS_TileClassificationNeighborhoodBoundary (without early-outs; 2 branches left out)
     0xb22a16a178976e1b, // CS_TransposeVecMatMulAlignedOperation (without early-outs; 6 branches left out)
