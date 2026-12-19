@@ -8437,10 +8437,11 @@ impl<'a> Lower<'a> {
 
     // ---- lane booleans ----
 
-    /// The code of lane boolean `b` in DXIL block `at`, made from its form in
-    /// [`Reordered`] (where a nested guard is its parent's and one atom more), or as
-    /// the structurisation has it: whichever needs fewer nodes not made in `at` yet
-    /// ([`Reordered`] on a tie), the structurisation's when that table is full.
+    /// The code of lane boolean `b` in DXIL block `at`, made from its form as the
+    /// structurisation has it or in [`Reordered`] (the other order): whichever needs fewer
+    /// nodes not made in `at` yet (on a tie the one with the latest atom at the root, where
+    /// a nested guard is its parent's and one atom more), the structurisation's when the
+    /// other table is full.
     fn boolean(&mut self, b: Bool, at: usize) -> Result<V, Why> {
         if b == Bool::TRUE || b == Bool::FALSE {
             return Ok(self.s.m.bool(b == Bool::TRUE));
@@ -8458,7 +8459,7 @@ impl<'a> Lower<'a> {
                 orig_ops.saturating_add(1),
                 |n| self.bools.contains_key(&(at, true, n)),
             );
-            if reordered_ops <= orig_ops {
+            if reordered_ops < orig_ops || reordered_ops == orig_ops && !st.bools.newest_first() {
                 return self.lowered(r, true, at);
             }
         }

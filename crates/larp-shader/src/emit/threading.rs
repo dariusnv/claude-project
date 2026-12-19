@@ -3,7 +3,8 @@
 //! the other successor, even if an ordinary SSA phi joins their values.
 use crate::gfx10::{Fields, Operand, Valu};
 use crate::ir::{Exit, Program, Reg, Value};
-use crate::structure::{Atom, Bool, LaneExit, Structured};
+use crate::structure::{Atom, Bool, Bools, LaneExit, Structured};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 fn plain(v: &Valu) -> bool {
@@ -41,6 +42,8 @@ pub(super) fn constant_edges(p: &Program, st: &Structured) -> Vec<(usize, usize,
         }
     }
     let mut edges = Vec::new();
+    // (the table, copied once a proof needs a node it lacks)
+    let mut bools = Cow::Borrowed(&st.bools);
     for (join, block) in p.blocks.iter().enumerate() {
         let LaneExit::Branch {
             when,
@@ -101,48 +104,53 @@ pub(super) fn constant_edges(p: &Program, st: &Structured) -> Vec<(usize, usize,
                     .map_or(v, |p| p.args[edge]);
                 constants.get(&input).copied()
             };
-            // Restrict the branch's decision diagram to known comparisons.
-            // Unknown tests stop the proof. Keep the original join for the
-            // other arm, which may still go either way.
-            let mut cond = when;
-            while let Some((Atom::Lane(id), lo, hi)) = st.bools.node(cond) {
-                let Some(inst) = block
+            let known = |id: Value| {
+                let inst = block
                     .insts
                     .iter()
-                    .find(|i| i.writes.iter().any(|&(_, v)| v == id))
-                else {
-                    break;
-                };
-                let Fields::Valu(v) = &inst.fields else { break };
-                let [left, right] = v.src.as_slice() else {
-                    break;
-                };
+                    .find(|i| i.writes.iter().any(|&(_, v)| v == id))?;
+                let Fields::Valu(v) = &inst.fields else { return None };
+                let [left, right] = v.src.as_slice() else { return None };
                 let operand = |op| match op {
                     Operand::Vector { reg, dwords: 1 } => value(inst.read(Reg::V(reg))?),
                     _ => immediate(op),
                 };
-                let (Some(x), Some(y)) = (operand(*left), operand(*right)) else {
-                    break;
-                };
+                let (x, y) = (operand(*left)?, operand(*right)?);
                 if !plain(v) {
-                    break;
+                    return None;
                 }
-                let yes = match inst.name() {
-                    "v_cmp_eq_u32" | "v_cmp_eq_i32" => x == y,
-                    "v_cmp_ne_u32" | "v_cmp_ne_i32" => x != y,
-                    _ => break,
-                };
-                cond = if yes { hi } else { lo };
-            }
-            if cond == Bool::TRUE || cond == Bool::FALSE {
-                edges.push((
-                    pred,
-                    join,
-                    if cond == Bool::TRUE { taken } else { not_taken },
-                ));
+                match inst.name() {
+                    "v_cmp_eq_u32" | "v_cmp_eq_i32" => Some(x == y),
+                    "v_cmp_ne_u32" | "v_cmp_ne_i32" => Some(x != y),
+                    _ => None,
+                }
+            };
+            // Keep the original join for the other arm, which may still go either way.
+            if let Some(yes) = decided(&mut bools, when, known) {
+                edges.push((pred, join, if yes { taken } else { not_taken }));
                 break;
             }
         }
     }
     edges
+}
+
+/// What `when` comes to with the comparisons that `known` tells (by the mask each writes),
+/// tested the earliest first whatever the order of the table. The first test it does not
+/// tell stops the proof.
+fn decided(bools: &mut Cow<'_, Bools>, when: Bool, known: impl Fn(Value) -> Option<bool>) -> Option<bool> {
+    let mut cond = when;
+    while let Some(first @ Atom::Lane(id)) = bools.support(cond).first().copied() {
+        let yes = known(id)?;
+        cond = match bools.node(cond) {
+            // (the test at the top: its side, with no new node)
+            Some((top, lo, hi)) if top == first => if yes { hi } else { lo },
+            _ => bools.to_mut().with(cond, first, yes),
+        };
+    }
+    match cond {
+        Bool::TRUE => Some(true),
+        Bool::FALSE => Some(false),
+        _ => None,
+    }
 }

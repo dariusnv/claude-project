@@ -104,7 +104,16 @@ pub struct Bools {
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
+    /// An atom's number xor this is its variable, and a smaller variable is nearer the root:
+    /// 0 for the earliest atom at the root, [`NEWEST_FIRST`] for the latest.
+    flip: u32,
 }
+
+/// [`Bools::flip`] for a later atom nearer the root. A branch tests an atom made after those
+/// of the conditions it is nested in: `reach and test` is then a node or two on top of
+/// `reach`, where the other order copies all of `reach` to put the test below it, for every
+/// block.
+const NEWEST_FIRST: u32 = u32::MAX >> 1;
 
 /// The tables below have small integer keys; SipHash dominated run time.
 type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
@@ -205,6 +214,7 @@ impl Bools {
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
+            flip: 0,
         }
     }
 
@@ -221,14 +231,19 @@ impl Bools {
         self.overflow = false;
     }
 
-    /// An empty table that has a variable for each atom of `self`, a later atom nearer
-    /// the root (here, it is the other way round).
-    fn reversed(&self) -> Self {
+    /// An empty table that has a variable for each atom of `self`, in the other order.
+    fn opposite(&self) -> Self {
         let mut b = Bools::new();
-        b.atoms = self.atoms.iter().rev().copied().collect();
-        b.born = self.born.iter().rev().copied().collect();
-        b.ids = b.atoms.iter().enumerate().map(|(v, &a)| (a, v as u32)).collect();
+        b.atoms = self.atoms.clone();
+        b.born = self.born.clone();
+        b.ids = self.ids.clone();
+        b.flip = self.flip ^ NEWEST_FIRST;
         b
+    }
+
+    /// Whether a later atom is nearer the root.
+    pub(crate) fn newest_first(&self) -> bool {
+        self.flip == NEWEST_FIRST
     }
 
     /// `x`, a node of `other`, as a node here: its Shannon expansion rebuilt in this
@@ -252,7 +267,7 @@ impl Bools {
         let (v, lo, hi) = other.nodes[x.0 as usize];
         let lo = self.import(other, lo, memo, limit)?;
         let hi = self.import(other, hi, memo, limit)?;
-        let var = self.ids[&other.atoms[v as usize]];
+        let var = self.ids[&other.atoms[(v ^ other.flip) as usize]] ^ self.flip;
         let var = self.mk_bounded(var, Bool::FALSE, Bool::TRUE, limit)?;
         let r = self.ite_bounded(var, hi, lo, limit)?;
         memo.insert(x, r);
@@ -336,14 +351,14 @@ impl Bools {
     /// and true; `None` for the constants.
     pub fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
         let (v, lo, hi) = self.nodes[b.0 as usize];
-        (v != TERMINAL).then(|| (self.atoms[v as usize], lo, hi))
+        (v != TERMINAL).then(|| (self.atoms[(v ^ self.flip) as usize], lo, hi))
     }
 
-    /// The atoms `b` depends on, in variable order.
+    /// The atoms `b` depends on, the earliest first.
     pub fn support(&self, b: Bool) -> Vec<Atom> {
-        let mut vars = self.vars(b);
-        vars.sort_unstable();
-        vars.into_iter().map(|v| self.atoms[v as usize]).collect()
+        let mut atoms: Vec<u32> = self.vars(b).into_iter().map(|v| v ^ self.flip).collect();
+        atoms.sort_unstable();
+        atoms.into_iter().map(|a| self.atoms[a as usize]).collect()
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
@@ -369,7 +384,7 @@ impl Bools {
             self.born.push(born);
             (self.atoms.len() - 1) as u32
         });
-        self.mk(v, Bool::FALSE, Bool::TRUE)
+        self.mk(v ^ self.flip, Bool::FALSE, Bool::TRUE)
     }
 
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
@@ -612,7 +627,7 @@ impl Bools {
         }
         let lo = self.forget(lo, from, memo);
         let hi = self.forget(hi, from, memo);
-        let r = if self.born[v as usize] >= from {
+        let r = if self.born[(v ^ self.flip) as usize] >= from {
             self.or(lo, hi)
         } else {
             self.mk(v, lo, hi)
@@ -647,7 +662,13 @@ impl Bools {
     /// The variable of `atom` as a boolean, if any function so far depends on it.
     pub(crate) fn var(&mut self, atom: Atom) -> Option<Bool> {
         let v = *self.ids.get(&atom)?;
-        Some(self.mk(v, Bool::FALSE, Bool::TRUE))
+        Some(self.mk(v ^ self.flip, Bool::FALSE, Bool::TRUE))
+    }
+
+    /// `b` where `atom`, which it depends on, is `value`.
+    pub(crate) fn with(&mut self, b: Bool, atom: Atom, value: bool) -> Bool {
+        let v = self.ids[&atom] ^ self.flip;
+        self.restrict(b, v, value, &mut Map::default())
     }
 
     /// `b` with the variable `var` (a [`Self::var`]) replaced by the function `f`.
@@ -674,7 +695,7 @@ impl Bools {
             }
             let lo = go(s, lo, gone, memo);
             let hi = go(s, hi, gone, memo);
-            let r = if gone(s.born[v as usize]) { s.or(lo, hi) } else { s.mk(v, lo, hi) };
+            let r = if gone(s.born[(v ^ s.flip) as usize]) { s.or(lo, hi) } else { s.mk(v, lo, hi) };
             memo.insert(b, r);
             r
         }
@@ -704,17 +725,19 @@ impl Bools {
     }
 }
 
-/// The lane booleans of a [`Bools`] in the opposite variable order, the latest atom at
-/// the root: the form they are lowered to code from.
+/// The lane booleans of a [`Bools`] in the opposite variable order: the other form a guard
+/// can be lowered to code from, whichever needs fewer nodes.
 ///
 /// The structurisation creates a branch's condition after the conditions it is nested
-/// in, and its table puts a later atom further from the root. A nested guard (its
-/// parent's and one atom more) then tests that atom at the bottom of every path: it
-/// shares no node with its parent's guard, and code made node by node repeats the whole
-/// parent for each nested guard and each test of one. In this order the nested guard is
-/// a node on the new atom whose other branch is the parent's guard itself, and its code
-/// is the parent's and one instruction. A reduced ordered decision diagram is the
-/// function under any variable order, so a guard imported here holds in the same lanes.
+/// in. With a later atom further from the root, a nested guard (its parent's and one atom
+/// more) tests that atom at the bottom of every path: it shares no node with its parent's
+/// guard, and code made node by node repeats the whole parent for each nested guard and
+/// each test of one. With the latest atom at the root the nested guard is a node on the new
+/// atom whose other branch is the parent's guard itself, and its code is the parent's and
+/// one instruction. The structurisation's own table has that order but for the few
+/// programs it is too large in ([`structure_wide`]); a guard is sometimes smaller in the
+/// other. A reduced ordered decision diagram is the function under any variable order, so
+/// a guard imported here holds in the same lanes.
 pub(crate) struct Reordered {
     b: Bools,
     /// The nodes of the structurisation's table imported so far, and theirs here.
@@ -728,7 +751,7 @@ impl Reordered {
     /// An empty table over the atoms of `of`.
     pub(crate) fn new(of: &Bools) -> Self {
         Reordered {
-            b: of.reversed(),
+            b: of.opposite(),
             from: Map::default(),
             rejected: Map::default(),
         }
@@ -901,7 +924,17 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+    // (a later atom nearer the root makes far smaller tables, but for a few programs)
+    match structure_in(program, wide, NEWEST_FIRST) {
+        Err(e) if e == TOO_LARGE => structure_in(program, wide, 0),
+        r => r,
+    }
+}
+
+/// [`structure_wide`] with its table in the order `flip` ([`Bools::flip`]).
+fn structure_in(program: &Program, wide: &HashSet<usize>, flip: u32) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
+    l.b.flip = flip;
     l.wide = wide.clone();
     for &b in wide {
         if let Some(slot) = l.wide_bits.get_mut(b) {
