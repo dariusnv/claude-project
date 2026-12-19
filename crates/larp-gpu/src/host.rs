@@ -3120,6 +3120,11 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: Refreshed,
+    /// Table constants filled into the list's scratch memory since its last
+    /// step that writes title memory ([`HostList::table_fill`]): by title
+    /// address and bytes, the scratch buffer (its interface pointer, held
+    /// by the list until its reset) and the offset they are filled at.
+    table_fills: FastMap<(usize, usize), (usize, u64)>,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -3219,6 +3224,7 @@ impl Deferred {
             copies_held,
             held,
             refreshed,
+            table_fills,
             textures,
             writes,
             backs,
@@ -3239,6 +3245,7 @@ impl Deferred {
         copies_held.reuse();
         held.reuse();
         refreshed.reuse();
+        table_fills.reuse();
         textures.reuse();
         writes.reuse();
         backs.reuse();
@@ -9403,6 +9410,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.refreshed.clear();
+        deferred.table_fills.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -9525,14 +9533,41 @@ impl HostList {
     /// constant view, `table`, whose source is in the transient pool:
     /// `crate::fillclose`.)
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize, table: bool) {
+        Self::fill_in(&mut self.deferred(), dst, src, len, table);
+    }
+
+    fn fill_in(deferred: &mut Deferred, dst: *mut u8, src: *const u8, len: usize, table: bool) {
         // A piece's address is not memory: its system copy is read
         // (`crate::pieces`).
         let src = crate::pieces::readable(src as u64) as *const u8;
-        let mut deferred = self.deferred();
         if table && deferred.at_close.hold(dst as usize, src as usize, len) {
             return;
         }
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len));
+    }
+
+    /// `len` bytes of a table's constants at title address `src` in the
+    /// list's scratch memory, filled from title memory at its submission
+    /// or close ([`HostList::defer_fill`]): the buffer, lent as
+    /// [`Self::scratch_view`] lends it, and the offset. The same `(src,
+    /// len)` asked again before the list records a step that writes title
+    /// memory ([`HostList::defer_copy`], [`HostList::defer`]) gets the place
+    /// the first ask filled: both fills would read the same bytes (steps
+    /// keep their order, and a close's fills read memory no step writes),
+    /// so one scratch take and one fill do for all the binds.
+    pub(crate) fn table_fill(&self, src: *const u8, len: usize) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)> {
+        let key = (src as usize, len);
+        if let Some(&(raw, offset)) = self.deferred().table_fills.get(&key) {
+            // SAFETY: a scratch buffer of this list, held until its reset,
+            // which empties `table_fills` (lent as `scratch_view` lends it).
+            let buffer = unsafe { windows::core::InterfaceRef::from_raw(std::ptr::NonNull::new_unchecked(raw as *mut std::ffi::c_void)) };
+            return Some((buffer, offset));
+        }
+        let (buffer, offset, _, to) = self.scratch_view(len as u64)?;
+        let mut deferred = self.deferred();
+        Self::fill_in(&mut deferred, to, src, len, true);
+        deferred.table_fills.insert(key, (buffer.as_raw() as usize, offset));
+        Some((buffer, offset))
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
@@ -10032,6 +10067,7 @@ impl HostList {
         deferred.ask_spans_ready = false;
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.refreshed.clear();
+        deferred.table_fills.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
 

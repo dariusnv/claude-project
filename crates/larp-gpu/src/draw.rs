@@ -1698,8 +1698,7 @@ fn table_constants(
     if crate::pieces::holds(address) {
         return piece_constants(list, address, size);
     }
-    let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
-    list.defer_fill(to, address as *const u8, size as usize, true);
+    let (buffer, offset) = list.table_fill(address as *const u8, size as usize)?;
     Some(Constants::At(lent(&buffer), offset))
 }
 
