@@ -826,15 +826,20 @@ pub fn destination(at: usize, len: usize) -> Destination {
     }
     let end = at.saturating_add(len);
     let found = with_mips(|m| {
-        let before = m.buffers.range(..=at).next_back().filter(|&(&a, b)| a + b.memory.len > at);
-        let after = m.buffers.range(at..end).next().filter(|&(&a, _)| a > at);
-        match (before, after) {
-            (Some((&a, b)), None) if end <= a + b.memory.len => {
-                Some(Destination::Buffer(Hold { memory: b.memory.clone(), from: at - a, len }))
-            }
-            (None, None) => Some(Destination::Title),
-            _ => None,
+        // The buffers do not overlap: the last one starting at or below the
+        // read's last byte holds the read, crosses its start (refused), or
+        // ends below it (no buffer meets it). One search for both edges.
+        let Some((&base, b)) = m.buffers.range(..=end.saturating_sub(1).max(at)).next_back() else {
+            return Some(Destination::Title);
+        };
+        if base > at {
+            return None;
         }
+        let limit = base + b.memory.len;
+        if at >= limit {
+            return Some(Destination::Title);
+        }
+        (end <= limit).then(|| Destination::Buffer(Hold { memory: b.memory.clone(), from: at - base, len }))
     });
     found.unwrap_or(Destination::Refused)
 }
@@ -843,6 +848,13 @@ pub fn destination(at: usize, len: usize) -> Destination {
 /// start to end), joined with those it meets or touches: the bytes it adds
 /// to those covered.
 fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> usize {
+    // Reads in order: the last run grown in place.
+    if let Some(mut last) = landed.last_entry()
+        && *last.get() == from
+    {
+        *last.get_mut() = to;
+        return to - from;
+    }
     let joined: Vec<(usize, usize)> =
         landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
     let (mut start, mut end, mut before) = (from, to, 0);
@@ -884,21 +896,24 @@ pub fn landed(into: Destination, ok: bool) {
         // byte of it had landed before, all this request's among them.
         let start = hold.memory.at as usize;
         let (from, len) = (hold.from, hold.len);
-        let Some(b) = m.buffers.get_mut(&start) else {
+        let std::collections::btree_map::Entry::Occupied(mut entry) = m.buffers.entry(start) else {
             return None;
         };
+        let b = entry.get_mut();
         let size = b.memory.len;
         if from + len > size {
             // (Not by `destination`, which refuses it: its bytes are not
             // counted.)
             return None;
         }
-        b.covered += cover(&mut b.landed, from, from + len);
+        // A read of the whole buffer lands every byte not landed yet, with
+        // no run kept for it.
+        b.covered += if from == 0 && len == size { size - b.covered } else { cover(&mut b.landed, from, from + len) };
         b.failed |= !ok;
         if b.covered < size {
             return None;
         }
-        let b = m.buffers.remove(&start)?;
+        let b = entry.remove();
         BUFFERS.fetch_sub(1, Relaxed);
         let handle = b.handle;
         let Some(r) = record_in(&mut m.slots, handle) else { return None };
