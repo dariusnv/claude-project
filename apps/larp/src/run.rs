@@ -94,6 +94,13 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     let _pad_release = PadReleaseGuard;
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // The frame log's session line: what a log needs to stand on its own.
+    println!(
+        "perf           session: larp {}, game build {}; options: {}",
+        env!("LARP_COMMIT"),
+        &hash[..hash.len().min(16)],
+        larp_hle::settings::summary()
+    );
     if let Some(res) = larp_hle::settings::requested_resolution() {
         crate::hooks::ui_pool_for_resolution(&hash, image.base(), res);
     }

@@ -44,7 +44,33 @@ fn main() {
     // `d3d12.dll` loads on its first use, not with the program.
     println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
     println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    commit();
     replacements();
+}
+
+/// The commit built, for the frame log's session line (`LARP_COMMIT`, a
+/// value of the build, not one the program reads at run time): its short
+/// hash, `+` where tracked files differ from it, `unknown` without git.
+/// The script runs again when the commit or the index changes.
+fn commit() {
+    let git = |args: &[&str]| {
+        Command::new("git").args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    };
+    let commit = match git(&["rev-parse", "--short=10", "HEAD"]) {
+        Some(hash) => {
+            let changed = git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
+            format!("{hash}{}", if changed { "+" } else { "" })
+        }
+        None => "unknown".to_owned(),
+    };
+    println!("cargo:rustc-env=LARP_COMMIT={commit}");
+    if let Some(dir) = git(&["rev-parse", "--absolute-git-dir"]) {
+        println!("cargo:rerun-if-changed={dir}/HEAD");
+        println!("cargo:rerun-if-changed={dir}/index");
+        if let Some(head) = git(&["symbolic-ref", "-q", "HEAD"]) {
+            println!("cargo:rerun-if-changed={dir}/{head}");
+        }
+    }
 }
 
 /// A replacement's stage names and dxc's target profiles.

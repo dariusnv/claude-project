@@ -310,6 +310,15 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&new, path)
 }
 
+/// The options as this run starts with them, `key=value` each (`-`: the
+/// title's own), for the frame log's session line.
+pub fn summary() -> String {
+    let guard = state();
+    let Some(s) = guard.as_ref() else { return String::new() };
+    let value = |o: &Opt| o.running.map_or("-", |i| o.def.choices[i].text).replace(' ', "_");
+    s.opts.iter().map(|o| format!("{}={}", o.def.key, value(o))).collect::<Vec<_>>().join(" ")
+}
+
 /// Returns the explicitly requested output resolution `(width, height)` from
 /// `settings.ini`, or `None` when left at default.
 pub fn requested_resolution() -> Option<(u32, u32)> {
