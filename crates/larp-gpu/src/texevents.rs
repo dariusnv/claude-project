@@ -94,7 +94,7 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -886,7 +886,9 @@ impl Registry {
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
+        // `forget_slot` above took any former one: the handle is new here.
         self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
+        slot_count(handle, 1);
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
@@ -896,8 +898,11 @@ impl Registry {
     }
 
     fn forget_shown(&mut self, handle: u64) {
-        self.lingering.remove(&handle);
+        if self.lingering.remove(&handle).is_some() {
+            slot_count(handle, -1);
+        }
         let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
+        slot_count(handle, -1);
         if let Some(slots) = self.by_address.get_mut(&at) {
             slots.retain(|(h, _)| *h != handle);
             if slots.is_empty() {
@@ -907,9 +912,9 @@ impl Registry {
     }
 
     fn forget_creation_slot(&mut self, slot: u64) {
-        if let Some(handle) = self.creation_slots.remove(&slot)
-            && let Some(slots) = self.mip_creations.get_mut(&handle)
-        {
+        let Some(handle) = self.creation_slots.remove(&slot) else { return };
+        slot_count(slot, -1);
+        if let Some(slots) = self.mip_creations.get_mut(&handle) {
             slots.remove(&slot);
         }
     }
@@ -919,7 +924,9 @@ impl Registry {
     fn wait_for_mip(&mut self, handle: u64, slot: u64) {
         if let Some(slots) = self.mip_creations.get_mut(&handle) {
             slots.insert(slot);
-            self.creation_slots.insert(slot, handle);
+            if self.creation_slots.insert(slot, handle).is_none() {
+                slot_count(slot, 1);
+            }
         }
     }
 
@@ -928,7 +935,9 @@ impl Registry {
     fn take_creation_slots(&mut self, handle: u64) -> BTreeSet<u64> {
         let slots = self.mip_creations.remove(&handle).unwrap_or_default();
         for slot in &slots {
-            self.creation_slots.remove(slot);
+            if self.creation_slots.remove(slot).is_some() {
+                slot_count(*slot, -1);
+            }
         }
         slots
     }
@@ -994,6 +1003,31 @@ impl Registry {
 }
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
+
+/// Per bucket of title slots (a hash of the handle), how many of
+/// [`Registry`]'s `by_handle`, `lingering` and `creation_slots` entries are
+/// of its slots: kept at every insert and remove there, under
+/// [`REGISTRY`]'s lock. A zero bucket says none of its slots is in any of
+/// the three, so [`not_shown`] and [`unshown`], called for most descriptor
+/// writes on every recording thread, would change nothing and skip the
+/// lock. Many buckets, so that a few thousand slots shown leave most empty.
+static SLOT_COUNTS: [AtomicU32; 1 << 16] = [const { AtomicU32::new(0) }; 1 << 16];
+
+fn slot_bucket(handle: u64) -> &'static AtomicU32 {
+    &SLOT_COUNTS[(handle.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as usize]
+}
+
+/// A slot's entry came into (`1`) or left (`-1`) one of the three maps.
+fn slot_count(handle: u64, by: i32) {
+    slot_bucket(handle).fetch_add(by as u32, Relaxed);
+}
+
+/// Whether the slot at `handle` may be in one of the three maps. A slot
+/// noted by another thread meanwhile is as if noted after this call, as
+/// it could be with the lock.
+fn slot_noted(handle: u64) -> bool {
+    slot_bucket(handle).load(Relaxed) != 0
+}
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
@@ -1769,12 +1803,16 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
 /// judged, was not made of it (the host had no memory for it, or the view
 /// does not fit it): it reads null and shows no texture of the registry.
 pub(crate) fn unshown(handle: u64) {
-    with_registry(|r| r.forget_shown(handle));
+    if slot_noted(handle) {
+        with_registry(|r| r.forget_shown(handle));
+    }
 }
 
 /// The title slot at `handle` shows no texture of the registry any more.
 pub(crate) fn not_shown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    if slot_noted(handle) {
+        with_registry(|r| r.forget_slot(handle));
+    }
     not_held(handle);
 }
 
@@ -2258,6 +2296,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         over.retain(|(handle, hosted)| {
             if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
                 r.lingering.remove(handle);
+                slot_count(*handle, -1);
             }
             // One made again since shows what the registry records for it:
             // another texture, or this one again (a slot freed and given to
@@ -2618,7 +2657,10 @@ fn release(start: u64, len: u64) -> u64 {
         for a in addresses {
             for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
                 if let Some(shown) = r.by_handle.remove(&handle) {
-                    r.lingering.insert(handle, (shown, hosted.clone()));
+                    slot_count(handle, -1);
+                    if r.lingering.insert(handle, (shown, hosted.clone())).is_none() {
+                        slot_count(handle, 1);
+                    }
                 }
                 unbind.push((handle, hosted));
             }
