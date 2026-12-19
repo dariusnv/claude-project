@@ -3,13 +3,21 @@
 ## Where to look
 
 - **The log:** `Larp\logs\larp-seriesx-xbox-<date>-<time>.log`, one per start. It holds everything larp prints. The launcher writes it.
-- **The frame log:** `Larp\logs\perf-<date>-<time>.csv`, one per start, beside the log. See [measuring a build](#measuring-a-build-the-frame-log).
+- **The frame log:** `Larp\logs\perf-<date>-<time>.csv`, one per start, beside the log, with its once-a-second record `perf-<date>-<time>.sec.csv`. See [measuring a build](#measuring-a-build-the-frame-log).
 
 When the game ends with an error, the launcher window stays open (`Press any key`), so you can read the last lines.
 
 ## Measuring a build (the frame log)
 
-Every start writes one row per frame to `Larp\logs\perf-<date>-<time>.csv` (the log's `perf           frame log:` line names the file). Every 10 seconds the log gets a `perf           10 s:` line for that stretch, and every minute a `perf           session` line for the whole session: frame rate, 1% low and 0.1% low (the rate of the 99th and 99.9th percentile frame time), frame and busy time percentiles, and how many frames took longer than 33.3 ms. To compare two builds, play the same stretch of the game with each and compare the session lines and the CSVs.
+Every start writes one row per frame to `Larp\logs\perf-<date>-<time>.csv` (the log's `perf           frame log:` line names the file). At the start the log gets one `perf           session:` line: the larp build's commit (with `+` when it was built from changed files), the game build and every F10 option as it runs. Every 10 seconds the log gets a `perf           10 s:` line for that stretch, and every minute a `perf           session` line for the whole session: frame rate, 1% low and 0.1% low (the rate of the 99th and 99.9th percentile frame time), frame and busy time percentiles, and how many frames took longer than 33.3 ms. To compare two builds, play the same stretch of the game with each and compare the session lines and the CSVs.
+
+The 10 s line has, after the frame rate and the time per frame, the card's time per frame, how far it was behind and the share of frames it held back (`card 9.8 ms, lag 0.2 ms, card-bound 4%`); then the player's place, on foot or in a vehicle, indoors, speed and the game's hour; the card's memory in use against its budget (and the most this session), the process's private bytes and the system's commit; what streamed in (DirectStorage reads, with those that took 250 ms or more as late, the longest, the longest wait and the most queued; the title's file reads; textures and buffers uploaded to the card) and the pipelines made and loaded and their time; the processor time per frame of the title's, the layer's, the driver's and other threads, and the three busiest threads. DLSS history resets and Ray Reconstruction dispatches without fresh guides are counted at its end when there were any.
+
+`perf-<date>-<time>.sec.csv` holds the same slow figures once a second, one row each: `t_s`, `frame`, the player's `x`, `y`, `z`, `speed_kmh`, `vehicle`, `interior` and the game's `clock` (empty while there is no player, in menus and loading), `disk_mb`, `disk_reads`, `disk_late`, `file_mb`, `texture_up_mb`, `buffer_up_mb`, `pipelines_made`, `pipelines_loaded`, `pipeline_ms`, the processor time in the second of the `title`, `layer`, `driver` and `other` threads (`_cpu_ms`), and the memory: `vram_mb`, `vram_budget_mb`, `shared_mb`, `private_mb`, `working_mb`, `commit_mb`, `commit_limit_mb`.
+
+`python -I tools/playlog.py <frame log or logs folder>` reads a session's frame log, record and log and prints, per minute, the frame rate, 1% low, long frames, the card's share, streaming, memory and place, what limited each minute (the card, the frame-rate cap, or whose processor time) and what its long frames waited on, then the worst 10-second stretches.
+
+All of it is written by one thread at the lowest priority, through a 256 KiB buffer that goes to disk every 5 seconds and at exit, so a session's logs grow by about as much as before the card's and the record's figures were added.
 
 Beside it, `perf-<date>-<time>.spikes.txt` holds a block for each late frame (longer than 1.4 times the median of the 30 before it, and by more than 4 ms): for each of the layer's threads, its time by kind of work in that frame against the 8 frames before, how many and the longest; its pieces of work of 0.1 ms or more; and the call stacks sampled in the frame (one thread inside the layer's work every 2 ms), named from `larp.pdb` beside `larp.exe`. Every minute a summary follows: where the samples of the late frames were, against all samples. The file appears at the first late frame.
 
@@ -30,8 +38,10 @@ Beside it, `perf-<date>-<time>.spikes.txt` holds a block for each late frame (lo
 | `translate_ms` | Translating shaders that were not in the cache. |
 | `wait_ms` | A submission or the present waiting for the card: for work sent ahead to finish, or for a submission that is waited for. Not counted in `submit_ms` or `present_ms`. |
 | `draws` … `translations` | Counts in the frame: draws (mesh dispatches among them), dispatches, indirect executions, lists closed, submissions, pipeline waits, shader translations. |
+| `gpu_ms` | The card's time for the frame: from the end of the previous frame's present list to the end of this one's, measured on the card. Empty for the first frame after a gap and for frames the card's clock could not be read for. |
+| `gpu_lag_ms` | How long the present list waited on the card after it was sent, before the card started it. 1 ms or more means the card held the frame back (card-bound); near 0 means the card waited on the processor. |
 
-The `_ms` columns from `draw_ms` on are larp's own time, summed over all the threads that did it (so they can add up to more than `frame_ms`), each without the time of the others inside it. A thread passes on its sums every few milliseconds, so a little of one frame's work can show in the next. GPU time is not measured; `present_ms` stands in for it.
+The `_ms` columns from `draw_ms` to `wait_ms` are larp's own time, summed over all the threads that did it (so they can add up to more than `frame_ms`), each without the time of the others inside it. A thread passes on its sums every few milliseconds, so a little of one frame's work can show in the next. Numbers are written without trailing zeros (`16.7`, `0`).
 
 ## The launcher window closes or stops at once
 
