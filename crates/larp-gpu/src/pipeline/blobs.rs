@@ -537,11 +537,13 @@ fn pipeline_in<T>(
     }
     // The driver's background threads run while it makes the pipeline.
     let _creating = crate::bgidle::creating();
+    let began = std::time::Instant::now();
     let replace = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
             match create(Some(&blob)) {
                 Ok(pso) => {
                     LOADED.fetch_add(1, Relaxed);
+                    crate::perf::pipeline(true, began.elapsed());
                     return Ok(pso);
                 }
                 Err(_) => true,
@@ -552,6 +554,7 @@ fn pipeline_in<T>(
     };
     let pso = create(None)?;
     MADE.fetch_add(1, Relaxed);
+    crate::perf::pipeline(false, began.elapsed());
     let Some(store) = store else { return Ok(pso) };
     if let Ok(blob) = cached_blob(&pso)
         && !blob.is_empty()

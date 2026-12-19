@@ -944,6 +944,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, refill: bool
     }
     wait_for_room(len as u64);
     let upload = upload(len as u64);
+    if upload.is_some() {
+        crate::perf::flow(crate::perf::Flow::Buffers, len as u64);
+    }
     let Some((buffer, offset, data)) = upload else {
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once)");
         release_room(len as u64);

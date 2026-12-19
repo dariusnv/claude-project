@@ -533,6 +533,9 @@ pub extern "system" fn ReadFile(
     // An overlapped read still under way gets its bytes later, and nothing
     // here sees it end: its consumers are told now, before the bytes are in.
     larp_gpu::kernel_wrote(buffer as usize, len as usize);
+    // SAFETY: the count the host's call filled, where the title gave one.
+    let bytes = if !overlapped.is_null() { len } else if done != 0 && !read.is_null() { unsafe { *read } } else { 0 };
+    larp_gpu::perf::flow(larp_gpu::perf::Flow::Files, u64::from(bytes));
     // The title reads the read's own error, not one of the telling's.
     // SAFETY: plain call.
     unsafe { SetLastError(error) };
@@ -600,6 +603,7 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
             beside.clear();
             beside.shrink_to(CHUNK);
         }
+        larp_gpu::perf::flow(larp_gpu::perf::Flow::Files, done as u64);
         done / size
     };
     BESIDE

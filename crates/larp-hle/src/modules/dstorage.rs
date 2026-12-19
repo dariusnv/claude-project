@@ -33,7 +33,6 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
-mod late;
 mod store;
 
 
@@ -485,7 +484,7 @@ struct Job {
     /// The queues were pressed when it started ([`pressed`]).
     pressed: bool,
     /// How long it waited from its Submit until it started, and the reads
-    /// still queued then ([`late`]).
+    /// still queued then, for the frame log (`larp_gpu::perf::disk_read`).
     waited: std::time::Duration,
     waiting: usize,
 }
@@ -651,7 +650,7 @@ fn work(scheduler: &'static Scheduler, pace: Pace) {
         // `Lanes::finish` publishes status completion.
         job.request.release_file();
         let bytes = u64::from(job.request.destination_size.max(job.request.source_size));
-        late::read(job.waited, started.elapsed(), bytes, job.waiting);
+        larp_gpu::perf::disk_read(bytes, job.waited, started.elapsed(), job.waiting);
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {

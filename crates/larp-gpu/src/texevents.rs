@@ -1325,6 +1325,15 @@ impl Queue {
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
+    let cut = cut_then(len, may, then);
+    if cut.is_some() {
+        crate::perf::flow(crate::perf::Flow::Textures, len);
+    }
+    cut
+}
+
+/// [`upload_then`] without the frame log's count.
+fn cut_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
     let want = {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);

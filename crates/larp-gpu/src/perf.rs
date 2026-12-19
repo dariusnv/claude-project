@@ -31,7 +31,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-pub use crate::persecond::{Place, asks_for_place, place};
+pub use crate::persecond::{Flow, Place, asks_for_place, disk_read, flow, place};
+pub(crate) use crate::persecond::pipeline;
 
 /// What the layer spends its time on.
 #[derive(Clone, Copy)]

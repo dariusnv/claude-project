@@ -10,6 +10,11 @@
 //!   once a second, [`asks_for_place`]): x, y, z (m), speed (km/h, the
 //!   vehicle's when in one), in a vehicle, inside an interior, and the
 //!   game's clock; empty while there is no player (loading);
+//! - what streamed in the second: the title's DirectStorage reads (MB,
+//!   count, those that took 250 ms or more from its Submit to their end),
+//!   the files it read through the layer (MB), the textures' and the
+//!   buffers' bytes the layer sent up to the card (MB); the pipelines made
+//!   and those loaded from the layer's store, and their time (ms);
 //! - the card's memory as the system accounts it to the process, MB: its
 //!   own in use and its budget, the PC's memory shared with the card in
 //!   use (`QueryVideoMemoryInfo`); the process's private bytes and working
@@ -17,6 +22,7 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -33,6 +39,91 @@ pub struct Place {
     /// The game's clock.
     pub hour: u8,
     pub minute: u8,
+}
+
+/// What streams in, counted where it happens with two relaxed adds.
+#[derive(Clone, Copy)]
+pub enum Flow {
+    /// The title's DirectStorage reads.
+    Disk,
+    /// The title's reads of files (`ReadFile`, `fread`).
+    Files,
+    /// Textures' bytes the layer sends up to the card.
+    Textures,
+    /// Buffers' bytes the layer sends up to the card.
+    Buffers,
+}
+const FLOWS: usize = 4;
+/// Per [`Flow`]: its count and bytes since the last reading.
+static FLOWED: [[AtomicU64; 2]; FLOWS] = [const { [const { AtomicU64::new(0) }; 2] }; FLOWS];
+/// DirectStorage reads that took [`LATE_MS`] or more from the title's
+/// Submit to their end, and of all reads the longest, the longest wait for
+/// a worker (ms) and the most reads queued behind one: since the last
+/// reading.
+static LATE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const LATE_MS: u64 = 250;
+/// Pipelines made and loaded from the layer's store, and their time (µs),
+/// since the last reading.
+static PIPELINES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `bytes` of `flow` came in.
+pub fn flow(flow: Flow, bytes: u64) {
+    FLOWED[flow as usize][0].fetch_add(1, Relaxed);
+    FLOWED[flow as usize][1].fetch_add(bytes, Relaxed);
+}
+
+/// A DirectStorage read of `bytes` ended: it `waited` for a worker, then
+/// `ran`, with `queued` reads behind it.
+pub fn disk_read(bytes: u64, waited: Duration, ran: Duration, queued: usize) {
+    flow(Flow::Disk, bytes);
+    let whole = (waited + ran).as_millis() as u64;
+    if whole >= LATE_MS {
+        LATE[0].fetch_add(1, Relaxed);
+    }
+    LATE[1].fetch_max(whole, Relaxed);
+    LATE[2].fetch_max(waited.as_millis() as u64, Relaxed);
+    LATE[3].fetch_max(queued as u64, Relaxed);
+}
+
+/// A pipeline was made (`loaded`: from the layer's store) in `took`.
+pub(crate) fn pipeline(loaded: bool, took: Duration) {
+    PIPELINES[usize::from(loaded)].fetch_add(1, Relaxed);
+    PIPELINES[2].fetch_add(took.as_micros() as u64, Relaxed);
+}
+
+/// What streamed since the last reading.
+#[derive(Clone, Copy, Default)]
+struct Flows {
+    flowed: [[u64; 2]; FLOWS],
+    late: [u64; 4],
+    pipelines: [u64; 3],
+}
+
+impl Flows {
+    fn take() -> Flows {
+        Flows {
+            flowed: FLOWED.each_ref().map(|f| f.each_ref().map(|n| n.swap(0, Relaxed))),
+            late: LATE.each_ref().map(|n| n.swap(0, Relaxed)),
+            pipelines: PIPELINES.each_ref().map(|n| n.swap(0, Relaxed)),
+        }
+    }
+
+    fn add(&mut self, o: &Flows) {
+        for (mine, theirs) in self.flowed.iter_mut().flatten().zip(o.flowed.iter().flatten()) {
+            *mine += theirs;
+        }
+        self.late[0] += o.late[0];
+        for i in 1..4 {
+            self.late[i] = self.late[i].max(o.late[i]);
+        }
+        for (mine, theirs) in self.pipelines.iter_mut().zip(o.pipelines) {
+            *mine += theirs;
+        }
+    }
+
+    fn mb(&self, flow: Flow) -> f64 {
+        self.flowed[flow as usize][1] as f64 / MB
+    }
 }
 
 /// The last place told, and when.
@@ -64,6 +155,7 @@ const MB: f64 = (1u64 << 20) as f64;
 #[derive(Clone, Copy, Default)]
 struct Reading {
     place: Option<Place>,
+    flows: Flows,
     /// The card's own memory in use and its budget, the shared memory in
     /// use; the process's private bytes and working set; the system's
     /// commit charge and limit: bytes.
@@ -91,6 +183,7 @@ fn read() -> Reading {
     let page = system.PageSize as u64;
     Reading {
         place: placed(),
+        flows: Flows::take(),
         vram: card[1],
         budget: card[0],
         shared: card[3],
@@ -110,6 +203,8 @@ pub(crate) struct Seconds {
     last: Reading,
     most_vram: u64,
     readings: u32,
+    /// What streamed in the stretch.
+    flows: Flows,
 }
 
 impl Seconds {
@@ -117,10 +212,10 @@ impl Seconds {
     pub(crate) fn new(csv: &Path) -> Self {
         let out = std::fs::File::create(csv.with_extension("sec.csv")).ok().map(|file| {
             let mut out = std::io::BufWriter::with_capacity(64 << 10, file);
-            let _ = writeln!(out, "t_s,frame,x,y,z,speed_kmh,vehicle,interior,clock,vram_mb,vram_budget_mb,shared_mb,private_mb,working_mb,commit_mb,commit_limit_mb");
+            let _ = writeln!(out, "t_s,frame,x,y,z,speed_kmh,vehicle,interior,clock,disk_mb,disk_reads,disk_late,file_mb,texture_up_mb,buffer_up_mb,pipelines_made,pipelines_loaded,pipeline_ms,vram_mb,vram_budget_mb,shared_mb,private_mb,working_mb,commit_mb,commit_limit_mb");
             out
         });
-        Seconds { out, next: 0.0, last: Reading::default(), most_vram: 0, readings: 0 }
+        Seconds { out, next: 0.0, last: Reading::default(), most_vram: 0, readings: 0, flows: Flows::default() }
     }
 
     /// A frame's row, `at` seconds into the session: the second's reading
@@ -144,6 +239,7 @@ impl Seconds {
         let r = read();
         self.last = r;
         self.most_vram = self.most_vram.max(r.vram);
+        self.flows.add(&r.flows);
         self.readings += 1;
         let Some(out) = self.out.as_mut() else { return };
         let mb = |bytes: u64| (bytes as f64 / MB).round() as u64;
@@ -163,6 +259,20 @@ impl Seconds {
             ),
             None => write!(out, ",,,,,,,"),
         };
+        let f = &r.flows;
+        let _ = write!(
+            out,
+            "{:.1},{},{},{:.1},{:.1},{:.1},{},{},{:.0},",
+            f.mb(Flow::Disk),
+            f.flowed[Flow::Disk as usize][0],
+            f.late[0],
+            f.mb(Flow::Files),
+            f.mb(Flow::Textures),
+            f.mb(Flow::Buffers),
+            f.pipelines[0],
+            f.pipelines[1],
+            f.pipelines[2] as f64 / 1e3
+        );
         let _ = writeln!(
             out,
             "{},{},{},{},{},{},{}",
@@ -213,6 +323,22 @@ impl Seconds {
             gb(r.private),
             gb(r.commit),
             gb(r.limit)
+        );
+        let f = std::mem::take(&mut self.flows);
+        line += &format!(
+            "; streamed: disk {:.0} MB in {} reads ({} late, longest {} ms, waited {} ms, {} queued), files {:.0} MB; up: textures {:.0} MB, buffers {:.0} MB; pipelines {} made, {} loaded, {:.0} ms",
+            f.mb(Flow::Disk),
+            f.flowed[Flow::Disk as usize][0],
+            f.late[0],
+            f.late[1],
+            f.late[2],
+            f.late[3],
+            f.mb(Flow::Files),
+            f.mb(Flow::Textures),
+            f.mb(Flow::Buffers),
+            f.pipelines[0],
+            f.pipelines[1],
+            f.pipelines[2] as f64 / 1e3
         );
         self.most_vram = 0;
         self.readings = 0;

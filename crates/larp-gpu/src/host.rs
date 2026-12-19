@@ -9729,6 +9729,7 @@ impl HostList {
     /// a scratch chunk (smaller ones are staged in [`Self::scratch_view`]).
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let (buffer, data) = host.upload_buffer(size)?;
+        crate::perf::flow(crate::perf::Flow::Textures, size);
         self.deferred().hold_upload(buffer.clone());
         Some((buffer, data))
     }
