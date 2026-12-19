@@ -396,10 +396,29 @@ static LATE_BATCHES: AtomicUsize = AtomicUsize::new(0);
 /// title's pager lock nor ours held: a decommit of a large block is a kernel call that flushes
 /// every core's address cache, and under the locks every title thread that wanted memory or
 /// gave some back waited for it (larpcity #6758).
+///
+/// Blocks whose committed pages meet (one's first page right after another's last committed
+/// one) go back in one call: each call is a flush of every core's address cache. Only exact
+/// neighbours join: past a block's committed pages lie pages of its own that may still be
+/// kept committed ([`State::unkeep`] counts off only a hand-out's committed ones).
 fn finish_late(late: Option<Late>) {
     let Some(late) = late else { return };
-    for &(page, _, committed) in &late.blocks {
-        State::decommit_at(late.base, page, committed);
+    let mut runs: Vec<(u32, u32)> = late.blocks.iter().map(|&(page, _, committed)| (page, committed)).collect();
+    runs.sort_unstable();
+    let mut run: Option<(u32, u32)> = None;
+    for (page, committed) in runs {
+        match run {
+            Some((from, n)) if from + n == page => run = Some((from, n + committed)),
+            _ => {
+                if let Some((from, n)) = run {
+                    State::decommit_at(late.base, from, n);
+                }
+                run = Some((page, committed));
+            }
+        }
+    }
+    if let Some((from, n)) = run {
+        State::decommit_at(late.base, from, n);
     }
     // (An arena opened meanwhile has free ones of its own.)
     if let Some(st) = state().as_mut().filter(|st| st.opened == late.opened) {
