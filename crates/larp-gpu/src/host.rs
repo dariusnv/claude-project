@@ -6376,6 +6376,16 @@ impl Host {
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy in card memory.
         let declared: Vec<Declared> = back.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect();
+        // The submission's copies between host copies ([`copy_late`],
+        // [`refresh_late`]).
+        let copies = CARD_COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        // Nothing declared, no copies, and no range marked or sent and not
+        // merged: no send follows and the sweep would take and change
+        // nothing, so no flight is looked up, no lock taken and no send
+        // numbered (the numbers only order real sends against fetches).
+        if declared.is_empty() && copies.is_empty() && !crate::shadow::card_dirty_pending() {
+            return None;
+        }
         // The newest compute flight in the air the sends below go behind
         // ([`Host::graphics_send`]). Taken before the order of the queue is
         // held, which the line's lock must not be taken under.
@@ -6386,9 +6396,6 @@ impl Host {
         *order += 1;
         let sent_as = *order;
         let mut dirty = crate::shadow::card_dirty(sent_as);
-        // The submission's copies between host copies ([`copy_late`],
-        // [`refresh_late`]).
-        let copies = CARD_COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
         if declared.is_empty() && dirty.is_empty() && copies.is_empty() {
             return None;
         }

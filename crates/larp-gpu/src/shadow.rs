@@ -43,7 +43,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -285,6 +285,23 @@ fn release_card(size: u64, reserved: bool) {
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 
+/// Some copy's `dirty` got a range since the last [`card_dirty`] sweep:
+/// set under that `dirty`'s lock after the push, cleared by the sweep
+/// before it takes any lock, so a range marked during a sweep is taken by
+/// it or leaves the hint set for the next one.
+static CARD_ANY_DIRTY: AtomicBool = AtomicBool::new(false);
+/// The copies whose `sent` holds notes, which only a sweep drops.
+static CARD_SENT: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a [`card_dirty`] sweep now may take or change anything, read
+/// without taking the hint. False: a sweep would find nothing, so a
+/// submission with nothing else for the card skips its work
+/// (`Host::card_before`); a range marked after this test is the next
+/// sweep's, as one marked just after a sweep always was.
+pub(crate) fn card_dirty_pending() -> bool {
+    CARD_ANY_DIRTY.load(Ordering::Acquire) || CARD_SENT.load(Ordering::Acquire) != 0
+}
+
 /// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
 /// for each 64 KiB piece (a copy that does not start on a piece boundary
 /// has one piece more).
@@ -415,6 +432,10 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
+    if !card_dirty_pending() {
+        return out;
+    }
+    CARD_ANY_DIRTY.store(false, Ordering::Release);
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
     carded.retain(|weak| {
@@ -428,8 +449,14 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
                 let ranges = std::mem::take(&mut *dirty);
                 let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+                let had = !sent.is_empty();
                 sent.retain(|s| s.2 > fetched);
                 sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
+                match (had, sent.is_empty()) {
+                    (false, false) => CARD_SENT.fetch_add(1, Ordering::AcqRel),
+                    (true, true) => CARD_SENT.fetch_sub(1, Ordering::AcqRel),
+                    _ => 0,
+                };
                 ranges
             })
             .unwrap_or_default();
@@ -1494,6 +1521,9 @@ impl Drop for Shadow {
             MAPPED.fetch_sub(self.len, Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
+            if !card.sent.get_mut().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                CARD_SENT.fetch_sub(1, Ordering::AcqRel);
+            }
             release_card(card.size, card.reserved);
         }
     }
@@ -2937,6 +2967,7 @@ impl Shadow {
             Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
             _ => dirty.push((from, to)),
         }
+        CARD_ANY_DIRTY.store(true, Ordering::Release);
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the GPU
