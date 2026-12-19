@@ -1106,6 +1106,10 @@ struct Lower<'a> {
     wave_loops: HashSet<usize>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Loops whose back edges are jumps, tested against [`LOOP_LIMIT`] at a way out of their own
+    /// ([`Self::fold_limits`]): by IR block of that way out, the loop's header and the IR block
+    /// its branch leaves to.
+    folded: HashMap<usize, (usize, usize)>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
     /// IR blocks in which the lowering put a group barrier.
@@ -6143,6 +6147,7 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             wave_loops: HashSet::new(),
             abort: None,
+            folded: HashMap::new(),
             rules: super::by_hash::current(),
             meets: Vec::new(),
             every: &fixed.every,
@@ -6631,6 +6636,9 @@ impl<'a> Lower<'a> {
                 }
             }
             self.ways = crate::ir::ways(p);
+        }
+        if super::by_hash::current_lowering().folded_limits {
+            self.fold_limits();
         }
         self.cur = self.s.entry;
         self.find_sections();
@@ -18207,6 +18215,15 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            LaneExit::Jump(t)
+                if self.counters.contains_key(&t)
+                    && self.rpo[t] <= self.rpo[b]
+                    && self.folded.values().any(|&(h, _)| h == t) =>
+            {
+                // The limit is tested where the loop leaves (`fold_limits`): the count only.
+                self.count_iteration(t, pred::IULT);
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -18316,6 +18333,23 @@ impl<'a> Lower<'a> {
                 } else {
                     cond
                 };
+                // A loop closed by a jump leaves here at the limit too (`fold_limits`): its
+                // count so far, against the limit, joins this way out's test.
+                let cond = match self.folded.get(&b).copied() {
+                    Some((h, out)) => {
+                        let count = self.counters[&h].0;
+                        let limit = self.limit(h);
+                        let limit = self.s.m.i32(limit);
+                        if out == taken {
+                            let stop = self.s.m.cmp(self.cur, pred::IUGE, count, limit);
+                            self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                        } else {
+                            let ok = self.s.m.cmp(self.cur, pred::IULT, count, limit);
+                            self.s.m.bin(self.cur, Bin::And, cond, ok)
+                        }
+                    }
+                    None => cond,
+                };
                 // Critical edges get a block of their own, so loops have
                 // dedicated exits and preheaders as DXC emits them.
                 let (t, f) = (self.edge(b, taken), self.edge(b, not_taken));
@@ -18365,6 +18399,19 @@ impl<'a> Lower<'a> {
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
+        let limit = self.s.m.i32(self.limit(to));
+        let over = self.s.m.cmp(c, p, next, limit);
+        self.s.m.mark_loop_limit_guard(over);
+        self.counters
+            .get_mut(&to)
+            .expect("header")
+            .1
+            .push((next, self.cur));
+        over
+    }
+
+    /// The iteration limit of the loop of header `to`.
+    fn limit(&self, to: usize) -> u32 {
         // Per stage unless the switch names one: a loop that never meets its
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
@@ -18383,7 +18430,7 @@ impl<'a> Lower<'a> {
         // holes in its map). A loop holding a whole-wave section ends by its lanes' own
         // values, so it gets the compute limit in every stage. The fire volume list walks stop
         // far sooner (`by_hash::FIRE_LISTS`).
-        let limit = if self.wave_loops.contains(&to) {
+        if self.wave_loops.contains(&to) {
             1 << 12
         } else if self.s.pixel {
             1 << 7
@@ -18393,16 +18440,71 @@ impl<'a> Lower<'a> {
             super::by_hash::FIRE_ROUNDS
         } else {
             1 << 12
+        }
+    }
+
+    /// Loops closed by a jump (`s_branch` back to the header) are tested against the limit
+    /// at a way out of their own ([`Self::folded`]) instead of at the jump: a block of the loop
+    /// that every pass goes through (it dominates each jump back) and whose branch leaves the
+    /// loop on one side. The jump then only counts, and the loop has no second way out to the
+    /// program's end, which made the host compiler keep the whole program's values live in
+    /// each loop (`by_hash::FOLDED_LIMITS`). A lane the limit stops leaves the loop there, not
+    /// the program. A loop with no such block keeps the jump's test.
+    fn fold_limits(&mut self) {
+        let (p, st) = (self.x.p, self.x.st);
+        let n = p.blocks.len();
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        let mut index = vec![usize::MAX; n];
+        for (i, &b) in order.iter().enumerate() {
+            index[b] = i;
+        }
+        let idom = crate::ir::idoms(&p.blocks, &order, &index);
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            let up = idom[b];
+            if up == usize::MAX || up == b {
+                return false;
+            }
+            b = up;
         };
-        let limit = self.s.m.i32(limit);
-        let over = self.s.m.cmp(c, p, next, limit);
-        self.s.m.mark_loop_limit_guard(over);
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, self.cur));
-        over
+        let mut headers: Vec<usize> = self.counters.keys().copied().collect();
+        headers.sort_unstable();
+        for h in headers {
+            let latches: Vec<usize> = p.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| index[q] != usize::MAX && index[h] <= index[q])
+                .collect();
+            if latches.is_empty() || !latches.iter().all(|&q| st.exits[q] == LaneExit::Jump(h)) {
+                continue;
+            }
+            let mut body = vec![false; n];
+            body[h] = true;
+            let mut stack = latches.clone();
+            while let Some(x) = stack.pop() {
+                if body[x] || index[x] == usize::MAX {
+                    continue;
+                }
+                body[x] = true;
+                stack.extend(p.blocks[x].preds.iter().copied());
+            }
+            let way = (0..n)
+                .filter(|&e| body[e] && !self.folded.contains_key(&e))
+                .filter(|&e| latches.iter().all(|&q| dominates(e, q)))
+                .filter_map(|e| match st.exits[e] {
+                    LaneExit::Branch { taken, not_taken, .. } if body[taken] != body[not_taken] => {
+                        Some((e, if body[taken] { not_taken } else { taken }))
+                    }
+                    _ => None,
+                })
+                .max_by_key(|&(e, _)| index[e]);
+            if let Some((e, out)) = way {
+                self.folded.insert(e, (h, out));
+            }
+        }
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.

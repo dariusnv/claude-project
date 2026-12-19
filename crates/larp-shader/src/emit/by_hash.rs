@@ -502,6 +502,13 @@ const FIRE_LISTS: &[u64] = include!("by_hash/fire_lists.rs");
 /// holds, a sixty-fourth of the compute stage's limit.
 pub(super) const FIRE_ROUNDS: u32 = 64;
 
+/// Programs whose loops closed by a jump back are tested against the iteration limit at a way
+/// out of their own instead of at the jump (`lower::Lower::fold_limits`): the light gather
+/// (`Gather_Classified_*`), where the second way out of each loop, to the program's end, made
+/// the host compiler keep the whole program's values live through every loop (192 VGPRs
+/// where 144 do on AMD, Ryuki).
+const FOLDED_LIMITS: &[u64] = include!("by_hash/folded_limits.rs");
+
 /// [`Rule::WaveWide`] programs with a range of code `[from, to)` (byte offsets of block
 /// starts) where each host wave of 32 takes the counts and ballots of lane masks and the
 /// lane reads and writes of its own lanes (`Lower::in_local_body`): no exchange and no group
@@ -540,6 +547,8 @@ pub(super) struct Lowering {
     pub uint_buffer: Option<(u8, u32)>,
     /// [`FIRE_LISTS`].
     pub fire_list: bool,
+    /// [`FOLDED_LIMITS`].
+    pub folded_limits: bool,
 }
 
 /// The lowering details of the program in `c`.
@@ -563,6 +572,7 @@ fn lowering_of(h: u64) -> Lowering {
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
         fire_list: FIRE_LISTS.contains(&h),
+        folded_limits: FOLDED_LIMITS.contains(&h),
     }
 }
 
@@ -582,6 +592,7 @@ thread_local! {
             local_wave_body: None,
             uint_buffer: None,
             fire_list: false,
+            folded_limits: false,
         }) };
 }
 
@@ -720,7 +731,7 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, local_wave_body, uint_buffer, fire_list,
+            bounded_scalar_reads, local_wave_body, uint_buffer, fire_list, folded_limits,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -753,6 +764,9 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
         if fire_list {
             f.u64(18);
             f.u32(FIRE_ROUNDS);
+        }
+        if folded_limits {
+            f.u64(19);
         }
     }
     if idle_lds_reads_of(h) {

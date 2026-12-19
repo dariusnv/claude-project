@@ -1,0 +1,38 @@
+// The entries of `by_hash::FOLDED_LIMITS`: data only, read by the code there (which says what
+// an entry means); not part of the translator's identity (`crate::sources`): each
+// program's cache key takes what applies to it (`crate::emit::rules_for`).
+&[
+    // The light gather (`Gather_Classified_*`), from Ryuki V1 (f92a876, `FOLDED_PROGRAMS`).
+    0x0184869d6e47e5fa,
+    0x037ba4fa5aecbf89,
+    0x0a4eca09cad151c0,
+    0x26cf79a814c4a7c8,
+    0x2862e80ae0bfbd1f,
+    0x481d8caa494c661c,
+    0x5d31643ffcd84085,
+    0x756fa3f4e4b4e935,
+    0x776d835da5ffa646,
+    0x7c1419b5888b6d38,
+    0x84eafa50504bc9ef,
+    0x85f8e9aba7fde2a6,
+    0x87df99711607dd60,
+    0x8a7b68076089f7a8,
+    0x8bbcbda6008eaa37,
+    0x90f66a7ce8cd6085,
+    0x915ed81ea580a276,
+    0x919bafe017d59512,
+    0x9c6637ef8c1f1d96,
+    0xa76402b7158613cf,
+    0xb3077d23eaff71b8,
+    0xb4939788e50c1ed7,
+    0xbba90b2f0ff2eada,
+    0xbc6ca78d5425c179,
+    0xc33149466b5352ed,
+    0xc7feccae4e01e454,
+    0xce30cb330ef34306,
+    0xdb18772fff8e2c62,
+    0xdd1a1a8167ae636e,
+    0xdf3aef23e6df0b24,
+    0xe5008781a83e9e6d,
+    0xede59e0c382bd4d9,
+]
