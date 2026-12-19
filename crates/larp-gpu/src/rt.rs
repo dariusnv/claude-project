@@ -2522,7 +2522,10 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         COPIES.with(|c| c.borrow_mut().push((copy, at, len)));
         return Some(job);
     }
-    let mut copies = Vec::new();
+    // Into the thread's list of copies itself, not a list of the job's own
+    // made and moved over at each job; a refused job takes its own back out.
+    let mut copies = COPIES.take();
+    let start = copies.len();
     for i in 0..u64::from(count) {
         match geometry(at + i * 56, &mut copies) {
             Some((g, decode, positions, transform)) => {
@@ -2539,10 +2542,14 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
                 }
                 job.geometries.push(g);
             }
-            None => return refuse(),
+            None => {
+                copies.truncate(start);
+                COPIES.set(copies);
+                return refuse();
+            }
         }
     }
-    COPIES.with(|c| c.borrow_mut().extend(copies));
+    COPIES.set(copies);
     Some(job)
 }
 
