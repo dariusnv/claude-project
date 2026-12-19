@@ -166,6 +166,29 @@ enum Quad {
     Pixels(u32, bool),
 }
 
+/// The render targets last set on a host list (`State::targets_viewed`):
+/// setting the same again makes a host view per target and the depth
+/// view, and calls `OMSetRenderTargets`, for nothing. Forgotten where
+/// something else may have set the list's targets (`State::set_again`)
+/// and when the state is cleared.
+#[derive(Default)]
+struct SentTargets {
+    /// The host list's number (`HostList::id`); None: nothing known.
+    list: Option<u64>,
+    /// Each target as set: its host texture (0 for a typed null view) and
+    /// its record, which gives its view; and the depth view's.
+    views: Vec<(usize, crate::descriptor::RtvRecord)>,
+    depth: Option<(usize, crate::descriptor::RtvRecord)>,
+    /// The same of the targets being set now, to compare.
+    next: Vec<(usize, crate::descriptor::RtvRecord)>,
+}
+
+impl SentTargets {
+    fn forget(&mut self) {
+        self.list = None;
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -202,6 +225,8 @@ pub(crate) struct State {
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
+    /// The targets last set on the host list ([`SentTargets`]).
+    targets_sent: SentTargets,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -2645,6 +2670,7 @@ impl State {
             targets_set,
             target_views,
             depth_view,
+            targets_sent,
             viewports,
             scissors,
             blend,
@@ -2710,6 +2736,7 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        targets_sent.forget();
         viewports.reuse();
         scissors.reuse();
         *blend = None;
@@ -2788,6 +2815,7 @@ impl State {
             targets_set: _,
             target_views,
             depth_view: _,
+            targets_sent,
             viewports,
             scissors,
             blend: _,
@@ -2836,6 +2864,8 @@ impl State {
             + retained_vec_payload_bytes(compute)
             + retained_vec_payload_bytes(targets)
             + retained_vec_payload_bytes(target_views)
+            + retained_vec_payload_bytes(&targets_sent.views)
+            + retained_vec_payload_bytes(&targets_sent.next)
             + retained_vec_payload_bytes(viewports)
             + retained_vec_payload_bytes(scissors)
             + retained_vec_payload_bytes(dynamic)
@@ -3230,6 +3260,8 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
+        let sent = &mut self.targets_sent;
+        sent.next.clear();
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
@@ -3243,23 +3275,34 @@ impl State {
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
                 if let Some(desc) = null {
                     rtvs.push(crate::record::Rtv { resource: 0, desc: Some(desc) });
+                    sent.next.push((0, *record));
                 }
                 continue;
             };
             self.targets.push(record.resource as usize);
             rtvs.push(crate::record::Rtv { resource: texture.as_raw() as usize, desc: record.desc() });
+            sent.next.push((texture.as_raw() as usize, *record));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        let mut depth = None;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             let desc = record.depth_desc();
             self.depth_state = depth_state(texture, desc.as_ref());
+            depth = Some((texture.as_raw() as usize, record));
             Some(crate::record::Dsv { resource: texture.as_raw() as usize, desc })
         });
-        // (The views are made by the thread that issues the call.)
-        list.targets(&rtvs, dsv);
+        // The same targets on the same list again: nothing to make or set.
+        let id = list.id();
+        if sent.list != Some(id) || sent.next != sent.views || sent.depth != depth {
+            // (The views are made by the thread that issues the call.)
+            list.targets(&rtvs, dsv);
+            sent.list = Some(id);
+            std::mem::swap(&mut sent.next, &mut sent.views);
+            sent.depth = depth;
+        }
         self.scratch.rtvs = rtvs;
     }
 
@@ -3377,6 +3420,8 @@ impl State {
 
     fn set_again(&mut self, list: &HostList) {
         self.host_pipeline = 0;
+        // A new list, or one whose targets something else set.
+        self.targets_sent.forget();
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.input_vertex = None;
