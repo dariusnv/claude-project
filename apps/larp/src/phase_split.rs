@@ -1,5 +1,5 @@
-//! The lights' render phase recorded in four parts, on different recording
-//! threads.
+//! The lights' render phase recorded in four parts and the water's in two,
+//! on different recording threads.
 //!
 //! From LarpCity (larpcity/larp@68f314c4a, #190,
 //! `apps/larp/src/subrender/schedule.rs` and `schedule/patches.rs`), which
@@ -9,14 +9,14 @@
 //! order the recording threads take their jobs in stays `crate::phases`'
 //! (that half of LarpCity's change is not taken).
 //!
-//! The lights' phase (`title+0x15B4AA0`) is the longest job of a frame: one
-//! thread recorded it from end to end. The function is cut at calls inside
-//! it:
+//! The lights' phase (`title+0x15B4AA0`) is the longest job of a frame and
+//! the water's (`title+0x1258AD0`) the second: one thread records each from
+//! end to end. Both functions are cut at calls inside them:
 //!
 //! - Before `frame_run_render_phases` queues a frame's phases ([`begin`]),
-//!   three more phase records for the lights are put right behind the
-//!   title's own in its list of phases, so each part gets a job and a
-//!   command list of its own, sent in the title's order.
+//!   three more phase records for the lights and one for the water are put
+//!   right behind the title's own in its list of phases, so each part gets
+//!   a job and a command list of its own, sent in the title's order.
 //! - A part's record enters the function just past its wrapper. At the
 //!   function's first marker call ([`route`]) a later part jumps to where it
 //!   starts, after the state the skipped code would have set for the thread
@@ -25,13 +25,9 @@
 //!   its own ([`own_viewport`]).
 //! - The second lights' part starts once the first is at its end, the
 //!   third waits at its history call for the second to pass its marker,
-//!   the fourth waits for that before it starts; the title's own record
-//!   keeps the wait on what the phase draws.
-//! - The water's phase (`title+0x1258AD0`, the second longest) is not cut.
-//!   Its second part (from marker 0x6D) on a thread of its own skipped the
-//!   21 markers 0x58 to 0x6C of the first and ran beside it. LMB turned
-//!   that split off for the black specks and blocks it drew, VODKA made it
-//!   opt-in too; here it is gone.
+//!   the fourth waits for that before it starts, and the water's second
+//!   part waits for the first to start; the title's own record keeps the
+//!   wait on what the phase draws.
 //! - The added records never go back to the title's pool ([`free_phase`]).
 //!
 //! Every replaced call is compared with the call the build has before it
@@ -47,6 +43,7 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 /// `frame_run_render_phases` of the build the offsets below describe.
 const RUNNER: usize = 0x043C_38A0;
 const LIGHT: usize = 0x015B_4AA0;
+const WATER: usize = 0x0125_8AD0;
 const MARKER: usize = 0x0036_9A50;
 const DEPTH: usize = 0x050C_CB70;
 const LOCK_RT: usize = 0x052D_22E0;
@@ -112,16 +109,16 @@ struct Extra {
 
 const _: () = assert!(size_of::<Extra>() == 64);
 
-/// The three added records of the lights' parts. Written by the render
-/// thread before a frame's jobs are queued, read by the title after.
-struct Extras(UnsafeCell<[Extra; 3]>);
+/// The four added records: three lights' parts, one water's. Written by the
+/// render thread before a frame's jobs are queued, read by the title after.
+struct Extras(UnsafeCell<[Extra; 4]>);
 
 // SAFETY: written only by the render thread in `begin`, when no recording
 // thread has a job of the frame; everything else uses their addresses.
 unsafe impl Sync for Extras {}
 
 static EXTRA: Extras = Extras(UnsafeCell::new(
-    [const { Extra { phase: Phase { dep: 0, entry: 0, object: 0, arg: 0, id: 0 }, padding: [0; 4] } }; 3],
+    [const { Extra { phase: Phase { dep: 0, entry: 0, object: 0, arg: 0, id: 0 }, padding: [0; 4] } }; 4],
 ));
 
 fn extra_address(i: usize) -> usize {
@@ -129,7 +126,7 @@ fn extra_address(i: usize) -> usize {
 }
 
 fn is_extra(addr: usize) -> bool {
-    (0..3).any(|i| extra_address(i) == addr)
+    (0..4).any(|i| extra_address(i) == addr)
 }
 
 /// A viewport of each lights' part's own ([`own_viewport`]), on cache
@@ -156,13 +153,17 @@ pub enum Part {
     A2,
     B,
     C,
+    WaterA,
+    WaterB,
 }
 
 /// The records of the frame's split phases, by address (0: not split).
 #[derive(Default)]
 struct Frame {
     lighting: usize,
-    extra: [usize; 3],
+    water: usize,
+    extra: [usize; 4],
+    water_ready: bool,
 }
 
 /// The lights' shadow flag for the frame's second part. The function sets
@@ -173,10 +174,13 @@ struct Frame {
 static A2_SHADOWS: AtomicU8 = AtomicU8::new(0);
 
 static LIGHTING: AtomicUsize = AtomicUsize::new(0);
-static EXTRAS_USED: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static WATERING: AtomicUsize = AtomicUsize::new(0);
+static EXTRAS_USED: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 
 /// What a part waits for from the one before it.
 struct Flags {
+    /// The water's first part has started.
+    water_ready: bool,
     /// The lights' first part is at its end (`0x15B5120`), or done.
     a1_done: bool,
     /// The lights' second part is past its marker, or done.
@@ -185,7 +189,7 @@ struct Flags {
 
 // Taken after the title's queue lock where both are held; no call into the
 // title is made with it.
-static FLAGS: Mutex<Flags> = Mutex::new(Flags { a1_done: false, past_46: false });
+static FLAGS: Mutex<Flags> = Mutex::new(Flags { water_ready: false, a1_done: false, past_46: false });
 static READY: Condvar = Condvar::new();
 
 thread_local! {
@@ -205,7 +209,10 @@ pub fn part_of(addr: usize) -> Part {
     if addr == LIGHTING.load(Ordering::Acquire) {
         return Part::A1;
     }
-    for (used, part) in EXTRAS_USED.iter().zip([Part::A2, Part::B, Part::C]) {
+    if addr == WATERING.load(Ordering::Acquire) {
+        return Part::WaterA;
+    }
+    for (used, part) in EXTRAS_USED.iter().zip([Part::A2, Part::B, Part::C, Part::WaterB]) {
         if addr == used.load(Ordering::Acquire) {
             return part;
         }
@@ -225,13 +232,16 @@ pub fn estimate(part: Part) -> Option<(usize, u32)> {
         Part::A2 => (KEY + 1, 6_000),
         Part::B => (KEY + 2, 7_500),
         Part::C => (KEY + 3, 5_500),
+        Part::WaterA => (KEY + 4, 4_800),
+        Part::WaterB => (KEY + 5, 5_200),
     })
 }
 
-/// Whether a part cannot start yet: the lights' second before the first is
-/// at its end, the fourth before the second is past its marker.
+/// Whether a part cannot start yet: the water's second before its first
+/// has, the lights' fourth before the second is past its marker.
 pub fn waits(part: Part) -> bool {
     match part {
+        Part::WaterB => !flags().water_ready,
         Part::A2 => !flags().a1_done,
         Part::C => !flags().past_46,
         _ => false,
@@ -243,6 +253,7 @@ fn signal(producer: Part) {
     match producer {
         Part::A1 => f.a1_done = true,
         Part::A2 => f.past_46 = true,
+        Part::WaterA => f.water_ready = true,
         _ => return,
     }
     READY.notify_all();
@@ -253,6 +264,7 @@ fn wait_for(producer: Part) {
     while match producer {
         Part::A1 => !f.a1_done,
         Part::A2 => !f.past_46,
+        Part::WaterA => !f.water_ready,
         _ => false,
     } {
         f = READY.wait(f).unwrap_or_else(|e| e.into_inner());
@@ -288,38 +300,51 @@ impl Ring<'_> {
         self.write = (self.write + parts.len()) % CAP;
     }
 
-    /// Puts the added records behind the lights' phase.
+    /// Puts the added records behind the lights' phase and the water's.
     ///
     /// # Safety
     /// The entries are the title's live phase records; `extra` is not in
-    /// use by any thread; `parallel` may be asked about phase number 1.
-    unsafe fn split(&mut self, base: usize, extra: &mut [Extra; 3], parallel: impl Fn(u32) -> bool) -> Frame {
+    /// use by any thread; `parallel` may be asked about phase numbers 1 and 11.
+    unsafe fn split(&mut self, base: usize, extra: &mut [Extra; 4], parallel: impl Fn(u32) -> bool) -> Frame {
         let mut frame = Frame::default();
         if !self.valid() || !(4..MAX_PHASES).contains(&self.count) {
             return frame;
         }
-        if self.count + extra.len() > MAX_PHASES || !parallel(1) {
-            return frame;
-        }
-        for j in 0..self.count {
-            let addr = self.entries[self.slot(j)];
-            if addr == 0 {
+        // The lights first: they matter more when the ring has room for one split only.
+        for (id, entry, range) in [(1, LIGHT, 0..3), (11, WATER, 3..4)] {
+            if self.count + range.len() > MAX_PHASES || !parallel(id) {
                 continue;
             }
-            // SAFETY: a live phase record, by contract.
-            let p = unsafe { (addr as *const Phase).read() };
-            if p.id != 1 || p.entry.checked_sub(base) != Some(LIGHT) || p.dep != 0 {
-                continue;
+            for j in 0..self.count {
+                let addr = self.entries[self.slot(j)];
+                if addr == 0 || frame.extra.contains(&addr) {
+                    continue;
+                }
+                // SAFETY: a live phase record, by contract.
+                let p = unsafe { (addr as *const Phase).read() };
+                if p.id != id || p.entry.checked_sub(base) != Some(entry) {
+                    continue;
+                }
+                if id == 1 {
+                    if p.dep != 0 {
+                        continue;
+                    }
+                    frame.lighting = addr;
+                } else {
+                    frame.water = addr;
+                    // Only the first part takes the title's wait. The second
+                    // waits for the first's thread to start recording it.
+                    frame.water_ready = p.dep == 0;
+                }
+                for i in range.clone() {
+                    // Past the wrapper, so the function's prologue runs on
+                    // the part's thread. The record's address says the part.
+                    extra[i].phase = Phase { dep: 0, entry: p.entry + 16, ..p };
+                    frame.extra[i] = extra_address(i);
+                }
+                self.insert(j, &frame.extra[range]);
+                break;
             }
-            frame.lighting = addr;
-            for (i, e) in extra.iter_mut().enumerate() {
-                // Past the wrapper, so the function's prologue runs on
-                // the part's thread. The record's address says the part.
-                e.phase = Phase { dep: 0, entry: p.entry + 16, ..p };
-                frame.extra[i] = extra_address(i);
-            }
-            self.insert(j, &frame.extra);
-            break;
         }
         frame
     }
@@ -328,10 +353,12 @@ impl Ring<'_> {
 fn publish(frame: Frame) {
     {
         let mut f = flags();
+        f.water_ready = frame.water_ready;
         f.a1_done = false;
         f.past_46 = false;
     }
     LIGHTING.store(frame.lighting, Ordering::Release);
+    WATERING.store(frame.water, Ordering::Release);
     for (used, addr) in EXTRAS_USED.iter().zip(frame.extra) {
         used.store(addr, Ordering::Release);
     }
@@ -397,7 +424,8 @@ pub struct Entered {
 }
 
 /// Before the call that records the job of the phase record at `phase`: the
-/// thread's part is set, and the lights' fourth waits for the second to be past its marker: the second's
+/// thread's part is set, the water's second part waits for the first, and
+/// the lights' fourth for the second to be past its marker: the second's
 /// `0x35D89F0` (at `0x15B57F2`) reads `title+0x8D422A0`, which the
 /// fourth's `0x142A430` writes. The lights' second waits for the first to
 /// be at its end: the four parts split the recording, not only the lists,
@@ -406,6 +434,8 @@ pub struct Entered {
 pub fn enter(phase: usize) -> Entered {
     let part = part_of(phase);
     match part {
+        Part::WaterA => signal(Part::WaterA),
+        Part::WaterB => wait_for(Part::WaterA),
         Part::A2 => wait_for(Part::A1),
         Part::C => wait_for(Part::A2),
         _ => {}
@@ -436,10 +466,12 @@ unsafe extern "C" {
     fn larp_light_depth();
     fn larp_light_49();
     fn larp_light_lock();
+    fn larp_water_begin();
+    fn larp_water_6d();
     fn larp_light_viewport();
 }
 
-/// Places the release's detour and the seven calls inside the lights' phase,
+/// Places the release's detour and the nine calls inside the two phases,
 /// for the image at `base` whose `frame_run_render_phases` is at `runner`;
 /// nothing for another build. An error leaves the title's code patched in
 /// part: the caller stops the start. Call before the title runs.
@@ -462,6 +494,8 @@ pub fn place(
         (0x015B_5C66, MARKER, larp_light_49 as *const ()),
         (0x015B_6207, HISTORY, history as *const ()),
         (0x015B_63B4, LOCK_RT, larp_light_lock as *const ()),
+        (0x0125_8B62, MARKER, larp_water_begin as *const ()),
+        (0x0125_90BA, MARKER, larp_water_6d as *const ()),
     ] {
         // The whole call is compared, the function it names included.
         let rel = i32::try_from(target as i64 - site as i64 - 5).map_err(|_| format!("the call at title+{site:#x} is out of range"))?;
@@ -562,22 +596,26 @@ unsafe fn bind_mirror_cbvs(base: usize, ctx: usize) {
 /// set. The command lists stay next to each other in the title's order.
 ///
 /// # Safety
-/// Called at the lights' first marker call on the thread that records
-/// `part`.
-unsafe fn bind_part(base: usize, part: Part) {
+/// Called at the lights' or the water's first marker call on the thread
+/// that records `part`; for the water, `object` is the phase object that
+/// holds the viewports.
+unsafe fn bind_part(base: usize, part: Part, object: usize) {
     let Some(block) = larp_loader::title_tls_block() else {
         return;
     };
     // SAFETY: the title has set up this thread's block and graphics
-    // context.
+    // context; the objects' viewports are there for the added threads'
+    // index bytes too (`crate::subrender`).
     unsafe {
         let ctx = *((block + 0x12A8) as *const usize);
-        *((block + 0x973) as *mut u8) = 1;
-        ((block + 0x974) as *mut u32).write_unaligned(0);
-        if part != Part::A2 {
-            *((block + 0x9A0) as *mut u32) = 0;
-            *((block + 0x9A4) as *mut u8) = 1;
-            *((block + 0x9A5) as *mut u8) = 0;
+        if part != Part::WaterB {
+            *((block + 0x973) as *mut u8) = 1;
+            ((block + 0x974) as *mut u32).write_unaligned(0);
+            if part != Part::A2 {
+                *((block + 0x9A0) as *mut u32) = 0;
+                *((block + 0x9A4) as *mut u8) = 1;
+                *((block + 0x9A5) as *mut u8) = 0;
+            }
         }
         if ctx != 0 {
             let bind: extern "system" fn(usize) = std::mem::transmute(base + 0x050D_0D10);
@@ -587,6 +625,13 @@ unsafe fn bind_part(base: usize, part: Part) {
             if part == Part::C {
                 bind_mirror_cbvs(base, ctx);
             }
+        }
+        if part == Part::WaterB {
+            let worker = *((block + 0x1294) as *const u8) as usize;
+            let viewport: extern "system" fn(usize) = std::mem::transmute(base + 0x0500_3EE0);
+            let global: extern "system" fn(u32) = std::mem::transmute(base + 0x050C_C3C0);
+            viewport(object + 0x7C0 + worker * 0x730);
+            global(0);
         }
         if part != Part::A2 {
             for rva in [DEPTH, 0x001D_9C50, 0x001D_9CF0, 0x0357_4440] {
@@ -662,6 +707,8 @@ enum Boundary {
     Depth,
     Marker49,
     LockRt,
+    WaterBegin,
+    Marker6d,
 }
 
 /// Where the thread recording `part` goes on from `boundary`, when not on
@@ -673,18 +720,24 @@ fn redirect(boundary: Boundary, part: Part) -> Option<usize> {
         (LightBegin, Part::B) => Some(0x015B_5C3C),
         (LightBegin, Part::C) => Some(0x015B_63AB),
         (Depth, Part::A1) | (Marker49, Part::A2) | (LockRt, Part::B) => Some(0x015B_6D84),
+        (WaterBegin, Part::WaterB) => Some(0x0125_90B2),
+        // The water's end without the second's 0x35984B0, but with the
+        // call that takes the thread's viewport back (0x200F610).
+        (Marker6d, Part::WaterA) => Some(0x0125_9370),
         _ => None,
     }
 }
 
 /// The thunks' question: the address to jump to from call `site`, or 0 to
-/// make the call as the title would.
-extern "C" fn route(site: usize) -> usize {
+/// make the call as the title would. `object` is the function's `rdi`.
+extern "C" fn route(site: usize, object: usize) -> usize {
     let boundary = match site {
         0 => Boundary::LightBegin,
         1 => Boundary::Depth,
         2 => Boundary::Marker49,
-        _ => Boundary::LockRt,
+        3 => Boundary::LockRt,
+        4 => Boundary::WaterBegin,
+        _ => Boundary::Marker6d,
     };
     let part = PART.get();
     let Some(target) = redirect(boundary, part) else {
@@ -695,14 +748,25 @@ extern "C" fn route(site: usize) -> usize {
         signal(Part::A1);
     }
     let base = image();
-    if boundary == Boundary::LightBegin {
-        // SAFETY: the function's prologue has run on this thread.
-        unsafe { bind_part(base, part) };
+    if part == Part::WaterA
+        && let Some(block) = larp_loader::title_tls_block()
+    {
+        // What the water's end does first (0x1259366): 0x4ADDF0 ends the
+        // render targets on the part's context (clears its +0x1237C).
+        // SAFETY: the thread's graphics context, as the title passes it.
+        unsafe {
+            let end_targets: extern "system" fn(usize) = std::mem::transmute(base + 0x004A_DDF0);
+            end_targets(*((block + 0x12A8) as *const usize));
+        }
+    }
+    if matches!(boundary, Boundary::LightBegin | Boundary::WaterBegin) {
+        // SAFETY: the function's prologue has run on this thread, and the thunk passes its rdi.
+        unsafe { bind_part(base, part, object) };
     }
     base + target
 }
 
-// The four calls take rcx and rdx at most: both are kept across `route`,
+// The six calls take rcx and rdx at most: both are kept across `route`,
 // with the shadow space and the stack aligned. A jump away drops only the
 // replaced call's return address. The code the lights' later parts jump
 // over also set rdi: the phase's object for the third and fourth, which
@@ -716,6 +780,7 @@ std::arch::global_asm!(
     push rdx
     sub rsp, 0x28
     mov ecx, \site
+    mov rdx, rdi
     call {route}
     add rsp, 0x28
     pop rdx
@@ -742,6 +807,8 @@ std::arch::global_asm!(
     phase_call larp_light_depth, 1, {depth}
     phase_call larp_light_49, 2, {marker}
     phase_call larp_light_lock, 3, {lock_rt}
+    phase_call larp_water_begin, 4, {marker}
+    phase_call larp_water_6d, 5, {marker}
 
     // The viewport's setter takes rcx only. The caller also keeps the
     // viewport at its [rsp+0x98] (ours +0xA0, past the return address)
