@@ -1378,13 +1378,19 @@ struct Carried {
 /// The words a record carries for a view of per-frame memory: its staging
 /// slot, its set's serial (two words), its place in the set, and a check of
 /// them all with the record's own.
+///
+/// The check is two independent multiplies and one mix, not a chain of
+/// three: it is worked out at each read of a carrying record, and only
+/// the layer writes and reads it.
 fn carried_words(r: &Record, c: &Carried) -> [u32; 5] {
     let words = [c.slot, c.serial as u32, (c.serial >> 32) as u32, c.position];
-    let mut h = KeyHasher::default();
-    h.write_u64(u64::from(r.generation) << 32 | u64::from(r.i));
-    h.write_u64(u64::from(words[0]) | u64::from(words[1]) << 32);
-    h.write_u64(u64::from(words[2]) | u64::from(words[3]) << 32);
-    [words[0], words[1], words[2], words[3], (h.finish() >> 32) as u32 | 1]
+    let w0 = u64::from(r.generation) << 32 | u64::from(r.i);
+    let w1 = u64::from(words[0]) | u64::from(words[1]) << 32;
+    let w2 = u64::from(words[2]) | u64::from(words[3]) << 32;
+    let p0 = (w0 ^ w2.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let p1 = w1.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let h = (p0 ^ p1).wrapping_mul(0x94D0_49BB_1331_11EB);
+    [words[0], words[1], words[2], words[3], ((h ^ (h >> 31)) >> 32) as u32 | 1]
 }
 
 /// The place a record carries for an entry of [`PLACED_TABLE`] in place of
