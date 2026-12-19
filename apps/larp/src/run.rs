@@ -118,6 +118,7 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::title_patches::add_loops(&hash, image.base());
     crate::title_patches::slot_sweep(&hash, image.base());
+    crate::title_patches::view_div4(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());

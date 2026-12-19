@@ -405,3 +405,38 @@ pub fn spin_fixes(blake3_hex: &str, base: usize) {
         let _ = larp_loader::detour(base + HEAP_ALLOC, &HEAP_ALLOC_ENTRY, &[], heap_alloc as *const () as usize, &HEAP_ALLOC_ORIGINAL);
     }
 }
+
+/// The title's raw-view description in `0x4d9f200` (a buffer view of
+/// format 0x27, R32_TYPELESS, over `r14` bytes): the bits of the format
+/// from a call of `0x4d9f3c0` (a table look-up in `.rdata`: 32), shifted
+/// down by 3, then a 64-bit `div` of the size by that 4 for the view's
+/// element count (a dword). Done as `shr eax, 2` instead: the call, the
+/// `mov ecx, eax` and the `shr ecx, 3` go (no-ops), the `div rcx` becomes
+/// the shift. The same element count for every size below 4 GiB (the
+/// title allocates the bytes with a 32-bit size, `mov edx, r14d` before
+/// `0x4d9f3e0`); the remainder `rdx` (0 from the `xor edx, edx` now) is
+/// written by `0x4d9deb0` before it is read, `rcx` is set again at once,
+/// the flags at the `cmp` four instructions on, and no branch enters
+/// between. On the serial render thread: a 64-bit `div` and a call less
+/// per view (Bandaid's rage_opt.rs `install_div4_patch`). Call before the
+/// title runs.
+pub fn view_div4(blake3_hex: &str, base: usize) {
+    if !blake3_hex.eq_ignore_ascii_case(BUILD) {
+        return;
+    }
+    const SITES: [(usize, &[u8], &[u8]); 4] = [
+        // call 0x4d9f3c0 -> nop5
+        (0x4D9_F2C9, &[0xE8, 0xF2, 0x00, 0x00, 0x00], &[0x0F, 0x1F, 0x44, 0x00, 0x00]),
+        // mov ecx, eax -> nop2
+        (0x4D9_F2CE, &[0x89, 0xC1], &[0x66, 0x90]),
+        // shr ecx, 3 -> nop3
+        (0x4D9_F2DF, &[0xC1, 0xE9, 0x03], &[0x0F, 0x1F, 0x00]),
+        // div rcx -> shr eax, 2
+        (0x4D9_F2F8, &[0x48, 0xF7, 0xF1], &[0xC1, 0xE8, 0x02]),
+    ];
+    for (rva, old, new) in SITES {
+        // SAFETY: whole instructions of the build's code (`old`), and no
+        // title code runs yet.
+        let _ = unsafe { larp_loader::patch(base + rva, old, new) };
+    }
+}
