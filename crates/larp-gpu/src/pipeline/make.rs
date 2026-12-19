@@ -28,23 +28,25 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
+/// Set once and never taken back: a draw's look at it is one acquire load,
+/// not a lock's two read-modify-writes.
 #[derive(Default)]
-struct MadeSlot(RwLock<Option<Option<Arc<HostPipeline>>>>);
+struct MadeSlot(OnceLock<Option<Arc<HostPipeline>>>);
 
 impl MadeSlot {
     const fn new() -> Self {
-        Self(RwLock::new(None))
+        Self(OnceLock::new())
     }
 
     fn is_some(&self) -> bool {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).is_some()
+        self.0.get().is_some()
     }
 
     fn is_none(&self) -> bool {
@@ -52,16 +54,11 @@ impl MadeSlot {
     }
 
     fn get_cloned(&self) -> Option<Option<Arc<HostPipeline>>> {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.0.get().cloned()
     }
 
     fn set(&self, value: Option<Arc<HostPipeline>>) -> Result<(), Option<Arc<HostPipeline>>> {
-        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
-        if guard.is_some() {
-            return Err(value);
-        }
-        *guard = Some(value);
-        Ok(())
+        self.0.set(value)
     }
 }
 
