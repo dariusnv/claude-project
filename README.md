@@ -1,5 +1,8 @@
 # 😋
 
+> [!IMPORTANT]
+> **This fork is no longer maintained (December 2026).** Use [VODKA](https://github.com/skuza-oss/vodka) or larp instead. The owner moved to VODKA, which plays at a native 30 fps with the PS5 Pro settings.
+
 > [!CAUTION]
 > **This fork is built for one PC and one copy of the game. Nothing else is supported.**
 > No help, no bug reports, no feature requests for any other hardware, game version or setup. Issues about them are closed without an answer. If it runs on your machine, that's luck.
