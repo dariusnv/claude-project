@@ -306,12 +306,12 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
-/// Runs `f` (a [`translate`] or [`translate_quad_masked`]) with a pixel program's float
-/// exports to the render targets whose bits `mask` has made as the console's 16-bit floats
-/// (`lower::with_fp16_exports`): for the targets of a pipeline that are 16-bit float, packed
-/// 11/10-bit float or shared-exponent. A translation made so is that pipeline's alone.
-pub fn with_fp16_exports<R>(mask: u8, f: impl FnOnce() -> R) -> R {
-    lower::with_fp16_exports(mask, f)
+/// Runs `f` (a [`translate`] or [`translate_quad_masked`]) with a pixel program's exports made
+/// for the float render targets of a pipeline (`lower::with_float_exports`): `mask` has a bit
+/// for each slot of 16-bit float, packed 11/10-bit float or shared-exponent (bits 0 to 7) and
+/// of 32-bit float (bits 8 to 15). A translation made so is for pipelines of those alone.
+pub fn with_float_exports<R>(mask: u16, f: impl FnOnce() -> R) -> R {
+    lower::with_float_exports(mask, f)
 }
 
 /// What a translation may have the host bind for it beside the lists of its view tables and

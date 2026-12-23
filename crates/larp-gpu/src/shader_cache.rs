@@ -74,21 +74,21 @@ fn build() -> &'static [u8; 32] {
 /// The translation of a console shader container, from the cache when
 /// there is one; `rules` gives the digest of the rules by hash that apply
 /// to it (`larp_shader::emit::rules_for`). With `quad_masked`, a pixel program's quad mask
-/// variant (`larp_shader::emit::translate_quad_masked`); with `fp16` not 0, the variant
-/// for 16-bit float targets at those slots (`larp_shader::emit::with_fp16_exports`). Each
+/// variant (`larp_shader::emit::translate_quad_masked`); with `floats` not 0, the variant
+/// for float targets at those slots (`larp_shader::emit::with_float_exports`). Each
 /// variant is an entry of its own, beside the program's translation, and so is a program
 /// that binds less than it could by `direct` (`larp_shader::emit::with_direct`).
 pub(crate) fn host_shader(
     container: &[u8],
     rules: impl FnOnce() -> [u8; 32],
     quad_masked: bool,
-    fp16: u8,
+    floats: u16,
     direct: Direct,
 ) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
         timed(c, |c| {
             larp_shader::emit::with_direct(direct, || {
-                larp_shader::emit::with_fp16_exports(fp16, || {
+                larp_shader::emit::with_float_exports(floats, || {
                     if quad_masked {
                         larp_shader::emit::translate_quad_masked(c)
                     } else {
@@ -99,11 +99,11 @@ pub(crate) fn host_shader(
             .map_err(|e| e.to_string())
         })
     };
-    let id = match (quad_masked, fp16) {
+    let id = match (quad_masked, floats) {
         (false, 0) => "shader".to_owned(),
         (true, 0) => "shader-quad-mask".to_owned(),
-        (false, mask) => format!("shader-fp16-{mask:02x}"),
-        (true, mask) => format!("shader-quad-mask-fp16-{mask:02x}"),
+        (false, mask) => format!("shader-floats-{mask:04x}"),
+        (true, mask) => format!("shader-quad-mask-floats-{mask:04x}"),
     } + match direct {
         Direct::All => ".dxil",
         Direct::NoConstants => "-no-constants.dxil",

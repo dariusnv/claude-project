@@ -74,9 +74,9 @@ pub(crate) struct Shader {
     /// The translations that bind less by themselves ([`Shader::bound_as`]): the program's and
     /// its quad mask variant's, each without constants bound by address, then with nothing.
     less: [[OnceLock<Option<Translated>>; 2]; 2],
-    /// Not 0 in a pixel program's variant for 16-bit float render targets at these slots
-    /// ([`fp16_variant`]): its translations make their exports there as the console's.
-    pub(crate) fp16: u8,
+    /// Not 0 in a pixel program's variant for float render targets at these slots
+    /// ([`float_variant`]): its translations make their exports there as the console's.
+    pub(crate) floats: u16,
     /// The digest of the rules by hash that apply to it ([`Shader::rules`]).
     rules: OnceLock<[u8; 32]>,
     /// Whether this compute shader is one of the ray-tracing structure builder's
@@ -117,7 +117,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 less: Default::default(),
-                fp16: 0,
+                floats: 0,
                 rules: OnceLock::new(),
                 builder: OnceLock::new(),
                 stores_any: OnceLock::new(),
@@ -126,16 +126,16 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
         .clone()
 }
 
-/// The variants of pixel programs for 16-bit float targets, by program hash and slots.
-static FP16_VARIANTS: Mutex<Option<HashMap<(String, u8), Arc<Shader>>>> = Mutex::new(None);
+/// The variants of pixel programs for float targets, by program hash and slots.
+static FLOAT_VARIANTS: Mutex<Option<HashMap<(String, u16), Arc<Shader>>>> = Mutex::new(None);
 
 /// The variant of pixel program `ps` for a pipeline whose render targets at the slots in
-/// `mask` hold 16-bit floats: the same program (same hash, so the same rules and
-/// replacement), translated with its float exports to those targets made as the console's
-/// (`larp_shader::emit::with_fp16_exports`). Shared by every pipeline with that program
+/// `mask` hold floats (16-bit ones in its low byte, 32-bit ones in its high byte): the same
+/// program (same hash, so the same rules and replacement), translated for those targets
+/// (`larp_shader::emit::with_float_exports`). Shared by every pipeline with that program
 /// and those slots. From Kelvaroq (`pipeline/host/fp16_exports.rs`).
-pub(crate) fn fp16_variant(ps: &Arc<Shader>, mask: u8) -> Arc<Shader> {
-    let mut variants = FP16_VARIANTS.lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn float_variant(ps: &Arc<Shader>, mask: u16) -> Arc<Shader> {
+    let mut variants = FLOAT_VARIANTS.lock().unwrap_or_else(|e| e.into_inner());
     variants
         .get_or_insert_with(HashMap::new)
         .entry((ps.hash.clone(), mask))
@@ -149,7 +149,7 @@ pub(crate) fn fp16_variant(ps: &Arc<Shader>, mask: u8) -> Arc<Shader> {
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 less: Default::default(),
-                fp16: mask,
+                floats: mask,
                 rules: OnceLock::new(),
                 builder: OnceLock::new(),
                 stores_any: OnceLock::new(),
@@ -349,7 +349,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         quad: OnceLock::new(),
         less: Default::default(),
-        fp16: 0,
+        floats: 0,
         rules: OnceLock::new(),
         builder: OnceLock::new(),
         stores_any: OnceLock::new(),
@@ -388,8 +388,8 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 }
 
 /// The translation of `s`'s container, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`); either for the 16-bit float targets `s`
-/// is the variant of ([`fp16_variant`]). `direct`: what it may bind without the view heap.
+/// (`larp_shader::emit::translate_quad_masked`); either for the float targets `s`
+/// is the variant of ([`float_variant`]). `direct`: what it may bind without the view heap.
 fn translate(s: &Shader, quad_masked: bool, direct: Direct) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     let container = &s.container[..];
@@ -398,7 +398,7 @@ fn translate(s: &Shader, quad_masked: bool, direct: Direct) -> Result<Translated
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container, || s.rules(&programs), quad_masked, s.fp16, direct)?;
+    let host = crate::shader_cache::host_shader(container, || s.rules(&programs), quad_masked, s.floats, direct)?;
     Ok(native_half(host, programs))
 }
 

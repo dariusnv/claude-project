@@ -134,9 +134,11 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
     )
 }
 
-/// The slots of `targets` whose format stores floats of 16 bits or fewer (the packed
-/// 11/10-bit and shared-exponent ones too), a bit each.
-fn half_targets(targets: &D3D12_RT_FORMAT_ARRAY) -> u8 {
+/// The slots of `targets` whose format stores floats, a bit each: of 16 bits or fewer (the
+/// packed 11/10-bit and shared-exponent ones too) in the low byte, of 32 in the high byte. A
+/// second export beside one float target may be the other source of its blending: slot 1 counts
+/// as 32-bit then.
+fn float_targets(targets: &D3D12_RT_FORMAT_ARRAY) -> u16 {
     let half = |format| {
         matches!(
             format,
@@ -147,8 +149,21 @@ fn half_targets(targets: &D3D12_RT_FORMAT_ARRAY) -> u8 {
                 | DXGI_FORMAT_R9G9B9E5_SHAREDEXP
         )
     };
+    let full = |format| {
+        matches!(
+            format,
+            DXGI_FORMAT_R32G32B32A32_FLOAT
+                | DXGI_FORMAT_R32G32B32_FLOAT
+                | DXGI_FORMAT_R32G32_FLOAT
+                | DXGI_FORMAT_R32_FLOAT
+        )
+    };
     let count = (targets.NumRenderTargets as usize).min(8);
-    (0..count).filter(|&n| half(targets.RTFormats[n])).fold(0, |mask, n| mask | 1 << n)
+    let mask = (0..count).fold(0u16, |mask, n| {
+        let format = targets.RTFormats[n];
+        mask | u16::from(half(format)) << n | u16::from(full(format)) << (n + 8)
+    });
+    if count == 1 && mask != 0 { mask | 1 << 9 } else { mask }
 }
 
 /// The title's blend state as the host takes it: blending off on integer
@@ -862,14 +877,15 @@ impl HostPipeline {
         if quad && compute.is_some() {
             return refuse("a quad mask variant of a compute pipeline", shaders);
         }
-        // Render targets of 16-bit floats: the pixel program's variant that exports to them
-        // as the console's hardware stores (`super::fp16_variant`), where it translates.
+        // Render targets of floats: the pixel program's variant that keeps its exports to them
+        // finite, and stores 16-bit ones as the console does (`super::float_variant`), where it
+        // translates.
         if let (Some(g), Some(ps)) = (g, find("pixel"))
-            && ps.fp16 == 0
+            && ps.floats == 0
         {
-            let mask = half_targets(&g.targets);
+            let mask = float_targets(&g.targets);
             if mask != 0 {
-                let variant = super::fp16_variant(ps, mask);
+                let variant = super::float_variant(ps, mask);
                 let made = if quad { variant.quad_translated() } else { variant.translated() };
                 if made.is_some() {
                     let with: Vec<Arc<Shader>> =
