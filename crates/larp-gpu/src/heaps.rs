@@ -297,8 +297,8 @@ fn create(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// releases it before. Of two takes short of room at once the second waits for
+/// the first's heap ([`MAKE_LOCK`]).
 fn take(device: &ID3D12Device, kind: Kind, len: u64, may_make: bool) -> Option<(ID3D12Heap, usize, u64)> {
     {
         let mut pool = pool(kind as usize);
@@ -401,6 +401,11 @@ pub(crate) fn make_card_ahead() -> crate::ahead::Step {
     // (Asked with no pool's lock held.)
     if crate::cardmem::figures().is_some_and(|f| f.used.saturating_add(HEAP) > f.target()) {
         return Step::Later;
+    }
+    // (a take short of room makes one now, or waits here for this one)
+    let _making = MAKE_LOCK[Kind::Card as usize].lock().unwrap_or_else(|e| e.into_inner());
+    if !needed(&pool(Kind::Card as usize)) {
+        return Step::Done;
     }
     let made = crate::host::host().and_then(|host| create(&host.device, Kind::Card));
     let Some(heap) = made else { return Step::Failed };
