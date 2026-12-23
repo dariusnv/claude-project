@@ -72,6 +72,13 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
+// A store for the lighting: a pixel with no light is 0, without the class bits, which the lighting would read as up to
+// 3 / 255 of the light: next to a tile the atlas does not hold, which is dark, that was a step on the tile's edge.
+float4 atlas_lit(float b)
+{
+    return ((asuint(b) < 4u) ? 0.0f : b).xxxx;
+}
+
 void comp_main()
 {
     uint4 _92 = asuint(_71_m0[1u]);
@@ -4127,7 +4134,7 @@ void comp_main()
             uint _15252 = (_15235 << 3u) + _200;
             uint _15254 = (((4u & (~(_141 << 2u))) + 4u) * (_15168 - (_15235 * _15199))) + _197;
             float _15255 = asfloat((uint(mad(63.0f, (_15157 == 0.0f) ? 0.0f : _15161, 0.5f)) << 2u) | ((3u < _15166) ? 3u : _15166));
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_15254, _15252)] = _15255.xxxx;
+            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_15254, _15252)] = atlas_lit(_15255);
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 608u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_15254, _15252)] = _15255.xxxx;
         }
     }

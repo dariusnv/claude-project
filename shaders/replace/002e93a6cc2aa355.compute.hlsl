@@ -70,6 +70,13 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
+// A store for the lighting: a pixel with no light is 0, without the class bits, which the lighting would read as up to
+// 3 / 255 of the light: next to a tile the atlas does not hold, which is dark, that was a step on the tile's edge.
+float4 atlas_lit(float b)
+{
+    return ((asuint(b) < 4u) ? 0.0f : b).xxxx;
+}
+
 void comp_main()
 {
     uint4 _92 = asuint(_71_m0[1u]);
@@ -4488,7 +4495,7 @@ void comp_main()
             uint _17951 = (_17948 << 3u) + _196;
             uint _17954 = (((4u & (~(_134 << 2u))) + 4u) * (_17895 - (_17948 * _17912))) + _347;
             float _17955 = asfloat((uint(mad(63.0f, (_17872 == 0.0f) ? 0.0f : _17880, 0.5f)) << 2u) | ((3u < _17890) ? 3u : _17890));
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17877 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_17954, _17951)] = _17955.xxxx;
+            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17877 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_17954, _17951)] = atlas_lit(_17955);
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17887 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_17954, _17951)] = _17955.xxxx;
         }
         float _17976 = float(_17487);
@@ -4510,7 +4517,7 @@ void comp_main()
             uint _18040 = (_18037 << 3u) + _196;
             uint _18043 = (((4u & (~(_134 << 2u))) + 4u) * (_17895 - (_18037 * _18000))) + (1u | _347);
             float _18044 = asfloat((uint(mad(63.0f, (_17976 == 0.0f) ? 0.0f : _17978, 0.5f)) << 2u) | ((3u < _17983) ? 3u : _17983));
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17877 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_18043, _18040)] = _18044.xxxx;
+            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17877 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_18043, _18040)] = atlas_lit(_18044);
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17887 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_18043, _18040)] = _18044.xxxx;
         }
     }

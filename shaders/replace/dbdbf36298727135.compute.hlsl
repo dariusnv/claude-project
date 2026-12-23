@@ -104,6 +104,13 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
+// A store for the lighting: a pixel with no light is 0, without the class bits, which the lighting would read as up to
+// 3 / 255 of the light: next to a tile the atlas does not hold, which is dark, that was a step on the tile's edge.
+float4 atlas_lit(float b)
+{
+    return ((asuint(b) < 4u) ? 0.0f : b).xxxx;
+}
+
 void comp_main()
 {
     uint4 _90 = asuint(_69_m0[1u]);
@@ -8458,7 +8465,7 @@ void comp_main()
                     uint _33747 = (_33744 << 3u) + _230;
                     uint _33750 = (((4u & (~(_149 << 2u))) + 4u) * (_33683 - (_33744 * _33708))) + _409;
                     float _33751 = asfloat((uint(mad(63.0f, (_33660 == 0.0f) ? 0.0f : _33668, 0.5f)) << 2u) | ((3u < _33678) ? 3u : _33678));
-                    heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33665 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_33750, _33747)] = _33751.xxxx;
+                    heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33665 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_33750, _33747)] = atlas_lit(_33751);
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33675 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_33750, _33747)] = _33751.xxxx;
                 }
                 float _33772 = float(_33229);
@@ -8482,7 +8489,7 @@ void comp_main()
                     uint _33844 = (_33841 << 3u) + _230;
                     uint _33847 = (((4u & (~(_149 << 2u))) + 4u) * (_33683 - (_33841 * _33805))) + (1u | _409);
                     float _33848 = asfloat((uint(mad(63.0f, (_33772 == 0.0f) ? 0.0f : _33774, 0.5f)) << 2u) | ((3u < _33779) ? 3u : _33779));
-                    heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33665 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_33847, _33844)] = _33848.xxxx;
+                    heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33665 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_33847, _33844)] = atlas_lit(_33848);
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_33675 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_33847, _33844)] = _33848.xxxx;
                 }
             }

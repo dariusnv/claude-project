@@ -94,6 +94,13 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
+// A store for the lighting: a pixel with no light is 0, without the class bits, which the lighting would read as up to
+// 3 / 255 of the light: next to a tile the atlas does not hold, which is dark, that was a step on the tile's edge.
+float4 atlas_lit(float b)
+{
+    return ((asuint(b) < 4u) ? 0.0f : b).xxxx;
+}
+
 void comp_main()
 {
     uint4 _103 = asuint(_71_m0[1u]);
@@ -5805,7 +5812,7 @@ void comp_main()
             uint _19654 = (_19651 << 3u) + _479;
             uint _19657 = (((4u & (~(_141 << 2u))) + 4u) * (_19596 - (_19651 * _19613))) + _473;
             float _19658 = asfloat((uint(mad(63.0f, (_19571 == 0.0f) ? 0.0f : _19581, 0.5f)) << 2u) | ((3u < _19591) ? 3u : _19591));
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19576 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19657, _19654)] = _19658.xxxx;
+            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19576 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19657, _19654)] = atlas_lit(_19658);
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19588 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19657, _19654)] = _19658.xxxx;
         }
         float _19679 = float(_19172);
@@ -5827,7 +5834,7 @@ void comp_main()
             uint _19744 = (_19741 << 3u) + _479;
             uint _19748 = ((((4u & (~(_141 << 2u))) + 4u) * (_19596 - (_19741 * _19703))) + _473) + 1u;
             float _19749 = asfloat((uint(mad(63.0f, (_19679 == 0.0f) ? 0.0f : _19681, 0.5f)) << 2u) | ((3u < _19686) ? 3u : _19686));
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19576 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19748, _19744)] = _19749.xxxx;
+            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19576 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19748, _19744)] = atlas_lit(_19749);
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19588 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19748, _19744)] = _19749.xxxx;
         }
         float _19770 = float(_19171);
@@ -5849,7 +5856,7 @@ void comp_main()
             uint _19836 = ((_19832 << 3u) + _479) + 1u;
             uint _19839 = (((4u & (~(_141 << 2u))) + 4u) * (_19596 - (_19832 * _19794))) + _473;
             float _19840 = asfloat((uint(mad(63.0f, (_19770 == 0.0f) ? 0.0f : _19772, 0.5f)) << 2u) | ((3u < _19777) ? 3u : _19777));
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19576 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19839, _19836)] = _19840.xxxx;
+            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19576 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19839, _19836)] = atlas_lit(_19840);
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19588 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19839, _19836)] = _19840.xxxx;
         }
         float _19861 = float(_19167);
@@ -5871,7 +5878,7 @@ void comp_main()
             uint _19927 = ((_19923 << 3u) + _479) + 1u;
             uint _19931 = ((((4u & (~(_141 << 2u))) + 4u) * (_19596 - (_19923 * _19885))) + _473) + 1u;
             float _19932 = asfloat((uint(mad(63.0f, (_19861 == 0.0f) ? 0.0f : _19863, 0.5f)) << 2u) | ((3u < _19868) ? 3u : _19868));
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19576 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19931, _19927)] = _19932.xxxx;
+            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19576 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19931, _19927)] = atlas_lit(_19932);
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19588 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_19931, _19927)] = _19932.xxxx;
         }
     }
