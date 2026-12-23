@@ -78,8 +78,39 @@ pub(super) type Lookup<'a> = &'a dyn Fn((usize, u64)) -> Option<View>;
 /// resolve takes them, so each pre-pass serves one resolve.
 static RAYS: Mutex<Option<(u64, Input)>> = Mutex::new(None);
 
+/// The pass over the opaque resolve.
+fn energy() -> Option<&'static Pass> {
+    static ENERGY: OnceLock<Option<Pass>> = OnceLock::new();
+    ENERGY.get_or_init(|| {
+        make_pass(concat!(include_str!("packing.hlsli"), include_str!("energy.hlsl")), 3, 6, 2).ok()
+    }).as_ref()
+}
+
+/// The pass over the water's and the glass's resolves.
+fn layer() -> Option<&'static Pass> {
+    static LAYER: OnceLock<Option<Pass>> = OnceLock::new();
+    LAYER.get_or_init(|| {
+        make_pass(concat!(include_str!("packing.hlsli"), include_str!("layer.hlsl")), 3, 2, 2).ok()
+    }).as_ref()
+}
+
 /// Only the ray pre-passes and the three direct resolves need their tables again.
 impl Program {
+    /// Makes the layer's passes that follow this program while its own pipeline
+    /// is made, so that none is compiled in a frame.
+    pub(crate) fn prepare(self) {
+        match self {
+            Self::Opaque => {
+                let _ = pass();
+                energy();
+            }
+            Self::Water | Self::Glass => {
+                layer();
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn follows(self) -> bool {
         matches!(self, Self::OpaqueRays | Self::WaterRays | Self::Opaque | Self::Water | Self::Glass)
             && FULL_RES_REFLECTIONS.load(Relaxed) && answered_lately()
@@ -107,11 +138,7 @@ impl Program {
                 let outputs = [output(view((1, 120))?, size)?, output(view((1, 136))?, size)?];
                 let scales = constants(list, view((0, 176))?, 8)?;
                 let frame = constants(list, view((0, 1032))?, 0x194)?;
-                static ENERGY: OnceLock<Option<Pass>> = OnceLock::new();
-                let pass = ENERGY.get_or_init(|| {
-                    make_pass(concat!(include_str!("packing.hlsli"), include_str!("energy.hlsl")), 3, 6, 2).ok()
-                }).as_ref()?;
-                record(list, pass, size, &[samples, rays, material, exposure], &[scales, frame], outputs)
+                record(list, energy()?, size, &[samples, rays, material, exposure], &[scales, frame], outputs)
             }
             Self::Water | Self::Glass => {
                 let samples = input(view((1, 72))?, size, None)?;
@@ -126,11 +153,7 @@ impl Program {
                     [Some(a), None] | [None, Some(a)] => [a.clone(), a],
                     _ => return None,
                 };
-                static LAYER: OnceLock<Option<Pass>> = OnceLock::new();
-                let pass = LAYER.get_or_init(|| {
-                    make_pass(concat!(include_str!("packing.hlsli"), include_str!("layer.hlsl")), 3, 2, 2).ok()
-                }).as_ref()?;
-                record(list, pass, size, &[samples, owners], &[], outputs)
+                record(list, layer()?, size, &[samples, owners], &[], outputs)
             }
             _ => None,
         }

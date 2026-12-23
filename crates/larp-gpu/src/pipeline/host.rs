@@ -1047,7 +1047,8 @@ impl HostPipeline {
             let hair = bound.first().is_some_and(|stage| crate::hairtables::resolves(stage.shader.hash.as_str()));
             return Some(HostPipeline {
                 compute: true,
-                reflection: bound.first().and_then(|stage| crate::rr::raw::Program::of(&stage.shader.hash, &stage.plan.user_data)),
+                reflection: bound.first().and_then(|stage| crate::rr::raw::Program::of(&stage.shader.hash, &stage.plan.user_data))
+                    .inspect(|program| program.prepare()),
                 mesh: false,
                 pso,
                 root,
