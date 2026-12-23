@@ -51,6 +51,8 @@ impl Module {
                     ("dx.op.unary.f32", Some(7 | 13 | 22 | 24 | 26..=29)) => Through,
                     ("dx.op.binary.f32", Some(35 | 36)) | ("dx.op.tertiary.f32", Some(46)) => Through,
                     ("dx.op.isSpecialFloat.f32", _) => Never,
+                    // Coordinates, levels, gradients and compared depths of a texture read.
+                    (s, _) if s.starts_with("dx.op.sample") || s.starts_with("dx.op.textureGather") => Never,
                     // Derivatives, and reads of one other lane.
                     (_, Some(83..=86 | 117 | 118 | 122)) => Through,
                     _ => Always,

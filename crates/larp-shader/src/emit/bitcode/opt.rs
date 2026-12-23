@@ -103,14 +103,18 @@ mod guarded;
 mod flm_bounds;
 mod flow;
 mod guarded_facts;
+mod half_trips;
+mod inf_tests;
 mod lanes;
 mod mesh_counts;
 mod finite;
 mod once;
 mod proven_guards;
+mod quads;
 mod ranges;
 mod retype;
 mod table;
+mod turns;
 #[cfg(test)]
 mod tests;
 mod udiv;
@@ -674,6 +678,10 @@ impl Module {
             self.cube_directions();
         }
         self.rounds(passes);
+        // Floats made halves and floats again ([`half_trips`]).
+        if passes & FOLD != 0 && self.drop_half_trips() {
+            self.rounds(passes);
+        }
         // Counts that need no group memory ([`mesh_counts`]).
         if passes & FOLD != 0 && self.counts_in_every_thread() {
             self.rounds(passes);
@@ -726,12 +734,20 @@ impl Module {
             self.drop_dead_insts();
             self.rounds(passes);
         }
+        // Reciprocals tested for an infinity ([`inf_tests`]), before those have a bound.
+        if passes & FOLD != 0 && self.drop_infinity_tests() {
+            self.rounds(passes);
+        }
         // Infinities bounded where they are made, and the zero guards that leaves needless ([`finite`]).
         if passes & FOLD != 0 && !self.blocks.is_empty() && crate::emit::tmp_off() & 1 == 0 && self.finite_sources() {
             self.rounds(passes);
         }
         // Zero guards of legacy multiplies the values prove needless ([`proven_guards`]).
         if passes & FOLD != 0 && !self.blocks.is_empty() && self.drop_proven_guards() {
+            self.rounds(passes);
+        }
+        // Corrections of fractions and turns ([`turns`]).
+        if passes & FOLD != 0 && !self.blocks.is_empty() && self.drop_turn_fixes() {
             self.rounds(passes);
         }
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 && passes & FOLD != 0 {
@@ -746,6 +762,7 @@ impl Module {
             }
             if passes & FOLD != 0 && !self.whole_quad.is_empty() {
                 self.fold_quad_derivatives();
+                self.read_lanes_late();
             }
             self.dedup_discards();
             self.drop_dead();
@@ -2654,6 +2671,8 @@ impl Module {
                 }
                 _ => None,
             },
+            // Another lane's constant is this lane's.
+            ("dx.op.quadOp.i32" | "dx.op.quadReadLaneAt.i32", &[_, x, _]) => k(x),
             _ => None,
         };
         r.map(|r| self.k(ty, 32, u64::from(r)))

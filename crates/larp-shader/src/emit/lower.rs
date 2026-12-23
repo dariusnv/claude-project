@@ -3623,11 +3623,38 @@ fn runs_again(p: &crate::ir::Program, start: usize) -> bool {
 /// [`Atom::QuadLive`]) do not. A kill's way out ([`Atom::QuadLive`]) is not followed: a
 /// quad takes it whole, or no lane does ([`Lower::quad_live`]), so it does not keep the
 /// lanes of another branch from meeting again. None with an indirect exit.
-pub(super) fn quad_blocks(st: &Structured) -> Option<Vec<bool>> {
+///
+/// A vector compare that reads scalars alone (`v_cmp_eq_f32` of two constants of the draw) is a
+/// uniform condition too: every lane compares the same registers. Only scalars made of the
+/// program's inputs and memory count: one read from a lane can differ in a helper lane
+/// ([`Lower::helper_reads_own`]), one joined can differ after a per-lane branch.
+pub(super) fn quad_blocks(p: &crate::ir::Program, st: &Structured) -> Option<Vec<bool>> {
     let n = st.exits.len();
+    let mut same: HashSet<Value> = p.inputs.iter().filter(|i| matches!(i.0, Reg::S(c) if c != EXEC && c != EXEC + 1)).map(|i| i.1).collect();
+    let mut scalar: HashSet<Value> = HashSet::new();
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for i in p.blocks.iter().flat_map(|b| &b.insts) {
+            let exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
+            let compare = i.name().starts_with("v_cmp_");
+            let made_alike = i.reads.iter().all(|r| compare && exec(r.0) || same.contains(&r.1));
+            if !made_alike || !(compare || i.name().starts_with("s_")) {
+                continue;
+            }
+            let into = if compare { &mut scalar } else { &mut same };
+            for w in &i.writes {
+                grew |= into.insert(w.1);
+            }
+        }
+    }
     let by_quad = |d: usize, when: Bool| {
         st.wide.contains(&d)
-            || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_) | Atom::Quad(_) | Atom::QuadLive(_)))
+            || st.bools.support(when).iter().all(|a| match a {
+                Atom::Uniform(_) | Atom::Quad(_) | Atom::QuadLive(_) => true,
+                Atom::Lane(v) => scalar.contains(v),
+                _ => false,
+            })
     };
     let kill = |when: Bool| st.bools.support(when).iter().any(|a| matches!(a, Atom::QuadLive(_)));
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -8238,6 +8265,20 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, r, sign)
     }
 
+    /// [`Self::f16_bits`] toward zero of an `f` interpolated between halves, so of at most
+    /// 65504: its low 13 mantissa bits cleared, which leaves the conversion nothing to round.
+    /// Below 2^-14, where a half has fewer bits, it still rounds as the host does, by less
+    /// than a half's last place there (2^-24). (`opt::half_trips` takes the conversion off
+    /// where the program widens it again.)
+    fn f16_of_halves(&mut self, f: V) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let keep = self.s.m.i32(0xFFFF_E000);
+        let x = self.s.m.bin(c, Bin::And, x, keep);
+        let x = self.as_float(x);
+        self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[x])
+    }
+
     /// `f` rounded toward zero to an f16 and widened again, as an f32: [`Self::f16_bits`]
     /// toward zero and `legacyF16ToF32`, bit for bit over every f32, in integer operations
     /// and no conversion. The f16 value is `f` with its low mantissa bits cleared: 13 of them
@@ -10149,7 +10190,7 @@ impl<'a> Lower<'a> {
             // of a quad alone, even where its console block runs for whole quads)
             if self.s.pixel
                 && self.block[self.cur_ir] == Some(c)
-                && self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st)).as_ref().is_some_and(|w| w[self.cur_ir])
+                && self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.p, self.x.st)).as_ref().is_some_and(|w| w[self.cur_ir])
             {
                 self.s.m.mark_whole_quad(c);
             }
@@ -10285,7 +10326,7 @@ impl<'a> Lower<'a> {
         if !self.s.pixel || at != Some(self.cur_ir) {
             return Ok(t);
         }
-        let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st));
+        let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.p, self.x.st));
         let live = self.x.st.masks.get(&v).copied();
         let (true, Some(live)) = (whole.as_ref().is_some_and(|w| w[self.cur_ir]), live) else {
             return Ok(t);
@@ -16081,7 +16122,11 @@ impl<'a> Lower<'a> {
                         None => Ok(None),
                     }
                 };
-                let to_f16 = |l: &mut Self, f: V| l.f16_narrow(f);
+                let scaled = matches!(&inst.fields, Fields::Valu(v) if v.omod != 0);
+                let to_f16 = |l: &mut Self, f: V| match l.mode16 {
+                    Some(3) if !scaled => l.f16_of_halves(f),
+                    _ => l.f16_narrow(f),
+                };
                 let h = 2 * attribute.channel + u8::from(attribute.high);
                 let c = self.cur;
                 if name == "v_interp_p1ll_f16" {
