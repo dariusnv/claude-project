@@ -156,10 +156,11 @@
 //! slots, their holds and lingers) is the registry's, by handle.
 //!
 //! **The limit.** The kept textures are a cache of the card's budget
-//! (`crate::cardmem`): they may hold what the target leaves. While the
-//! card's use is far under the target nothing is dropped, and the host
-//! textures' heaps grow as they fill (`crate::texheap`). Near it they stop
-//! growing, and the kept side is dropped least recently kept first until
+//! (`crate::cardmem`): they hold at most [`KEPT_MOST`], the least recently
+//! kept dropped past it, so that textures nothing shows do not fill the card
+//! and send the buffers' copies to the PC's memory (`crate::cardmem`
+//! `may_place`). Near the target the host textures' heaps stop
+//! growing (`crate::texheap`), and the kept side is dropped least recently kept first until
 //! the heaps' free space is the budget's reserve and what the use is past
 //! the target less the reserve: `free >= use + reserve - target`, so that
 //! what is in use and not free space fits under the target with the
@@ -175,7 +176,7 @@
 //! kept after). Looked
 //! at once a frame, where a texture is kept or a submission is sent
 //! ([`submission`]); the bytes dropped count as free until their textures
-//! can have gone. The budget is the only bound, and at the title's frame
+//! can have gone. At the title's frame
 //! reset all of the kept side goes ([`frame_reset`]). Nothing a user holds
 //! is dropped. The title's pool count never holds a kept texture: the release
 //! counts as before.
@@ -1573,6 +1574,9 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 4;
 
+/// The most the kept side holds, in bytes.
+const KEPT_MOST: u64 = 512 << 20;
+
 /// A texture of the store.
 struct Stored {
     hosted: Arc<Hosted>,
@@ -1632,6 +1636,8 @@ struct Store {
     by_content: ContentIndex,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
+    /// The bytes of the kept side.
+    kept_bytes: u64,
     tick: u64,
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
@@ -1649,6 +1655,7 @@ impl Default for Store {
             by_name: crate::host::FastMap::default(),
             by_content: ContentIndex::default(),
             kept: BTreeMap::new(),
+            kept_bytes: 0,
             tick: 0,
             going: VecDeque::new(),
             looked: None,
@@ -1688,6 +1695,7 @@ impl Store {
         for candidate in coarser {
             if let Some(s) = self.remove_entry(candidate) {
                 self.kept.remove(&s.since);
+                self.kept_bytes -= s.bytes;
                 self.going.push_back((crate::host::started(), frame, s.bytes));
             }
         }
@@ -1706,6 +1714,7 @@ impl Store {
         }
         if s.users == 0 {
             self.kept.remove(&s.since);
+            self.kept_bytes -= s.bytes;
             s.chance = true;
         }
         s.users += 1;
@@ -1724,6 +1733,7 @@ impl Store {
                 return false;
             }
             self.kept.remove(&s.since);
+            self.kept_bytes -= s.bytes;
             // A kept texture replaced by another goes, as one dropped does.
             if !Arc::ptr_eq(&s.hosted, hosted) {
                 self.going.push_back((crate::host::started(), frame, s.bytes));
@@ -1762,24 +1772,26 @@ impl Store {
             (s.since, s.bytes) = (self.tick, bytes);
         }
         self.kept.insert(self.tick, name);
+        self.kept_bytes += bytes;
         self.drop_coarser_kept(name, frame);
         self.trim_at(frame);
     }
 
-    /// Drops kept textures, least recently kept first, until the host
-    /// textures' heaps have the free space the card's budget asks for
+    /// Drops kept textures, least recently kept first, until they are within
+    /// [`KEPT_MOST`] and the host textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
     /// is kept. The card is queried once a frame; what it asked is held to
-    /// at every keep, because a frame can release tens of textures. The
-    /// budget is the only bound: a ceiling of 128 to 512 MiB beside it had
-    /// textures the card had room for dropped, to be read, detiled and
-    /// uploaded again where the title came back to them (larpcity #2784).
+    /// at every keep, because a frame can release tens of textures.
     fn trim(&mut self) {
         self.trim_at(crate::frame::current());
     }
 
     fn trim_at(&mut self, frame: u64) {
+        while self.kept_bytes > KEPT_MOST {
+            self.spare_returned();
+            self.drop_oldest(frame);
+        }
         if self.kept.is_empty() {
             return;
         }
@@ -1841,6 +1853,7 @@ impl Store {
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.remove_entry(name)?;
+        self.kept_bytes -= s.bytes;
         self.going.push_back((crate::host::started(), frame, s.bytes));
         Some(s.bytes)
     }
@@ -1870,7 +1883,7 @@ pub(crate) fn submission() {
 /// The title's frame reset begins (`crate::dlss::resetting`): it makes its
 /// render targets and the upscaler's resources again, at once, more than
 /// the frame's look at the card's memory left room for with the kept
-/// textures up to the budget. They go first (larpcity #2784).
+/// textures on it. They go first (larpcity #2784).
 pub(crate) fn frame_reset() {
     let frame = crate::frame::current();
     with_mips(|m| m.store.empty(frame));
