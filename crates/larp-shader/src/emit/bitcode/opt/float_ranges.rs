@@ -159,27 +159,31 @@ impl Module {
         f64::from(least)
     }
 
-    /// Whether `c` is `p`'s sign, 1 or -1, `p` being the product of `a` and `b`: `a * b + c` is
-    /// then at least 1 in magnitude.
-    fn is_sign_of_product(&self, c: V, a: V, b: V) -> bool {
-        let V::Inst(s) = c else { return false };
-        let Op::Select(V::Inst(t), one, minus) = self.insts[s as usize].op else { return false };
-        let Op::Cmp(p, x, y) = self.insts[t as usize].op else { return false };
+    /// The number `c` is the sign of, 1 or -1: their sum is at least 1 in magnitude.
+    fn sign_of(&self, c: V) -> Option<V> {
+        let V::Inst(s) = c else { return None };
+        let Op::Select(V::Inst(t), one, minus) = self.insts[s as usize].op else { return None };
+        let Op::Cmp(p, x, y) = self.insts[t as usize].op else { return None };
         let zero = |v: V| self.float_k(v) == Some(0.0);
-        let product = match p {
+        let of = match p {
             pred::OLE | pred::OLT if zero(x) => y,
             pred::OGE | pred::OGT if zero(y) => x,
-            _ => return false,
+            _ => return None,
         };
-        let V::Inst(m) = product else { return false };
-        let same = match &self.insts[m as usize].op {
+        (self.float_k(one) == Some(1.0) && self.float_k(minus) == Some(-1.0)).then_some(of)
+    }
+
+    /// Whether `c` is the sign of the product of `a` and `b`.
+    fn is_sign_of_product(&self, c: V, a: V, b: V) -> bool {
+        let zero = |v: V| self.float_k(v) == Some(0.0);
+        let Some(V::Inst(m)) = self.sign_of(c) else { return false };
+        match &self.insts[m as usize].op {
             Op::Bin(Bin::Mul, d, e) => (*d, *e) == (a, b) || (*d, *e) == (b, a),
             Op::Call(_, args) if self.dx_float(&self.insts[m as usize].op) == Some(46) => {
                 zero(args[3]) && ((args[1], args[2]) == (a, b) || (args[1], args[2]) == (b, a))
             }
             _ => false,
-        };
-        same && self.float_k(one) == Some(1.0) && self.float_k(minus) == Some(-1.0)
+        }
     }
 
     /// The opcode of a call that computes on floats.
@@ -196,7 +200,13 @@ impl Module {
         match op {
             Op::Phi(inc) => inc.iter().map(|x| get(x.0)).reduce(Range::union).unwrap_or(REAL),
             Op::Select(_, a, b) => get(*a).union(get(*b)),
-            Op::Bin(Bin::Add, a, b) => get(*a).plus(get(*b)).rounded(),
+            Op::Bin(Bin::Add, a, b) => {
+                let mut r = get(*a).plus(get(*b)).rounded();
+                if self.sign_of(*a) == Some(*b) || self.sign_of(*b) == Some(*a) {
+                    r.mag = r.mag.max(1.0);
+                }
+                r.tight()
+            }
             Op::Bin(Bin::Sub, a, b) => get(*a).plus(get(*b).negated()).rounded(),
             Op::Bin(Bin::Mul, a, b) if a == b => get(*a).squared().rounded(),
             Op::Bin(Bin::Mul, a, b) => get(*a).by(get(*b)).rounded(),
