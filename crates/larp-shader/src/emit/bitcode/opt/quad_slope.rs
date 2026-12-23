@@ -26,6 +26,8 @@ enum Slope {
 struct Slopes<'a> {
     alike: &'a WaveUniformity,
     made: FxHashMap<(u32, u32), Option<Slope>>,
+    /// What was made for the difference of a value, which goes right after the value.
+    after: FxHashMap<u32, Vec<u32>>,
 }
 
 impl Module {
@@ -109,8 +111,7 @@ impl Module {
     }
 
     /// The `f32` `v` in the lane at place `lane` of its quad less `v` in the lane at place 0,
-    /// where that needs no lane read. What is made for it stands at the end of the block of
-    /// the value it is the difference of.
+    /// where that needs no lane read.
     fn slope(&mut self, v: V, at: usize, lane: u32, s: &mut Slopes, depth: u32) -> Option<Slope> {
         if s.alike.is_uniform_at(v, at) {
             return Some(Slope::Zero);
@@ -126,6 +127,13 @@ impl Module {
 
     fn slope_of(&mut self, i: u32, lane: u32, s: &mut Slopes, depth: u32) -> Option<Slope> {
         let b = s.alike.def_block[i as usize];
+        // Made at the end of the block, and kept for its place after `i`.
+        let make = |m: &mut Self, s: &mut Slopes, op: Bin, x: V, y: V| {
+            let len = m.blocks[b].body.len();
+            let v = m.bin(b, op, x, y);
+            s.after.entry(i).or_default().extend(m.blocks[b].body.drain(len..));
+            v
+        };
         let product = |m: &mut Self, s: &mut Slopes, x: V, y: V| {
             let (by, of) = if s.alike.is_uniform_at(x, b) {
                 (x, y)
@@ -137,17 +145,17 @@ impl Module {
             Some(match m.slope(of, b, lane, s, depth)? {
                 Slope::Zero => Slope::Zero,
                 Slope::Of(d) if m.float_k(d) == Some(1.0) => Slope::Of(by),
-                Slope::Of(d) => Slope::Of(m.bin(b, Bin::Mul, by, d)),
+                Slope::Of(d) => Slope::Of(make(m, s, Bin::Mul, by, d)),
             })
         };
-        let sum = |m: &mut Self, x: Slope, y: Slope| match (x, y) {
+        let sum = |m: &mut Self, s: &mut Slopes, x: Slope, y: Slope| match (x, y) {
             (Slope::Zero, d) | (d, Slope::Zero) => d,
-            (Slope::Of(x), Slope::Of(y)) => Slope::Of(m.bin(b, Bin::Add, x, y)),
+            (Slope::Of(x), Slope::Of(y)) => Slope::Of(make(m, s, Bin::Add, x, y)),
         };
         match self.insts[i as usize].op.clone() {
             Op::Bin(Bin::Add, x, y) => {
                 let (x, y) = (self.slope(x, b, lane, s, depth)?, self.slope(y, b, lane, s, depth)?);
-                Some(sum(self, x, y))
+                Some(sum(self, s, x, y))
             }
             Op::Bin(Bin::Sub, x, y) => match (self.slope(x, b, lane, s, depth)?, self.slope(y, b, lane, s, depth)?) {
                 (d, Slope::Zero) => Some(d),
@@ -161,7 +169,7 @@ impl Module {
                 }
                 let x = product(self, s, x, y)?;
                 let z = self.slope(z, b, lane, s, depth)?;
-                Some(sum(self, x, z))
+                Some(sum(self, s, x, z))
             }
             Op::Cast(Cast::UiToFp | Cast::SiToFp, x) if self.int_bits(self.type_of(x)) == Some(32) => {
                 let (step, _) = self.lane_step(x, b, s.alike, 12)?;
@@ -258,7 +266,7 @@ impl Module {
         }
         let mut alike = self.wave_uniformity();
         self.count_alike(&mut alike);
-        let mut s = Slopes { alike: &alike, made: FxHashMap::default() };
+        let mut s = Slopes { alike: &alike, made: FxHashMap::default(), after: FxHashMap::default() };
         let mut repl = vec![None; self.insts.len()];
         let mut changed = false;
         for (b, i, x, lane) in found {
@@ -268,6 +276,11 @@ impl Module {
                     Slope::Of(d) => d,
                 });
                 changed = true;
+            }
+        }
+        for blk in &mut self.blocks {
+            if blk.body.iter().any(|i| s.after.contains_key(i)) {
+                blk.body = blk.body.iter().flat_map(|&i| std::iter::once(i).chain(s.after.remove(&i).unwrap_or_default())).collect();
             }
         }
         if changed {

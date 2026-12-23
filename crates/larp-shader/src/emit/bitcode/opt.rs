@@ -6250,25 +6250,26 @@ impl Module {
         self.drop_unused_globals(|g| g.init.is_none());
     }
 
-    /// The end of the bytes read through the constant buffer handle `h`, whose reads are of rows
-    /// `x + k`, `k` a constant, `x` where the bytes begin; none where a read has another form. (The compiler loads
-    /// four dwords where the program uses three.)
-    pub(crate) fn constant_bytes_read(&self, h: V) -> Option<u32> {
-        let binding = |v: V| {
-            let args = |v: V, name: &str| match v {
-                V::Inst(i) => match &self.insts[i as usize].op {
-                    Op::Call(f, args) if self.funcs[*f as usize].name == name => Some(args[1]),
-                    _ => None,
-                },
+    /// The binding the annotated handle `h` was made of.
+    pub(crate) fn handle_binding(&self, h: V) -> Option<V> {
+        let first = |v: V, name: &str| match v {
+            V::Inst(i) => match &self.insts[i as usize].op {
+                Op::Call(f, args) if self.funcs[*f as usize].name == name => Some(args[1]),
                 _ => None,
-            };
-            args(args(v, "dx.op.annotateHandle")?, "dx.op.createHandleFromBinding")
+            },
+            _ => None,
         };
-        let own = binding(h)?;
+        first(first(h, "dx.op.annotateHandle")?, "dx.op.createHandleFromBinding")
+    }
+
+    /// The end of the bytes read through the constant buffer bound at `own` ([`Self::handle_binding`]),
+    /// whose reads are of rows `x + k`, `k` a constant, `x` where the bytes begin; none where a read has
+    /// another form or there is no read. (The compiler loads four dwords where the program uses three.)
+    pub(crate) fn constant_bytes_read(&self, own: V) -> Option<u32> {
         let mut rows: FxHashMap<u32, u32> = FxHashMap::default();
         for &i in self.blocks.iter().flat_map(|b| &b.body) {
             let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
-            if !self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy") || binding(args[1])? != own {
+            if !self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy") || self.handle_binding(args[1])? != own {
                 continue;
             }
             // (`x` is a field of a word of the user data.)
@@ -6297,7 +6298,7 @@ impl Module {
                 }
             }
         }
-        Some(end)
+        (end > 0).then_some(end)
     }
 
     /// Group-shared memory the program only ever stores to (every read of it folded away):

@@ -1092,6 +1092,11 @@ impl Shader {
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        // Told now: the clean-up drops the functions a handle nothing reads was made with.
+        let bindings_of: Vec<Option<V>> = promoted
+            .iter()
+            .map(|p| self.promo_cbvs.iter().find(|c| c.0.reg == p.reg).and_then(|c| self.m.handle_binding(c.1)))
+            .collect();
         if passes != 0 {
             self.m.pixel = self.pixel;
             self.m.threads = self.threads;
@@ -1133,10 +1138,9 @@ impl Shader {
         // After the clean-up and before the metadata and PSV0, which name the group size the
         // fold may change.
         self.try_fold_mesh_wave32(passes);
-        for p in promoted {
-            let handle = self.promo_cbvs.iter().find(|c| c.0.reg == p.reg).map(|c| c.1);
-            if let Some(end) = handle.and_then(|h| self.m.constant_bytes_read(h)) {
-                p.max_bytes = p.max_bytes.min(end.max(4));
+        for (p, own) in promoted.iter_mut().zip(bindings_of) {
+            if let Some(end) = own.and_then(|own| self.m.constant_bytes_read(own)) {
+                p.max_bytes = p.max_bytes.min(end);
             }
         }
         self.m.native_low_precision = self.flags & flags::NATIVE_LOW_PRECISION != 0;

@@ -63,7 +63,7 @@ impl Module {
     }
 
     /// The bits of `v` where the values in `known` are as given, if nothing else goes into it.
-    fn value_at(&self, v: V, known: &mut FxHashMap<V, u32>, depth: u32) -> Option<u32> {
+    fn value_for_face(&self, v: V, known: &mut FxHashMap<V, u32>, depth: u32) -> Option<u32> {
         if let Some(&x) = known.get(&v) {
             return Some(x);
         }
@@ -74,7 +74,7 @@ impl Module {
         let inst = &self.insts[i as usize];
         let is_float = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Float);
         let float = is_float(inst.ty);
-        let mut at = |v: V| self.value_at(v, known, depth);
+        let mut at = |v: V| self.value_for_face(v, known, depth);
         let mut num = |v: V| at(v).map(f32::from_bits);
         let x = match &inst.op {
             Op::Select(c, a, b) => {
@@ -148,7 +148,7 @@ impl Module {
             let mut known: FxHashMap<V, u32> = of.into_iter().zip(x.map(f32::to_bits)).collect();
             let mut d = [0.0f32; 3];
             for (d, v) in d.iter_mut().zip(dir) {
-                *d = f32::from_bits(self.value_at(v, &mut known, 64)?) * sizes[0];
+                *d = f32::from_bits(self.value_for_face(v, &mut known, 64)?) * sizes[0];
             }
             let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
             if turn.is_none() {

@@ -520,11 +520,11 @@ impl Module {
 
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         for (i, product, ..) in guards {
-            if seen[i as usize] {
-                self.insts[i as usize].op = self.signed_product(product);
-            } else {
-                repl[i as usize] = Some(product);
+            let V::Inst(p) = product else { unreachable!() };
+            if seen[i as usize] && matches!(self.insts[p as usize].op, Op::Bin(..)) {
+                self.insts[p as usize].op = self.signed_product(product);
             }
+            repl[i as usize] = Some(bounded.get(&p).copied().unwrap_or(product));
         }
         repl.resize(self.insts.len(), None);
         for b in &mut self.blocks {

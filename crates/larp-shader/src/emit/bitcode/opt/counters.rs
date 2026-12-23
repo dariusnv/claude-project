@@ -26,7 +26,7 @@ impl Module {
                 if self.int_bits(self.insts[p as usize].ty) != Some(32) {
                     return true;
                 }
-                if let Some(&k) = kept.iter().find(|&&k| self.count_alike(k, p)) {
+                if let Some(&k) = kept.iter().find(|&&k| self.counters_alike(k, p)) {
                     repl[p as usize] = Some(V::Inst(k));
                     any = true;
                     return false;
@@ -42,7 +42,7 @@ impl Module {
         any
     }
 
-    fn count_alike(&self, a: u32, b: u32) -> bool {
+    fn counters_alike(&self, a: u32, b: u32) -> bool {
         let (Op::Phi(x), Op::Phi(y)) = (&self.insts[a as usize].op, &self.insts[b as usize].op) else {
             return false;
         };

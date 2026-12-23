@@ -823,7 +823,12 @@ fn legacy_program(seed: u64, cuts: bool) -> Module {
                     5 | 6 => self.s.m.bin(b, Bin::Add, x, y),
                     7 => self.s.op("dx.op.binary.f32", 35, &[x, y]),
                     8 => self.s.saturate(x),
-                    9 => self.s.op("dx.op.unary.f32", 25, &[x]),
+                    // Roots of absolute values only. A negative number over infinity is -0, over the
+                    // bound a tiny negative number, whose root is no number: the limits do change that.
+                    9 => {
+                        let size = self.s.op("dx.op.unary.f32", 6, &[x]);
+                        self.s.op("dx.op.unary.f32", 25, &[size])
+                    }
                     10 => {
                         let c = self.s.m.cmp(b, pred::OLT, x, y);
                         self.s.m.select(b, c, y, x)
