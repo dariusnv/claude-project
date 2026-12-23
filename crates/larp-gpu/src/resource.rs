@@ -2135,6 +2135,7 @@ impl Drop for Resource {
                 // After the removal, with the lock let go (here and below):
                 // a placed view resolved meanwhile finds the texture gone.
                 if removed {
+                    placed_left(at);
                     object_changed(at);
                 }
             }
@@ -2156,6 +2157,7 @@ impl Drop for Resource {
                     }
                 };
                 if removed {
+                    placed_left(at as u64);
                     object_changed(at as u64);
                 }
             }
@@ -2460,7 +2462,7 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
         let host = r.host.made_yet().map(|(h, _)| h.clone());
         AtAddress { resource: this, placed, desc: r.desc, host }
     };
-    // Kept for the run ([`PLACED_TEXTURES`]).
+    // (One out of the table meanwhile is kept for frames, [`PLACED_LEFT`].)
     let placed: Vec<usize> = PLACED_TEXTURES
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -2567,14 +2569,72 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::G
     host_texture(&d, COPY_DEST, std::ptr::null(), None).and_then(|(t, _, bytes)| Some((t, bytes?)))
 }
 
-/// Textures the title placed in its own memory and views without a
-/// resource object (device 0x230, the title's streamed and
-/// interface textures), by address and description: a resource at that
-/// address, made the first time a draw reads one.
-/// The resource is kept for the run (views and lists name its address),
-/// and so is its host texture once made.
+/// Textures of views the title placed (device 0x230) in the memory of a
+/// texture object of its own, and of unordered views placed where the host
+/// writes none like it, by address and description: a resource at that
+/// address, made the first time a draw reads one. (Every other shader view
+/// of a placed texture, a streamed one's, is `crate::texevents`' and none
+/// of these.) A shader view's leaves with the last object at its address
+/// ([`placed_left`]).
 static PLACED_TEXTURES: std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// The textures out of [`PLACED_TEXTURES`]: the frame each left it in, the
+/// last submission started once `crate::texevents::LINGER_FRAMES` frames had
+/// gone by since (0 until then), and the resource.
+static PLACED_LEFT: std::sync::Mutex<Vec<(u64, u64, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// The title let go of a texture object whose memory starts at `address`.
+/// With none left there a shader view placed there is
+/// `crate::texevents`' and finds no texture of [`PLACED_TEXTURES`] again:
+/// those of shader views leave the table, and an object made there later
+/// gets its own.
+fn placed_left(address: u64) {
+    let there = (address, [0; 14])..=(address, [u32::MAX; 14]);
+    if PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner()).range(there.clone()).next().is_none() {
+        return;
+    }
+    // Asked under the table's lock: an object made there after the answer
+    // finds the table without them.
+    let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+    if object_at(address).is_some() {
+        return;
+    }
+    let gone: Vec<_> = map.range(there).filter(|&(_, &r)| fills(&resource(r as This).desc)).map(|(&k, &r)| (k, r)).collect();
+    for (key, _) in &gone {
+        map.remove(key);
+    }
+    drop(map);
+    let frame = crate::frame::current();
+    PLACED_LEFT.lock().unwrap_or_else(|e| e.into_inner()).extend(gone.iter().map(|&(_, r)| (frame, 0, r)));
+}
+
+/// Releases the textures of [`PLACED_LEFT`] nothing uses any more: the
+/// frames and the submission of each are over (`finished`: the last
+/// submission finished), and no list, staged view or upload holds its host
+/// copy. Called with no lock held: a release takes several.
+pub(crate) fn let_go_placed(finished: u64) {
+    let (frame, started) = (crate::frame::current(), crate::host::started());
+    let mut over = Vec::new();
+    PLACED_LEFT.lock().unwrap_or_else(|e| e.into_inner()).retain_mut(|(since, stamp, r)| {
+        if *stamp == 0 {
+            if *since + crate::texevents::LINGER_FRAMES <= frame {
+                *stamp = started;
+            }
+            return true;
+        }
+        let made = resource(*r as This).host.made.get();
+        let used = *stamp > finished || made.is_some_and(|(copy, _)| std::sync::Arc::strong_count(copy) > 1);
+        if !used {
+            over.push(*r);
+        }
+        used
+    });
+    for r in over {
+        // (The reference [`texture_at_table`] made it with.)
+        resource_release(r as This);
+    }
+}
 
 /// The bytes of title memory a texture with the resource description
 /// `desc` (as words) takes where the title placed it; `None` for a buffer

@@ -2987,7 +2987,7 @@ fn placed_texture_with(view: &View) -> Option<View> {
 /// - a host copy is made once, with its twin, before the staged view's own
 ///   host view is made of it, and is kept until the title releases the
 ///   texture, which ends the views of it (`super::stage::forgot`; the
-///   textures made for placed views are kept for the run).
+///   textures made for placed views go once no view holds their copy).
 pub(crate) struct TextureUse {
     /// A view the title placed, as a view of the texture made for its
     /// memory or cast over it ([`placed_texture`]); none for any other view.

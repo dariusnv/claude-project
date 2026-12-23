@@ -983,6 +983,7 @@ fn sweep() {
     }
     let finished = finished();
     let_go_finished_small(finished);
+    crate::resource::let_go_placed(finished);
     crate::shadow::trim_uploads(finished, now);
     crate::heaps::trim_idle();
 }

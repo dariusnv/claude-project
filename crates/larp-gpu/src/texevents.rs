@@ -2211,7 +2211,7 @@ static LINGERING: AtomicU64 = AtomicU64::new(0);
 /// own wait between a range's last view and its free
 /// (`g_frame_render_counter + 2`), and one more for the frame the drain
 /// heard of it in.
-const LINGER_FRAMES: u64 = 3;
+pub(crate) const LINGER_FRAMES: u64 = 3;
 
 /// The slot at `handle` shows `hosted`, whose memory the title released
 /// (the drain of a submission, `Host::texture_drain`). The console's slot
