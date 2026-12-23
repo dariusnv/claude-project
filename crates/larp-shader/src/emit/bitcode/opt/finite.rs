@@ -89,6 +89,11 @@ impl Module {
         self.float_nonneg_info(v, 8).nonneg_zero
     }
 
+    /// Whether what is divided by `d` where it is zero has the numerator's sign.
+    fn no_minus_zero(&self, d: V) -> bool {
+        self.nonneg(d) || self.never_minus_zero(d)
+    }
+
     /// A change of sign (`-x`), or of the sign bit alone: the value, and what it does to a set.
     fn sign_change(&self, op: &Op) -> Option<(V, fn(u8) -> u8)> {
         let (a, b) = match op {
@@ -143,7 +148,7 @@ impl Module {
             Op::Bin(Bin::SDiv, n, d) if float => {
                 let mut s = any(of(*n)) | of(*d) & NAN;
                 if self.float_k(*d).is_none() && !self.off_zero(*d, 6) {
-                    s |= if self.nonneg(*n) && self.nonneg(*d) { POS } else { INF };
+                    s |= if self.nonneg(*n) && self.no_minus_zero(*d) { POS } else { INF };
                     s |= if self.never_zero(*n) { 0 } else { NAN };
                 }
                 return s;
@@ -312,7 +317,7 @@ impl Module {
             let makes = matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float)
                 && self.float_k(*d).is_none()
                 && !self.off_zero(*d, 6);
-            let low = need & NEG != 0 && !(self.nonneg(*n) && self.nonneg(*d));
+            let low = need & NEG != 0 && !(self.nonneg(*n) && self.no_minus_zero(*d));
             let nan = need & NAN != 0 && !self.never_zero(*n);
             return ((makes && low).then_some(-BOUND), makes && (need & POS != 0 || nan && !low));
         }

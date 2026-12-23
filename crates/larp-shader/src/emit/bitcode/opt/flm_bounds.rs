@@ -5,9 +5,9 @@ const LEAST: i16 = -150;
 const UNBOUNDED: i16 = 128;
 const WIDEN_AFTER: u8 = 3;
 /// The exponents [`Module::usual_bounds`] takes for granted.
-const LOADED: i16 = 24;
+const LOADED: i16 = 4;
 pub(super) const SOURCE: i16 = 50;
-const LOOPED: i16 = 64;
+const LOOPED: i16 = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ExpBound {
@@ -431,8 +431,9 @@ impl Module {
     }
 
     /// The bounds in ordinary use, once what makes infinities is bounded (`finite.rs`): what is
-    /// loaded is a number under [`LOADED`], a bounded source under [`SOURCE`], a loop's sum under
-    /// [`LOOPED`]. What is unbounded here overflows by its own arithmetic.
+    /// loaded is about [`LOADED`], a bounded source under [`SOURCE`], a loop's sum under
+    /// [`LOOPED`]. What is unbounded here can overflow by its own arithmetic: three bounded
+    /// sources in one product.
     pub(super) fn usual_bounds(&self) -> Vec<Option<ExpBound>> {
         self.exp_bounds_where(true)
     }

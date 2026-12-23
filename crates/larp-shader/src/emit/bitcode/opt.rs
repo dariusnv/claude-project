@@ -114,12 +114,14 @@ mod low_bits;
 mod mesh_counts;
 mod finite;
 mod float_ranges;
+mod hold_less;
 mod once;
 mod picks;
 mod proven_guards;
 mod quads;
 mod ranges;
 mod rejoin;
+mod reciprocal;
 mod retype;
 mod table;
 mod turns;
@@ -775,6 +777,9 @@ impl Module {
         if passes & FOLD != 0 && self.read_low_bits() {
             self.rounds(passes);
         }
+        if passes & FOLD != 0 {
+            self.reciprocals_of_powers();
+        }
         // Infinities bounded where they are made, and the zero guards that leaves needless ([`finite`]).
         if passes & FOLD != 0 && !self.blocks.is_empty() && crate::emit::tmp_off() & 1 == 0 && self.finite_sources() {
             self.rounds(passes);
@@ -818,6 +823,7 @@ impl Module {
             self.retype_words();
         }
         if passes & LOADS != 0 {
+            self.hold_less();
             self.sink();
             if self.reload_at_readers() {
                 self.drop_dead_insts();

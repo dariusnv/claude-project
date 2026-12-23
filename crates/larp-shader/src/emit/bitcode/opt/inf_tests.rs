@@ -19,7 +19,7 @@ impl Module {
     }
 
     /// Whether `d` is a sum with a constant so large that a zero result is exact, and `+0`.
-    fn never_minus_zero(&self, d: V) -> bool {
+    fn tested_never_minus_zero(&self, d: V) -> bool {
         let V::Inst(i) = d else { return false };
         let k = |v: V| self.float_k(v).is_some_and(|k| k.is_finite() && k.abs() >= 1.0 / 1024.0);
         match self.insts[i as usize].op {
@@ -53,7 +53,7 @@ impl Module {
             for i in std::mem::take(&mut self.blocks[b].body) {
                 if let Some(r) = self.folded_infinity(&self.insts[i as usize].op) {
                     let Op::Bin(_, one, d) = self.insts[r as usize].op else { unreachable!() };
-                    let d = if self.never_minus_zero(d) {
+                    let d = if self.tested_never_minus_zero(d) {
                         d
                     } else {
                         let zero = self.f32(0);

@@ -30,7 +30,7 @@ const NORMAL: f64 = f32::MIN_POSITIVE as f64;
 /// How far a function the card approximates may be off, relative to its result.
 const SLACK: f64 = 1.0 / 1_048_576.0;
 /// Well inside the bound of [`super::finite`], `2^60`.
-const LARGE: f64 = 5e17;
+const LARGE: f64 = 1e15;
 
 const REAL: Range = Range { lo: f64::NEG_INFINITY, hi: f64::INFINITY, mag: 0.0 };
 const WORD: Range = Range { lo: -2_147_483_648.0, hi: 4_294_967_295.0, mag: 0.0 };
@@ -389,7 +389,7 @@ impl Module {
                 b > 0.0 && get(*a).abs().hi / b <= LARGE
             }
             Op::Call(_, args) => match self.dx_float(op) {
-                Some(21) => get(args[1]).hi <= 58.0,
+                Some(21) => get(args[1]).hi <= 49.0,
                 Some(23 | 25) => get(args[1]).lo >= 1.0 / LARGE,
                 Some(24) => get(args[1]).lo >= 0.0,
                 _ => false,
