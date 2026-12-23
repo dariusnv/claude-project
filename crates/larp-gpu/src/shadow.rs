@@ -1589,6 +1589,11 @@ pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     // How long a loose shadow in the PC's memory may stand idle.
     const RAM_IDLE_MS: u64 = 5_000;
+    // Registered buffers leave weak references even without loose windows.
+    // Clean submissions skip the dirty sweep that would otherwise drop them.
+    if let Ok(mut carded) = CARDED.try_lock() {
+        carded.retain(|weak| weak.strong_count() != 0);
+    }
     if LOOSE_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
