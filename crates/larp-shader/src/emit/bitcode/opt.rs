@@ -98,6 +98,7 @@ use std::hash::{Hash, Hasher};
 mod bitcode_passes;
 mod bounded_loops;
 mod contract;
+mod counters;
 mod guarded;
 mod flm_bounds;
 mod flow;
@@ -693,6 +694,13 @@ impl Module {
             }
             // Compares and clamps the values' ranges decide ([`ranges`]).
             if self.fold_ranges() {
+                self.rounds(passes);
+            }
+            // The limit's counter is the loop's own where it has one ([`counters`]).
+            if self.join_twin_counters() {
+                self.rounds(passes);
+            }
+            if self.join_limits() {
                 self.rounds(passes);
             }
         }
