@@ -103,6 +103,7 @@ mod flm_bounds;
 mod flow;
 mod guarded_facts;
 mod lanes;
+mod mesh_counts;
 mod proven_guards;
 mod ranges;
 mod table;
@@ -662,6 +663,10 @@ impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
         self.rounds(passes);
+        // Counts that need no group memory ([`mesh_counts`]).
+        if passes & FOLD != 0 && self.counts_in_every_thread() {
+            self.rounds(passes);
+        }
         // A flattened branch leaves its block to continue into the join, and its selects to
         // the folds.
         if passes & FLAT != 0 && self.flow() {
@@ -2909,6 +2914,90 @@ impl Module {
         }
     }
 
+    /// Whether lanes that reach block `b` came to its join by the same way in (`is_u(v, block)`:
+    /// `v` is the same in all of them, read there).
+    fn joined_alike(&self, tree: &Tree, b: usize, incoming: &[(V, usize)], is_u: &dyn Fn(V, usize) -> bool) -> bool {
+        if b == usize::MAX || b == 0 || tree.idom[b] == usize::MAX {
+            return false;
+        }
+        // Every branch on the ways from the join's dominator (or,
+        // round a loop, from its header) to each way in is on such
+        // a value, or its two sides meet again before the join.
+        let n_blocks = self.blocks.len();
+        let mut visited = vec![false; n_blocks];
+        let mut can_escape = vec![false; n_blocks];
+        let mut region = Vec::new();
+        let mut stack = Vec::new();
+        for &(_, pred) in incoming {
+            if pred >= n_blocks || tree.idom[pred] == usize::MAX {
+                return false;
+            }
+            let stop = if dominates(&tree.idom, b, pred) { b } else { tree.idom[b] };
+            for &u in &region {
+                visited[u] = false;
+                can_escape[u] = false;
+            }
+            region.clear();
+            stack.clear();
+            stack.push(pred);
+            visited[pred] = true;
+            region.push(pred);
+            while let Some(x) = stack.pop() {
+                if x == stop {
+                    continue;
+                }
+                if x == 0 {
+                    return false;
+                }
+                for &p in &tree.preds[x] {
+                    if !visited[p] {
+                        visited[p] = true;
+                        region.push(p);
+                        stack.push(p);
+                    }
+                }
+            }
+            let mut changed_esc = true;
+            while changed_esc {
+                changed_esc = false;
+                for &u in &region {
+                    if u == pred || u == stop || can_escape[u] {
+                        continue;
+                    }
+                    let escapes = successors(self.blocks[u].term).iter().any(|&s| {
+                        !visited[s]
+                            || (stop == b && s == stop)
+                            || (s != pred && s != stop && can_escape[s])
+                    });
+                    if escapes {
+                        can_escape[u] = true;
+                        changed_esc = true;
+                    }
+                }
+            }
+            for &x in &region {
+                let Some(Term::CondBr(c, t, f)) = self.blocks[x].term else {
+                    continue;
+                };
+                if is_u(c, x) {
+                    continue;
+                }
+                if x == pred || x == stop {
+                    return false;
+                }
+                if !visited[t]
+                    || !visited[f]
+                    || (stop == b && (t == stop || f == stop))
+                    || can_escape[t]
+                    || can_escape[f]
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Which values are the same in every lane of a wave that runs them,
     /// where they are read: the group's index, wave results, constant-buffer
     /// and read-only buffer reads and arithmetic of such values, and a join
@@ -2917,6 +3006,12 @@ impl Module {
     /// rounds (a branch out of it on a value that is not, or a loop with
     /// more than one way in) is not, read after the loop.
     fn wave_uniformity(&self) -> WaveUniformity {
+        self.uniformity(false)
+    }
+
+    /// [`Self::wave_uniformity`], or with `group` the same of every thread of the group: a
+    /// wave's result is then no such value, but for the first lane's read of one.
+    fn uniformity(&self, group: bool) -> WaveUniformity {
         let mut uni = vec![false; self.insts.len()];
         let tree = (!self.blocks.is_empty()).then(|| self.dominator_tree());
         let mut def_block = vec![usize::MAX; self.insts.len()];
@@ -3133,100 +3228,21 @@ impl Module {
                 Op::Cast(_, v) | Op::Extract(v, _) => is_u(*v),
                 Op::Select(c, t, f) => {
                     (is_u(*t) && is_u(*f))
-                        && (is_u(*c) || self.wave_rlf_arg(*t) == Some(*f) || self.wave_rlf_arg(*f) == Some(*t))
+                        && (is_u(*c) || !group && (self.wave_rlf_arg(*t) == Some(*f) || self.wave_rlf_arg(*f) == Some(*t)))
                 }
                 Op::Phi(incoming) => {
                     let Some(ref tree) = tree else {
                         return false;
                     };
-                    let b = use_b;
-                    if b == usize::MAX || b == 0 || tree.idom[b] == usize::MAX {
-                        return false;
-                    }
-                    if !incoming.iter().all(|&(v, pred)| is_u_at(v, pred, uni, loop_div_exit) && is_u(v)) {
-                        return false;
-                    }
-                    // Every branch on the ways from the join's dominator (or,
-                    // round a loop, from its header) to each way in is on such
-                    // a value, or its two sides meet again before the join.
-                    let n_blocks = self.blocks.len();
-                    let mut visited = vec![false; n_blocks];
-                    let mut can_escape = vec![false; n_blocks];
-                    let mut region = Vec::new();
-                    let mut stack = Vec::new();
-                    for &(_, pred) in incoming {
-                        if pred >= n_blocks || tree.idom[pred] == usize::MAX {
-                            return false;
-                        }
-                        let stop = if dominates(&tree.idom, b, pred) { b } else { tree.idom[b] };
-                        for &u in &region {
-                            visited[u] = false;
-                            can_escape[u] = false;
-                        }
-                        region.clear();
-                        stack.clear();
-                        stack.push(pred);
-                        visited[pred] = true;
-                        region.push(pred);
-                        while let Some(x) = stack.pop() {
-                            if x == stop {
-                                continue;
-                            }
-                            if x == 0 {
-                                return false;
-                            }
-                            for &p in &tree.preds[x] {
-                                if !visited[p] {
-                                    visited[p] = true;
-                                    region.push(p);
-                                    stack.push(p);
-                                }
-                            }
-                        }
-                        let mut changed_esc = true;
-                        while changed_esc {
-                            changed_esc = false;
-                            for &u in &region {
-                                if u == pred || u == stop || can_escape[u] {
-                                    continue;
-                                }
-                                let escapes = successors(self.blocks[u].term).iter().any(|&s| {
-                                    !visited[s]
-                                        || (stop == b && s == stop)
-                                        || (s != pred && s != stop && can_escape[s])
-                                });
-                                if escapes {
-                                    can_escape[u] = true;
-                                    changed_esc = true;
-                                }
-                            }
-                        }
-                        for &x in &region {
-                            let Some(Term::CondBr(c, t, f)) = self.blocks[x].term else {
-                                continue;
-                            };
-                            if is_u_at(c, x, uni, loop_div_exit) {
-                                continue;
-                            }
-                            if x == pred || x == stop {
-                                return false;
-                            }
-                            if !visited[t]
-                                || !visited[f]
-                                || (stop == b && (t == stop || f == stop))
-                                || can_escape[t]
-                                || can_escape[f]
-                            {
-                                return false;
-                            }
-                        }
-                    }
-                    true
+                    incoming.iter().all(|&(v, pred)| is_u_at(v, pred, uni, loop_div_exit) && is_u(v))
+                        && self.joined_alike(tree, use_b, incoming, &|v, at| is_u_at(v, at, uni, loop_div_exit))
                 }
                 Op::Call(f, args) => {
                     let name = self.funcs[*f as usize].name.as_str();
                     let short = name.strip_prefix("dx.op.").unwrap_or(name);
-                    if short.starts_with("groupId.")
+                    if group && short.starts_with("wave") {
+                        short.starts_with("waveReadLaneFirst.") && args.get(1).is_some_and(|&v| is_u(v))
+                    } else if short.starts_with("groupId.")
                         || short.starts_with("waveReadLaneFirst.")
                         || short.starts_with("waveActiveAllEqual.")
                         || short.starts_with("waveActiveOp.")
@@ -3240,7 +3256,7 @@ impl Module {
                     } else if short.starts_with("cbufferLoadLegacy.") {
                         args.get(1).is_some_and(|&h| is_u(h)) && args.get(2).is_some_and(|&row| is_u(row))
                     } else if short == "createHandleFromHeap" {
-                        args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0)))
+                        !group && args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0)))
                             || args.get(1).is_some_and(|&idx| is_u(idx))
                     } else if short == "annotateHandle" {
                         args.get(1).is_some_and(|&h| is_u(h))

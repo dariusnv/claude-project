@@ -940,9 +940,9 @@ impl Shader {
             let strict = |e: &SigElement| matches!(e.kind, 3 | 6 | 7 | 17 | 18 | 19);
             self.m.strict_outputs = (0u32..).zip(&self.outputs).filter(|(_, e)| strict(e)).map(|(i, _)| i).collect();
             self.m.optimise(passes);
-            // A compute program whose every read of its group-shared memory folded away: no
-            // stores to it and none declared.
-            if self.threads.is_some() && self.mesh.is_none() && self.lds.is_some() && self.m.strip_write_only_lds() {
+            // A program whose every read of its group-shared memory folded away: no stores to it
+            // and none declared.
+            if self.threads.is_some() && self.lds.is_some() && self.m.strip_write_only_lds() {
                 self.lds = None;
                 self.lds_dwords = 0;
             }
