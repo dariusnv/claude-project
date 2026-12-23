@@ -155,7 +155,8 @@ impl Marks {
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark. The fed heap reads coherent host memory. The title's loop
+/// only writes back cache lines, with no fence or other store.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
@@ -173,6 +174,10 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             if base != 0 && base == address {
                 MARKS.job_wrote(i, base, address + len);
             }
+        }
+        if heapfeed::on() {
+            // The entry's lea sets rax to the last byte. The loop changes only rcx.
+            return address.wrapping_add(len).wrapping_sub(1) as u64;
         }
     }
     original(address, len)
