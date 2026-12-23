@@ -9,8 +9,13 @@
 //!   before each reset.
 //! - Its reflections' destroy frees two sets of three tile-list buffers and their views; after
 //!   a reset at that quality one set's pointers can be the other's, and the second free of
-//!   the same object ends the run. A pointer that is in both sets is cleared from the first
-//!   before the destroy runs.
+//!   the same object ends the run. A pointer that is in both sets is replaced in the first by
+//!   the set's own from before (or none) before the destroy runs.
+//! - That reset makes each buffer and view from the object its slot holds, but at that quality
+//!   it only writes the other set's pointers over the first set's (`0x1EECE61`). At a lower
+//!   quality, which needs both sets, the next reset would make both from one object, and the
+//!   passes read the tiles of the other list (reflections in squares). So the first set gets
+//!   its own objects back before each reset.
 //!
 //! After GimzzyLarp V5 (`crates/larp-hle/src/rtultra.rs`, its always-on layer; GPL-3.0-or-later).
 
@@ -29,7 +34,8 @@ const LIVE_ROUGHNESS: [usize; 3] = [0x06B4_DF70, 0x06B4_DF80, 0x06B4_DF90];
 const LIVE_REMAP: [usize; 3] = [0x0876_E160, 0x0876_E170, 0x0876_E180];
 const SAFE_ROUGHNESS: [f32; 4] = [1.0, 2.0, 1.0, 1.0];
 const SAFE_REMAP: [f32; 4] = [0.0, 0.25, 0.0, 0.0];
-/// The tile lists' buffers and views, two sets of three pointers each.
+/// The tile lists' buffers and views, two sets of three pointers each. The reset at ultra
+/// writes the second set's pointers over the first's.
 const TILE_BUFFERS: [usize; 2] = [0x0876_E640, 0x0876_E680];
 const TILE_VIEWS: [usize; 2] = [0x0876_E660, 0x0876_E6A0];
 /// The reflections' reset and destroy, and their first instructions (pushes, and the
@@ -40,6 +46,8 @@ const DESTROY: usize = 0x0358_D170;
 const DESTROY_ENTRY: [u8; 16] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28];
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// What the first set's slots (buffers, then views) held when they last had objects of their own.
+static OWN: [[AtomicUsize; 3]; 2] = [const { [const { AtomicUsize::new(0) }; 3] }; 2];
 
 /// A range from a number to itself, as the table has them (1 to 1).
 fn degenerate(v: [f32; 4]) -> bool {
@@ -68,30 +76,38 @@ unsafe fn widen(base: usize) {
 }
 
 unsafe extern "C" fn on_reset(_regs: *mut larp_loader::callhook::Regs) {
-    // SAFETY: set at the install, for the image the hook is in.
     let base = BASE.load(Relaxed);
+    // SAFETY: set at the install, for the image the hook is in.
     unsafe {
         widen(base);
         let full = matches!(((base + GI_TIER) as *const i32).read_volatile(), 2 | 3);
         ((base + SR_UPSCALE) as *mut u8).write_volatile(u8::from(!full));
         larp_gpu::rr::set_full_res_reflections(full);
     }
+    own_tiles(base);
 }
 
-unsafe extern "C" fn on_destroy(_regs: *mut larp_loader::callhook::Regs) {
-    let base = BASE.load(Relaxed);
-    for [first, second] in [TILE_BUFFERS, TILE_VIEWS] {
-        for k in 0..3 {
-            let (a, b) = ((base + first + k * 8) as *mut u64, (base + second + k * 8) as *const u64);
-            // SAFETY: the title's own pointers, read and cleared on the thread that frees them.
+/// Gives each slot of the tile lists' first set that holds the second set's object its own
+/// back, or none, and keeps what the others hold in [`OWN`].
+fn own_tiles(base: usize) {
+    for ([first, second], own) in [TILE_BUFFERS, TILE_VIEWS].into_iter().zip(&OWN) {
+        for (k, own) in own.iter().enumerate() {
+            let (a, b) = ((base + first + k * 8) as *mut usize, (base + second + k * 8) as *const usize);
+            // SAFETY: the title's own pointers, on the thread that is about to make or free them.
             unsafe {
                 let held = a.read_volatile();
                 if held != 0 && held == b.read_volatile() {
-                    a.write_volatile(0);
+                    a.write_volatile(own.load(Relaxed));
+                } else {
+                    own.store(held, Relaxed);
                 }
             }
         }
     }
+}
+
+unsafe extern "C" fn on_destroy(_regs: *mut larp_loader::callhook::Regs) {
+    own_tiles(BASE.load(Relaxed));
 }
 
 /// Places the guards in the image (BLAKE3 `blake3_hex`, `size` bytes at `base`) if it is the
