@@ -323,12 +323,12 @@ pub(super) fn exact_first_lane_of(h: u64) -> bool {
 }
 
 /// The reads of one program that count only where a ray was written (`ray_id_reads.rs`):
-/// the code offset of its ray-ID read, the ID of a ray that missed, and the code offsets of
-/// the image loads that give zeros where the ID at their texel is that one.
+/// the code offset of its ray-ID read, the ID's bit for no ray, and the code offsets of
+/// the image loads that give zeros where the ID at their texel has it.
 #[derive(Clone, Copy)]
 pub(super) struct RayIdReads {
     pub id_read: usize,
-    pub miss: u32,
+    pub no_ray: u32,
     pub reads: &'static [usize],
 }
 
@@ -844,10 +844,10 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
     // (tag 7)
     super::sites::feed(h, &mut f);
     // (tag 14, once the programs whose point samples round: every program's do now)
-    if let Some(RayIdReads { id_read, miss, reads }) = ray_id_reads_of(h) {
+    if let Some(RayIdReads { id_read, no_ray, reads }) = ray_id_reads_of(h) {
         f.u64(15);
         f.usize(id_read);
-        f.u32(miss);
+        f.u32(no_ray);
         f.usize(reads.len());
         for &r in reads {
             f.usize(r);

@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Reads of per-ray textures screened by the ray's ID (`by_hash::RAY_ID_READS`): a read the
-//! table names gives zeros at a texel whose ray ID is the miss value, where it gave whatever
+//! table names gives zeros at a texel whose ray ID has the no-ray bit, where it gave whatever
 //! the texture held there. A texel no ray wrote holds nothing the program means to read on
 //! the console; here it holds what an earlier frame left, which showed as stale ray results
 //! where no ray was traced.
 
-use super::{Attr, Fields, Inst, Lower, V, Why, pred};
+use super::{Attr, Bin, Fields, Inst, Lower, V, Why, pred};
 
 const TEXTURE_LOAD: u32 = 66;
 
@@ -73,7 +73,9 @@ impl Lower<'_> {
             let id = self.s.m.extract(c, r, 0);
             self.as_int(id)
         };
-        let miss = self.s.m.i32(entry.miss);
-        Ok(Some(self.s.m.cmp(c, pred::NE, id, miss)))
+        let no_ray = self.s.m.i32(entry.no_ray);
+        let no_ray = self.s.m.bin(c, Bin::And, id, no_ray);
+        let zero = self.s.m.i32(0);
+        Ok(Some(self.s.m.cmp(c, pred::EQ, no_ray, zero)))
     }
 }
