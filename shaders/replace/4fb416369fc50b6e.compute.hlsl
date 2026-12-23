@@ -379,8 +379,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         uint xform_idx = w2 & 0x00FFFFFFu;
         uint xform_off = ((w1 & 0x00200000u) == 0u) ? (xform_idx << 4u) : (xform_idx << 6u);
 
-        float4 r0, r1, r2;
-        if (view_strides.Load(slot_xform << 2u) != 0u)
+        // (t255: 0x3fffffff marks a constant buffer view, 0 no buffer: README.md)
+        float4 r0 = 0.0f, r1 = 0.0f, r2 = 0.0f;
+        uint stride_x = view_strides.Load(slot_xform << 2u) & 0x3FFFFFFFu;
+        if (stride_x != 0u && stride_x != 0x3FFFFFFFu)
         {
             uint sh_x = raw_shifts.Load(slot_xform << 2u);
             ByteAddressBuffer buf_x = ResourceDescriptorHeap[slot_xform];
@@ -388,7 +390,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             r1 = buf_x.Load<float4>(add_shift(xform_off + 16u, sh_x));
             r2 = buf_x.Load<float4>(add_shift(xform_off + 32u, sh_x));
         }
-        else
+        else if (stride_x != 0u)
         {
             ConstantBuffer<RawCB> cb_x = ResourceDescriptorHeap[slot_xform];
             uint row0 = xform_off >> 4u;
