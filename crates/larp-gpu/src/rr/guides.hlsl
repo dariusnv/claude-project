@@ -48,7 +48,9 @@
 // The responsivity mask (after VODKA PRO, dlssrr.rs transparency_responsivity): how much the
 // transparents drawn after the G-buffer (glass, smoke, rain, particles) changed each pixel, from the
 // scene's colour before them (before_in) and after them (after_in, the colour evaluated), so Ray
-// Reconstruction follows them there instead of the surface the G-buffer describes behind them.
+// Reconstruction follows them there instead of the surface the G-buffer describes behind them. A spark
+// (after VODKA PRO, rr/convert.rs), a pixel of a brightness over 4 and well over its neighbours', has
+// at least the share its brightness and its contrast give it.
 //
 // The specular motion vectors (after VODKA PRO, GCSC666/VODKA-PRO@0ea416a dlssrr.rs UNPACK_HLSL,
 // GPL-3.0): each reflection's virtual point, the hit distance on along the view ray past the surface
@@ -440,6 +442,37 @@ float responsivity(int3 at)
     return saturate((change - 0.03) * 1.6);
 }
 
+// The brightness of the colour after the transparents at pixel q, each channel from 0 to 65000.
+float light_at(int2 q)
+{
+    float3 c = after_in.Load(int3(q, 0)).rgb;
+    return dot(isfinite(c) ? clamp(c, 0.0, 65000.0) : float3(0.0, 0.0, 0.0), float3(0.2126, 0.7152, 0.0722));
+}
+
+// How much pixel p is a spark: 0 up to a brightness of 4 or 2.5 times its neighbours' mean, 0.85 at
+// most.
+float spark(int2 p)
+{
+    float here = light_at(p);
+    if (here <= 4.0)
+        return 0.0;
+    float sum = 0.0;
+    float count = 0.0;
+    [unroll] for (int dy = -1; dy <= 1; ++dy)
+    {
+        [unroll] for (int dx = -1; dx <= 1; ++dx)
+        {
+            int2 q = p + int2(dx, dy);
+            if ((dx == 0 && dy == 0) || any(q < 0) || any(q >= int2(size)))
+                continue;
+            sum += light_at(q);
+            count += 1.0;
+        }
+    }
+    float contrast = saturate((here / max(sum / max(count, 1.0), 0.25) - 2.5) / 1.5);
+    return saturate((here - 4.0) / 12.0) * 0.85 * contrast;
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -447,7 +480,7 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
     int3 at = int3(id.xy, 0);
     if ((flags & TRANSPARENCY) != 0u)
-        mask_out[id.xy] = responsivity(at);
+        mask_out[id.xy] = max(responsivity(at), spark(at.xy));
 
     float4 a = albedo_in.Load(at);
     float3 diffuse = (flags & SRGB_VIEW) != 0u ? a.rgb : to_linear(a.rgb);
