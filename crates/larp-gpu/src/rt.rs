@@ -159,6 +159,7 @@ struct Copies {
     gpu: u64,
     /// Our pass that writes a bottom level's copy ([`TRIANGLES`]).
     triangles: Pass,
+    triangles_f32_i16: ID3D12PipelineState,
     /// Our pass that copies a range of the pool to another ([`COPY`]).
     copy: Pass,
     /// [`INSTANCES`], which also writes the instance array.
@@ -242,13 +243,15 @@ fn make_ready() -> Option<Ready> {
 /// costs no queue operation and no lock but the pool's own.
 fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
+    let fast = format!("#define F32_I16\n{TRIANGLES}");
+    let triangles_f32_i16 = crate::host::compute_pipeline(device, &fast, &triangles.root).ok()?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     let pool = buffer(size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     *ranges() = Some(Pool::new(size));
-    Some(Copies { _pool: pool, gpu, triangles, copy, instances })
+    Some(Copies { _pool: pool, gpu, triangles, triangles_f32_i16, copy, instances })
 }
 
 // ---- the pool ----
@@ -3997,7 +4000,11 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
-    copies.triangles.bind(l);
+    let list = l.list();
+    // SAFETY: both pipelines use this signature and live with the pool.
+    unsafe { list.SetComputeRootSignature(&copies.triangles.root) };
+    let mut fast_bound = None;
+    let mut views = [0u64; 4];
     let align = |a: u64| (a & !15, (a & 15) as u32);
     for (k, range) in writes {
         let job = &jobs[*k];
@@ -4018,7 +4025,9 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             let (vb, vbias) = align(any);
             let (ib, ibias) = align(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
             let (tf, tbias) = align(if t.Transform3x4 != 0 { t.Transform3x4 } else { any });
-            let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
+            let fast = t.VertexFormat == DXGI_FORMAT_R32G32B32_FLOAT && index_size == 2
+                && t.Transform3x4 == 0 && vbias & 3 == 0 && t.VertexBuffer.StrideInBytes & 3 == 0;
+            let groups = triangles.div_ceil(128).clamp(1, MOST_GROUPS);
             let constants = [
                 triangles,
                 first,
@@ -4032,20 +4041,34 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
                 ibias,
                 u32::from(t.Transform3x4 != 0),
                 tbias,
-                groups * 64,
+                groups * 128,
                 0,
                 0,
                 0,
             ];
-            // SAFETY: an open list; the inputs live while the list holds them (their copies, the
-            // call's decode buffer), the pool as long as the process.
+            let output = copies.gpu + range.at;
+            // SAFETY: an open list. All root addresses are nonzero and held
+            // by the list or the pool. Changing PSO preserves the signature.
             unsafe {
-                l.list().SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-                l.list().SetComputeRootShaderResourceView(1, vb);
-                l.list().SetComputeRootShaderResourceView(2, ib);
-                l.list().SetComputeRootShaderResourceView(3, tf);
-                l.list().SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
-                l.list().Dispatch(groups, 1, 1);
+                if fast_bound != Some(fast) {
+                    list.SetPipelineState(if fast { &copies.triangles_f32_i16 } else { &copies.triangles.pso });
+                    fast_bound = Some(fast);
+                }
+                list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+                if vb != views[0] {
+                    list.SetComputeRootShaderResourceView(1, vb);
+                }
+                if ib != views[1] {
+                    list.SetComputeRootShaderResourceView(2, ib);
+                }
+                if tf != views[2] {
+                    list.SetComputeRootShaderResourceView(3, tf);
+                }
+                if output != views[3] {
+                    list.SetComputeRootUnorderedAccessView(4, output);
+                }
+                views = [vb, ib, tf, output];
+                list.Dispatch(groups, 1, 1);
             }
             first += triangles;
         }
@@ -4317,90 +4340,148 @@ ByteAddressBuffer vb : register(t0);
 ByteAddressBuffer ib : register(t1);
 ByteAddressBuffer tf : register(t2);
 RWByteAddressBuffer outb : register(u0);
-uint byte_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }
-uint half_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu; }
-float unorm16(uint h) { return float(h) / 65535.0; }
-float snorm16(uint h) { return max(float(asint(h << 16u) >> 16) / 32767.0, -1.0); }
-float unorm8(uint b) { return float(b) / 255.0; }
-float snorm8(uint b) { return max(float(asint(b << 24u) >> 24) / 127.0, -1.0); }
+// The common case compiles the same loop and tail with a single
+// vertex and index format, without a transform.
+#ifdef F32_I16
+#define format 6u
+#define index_size 2u
+#define transform 0u
+#endif
+uint3 bytes3(uint a) {
+    uint shift = (a & 3u) * 8u;
+    uint w = vb.Load(a & ~3u) >> shift;
+    if (shift > 8u) w |= vb.Load((a & ~3u) + 4u) << (32u - shift);
+    return uint3(w & 255u, (w >> 8u) & 255u, (w >> 16u) & 255u);
+}
+uint2 bytes2(uint a) {
+    uint shift = (a & 3u) * 8u;
+    uint w = vb.Load(a & ~3u) >> shift;
+    if (shift == 24u) w |= vb.Load((a & ~3u) + 4u) << 8u;
+    return uint2(w & 255u, (w >> 8u) & 255u);
+}
+uint3 halves3(uint a) {
+    uint2 w = vb.Load2(a & ~3u);
+    return (a & 2u) == 0u
+        ? uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu)
+        : uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
+}
+uint2 halves2(uint a) {
+    uint w = vb.Load(a & ~3u);
+    if ((a & 2u) != 0u) w = (w >> 16u) | (vb.Load((a & ~3u) + 4u) << 16u);
+    return uint2(w & 0xFFFFu, w >> 16u);
+}
+float3 unorm16_3(uint3 h) { return float3(h) / 65535.0; }
+float2 unorm16_2(uint2 h) { return float2(h) / 65535.0; }
+float3 snorm16_3(uint3 h) { return max(float3(asint(h << 16u) >> 16) / 32767.0, -1.0); }
+float2 snorm16_2(uint2 h) { return max(float2(asint(h << 16u) >> 16) / 32767.0, -1.0); }
+float3 unorm8_3(uint3 b) { return float3(b) / 255.0; }
+float2 unorm8_2(uint2 b) { return float2(b) / 255.0; }
+float3 snorm8_3(uint3 b) { return max(float3(asint(b << 24u) >> 24) / 127.0, -1.0); }
+float2 snorm8_2(uint2 b) { return max(float2(asint(b << 24u) >> 24) / 127.0, -1.0); }
 float3 vertex(uint v) {
     uint a = vbias + stride * min(v, vertices - 1u);
-    if (format == 6u) return asfloat(vb.Load3(a));
-    if (format == 10u) return f16tof32(uint3(half_at(a), half_at(a + 2u), half_at(a + 4u)));
-    if (format == 34u) return float3(f16tof32(uint2(half_at(a), half_at(a + 2u))), 0.0);
-    if (format == 13u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), snorm16(half_at(a + 4u)));
-    if (format == 37u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), 0.0);
-    if (format == 11u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), unorm16(half_at(a + 4u)));
-    if (format == 35u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), 0.0);
-    if (format == 24u) {
-        uint w = vb.Load(a);
-        return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) / 1023.0;
+    switch (format) {
+        case 6u:  return asfloat(vb.Load3(a));
+        case 10u: return f16tof32(halves3(a));
+        case 34u: return float3(f16tof32(halves2(a)), 0.0);
+        case 13u: return snorm16_3(halves3(a));
+        case 37u: return float3(snorm16_2(halves2(a)), 0.0);
+        case 11u: return unorm16_3(halves3(a));
+        case 35u: return float3(unorm16_2(halves2(a)), 0.0);
+        case 24u: {
+            uint w = vb.Load(a);
+            return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) / 1023.0;
+        }
+        case 28u: return unorm8_3(bytes3(a));
+        case 31u: return snorm8_3(bytes3(a));
+        case 49u: return float3(unorm8_2(bytes2(a)), 0.0);
+        case 51u: return float3(snorm8_2(bytes2(a)), 0.0);
+        default:  return float3(0.0, 0.0, 0.0);
     }
-    if (format == 28u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), unorm8(byte_at(a + 2u)));
-    if (format == 31u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), snorm8(byte_at(a + 2u)));
-    if (format == 49u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), 0.0);
-    if (format == 51u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), 0.0);
-    return float3(0.0, 0.0, 0.0);
 }
-uint index_of(uint k) {
-    if (index_size == 0u) return k;
+uint3 indices_of(uint t) {
+    uint3 idx = uint3(3u * t, 3u * t + 1u, 3u * t + 2u);
     if (index_size == 2u) {
-        uint a = ibias + 2u * k;
-        return (ib.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu;
+        uint a = ibias + 6u * t;
+        uint2 w = ib.Load2(a & ~3u);
+        idx = (a & 2u) == 0u
+            ? uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu)
+            : uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
+    } else if (index_size == 4u) {
+        idx = ib.Load3(ibias + 12u * t);
     }
-    return ib.Load(ibias + 4u * k);
+    return idx;
 }
 float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
-    if (transform == 0u) return p;
     return float3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
 }
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
+groupshared uint gs[128u * 9u];
+[numthreads(128, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_DispatchThreadID) {
     if (id.x == 0u) {
         if (geometry == 0u) outb.Store(0u, geometries);
         outb.Store(4u + 4u * geometry, first);
         if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
     }
+    uint area = 4u * (geometries + 2u);
     float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
-    if (transform != 0u && id.x < triangles) {
+    if (transform != 0u && gid.x * 128u < triangles) {
         r0 = asfloat(tf.Load4(tbias));
         r1 = asfloat(tf.Load4(tbias + 16u));
         r2 = asfloat(tf.Load4(tbias + 32u));
     }
-    uint area = 4u * (geometries + 2u);
-    for (uint t = id.x; t < triangles; t += threads) {
-        float3 p0 = placed(vertex(index_of(3u * t)), r0, r1, r2);
-        float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
-        float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
-        uint at = area + 36u * (first + t);
-        outb.Store3(at, asuint(p0));
-        outb.Store3(at + 12u, asuint(p1));
-        outb.Store3(at + 24u, asuint(p2));
+    for (uint base_t = gid.x * 128u; base_t < triangles; base_t += threads) {
+        uint t = base_t + gtid.x;
+        if (t < triangles) {
+            uint3 idx = indices_of(t);
+            float3 p0 = vertex(idx.x);
+            float3 p1 = vertex(idx.y);
+            float3 p2 = vertex(idx.z);
+            if (transform != 0u) {
+                p0 = placed(p0, r0, r1, r2);
+                p1 = placed(p1, r0, r1, r2);
+                p2 = placed(p2, r0, r1, r2);
+            }
+            uint dst = gtid.x * 9u;
+            uint3 u0 = asuint(p0);
+            uint3 u1 = asuint(p1);
+            uint3 u2 = asuint(p2);
+            gs[dst + 0u] = u0.x; gs[dst + 1u] = u0.y; gs[dst + 2u] = u0.z;
+            gs[dst + 3u] = u1.x; gs[dst + 4u] = u1.y; gs[dst + 5u] = u1.z;
+            gs[dst + 6u] = u2.x; gs[dst + 7u] = u2.y; gs[dst + 8u] = u2.z;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        uint n = min(128u, triangles - base_t);
+        uint dwords = n * 9u;
+        uint quads = dwords >> 2u;
+        uint base_byte = area + 36u * (first + base_t);
+        for (uint q = gtid.x; q < quads; q += 128u) {
+            uint o = q * 4u;
+            outb.Store4(base_byte + o * 4u, uint4(gs[o], gs[o + 1u], gs[o + 2u], gs[o + 3u]));
+        }
+        uint rem = dwords & 3u;
+        if (gtid.x < rem) {
+            uint o = quads * 4u + gtid.x;
+            outb.Store(base_byte + o * 4u, gs[o]);
+        }
+        if (base_t + threads < triangles) {
+            GroupMemoryBarrierWithGroupSync();
+        }
     }
 }
 ";
 
 /// A range of the pool copied to another: `quads` 16-byte units from byte `source` to byte
 /// `dest` of u0, the threads stepping by `threads`.
-///
-/// Uses `RWStructuredBuffer<uint>` (like `indirect.rs` and `host.rs`) instead of
-/// `RWByteAddressBuffer::Load4`.
 const COPY: &str = r"
 cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
-RWStructuredBuffer<uint> pool : register(u0);
+RWByteAddressBuffer pool : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
-    uint s = source >> 2;
-    uint d = dest >> 2;
     for (uint q = id.x; q < quads; q += threads) {
-        uint off = 4u * q;
-        pool[d + off]      = pool[s + off];
-        pool[d + off + 1u] = pool[s + off + 1u];
-        pool[d + off + 2u] = pool[s + off + 2u];
-        pool[d + off + 3u] = pool[s + off + 3u];
+        pool.Store4(dest + 16u * q, pool.Load4(source + 16u * q));
     }
 }
 ";
-
