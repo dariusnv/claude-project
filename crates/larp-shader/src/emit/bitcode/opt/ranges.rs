@@ -149,6 +149,20 @@ impl Module {
                             continue;
                         }
                     }
+                    // The low bits of a value that has no other.
+                    Op::Bin(Bin::And, x, y) => {
+                        let (x, y) = (resolve(&repl, x), resolve(&repl, y));
+                        let whole = [(x, y), (y, x)].into_iter().find(|&(x, k)| {
+                            self.int_k(k).is_some_and(|(_, k)| {
+                                k & k.wrapping_add(1) == 0 && self.range_of(x, &ranges).is_some_and(|r| r.hi <= k)
+                            })
+                        });
+                        if let Some((x, _)) = whole {
+                            repl[i as usize] = Some(x);
+                            changed = true;
+                            continue;
+                        }
+                    }
                     Op::Call(f, ref args) if self.dx_name(f) == "binary.i32" && args.len() == 3 => {
                         let opcode = self.call_opcode(args);
                         let a = resolve(&repl, args[1]);
@@ -205,8 +219,8 @@ impl Module {
     /// The range of loop phi `p` of block `header` of `bits` bits where it counts: it starts at
     /// a constant, its next value is it plus a constant step, and the one back edge's block
     /// leaves the loop when that next value equals a constant end (a compare EQ or NE) that
-    /// the steps reach from the start. The phi then holds the start up to the end less a step
-    /// (an exit elsewhere only stops it earlier).
+    /// the steps reach from the start, or is past an end (unsigned). The phi then holds the start
+    /// up to the end less a step, or up to the end (an exit elsewhere only stops it earlier).
     fn counted_range(&self, p: u32, header: usize, bits: u32) -> Option<URange> {
         let Op::Phi(inc) = &self.insts[p as usize].op else {
             return None;
@@ -237,10 +251,18 @@ impl Module {
             };
             let (_, end) = self.int_k(r)?;
             let (leaves, stays) = match pr {
-                pred::EQ => (taken, not_taken),
-                pred::NE => (not_taken, taken),
+                pred::EQ | pred::IUGT | pred::IUGE => (taken, not_taken),
+                pred::NE | pred::IULE | pred::IULT => (not_taken, taken),
                 _ => return None,
             };
+            // A loop left once the next value is past a limit: the header holds the start or
+            // a value that was not. (No wrap: the limit and a step more fit the type.)
+            if !matches!(pr, pred::EQ | pred::NE) {
+                let most = if matches!(pr, pred::IUGT | pred::IULE) { Some(end) } else { end.checked_sub(1) }?;
+                let counts = l == next && stays == header && leaves != header && step > 0;
+                return (counts && most.checked_add(step)? <= mask(bits))
+                    .then(|| URange::interval(bits, first, most.max(first)));
+            }
             let counts = l == next
                 && stays == header
                 && leaves != header

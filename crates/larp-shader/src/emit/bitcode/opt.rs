@@ -106,6 +106,7 @@ mod lanes;
 mod mesh_counts;
 mod finite;
 mod once;
+mod own_table;
 mod proven_guards;
 mod ranges;
 mod redo;
@@ -784,6 +785,7 @@ impl Module {
                     changed |= self.retype_float_phis();
                     changed |= self.bitcast_selects();
                     changed |= self.split_i64_pairs();
+                    changed |= self.narrow_addresses();
                     changed |= self.simplify_guarded_uses();
                     changed |= self.prune();
                     changed |= self.merge_linear_blocks();
@@ -3251,6 +3253,9 @@ impl Module {
             match &self.insts[id as usize].op {
                 Op::Bin(_, a, b) | Op::Cmp(_, a, b) => is_u(*a) && is_u(*b),
                 Op::Cast(_, v) | Op::Extract(v, _) => is_u(*v),
+                // A place in the program's own constant table, and what lies there.
+                Op::Gep(_, p, index) => is_u(*p) && index.iter().all(|&v| is_u(v)),
+                Op::Load(p) => self.in_constant_table(*p) && is_u(*p),
                 Op::Select(c, t, f) => {
                     (is_u(*t) && is_u(*f))
                         && (is_u(*c) || !group && (self.wave_rlf_arg(*t) == Some(*f) || self.wave_rlf_arg(*f) == Some(*t)))
@@ -3315,7 +3320,15 @@ impl Module {
         for id in (0..self.insts.len() as u32).filter(|&id| def_block[id as usize] != usize::MAX) {
             if matches!(
                 self.insts[id as usize].op,
-                Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Extract(..) | Op::Select(..) | Op::Phi(..) | Op::Call(..)
+                Op::Bin(..)
+                    | Op::Cmp(..)
+                    | Op::Cast(..)
+                    | Op::Extract(..)
+                    | Op::Select(..)
+                    | Op::Phi(..)
+                    | Op::Call(..)
+                    | Op::Gep(..)
+                    | Op::Load(..)
             ) {
                 uni[id as usize] = true;
             }
@@ -3344,6 +3357,15 @@ impl Module {
         let div_exit_loops =
             loops.into_iter().zip(loop_div_exit).filter_map(|(lp, div)| div.then_some(lp.in_loop)).collect();
         WaveUniformity { uni, def_block, div_exit_loops }
+    }
+
+    /// Whether `p` points into a constant table of the program's own.
+    fn in_constant_table(&self, p: V) -> bool {
+        match p {
+            V::Global(g) => self.globals[g as usize].init.is_some(),
+            V::Inst(i) => matches!(self.insts[i as usize].op, Op::Gep(_, base, _) if self.in_constant_table(base)),
+            _ => false,
+        }
     }
 
     /// [`FOLD`]: `waveReadLaneFirst`, `waveReadLaneAt`, `waveAnyTrue` and the wave's `and`,
