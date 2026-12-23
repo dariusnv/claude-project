@@ -1164,8 +1164,9 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     };
     // A poll delayed across completion and reuse cannot mark a new enqueue.
     static TOKEN: AtomicU64 = AtomicU64::new(1);
-    entry.poll.store(TOKEN.fetch_add(2, Ordering::Relaxed), Ordering::Release);
+    // (pending first: no poll sees the new token with the last enqueue's result)
     entry.result.store(E_PENDING, Ordering::Release);
+    entry.poll.store(TOKEN.fetch_add(2, Ordering::Relaxed), Ordering::Release);
     add_ref_instance(array);
     queue(
         this,
@@ -1345,10 +1346,11 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<(), HRESULT>
     let mut hit = None;
     if let Some(wanted) = &wanted {
         if matches!(into, Some(Destination::Buffer(_))) {
-            into_destination(request, into, size, |out| {
+            // (Not written there: an error, so that nothing is zeroed before the bytes are.)
+            let _ = into_destination(request, into, size, |out| {
                 hit = wanted.get(Some(out));
-                Ok(match hit { Some(store::Hit::Into(n)) => n, _ => 0 })
-            })?;
+                match hit { Some(store::Hit::Into(n)) => Ok(n), _ => Err(E_PENDING) }
+            });
         } else {
             hit = wanted.get(None);
         }
