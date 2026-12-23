@@ -4169,6 +4169,12 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
+                // CS_IrradianceCache_Schedule compares the refresh budget in s7
+                // (root 2, constant 1) at 0x128. Cover 32,768 probes in 64 frames
+                // with room for the nearer ones that come due more often.
+                if compute && stage.shader.hash == "29cb081b31c4db70" && values[7] != 0 {
+                    values[7] = values[7].max(640);
+                }
                 // SAFETY: an open list; `values_buf` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, values_buf.as_slice()) };
                 values_buf.put_back(&mut self.scratch.values);

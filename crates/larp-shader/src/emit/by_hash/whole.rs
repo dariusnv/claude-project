@@ -194,6 +194,9 @@
     // CS_ClusterLightsWorldSpaceIntensityBased: the code of CS_ClusterLightsWorldSpace
     // (d3e5b737ea7cc150), instruction for instruction at the same offsets.
     (0x55d2_bce9_1ec9_abcc, Rule::WaveWideMade),
+    // CS_IrradianceCache_IntegrateIrradianceSH sums one probe's 64 samples.
+    // Keep both halves together when the ordinary wave exchanges cannot run.
+    (0x0a5d_4f90_47b3_dce4, Rule::LanePairs),
     // CS_IrradianceCache_Shade (64 x 1 x 1: one console wave per group, one lane per texel of
     // a probe's 8 x 8 map). Offsets are this program's.
     // - Volume loops (wave OR at 0xa668, 0xb410, 0xded8, 0xec08, 0x11b80, 0x12880; each inside
