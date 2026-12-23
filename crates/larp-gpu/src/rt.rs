@@ -748,19 +748,21 @@ fn map_read() -> std::sync::RwLockReadGuard<'static, Option<BTreeMap<u64, Struct
 }
 
 /// Changes of what a top level's instance pass reads of the bottom levels in [`MAP`] (their
-/// name, card address, buffer and copy), counted under the map's lock: [`live`] makes its
+/// name, card address, size, buffer, copy and lease), counted under the map's lock: [`live`] makes its
 /// table again only after one.
 static BOTTOMS: AtomicU64 = AtomicU64::new(1);
 
 /// What the instance pass reads of a bottom level, with the chunks of its span (what a top
 /// level built over it holds of its memory); `None` for a top level.
 #[allow(clippy::type_complexity)]
-fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)> {
+fn bottom(s: &Structure) -> Option<(u64, u64, usize, usize, usize, Option<(u64, u32, u32)>)> {
     (!s.top).then(|| {
         (
             s.gpu,
+            s.size,
             s.resource.as_raw() as usize,
             s.range.as_ref().map_or(0, |r| Arc::as_ptr(r) as usize),
+            s.lease.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize),
             s.span.as_ref().map(|p| p.chunks()),
         )
     })
