@@ -57,9 +57,14 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled (the presentation is SDR).
-extern "system" fn try_enable_hdr(_: This, _preference: u32, _info: *mut c_void) -> u32 {
-    2
+/// 1 for HDR10, 2 for SDR. XDisplayHdrModeInfo holds three luminances in nits.
+extern "system" fn try_enable_hdr(_: This, _preference: u32, info: *mut c_void) -> u32 {
+    let Some(nits) = larp_gpu::hdr::display_info() else { return 2 };
+    if !info.is_null() {
+        // SAFETY: the title supplied an XDisplayHdrModeInfo for us to fill.
+        unsafe { info.cast::<[f32; 3]>().write(nits) };
+    }
+    1
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app

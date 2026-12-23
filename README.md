@@ -31,7 +31,7 @@ Same benchmark, same PC (Ryzen 7 7800X3D, RTX 5080, 2560×1440, DLSS Quality; 60
 | **Upscaler** | DLSS (DLAA = `native`) | ❌ FSR and the other upscalers were removed. |
 | **Frame generation** | DLSS frame generation, off by default (F10 menu) | ❌ No FSR or other frame generators. |
 | **Input** | Xbox controller over XInput | ❌ No keyboard and mouse play, no PlayStation pads. |
-| **Display** | Borderless window, SDR | ❌ No HDR. |
+| **Display** | Borderless window, SDR, or HDR10 when Windows HDR is on at launch | ❌ One fixed HDR picture (PsychoV, 200-nit white, 450-nit peak), no options. |
 
 ## Bench mode
 

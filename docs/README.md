@@ -15,7 +15,9 @@ This is a cut-down fork of larp, a translation layer that runs the Xbox Series X
 - **Mods** from `mods\`, such as Kerosene.
 - **Owned DLC**, which you list yourself (see [Owned DLC](#owned-dlc)).
 
-AMD and Intel graphics cards, Linux, Wine and Proton are not supported. Neither are keyboard and mouse play, PlayStation and other non-XInput controllers, HDR, or FSR and the other upscalers and frame generators. The only `larp.exe` commands left are `run` and `nv-profile`.
+With Windows HDR on at launch, the game uses HDR10 with PsychoV tone mapping, 200-nit scene and UI white and a 450-nit peak. With it off, the game uses SDR.
+
+AMD and Intel graphics cards, Linux, Wine and Proton are not supported. Neither are keyboard and mouse play, PlayStation and other non-XInput controllers, or FSR and the other upscalers and frame generators. The only `larp.exe` commands left are `run` and `nv-profile`.
 
 ## Building
 
