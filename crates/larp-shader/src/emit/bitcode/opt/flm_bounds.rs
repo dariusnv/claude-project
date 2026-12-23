@@ -4,6 +4,10 @@ const ZERO: i16 = -256;
 const LEAST: i16 = -150;
 const UNBOUNDED: i16 = 128;
 const WIDEN_AFTER: u8 = 3;
+/// The exponents [`Module::usual_bounds`] takes for granted.
+const LOADED: i16 = 24;
+pub(super) const SOURCE: i16 = 50;
+const LOOPED: i16 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ExpBound {
@@ -423,6 +427,33 @@ impl Module {
     }
 
     pub(super) fn exp_bounds(&self) -> Vec<Option<ExpBound>> {
+        self.exp_bounds_where(false)
+    }
+
+    /// The bounds in ordinary use, once what makes infinities is bounded (`finite.rs`): what is
+    /// loaded is a number under [`LOADED`], a bounded source under [`SOURCE`], a loop's sum under
+    /// [`LOOPED`]. What is unbounded here overflows by its own arithmetic.
+    pub(super) fn usual_bounds(&self) -> Vec<Option<ExpBound>> {
+        self.exp_bounds_where(true)
+    }
+
+    fn usual(&self, i: usize, b: ExpBound) -> ExpBound {
+        let top = |e: i16| ExpBound { pos: b.pos.min(e), neg: b.neg.min(e), nan: false };
+        match &self.insts[i].op {
+            Op::Phi(_) if b.infinite() => ExpBound { nan: b.nan, ..top(LOOPED) },
+            Op::Bin(Bin::SDiv, _, d) if self.is_f32(self.insts[i].ty) && self.float_k(*d).is_none() => top(SOURCE),
+            op => match self.unary_code(op) {
+                Some((21 | 23..=25, _)) => top(SOURCE),
+                _ => {
+                    let mut hands_on = false;
+                    self.hands_on(op, |_| hands_on = true);
+                    if hands_on { b } else { top(LOADED) }
+                }
+            },
+        }
+    }
+
+    fn exp_bounds_where(&self, usual: bool) -> Vec<Option<ExpBound>> {
         let n = self.insts.len();
         let mut st: Vec<Option<ExpBound>> = vec![None; n];
         if self.blocks.is_empty() {
@@ -437,9 +468,12 @@ impl Module {
                 let blk = &self.blocks[b];
                 for &i in blk.phis.iter().chain(&blk.body) {
                     let idx = i as usize;
-                    let Some(new) = self.inst_bound(idx, &st) else {
+                    let Some(mut new) = self.inst_bound(idx, &st) else {
                         continue;
                     };
+                    if usual {
+                        new = self.usual(idx, new);
+                    }
                     let next = match st[idx] {
                         None => new,
                         Some(old) => {
@@ -447,7 +481,8 @@ impl Module {
                             if grown != old && matches!(self.insts[idx].op, Op::Phi(_)) {
                                 bumps[idx] = bumps[idx].saturating_add(1);
                                 if bumps[idx] > WIDEN_AFTER {
-                                    grown.widened(old)
+                                    let wide = grown.widened(old);
+                                    if usual { self.usual(idx, wide) } else { wide }
                                 } else {
                                     grown
                                 }

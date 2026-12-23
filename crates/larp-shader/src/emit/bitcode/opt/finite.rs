@@ -10,12 +10,13 @@
 //! What the bound changes: a product of an infinity and a number is a very large number instead,
 //! which compares, clamps and saturates the same way. Compares and tests of the value itself read
 //! it as it was. What a program loads is taken as finite. The sign of a zero stays the console's
-//! where something can tell it (`FMad(x, y, +0.0)`).
+//! where something can tell it (`FMad(x, y, +0.0)`). Guards of factors whose own arithmetic can
+//! overflow all the same, as a product of three reciprocals, stay.
 
 use super::*;
 
-/// `2^60`: its square is still finite.
-const BOUND: f32 = 1_152_921_504_606_846_976.0;
+/// `2^50`: the product of two, times a number a program loads, is still finite.
+const BOUND: f32 = (1u64 << flm_bounds::SOURCE) as f32;
 
 /// How a value that may be infinite or a NaN is bounded.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,7 +34,7 @@ enum Clamp {
 }
 
 impl Module {
-    fn unary_code(&self, op: &Op) -> Option<(u64, V)> {
+    pub(super) fn unary_code(&self, op: &Op) -> Option<(u64, V)> {
         let Op::Call(f, args) = op else { return None };
         if self.funcs[*f as usize].name != "dx.op.unary.f32" {
             return None;
@@ -90,7 +91,7 @@ impl Module {
     }
 
     /// The operands whose infinities and NaNs `op` hands on.
-    fn hands_on(&self, op: &Op, mut f: impl FnMut(V)) {
+    pub(super) fn hands_on(&self, op: &Op, mut f: impl FnMut(V)) {
         match op {
             Op::Phi(inc) => inc.iter().for_each(|x| f(x.0)),
             Op::Select(_, a, b) => {
@@ -120,6 +121,17 @@ impl Module {
         }
     }
 
+    /// `product`'s factors as `FMad(x, y, +0.0)`: one rounding, so an underflow keeps its sign.
+    pub(super) fn signed_product(&mut self, product: V) -> Op {
+        let V::Inst(p) = product else { unreachable!() };
+        let Op::Bin(Bin::Mul, x, y) = self.insts[p as usize].op else { unreachable!() };
+        let (f32t, i32t) = (self.float(), self.int(32));
+        let ty = self.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+        self.ptr(ty);
+        let V::Func(f) = self.function("dx.op.tertiary.f32", ty, Some(Attr::ReadNone), false) else { unreachable!() };
+        Op::Call(f, vec![self.i32(46), x, y, self.f32(0)])
+    }
+
     /// Bounds what can be infinite and takes off the guards that leaves needless.
     pub(super) fn finite_sources(&mut self) -> bool {
         let mut guards = Vec::new();
@@ -136,6 +148,7 @@ impl Module {
             return false;
         }
         let bounds = self.exp_bounds();
+        let usual = self.usual_bounds();
         let seen = self.zero_signs_seen();
 
         // What an infinite constant goes into: those guards stay. (NaN bits, all of them -1, are a
@@ -174,7 +187,9 @@ impl Module {
             }
         }
         let clean = |v: V| match v {
-            V::Inst(i) => !dirty[i as usize] || self.bounded_finite(v, &bounds),
+            V::Inst(i) => {
+                !dirty[i as usize] && self.bounded_finite(v, &usual) || self.bounded_finite(v, &bounds)
+            }
             _ => !bad(v),
         };
         guards.retain(|&(_, _, x, y)| clean(x) && clean(y));

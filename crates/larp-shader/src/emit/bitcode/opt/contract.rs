@@ -17,7 +17,7 @@ struct Product {
     x: V,
     y: V,
     zero_test: Option<V>,
-    /// `FMad(x, y, +0.0)`: `+0` where a factor is zero ([`super::redo`]).
+    /// `FMad(x, y, +0.0)`: `+0` where a factor is zero ([`super::finite`]).
     plus_zero: bool,
 }
 
@@ -35,9 +35,8 @@ impl Module {
                 work.push(i);
             }
         };
-        let own_test = |i: u32| self.redo_tests.contains(&i);
         let insts = || {
-            self.blocks.iter().flat_map(|b| &b.body).filter(|&&i| !own_test(i)).map(|&i| &self.insts[i as usize].op)
+            self.blocks.iter().flat_map(|b| &b.body).map(|&i| &self.insts[i as usize].op)
         };
         for op in insts() {
             match op {
@@ -134,6 +133,13 @@ impl Module {
             Op::Bin(Bin::Mul, x, y) => Some((x, y)),
             Op::Bin(Bin::Sub, z, x) if self.float_k(z) == Some(0.0) => self.factors(x),
             Op::Select(c, t, f) if self.match_legacy_mul_select(c, t, f).is_some() => self.factors(f),
+            Op::Call(f, ref args)
+                if self.funcs[f as usize].name == "dx.op.tertiary.f32"
+                    && self.int_k(args[0]).is_some_and(|(_, k)| k == 46)
+                    && self.is_pos_zero_f32_const(args[3]) =>
+            {
+                Some((args[1], args[2]))
+            }
             _ => None,
         }
     }

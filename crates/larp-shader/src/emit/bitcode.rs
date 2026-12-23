@@ -325,8 +325,6 @@ pub(crate) struct Module {
     /// The thread group's size, if the program has one (`opt::ranges` bounds the thread's
     /// index in the group by it).
     pub(crate) threads: Option<[u32; 3]>,
-    /// The NaN tests `opt::redo` made: they ask nothing of how a value is rounded.
-    redo_tests: std::collections::HashSet<u32>,
     /// Pixel blocks the lowering proved to run for whole quads (`opt::fold_quad_derivatives`).
     whole_quad: std::collections::HashSet<usize>,
 }

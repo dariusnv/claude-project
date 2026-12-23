@@ -108,7 +108,6 @@ mod finite;
 mod once;
 mod proven_guards;
 mod ranges;
-mod redo;
 mod retype;
 mod table;
 #[cfg(test)]
@@ -721,13 +720,6 @@ impl Module {
         // Zero guards of legacy multiplies the values prove needless ([`proven_guards`]).
         if passes & FOLD != 0 && !self.blocks.is_empty() && self.drop_proven_guards() {
             self.rounds(passes);
-        }
-        // The other guards leave the program's first run ([`redo`]). After the last round: the
-        // two runs must not share their values, which would hold registers across the first.
-        if passes & (FOLD | DEAD) == (FOLD | DEAD) && !self.blocks.is_empty() {
-            if crate::emit::tmp_off() & 32 != 0 {
-                self.redo_on_nan(24);
-            }
         }
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 && passes & FOLD != 0 {
             self.add_zero_to_legacy_muls();
