@@ -33,7 +33,7 @@ enum Clamp {
 }
 
 impl Module {
-    fn unary_code(&self, op: &Op) -> Option<(u64, V)> {
+    pub(super) fn unary_code(&self, op: &Op) -> Option<(u64, V)> {
         let Op::Call(f, args) = op else { return None };
         if self.funcs[*f as usize].name != "dx.op.unary.f32" {
             return None;
@@ -71,7 +71,7 @@ impl Module {
         let inst = &self.insts[i as usize];
         if let Op::Bin(Bin::SDiv, _, d) = inst.op {
             let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
-            let clamp = if self.float_nonneg_info(d, 8).nonneg_zero { Clamp::Above } else { Clamp::Both };
+            let clamp = if self.float_nonneg_info(d, 8).nonneg_zero || self.never_minus_zero(d) { Clamp::Above } else { Clamp::Both };
             return (float && self.float_k(d).is_none() && !self.off_zero(d, 6)).then_some(clamp);
         }
         let (code, x) = self.unary_code(&inst.op)?;

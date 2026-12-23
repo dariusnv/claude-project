@@ -108,6 +108,7 @@ mod finite;
 mod once;
 mod proven_guards;
 mod ranges;
+mod reciprocal;
 mod redo;
 mod retype;
 mod table;
@@ -713,6 +714,9 @@ impl Module {
         // then made again of the one kept, which the merge takes.
         if passes & REUSE != 0 && self.dedup_lane_reads() {
             self.merge(passes);
+        }
+        if passes & FOLD != 0 {
+            self.reciprocals_of_powers();
         }
         // Infinities bounded where they are made, and the zero guards that leaves needless ([`finite`]).
         if passes & FOLD != 0 && !self.blocks.is_empty() && crate::emit::tmp_off() & 1 == 0 && self.finite_sources() {
