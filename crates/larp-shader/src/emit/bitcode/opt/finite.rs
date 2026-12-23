@@ -136,6 +136,7 @@ impl Module {
             return false;
         }
         let bounds = self.exp_bounds();
+        let ranges = self.float_ranges();
         let seen = self.zero_signs_seen();
 
         // What an infinite constant goes into: those guards stay. (NaN bits, all of them -1, are a
@@ -191,7 +192,9 @@ impl Module {
             if std::mem::replace(&mut met[i as usize], true) {
                 continue;
             }
-            if let Some(clamp) = self.makes_infinite(i, &bounds) {
+            if let Some(clamp) = self.makes_infinite(i, &bounds)
+                && !self.within_bound(i, &ranges)
+            {
                 clamps.insert(i, clamp);
             }
             self.hands_on(&self.insts[i as usize].op, |v| stack.push(v));
