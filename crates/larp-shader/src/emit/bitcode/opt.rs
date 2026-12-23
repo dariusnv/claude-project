@@ -97,6 +97,7 @@ use std::hash::{Hash, Hasher};
 
 mod bitcode_passes;
 mod bounded_loops;
+mod carried;
 mod contract;
 mod guarded;
 mod flm_bounds;
@@ -794,6 +795,7 @@ impl Module {
                     changed |= self.merge_linear_blocks();
                     changed |= self.narrow_guarded_selects();
                     changed |= self.fold_uniform_wave_reads();
+                    changed |= self.fold_carried_conditions();
                 }
                 if !changed {
                     break;
