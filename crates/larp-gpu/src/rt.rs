@@ -890,9 +890,84 @@ impl LivePart {
 /// beside each entry the pool offset of its copy, and what a top level built from the table
 /// holds ([`Holds`]).
 struct Live {
-    table: Vec<u64>,
-    offsets: Vec<u32>,
+    entries: u32,
     holds: Arc<Holds>,
+    upload: OnceLock<Option<LiveUpload>>,
+}
+
+/// A mapped buffer, written only while it belongs to no snapshot.
+struct LiveBuffer {
+    _resource: ID3D12Resource,
+    gpu: u64,
+    data: *mut u8,
+    capacity: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded. Only the unique owner writes.
+unsafe impl Send for LiveBuffer {}
+
+static LIVE_SPARES: Mutex<Vec<LiveBuffer>> = Mutex::new(Vec::new());
+
+/// One immutable table for all lists using this snapshot. Only the last
+/// reference (including the lists' until reset) returns the buffer.
+struct LiveUpload {
+    buffer: Option<LiveBuffer>,
+    table: u64,
+    offsets: u64,
+}
+
+// SAFETY: the shared upload publishes only the addresses, never mutable bytes.
+unsafe impl Sync for LiveUpload {}
+
+impl Drop for LiveUpload {
+    fn drop(&mut self) {
+        let mut spares = LIVE_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+        if spares.len() < 8 {
+            spares.push(self.buffer.take().unwrap());
+        }
+    }
+}
+
+impl Live {
+    // Outside both the map and snapshot locks. Write the two streams
+    // directly in name order, without flattening either on the CPU.
+    fn upload(&self) -> Option<LiveUpload> {
+        let entries = u64::from(self.entries);
+        let at = (entries * 16).max(16);
+        let need = at + (entries * 4).max(16);
+        let spare = {
+            let mut spares = LIVE_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+            let found = spares.iter().enumerate().filter(|(_, s)| s.capacity >= need)
+                .min_by_key(|(_, s)| s.capacity).map(|(i, _)| i);
+            found.map(|i| spares.swap_remove(i))
+        };
+        let buffer = match spare {
+            Some(buffer) => buffer,
+            None => {
+                let capacity = need.next_power_of_two().max(64 << 10);
+                let (resource, data) = host()?.card_mapped_buffer(capacity)?;
+                // SAFETY: a live buffer.
+                let gpu = unsafe { resource.GetGPUVirtualAddress() };
+                LiveBuffer { _resource: resource, gpu, data, capacity }
+            }
+        };
+        // SAFETY: each entry contributes one pair and one offset. The
+        // mapped allocation covers both regions and is exclusively ours.
+        // With zero entries the shader reads neither region.
+        unsafe {
+            let mut table = buffer.data.cast::<u64>();
+            for part in &self.holds.parts {
+                table.copy_from_nonoverlapping(part.table.as_ptr(), part.table.len());
+                table = table.add(part.table.len());
+            }
+            let mut offsets = buffer.data.add(at as usize).cast::<u32>();
+            for part in &self.holds.parts {
+                offsets.copy_from_nonoverlapping(part.offsets.as_ptr(), part.offsets.len());
+                offsets = offsets.add(part.offsets.len());
+            }
+        }
+        Some(LiveUpload { table: buffer.gpu, offsets: buffer.gpu + at, buffer: Some(buffer) })
+    }
 }
 
 /// The last [`Live`] made, with the count of [`BOTTOMS`] it was made at, and the parts it was
@@ -965,16 +1040,12 @@ fn live() -> Arc<Live> {
         at
     };
     let entries: usize = state.parts.values().map(|p| p.offsets.len()).sum();
-    let mut table = Vec::with_capacity(entries * 2);
-    let mut offsets = Vec::with_capacity(entries);
     let mut under = Vec::new();
     for part in state.parts.values() {
-        table.extend_from_slice(&part.table);
-        offsets.extend_from_slice(&part.offsets);
         under.extend_from_slice(&part.under);
     }
     let holds = Holds { parts: state.parts.values().cloned().collect(), under: crate::shadow::joined(under).into() };
-    let live = Arc::new(Live { table, offsets, holds: Arc::new(holds) });
+    let live = Arc::new(Live { entries: entries as u32, holds: Arc::new(holds), upload: OnceLock::new() });
     let old = state.last.replace((at, live.clone()));
     drop(state);
     drop(old);
@@ -989,7 +1060,6 @@ fn live() -> Arc<Live> {
 /// is not reset (a top-level build may read its bottom levels). (A range of the arena is the
 /// title's to hand out again, by its own order.)
 struct Holds {
-    #[allow(dead_code)]
     parts: Vec<Arc<LivePart>>,
     /// Their bytes and their positions' copies' in the pool, as card address ranges: what a
     /// trace or a build of the top level may read, for the order between the host queues
@@ -3219,14 +3289,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     // level's instance array. Entries stay in job-index order for the cursor below.
     type InstanceTable = (u64, Arc<Holds>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
-    // The bottom levels alive ([`live`]) and their table and offsets in upload memory the
-    // list holds: one copy for the top levels of the call while no bottom level changes.
-    let mut shared: Option<(Arc<Live>, u64, u64)> = None;
+    // The table and offset views stay bound while the snapshot is current.
+    let mut bound_table = 0;
     // The instance arrays the dispatches below write.
     let mut arrays_written: Vec<Arc<Range>> = Vec::new();
     // The instances pass is bound at the first top level that runs it: nothing between its
     // dispatches sets another root signature or pipeline.
-    let mut instances_bound = false;
     // What is left of the last instances' buffer (its next card address and bytes): the call's
     // top levels write their instances one after another in a buffer while they fit.
     let mut space = (0u64, 0u64);
@@ -3242,20 +3310,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             continue;
         };
         let live = live();
-        if !shared.as_ref().is_some_and(|s| Arc::ptr_eq(&s.0, &live)) {
-            shared = None;
-            let (table, offsets) = (&live.table, &live.offsets);
-            let bytes = (table.len() as u64 * 8).max(16);
-            let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-            // SAFETY: `bytes` of upload memory the list holds; the table fits.
-            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-            let bytes = (offsets.len() as u64 * 4).max(16);
-            let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-            // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-            unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
-            shared = Some((live, table_gpu, offsets_gpu));
-        }
-        let Some((live, table_gpu, offsets_gpu)) = &shared else { continue };
+        let Some(upload) = live.upload.get_or_init(|| live.upload()) else { continue };
         let bytes = (u64::from(job.count) * 64).max(256).next_multiple_of(256);
         if space.1 < bytes {
             let Some(fresh) = transient(bytes) else { continue };
@@ -3266,11 +3321,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
         }
         let out = space.0;
         space = (space.0 + bytes, space.1 - bytes);
-        let (table, holds) = (&live.table, live.holds.clone());
-        let (table_gpu, offsets_gpu) = (*table_gpu, *offsets_gpu);
-        if !instances_bound {
-            ready.copies.instances.bind(l);
-            instances_bound = true;
+        if bound_table != upload.table {
+            if bound_table == 0 {
+                ready.copies.instances.bind(l);
+            }
+            l.hold(Box::new(live.clone()));
+            // SAFETY: this list holds the immutable upload through reset.
+            unsafe {
+                l4.SetComputeRootShaderResourceView(2, upload.table);
+                l4.SetComputeRootShaderResourceView(3, upload.offsets);
+            }
+            bound_table = upload.table;
         }
         l.hold(Box::new(array.clone()));
         let array_gpu = ready.copies.gpu + array.at;
@@ -3285,11 +3346,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
         }
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, (table.len() / 2) as u32, bias, 0];
+            let constants = [job.count, live.entries, bias, 0];
             l.list().SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list().SetComputeRootShaderResourceView(1, source - u64::from(bias));
-            l.list().SetComputeRootShaderResourceView(2, table_gpu);
-            l.list().SetComputeRootShaderResourceView(3, offsets_gpu);
             l.list().SetComputeRootUnorderedAccessView(4, out);
             l.list().SetComputeRootUnorderedAccessView(5, array_gpu);
             if order {
@@ -3298,7 +3357,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             l.list().Dispatch(job.count.div_ceil(64), 1, 1);
         }
         passes = true;
-        tables.push((k, (out, holds)));
+        tables.push((k, (out, live.holds.clone())));
     }
     if !written.is_empty() {
         let mut barriers = Vec::with_capacity(written.len() + 1);
