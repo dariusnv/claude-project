@@ -75,7 +75,7 @@ impl Module {
     }
 
     /// The blocks that branch to each block, among those `reached`.
-    fn reached_preds(&self, reached: &[bool]) -> Vec<Vec<usize>> {
+    pub(super) fn reached_preds(&self, reached: &[bool]) -> Vec<Vec<usize>> {
         let mut preds = vec![Vec::new(); self.blocks.len()];
         for (b, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
             for &s in successors(blk.term).iter() {
@@ -129,7 +129,7 @@ impl Module {
     /// Whether instruction `i` may run where the program would not have run it: it reads
     /// nothing but its operands, writes nothing, and no operand value makes it trap or
     /// leaves its result undefined in a way a select does not drop.
-    fn speculable(&self, effects: &[Effect], i: u32) -> bool {
+    pub(super) fn speculable(&self, effects: &[Effect], i: u32) -> bool {
         let inst = &self.insts[i as usize];
         match &inst.op {
             Op::Phi(_) => false,
