@@ -6056,7 +6056,12 @@ impl<'a> Lower<'a> {
         // a console wave in two host waves that exchange: the first-lane reads that need no
         // exchange ([`with_made`])
         let scalars = match &exchange {
-            Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
+            // (a program [`super::alike`] is asked for and has no answer about: none)
+            Some((_, false, all))
+                if !LOCAL_WAVES.get() && MADE.get() && (alike.is_some() || !super::by_hash::current_lowering().alike) =>
+            {
+                super::made::find(p, x.st, all, alike.as_ref())
+            }
             _ => Default::default(),
         };
         let static_plan = direct::select_static_views(x, &fixed.descriptors, &fixed.scalar);

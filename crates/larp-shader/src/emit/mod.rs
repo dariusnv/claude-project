@@ -641,7 +641,12 @@ fn tried_forms(
         // around its cross-lane code are the whole wave's ([`widen`]), and the two host
         // waves exchange there.
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
-            let again = widen(c, native, p, false, Some((st, io, res)));
+            // (first-lane reads of values made of scalars need no exchange: tried first with
+            // them given as each thread's scalars make them, [`lower::with_made`])
+            let mut again = lower::with_made(|| widen(c, native, p, false, Some((st, io, res))));
+            if !done(&again) {
+                again = widen(c, native, p, false, Some((st, io, res)));
+            }
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -964,8 +969,9 @@ fn widen_with(
             // The console-wave form ([`lower::with_made`]) gives every thread the console
             // wave's scalars only if none written where some lanes run is read where the
             // others run too (a thread that skipped the writer would hold another value):
-            // refused otherwise.
-            if lower::made_on() && r.is_ok() {
+            // refused otherwise. (Where [`alike`] says what the wave holds alike, `made` asked it
+            // about the scalars of each read.)
+            if lower::made_on() && r.is_ok() && !by_hash::current_lowering().alike {
                 let escapes = lower::scalar_escapes(p, st);
                 if escapes.is_none_or(|e| !e.is_empty()) {
                     return Err(ShaderError::Unsupported {
