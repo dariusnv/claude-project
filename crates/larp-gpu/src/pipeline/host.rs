@@ -640,6 +640,7 @@ impl Stage {
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
+    pub(crate) reflection: Option<crate::rr::raw::Program>,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
@@ -1046,6 +1047,7 @@ impl HostPipeline {
             let hair = bound.first().is_some_and(|stage| crate::hairtables::resolves(stage.shader.hash.as_str()));
             return Some(HostPipeline {
                 compute: true,
+                reflection: bound.first().and_then(|stage| crate::rr::raw::Program::of(&stage.shader.hash, &stage.plan.user_data)),
                 mesh: false,
                 pso,
                 root,
@@ -1100,6 +1102,7 @@ impl HostPipeline {
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 group: None,
+                reflection: None,
                 wait_after: None,
                 hair: false,
                 first_bind: AtomicBool::new(false),
@@ -1227,6 +1230,7 @@ impl HostPipeline {
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             group: None,
+            reflection: None,
             wait_after: None,
             hair: false,
             first_bind: AtomicBool::new(false),

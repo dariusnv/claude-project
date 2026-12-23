@@ -1279,6 +1279,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut by_rr = false;
+    let mut history = false;
     // (The names below are the host copies' from here on.)
     let title = (depth, vectors);
     let (title_inputs, title_out) = ([color, depth, vectors, exposure], out);
@@ -1580,6 +1581,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
             feature.history.evaluated(dispatch, result);
+            history = feature.kind == Kind::Reconstruction && succeeded(result) && !reset;
             result
         };
         if let Some(there) = moved {
@@ -1634,6 +1636,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
     });
     crate::rr::upscaled(by_rr);
+    crate::rr::raw::history(history);
     code
 }
 

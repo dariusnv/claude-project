@@ -4192,6 +4192,9 @@ impl State {
                 if compute && stage.shader.hash == "29cb081b31c4db70" && values[7] != 0 {
                     values[7] = values[7].max(640);
                 }
+                if let Some(program) = p.reflection {
+                    program.write(values);
+                }
                 // SAFETY: an open list; `values_buf` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, values_buf.as_slice()) };
                 values_buf.put_back(&mut self.scratch.values);
@@ -6710,8 +6713,8 @@ impl State {
         // The reflections' temporal resolve while Ray Reconstruction answers: its hit distance
         // is captured here, where the title still has it (`crate::rrhit`).
         if kind == DISPATCH
+            && matches!(p.reflection, Some(crate::rr::raw::Program::Distance))
             && let Some(render) = crate::rr::answering()
-            && p.stages.first().is_some_and(|s| s.shader.hash == crate::rrhit::RESOLVE)
             && let Some((source, said, camera)) = self.resolve_hit_distance()
         {
             crate::rrhit::capture(list, source, said, camera, render);

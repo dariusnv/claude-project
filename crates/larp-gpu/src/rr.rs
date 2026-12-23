@@ -37,6 +37,8 @@
 //! the layouts the list has the targets in), its view of a guide over the
 //! picture, and its report for a menu.
 
+pub(crate) mod raw;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -99,6 +101,7 @@ pub(crate) static FULL_RES_REFLECTIONS: AtomicBool = AtomicBool::new(false);
 /// The title sets its reflection size at the renderer reset.
 pub fn set_full_res_reflections(full: bool) {
     FULL_RES_REFLECTIONS.store(full, Relaxed);
+    raw::history(false);
 }
 
 static ASKED: AtomicBool = AtomicBool::new(true);
@@ -114,6 +117,7 @@ fn watch_update() {
 /// Whether Ray Reconstruction answers where it can (the layer's
 /// `dlss_ray_reconstruction` option). Taken up by the next dispatch.
 pub fn ask(on: bool) {
+    if !on { raw::history(false); }
     if !ASKED.swap(on, Relaxed) && on {
         *held(&FOLLOW) = Follow::default();
     }
@@ -260,6 +264,7 @@ pub(crate) fn forget() {
         b.taken = [(0, 0, 0); crate::rrhit::RING];
     }
     *held(&LAST_MATRICES) = None;
+    raw::history(false);
     crate::rrhit::forget();
 }
 
