@@ -1754,7 +1754,7 @@ def print_ranges(rows):
         waits = ", ".join(f"{r[f'wait_{n}']} {r[f'wait_{n}_share']:.0%}" for n in (1, 2, 3) if r[f"wait_{n}"])
         held = ", ".join(f"{r[f'held_{n}'].replace('_', ' ')} {r[f'held_{n}_pct']:.0f}%" for n in (1, 2) if r[f"held_{n}"])
         limiter = f"{r['limiter']} {text(r['limiter_pct'], '.0f')}%"
-        print(f"{r['range'][:40]:<40} {text(r['timestamps_ms'], '7.3f'):>7} {r['gpu_ms']:7.3f} {text(r['runs_per_frame'], '6.1f'):>6}  {limiter:<12} {text(r.get('sm_pct', ''), '.0f'):>4}% {text(r['warps_active_pct'], '.0f'):>5}% {text(r['threads_per_warp'], '.1f'):>8}  {held:<34} {waits}")
+        print(f"{r['range'][:40]:<40} {text(r['timestamps_ms'], '7.3f'):>7} {r['gpu_ms']:7.3f} {text(r['runs_per_frame'], '6.1f'):>6}  {limiter:<12} {text(r.get('sm_active_pct', ''), '.0f'):>4}% {text(r['warps_active_pct'], '.0f'):>5}% {text(r['threads_per_warp'], '.1f'):>8}  {held:<34} {waits}")
 
 
 def laid_out(capture):
@@ -2148,7 +2148,7 @@ def ranges_compare(base_path, new_path):
     for r in rows[:50]:
         pair = lambda key, form: f"{text(r.get('base_' + key, ''), form)} -> {text(r.get('new_' + key, ''), form)}"
         limiter = f"{r.get('base_limiter', '') or '-'} {text(r.get('base_limiter_pct', ''), '.0f')} -> {r.get('new_limiter', '') or '-'} {text(r.get('new_limiter_pct', ''), '.0f')}"
-        print(f"{r['range'][:44]:<44} {r['base_ms']:8.3f} {r['new_ms']:8.3f} {r['delta_ms']:+8.3f}  {limiter:<28} {pair('sm_pct', '.0f'):<15} {pair('warps_active_pct', '.0f')}")
+        print(f"{r['range'][:44]:<44} {r['base_ms']:8.3f} {r['new_ms']:8.3f} {r['delta_ms']:+8.3f}  {limiter:<28} {pair('sm_active_pct', '.0f'):<15} {pair('warps_active_pct', '.0f')}")
     # The frame value by value.
     frames = [next(({n: x for n, x in zip(c["values"], v)} for names, v in c["ranges"] if len(names) == 1), {}) for c in captures]
     values = [{"value": n, "base": frames[0][n], "new": frames[1][n], "delta": frames[1][n] - frames[0][n]} for n in frames[0] if n in frames[1] and not math.isnan(frames[0][n]) and not math.isnan(frames[1][n])]
