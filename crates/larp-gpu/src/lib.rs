@@ -22,6 +22,7 @@ mod calls;
 mod cardtime;
 pub mod cpuprof;
 mod cullfirst;
+mod darkedges;
 mod ahead;
 mod heaps;
 mod sparse;

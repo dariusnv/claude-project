@@ -4980,10 +4980,11 @@ impl State {
     /// later ones ([`State::stand`]). The stage reads it as it is, unless it
     /// is shown the unsigned twin of a view at an entry (`crate::halves`),
     /// reads an entry named by its bytes' place that its program does not
-    /// take so ([`bytes_word`]), or names or selects an entry at or past the
+    /// take so ([`bytes_word`]), draws the title's dark edges
+    /// (`crate::darkedges`), or names or selects an entry at or past the
     /// table's size: then it reads a list of its own, made at this bind, the
-    /// table's with the twins and those entries' views in place and the null
-    /// slot past the table's end.
+    /// table's with the twins, those entries' views and the edges' constants
+    /// in place and the null slot past the table's end.
     ///
     /// The stage reads its lists through one raw view of a scratch chunk: a
     /// list that lies in another chunk than the bind's is copied into it,
@@ -5117,7 +5118,7 @@ impl State {
             if stands == Some(true) {
                 self.built_mut(compute, at).counts = now;
             }
-            if stands.is_some() && table_plan.half_dwords.is_empty() {
+            if stands.is_some() && table_plan.as_built {
                 let built = self.built_ref(compute, at);
                 starts.push(Placed {
                     slot,
@@ -5129,9 +5130,10 @@ impl State {
                 continue;
             }
             // (A standing list of a table with 16-bit views goes on to its
-            // twins below, which are asked at every bind: `stand` has
-            // nothing to do for it, so it is not called and the list not
-            // moved out and back.)
+            // twins below, which are asked at every bind, and one of a
+            // table with the dark edges' constants to their copy: `stand`
+            // has nothing to do for it, so it is not called and the list
+            // not moved out and back.)
             if stands.is_none() {
                 let lent = self.lent.take().unwrap_or_default();
                 let mut built = std::mem::replace(self.built_mut(compute, at), lent);
@@ -5169,11 +5171,13 @@ impl State {
                 );
             }
             // (A table with 16-bit views is never reused as built: its twins
-            // are asked again at every bind, as the fast path above does.)
-            if !twins.is_empty() || !viewed.is_empty() || !table_plan.half_dwords.is_empty() {
+            // are asked again at every bind, as the fast path above does.
+            // Nor is one with the dark edges' constants, whose copy is of
+            // the title's bytes at this bind.)
+            if !viewed.is_empty() || !table_plan.as_built {
                 cacheable = false;
             }
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            if twins.is_empty() && viewed.is_empty() && table_plan.edges.is_none() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 let start = words.len();
@@ -5205,6 +5209,11 @@ impl State {
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
                     }
+                }
+                if let Some(edges) = table_plan.edges
+                    && let Some(word) = self.edges_entry(list, host, heap_key, table, edges)
+                {
+                    words[start + edges.entry as usize] = word;
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }
@@ -6061,6 +6070,47 @@ impl State {
         let index = self.shown_slot(host, heap_key, twin)?;
         readable(list, kind, view, None);
         Some(index)
+    }
+
+    /// The entry of the table at `table` that `edges` names, shown as a copy
+    /// of its constants in the list's scratch memory with the rows of `edges`
+    /// in place of the title's (`crate::darkedges`); the title's own bytes
+    /// around them are filled in as a table's constants are
+    /// ([`table_constants`]). None, and the entry stays the title's, for a
+    /// view that ends before those rows (the null view), one of memory the
+    /// GPU owns, whose bytes title memory does not have, or with no scratch
+    /// memory or slot to be had.
+    fn edges_entry(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        table: u64,
+        edges: &crate::darkedges::Edges,
+    ) -> Option<u32> {
+        let Some(View::Constant(address, size)) = crate::descriptor::view(table + u64::from(edges.entry) * 32) else {
+            return None;
+        };
+        let len = size as usize;
+        let end = edges.rows.iter().map(|(at, floats)| at + size_of_val(*floats)).max()?;
+        if len < end || crate::regions::touches_owned(address as usize, len) {
+            return None;
+        }
+        let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
+        let mut done = 0;
+        for &(at, floats) in edges.rows {
+            // SAFETY: `to` is `len` bytes of the list's scratch memory or
+            // more, and the rows, in ascending order, end within them; no
+            // fill below or above covers a row.
+            unsafe {
+                list.defer_fill(to.add(done), (address as usize + done) as *const u8, at - done, true);
+                std::ptr::copy_nonoverlapping(floats.as_ptr().cast::<u8>(), to.add(at), size_of_val(floats));
+            }
+            done = at + size_of_val(floats);
+        }
+        // SAFETY: as above.
+        list.defer_fill(unsafe { to.add(done) }, (address as usize + done) as *const u8, len - done, true);
+        self.const_at_slot(heap_key, host, lent(&buffer), offset, size, false)
     }
 
     /// A single slot of the list's made to show `shown`, the host resource

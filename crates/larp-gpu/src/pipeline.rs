@@ -175,8 +175,9 @@ pub(crate) struct Translated {
 impl Translated {
     /// Returns the shared binding [`host::Plan`] for this shader, building it
     /// once on first use (after any `shader_replace::apply` mutation).
-    pub(crate) fn plan(&self) -> Arc<host::Plan> {
-        Arc::clone(self.plan.get_or_init(|| Arc::new(host::Plan::of(self))))
+    /// `hash`: the title's program's ([`Shader::hash`]).
+    pub(crate) fn plan(&self, hash: &str) -> Arc<host::Plan> {
+        Arc::clone(self.plan.get_or_init(|| Arc::new(host::Plan::of(self, hash))))
     }
 
     /// The BLAKE3 of its DXIL, made once on first use (after any

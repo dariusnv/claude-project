@@ -500,6 +500,12 @@ pub(crate) struct TablePlan {
     /// Whether it takes any entry as a slot (`every_slot`, or a bit of
     /// `slot_bits`).
     pub(crate) takes_slots: bool,
+    /// The constants the shader reads others of than the title's here
+    /// (`crate::darkedges`).
+    pub(crate) edges: Option<&'static crate::darkedges::Edges>,
+    /// Whether the shader can read the table's list as it is built: no
+    /// halves, no `edges`.
+    pub(crate) as_built: bool,
 }
 
 /// The entries of table `slot` whose reads run past the view's end and count
@@ -529,7 +535,7 @@ fn ended_entries(used: &[larp_shader::UsedResource], slot: u8) -> impl Iterator<
 }
 
 impl Plan {
-    pub(super) fn of(t: &Translated) -> Plan {
+    pub(super) fn of(t: &Translated, hash: &str) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -586,6 +592,8 @@ impl Plan {
                 }
                 let every_slot = host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY));
                 let takes_slots = every_slot || slot_bits.iter().any(|&w| w != 0);
+                let edges = if slot == crate::darkedges::SLOT { crate::darkedges::of(hash) } else { None };
+                let as_built = half_dwords.is_empty() && edges.is_none();
                 TablePlan {
                     slot,
                     used,
@@ -596,6 +604,8 @@ impl Plan {
                     slot_bits,
                     every_slot,
                     takes_slots,
+                    edges,
+                    as_built,
                 }
             })
             .collect();
@@ -833,7 +843,7 @@ impl HostPipeline {
                 root_uavs: Vec::new(),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
-                plan: translated.plan(),
+                plan: translated.plan(&shader.hash),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
