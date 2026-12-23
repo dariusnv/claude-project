@@ -107,6 +107,7 @@ mod lanes;
 mod mesh_counts;
 mod finite;
 mod once;
+mod picks;
 mod proven_guards;
 mod ranges;
 mod redo;
@@ -701,6 +702,10 @@ impl Module {
                 self.rounds(passes);
             }
             if self.join_limits() {
+                self.rounds(passes);
+            }
+            // Compares of a number that selects picked ([`picks`]).
+            if self.read_picks() {
                 self.rounds(passes);
             }
         }
