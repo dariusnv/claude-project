@@ -740,6 +740,10 @@ void comp_main()
             if (_16418)
             {
                 uint _849 = WaveReadLaneFirst(_848);
+                // The lanes stored the list above, each its own entries, and all of them read all of it below.
+                // Lanes left out of this branch stored nothing, so the wave meeting above and an ordering
+                // of the stores is enough; a group sync here would wait for lanes that never come.
+                GroupMemoryBarrier();
                 bool _850 = _849 == 0u;
                 if (!(_538 ? false : (!_850)))
                 {

@@ -11,7 +11,8 @@
 //
 // Hand-written from the console's 6,177-instruction RDNA2 disassembly (0x0000-0x8AD8):
 //   - Group size: [WaveSize(32)] [numthreads(4, 8, 1)] (matches console 4x8x1 wave32).
-//   - LDS: 1 uint (g_tile_alloc) replacing the console's 512B allocation (only dword 0 used).
+//   - LDS: none. The console passes the tile's entry through dword 0; the group is one wave here, so a wave
+//     operation passes it (a group-memory dword is reused by the next light before a slow lane has read it).
 //   - Collapses:
 //       * 26-way material-ID branch cascade (0x03c0-0x05cc) -> 30-entry LUT.
 //       * Two full inlined copies of the 2D/cubemap shadow evaluator (3,508 insts) -> one helper.
@@ -39,7 +40,6 @@ SamplerComparisonState s1 : register(s1, space0);
 SamplerState           s2 : register(s2, space0);
 SamplerState           s3 : register(s3, space0);
 
-groupshared uint g_tile_alloc;
 
 #include "view_heap_layout.hlsli"
 static const uint MAX_SHIFT_SLOT = 2097151u;
@@ -1737,6 +1737,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_
             float sum_v2 = WaveActiveSum(active ? (final_vis * final_vis) : 0.0f);
             uint  act_cnt = WaveActiveCountBits(active);
 
+            uint tile_entry = 0u;
             // The first active lane (lane 0 can lie outside the viewport) decides constant vs allocated atlas tile (0x7880..0x7c28)
             if (active && (lane == firstbitlow(WaveActiveBallot(active).x)))
             {
@@ -1784,7 +1785,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_
                     ? uint(mean_v * quant_scale + 0.5f)
                     : (alloc_tile + 256u);
 
-                g_tile_alloc = tile_val;
+                tile_entry = tile_val;
                 uav_tile_idx[uint2(uint(tx_coord), uint(ty_coord))] = asfloat(tile_val).xxxx;
 
                 if (dyn_occ_res != 0xffffffffu)
@@ -1797,9 +1798,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_
                 }
             }
 
-            // Read allocated tile entry from LDS (0x7c2c..0x81c0)
-            GroupMemoryBarrierWithGroupSync();
-            uint lds_tile = g_tile_alloc;
+            // Every lane takes the allocated tile entry of the one lane that stored it (0x7c2c..0x81c0)
+            uint lds_tile = WaveActiveMax(tile_entry);
             if (lds_tile < 256u)
                 continue;
 
