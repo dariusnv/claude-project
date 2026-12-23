@@ -1276,6 +1276,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
+    let mut by_rr = false;
     // (The names below are the host copies' from here on.)
     let title = (depth, vectors);
     let (title_inputs, title_out) = ([color, depth, vectors, exposure], out);
@@ -1585,6 +1586,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
+        by_rr = feature.kind == Kind::Reconstruction && succeeded(result);
         if feature.kind == Kind::Reconstruction && !succeeded(result) {
             crate::rr::evaluated(result);
         }
@@ -1629,6 +1631,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
     });
+    crate::rr::upscaled(by_rr);
     code
 }
 

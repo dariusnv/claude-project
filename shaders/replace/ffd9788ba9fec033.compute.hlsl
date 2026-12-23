@@ -112,6 +112,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "sun_rr.hlsli"
 
 static uint _354;
 static bool _180960;
@@ -4858,7 +4859,7 @@ void comp_main()
                         precise float _1839 = _1838 * _1837;
                         precise float _1840 = _1839 + 1.0f;
                         uint _1841 = 114688u & (((_400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : ((_1350 ? (_1340 - _1096) : _1340) >= _1096))))) ? (1u + _1351) : _1351) << 14u);
-                        uint _1850 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_1822 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((16256u & (_563 << 7u)) | (127u & _562)) | _1841), 134217727u)).x);
+                        uint _1850 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_1822 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(sun_rr_noise(asuint(_62_m0[0u].x), asuint(_62_m0[0u].y), (((16256u & (_563 << 7u)) | (127u & _562)) | _1841), _562, _563), 134217727u)).x);
                         float _1859 = sqrt(_1840);
                         precise float _1860 = 0.5f + float(_1850 & 255u);
                         precise float _1861 = 0.5f + float((_1850 >> 8u) & 255u);
@@ -10280,7 +10281,7 @@ void comp_main()
                                     precise float _29185 = (-0.0f) - _29184;
                                     precise float _29186 = _29185 * _29184;
                                     precise float _29187 = _29186 + 1.0f;
-                                    uint _29194 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_1822 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((16256u & (_709 << 7u)) | (127u & _708)) | _1841), 134217727u)).x);
+                                    uint _29194 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_1822 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(sun_rr_noise(asuint(_62_m0[0u].x), asuint(_62_m0[0u].y), (((16256u & (_709 << 7u)) | (127u & _708)) | _1841), _708, _709), 134217727u)).x);
                                     float _29203 = sqrt(_29187);
                                     precise float _29204 = 0.5f + float(_29194 & 255u);
                                     precise float _29205 = 0.5f + float((_29194 >> 8u) & 255u);
@@ -15755,7 +15756,7 @@ void comp_main()
                                         _55568 = 0u;
                                     }
                                     uint _55572 = min((((_108 + 192u) >> 5u) << 2u), 2147483584u);
-                                    uint _55578 = (_400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : (_671 || _28191))))) ? 1065353216u : 1082130432u;
+                                    uint _55578 = (_400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : (_671 || _28191))))) ? 1065353216u : sun_rr_frames(asuint(_62_m0[0u].x), 1082130432u);
                                     uint _56255;
                                     uint _56256;
                                     uint _56257;
@@ -16568,7 +16569,7 @@ void comp_main()
                                     bool _57556 = _400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : (4294967295u == _57471))));
                                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_316 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_328, _329)] = asfloat(((_57472 | (_55499 ? 2u : 0u)) | _57473) | _57524).xxxx;
                                     float _57562 = asfloat(_57556 ? 0u : asuint((_57546 == 0.0f) ? 0.0f : _57547));
-                                    heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_108 + 320u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_328, _329)] = float4(_57562, asfloat(_57556 ? 0u : 1065353216u), _57562, _57562);
+                                    heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_108 + 320u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_328, _329)] = sun_rr_width(asuint(_62_m0[0u].x), float4(_57562, asfloat(_57556 ? 0u : 1065353216u), _57562, _57562));
                                     _188056 = _56361;
                                     _188060 = _57323;
                                     _188064 = _57324;
@@ -17139,7 +17140,7 @@ void comp_main()
                         precise float _58770 = _58769 * _58768;
                         precise float _58771 = _58770 + 1.0f;
                         uint _58772 = 114688u & (((_400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : ((_58299 ? (_58286 - _58058) : _58286) >= _58058))))) ? (1u + _58300) : _58300) << 14u);
-                        uint _58779 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_58756 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((16256u & (_563 << 7u)) | _58767) | _58772), 134217727u)).x);
+                        uint _58779 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_58756 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(sun_rr_noise(asuint(_62_m0[0u].x), asuint(_62_m0[0u].y), (((16256u & (_563 << 7u)) | _58767) | _58772), _562, _563), 134217727u)).x);
                         float _58788 = sqrt(_58771);
                         precise float _58789 = 0.5f + float(_58779 & 255u);
                         precise float _58790 = 0.5f + float((_58779 >> 8u) & 255u);
@@ -22417,7 +22418,7 @@ void comp_main()
                                     precise float _85920 = (-0.0f) - _85919;
                                     precise float _85921 = _85920 * _85919;
                                     precise float _85922 = _85921 + 1.0f;
-                                    uint _85929 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_58756 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((16256u & (_57691 << 7u)) | (127u & _57690)) | _58772), 134217727u)).x);
+                                    uint _85929 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_58756 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(sun_rr_noise(asuint(_62_m0[0u].x), asuint(_62_m0[0u].y), (((16256u & (_57691 << 7u)) | (127u & _57690)) | _58772), _57690, _57691), 134217727u)).x);
                                     float _85938 = sqrt(_85922);
                                     precise float _85939 = 0.5f + float(_85929 & 255u);
                                     precise float _85940 = 0.5f + float((_85929 >> 8u) & 255u);
@@ -27660,7 +27661,7 @@ void comp_main()
                                         _112122 = 0u;
                                     }
                                     uint _112126 = min((((_108 + 192u) >> 5u) << 2u), 2147483584u);
-                                    uint _112132 = (_400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : (_57654 || _84930))))) ? 1065353216u : 1082130432u;
+                                    uint _112132 = (_400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : (_57654 || _84930))))) ? 1065353216u : sun_rr_frames(asuint(_62_m0[0u].x), 1082130432u);
                                     uint _112802;
                                     uint _112803;
                                     uint _112804;
@@ -28436,7 +28437,7 @@ void comp_main()
                                     precise float _114087 = 0.02083333395421504974365234375f * _114086;
                                     bool _114094 = _400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : (4294967295u == _114007))));
                                     float _114097 = asfloat(_114094 ? 0u : asuint((_114086 == 0.0f) ? 0.0f : _114087));
-                                    heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_108 + 320u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_328, _329)] = float4(_114097, asfloat(_114094 ? 0u : 1065353216u), _114097, _114097);
+                                    heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_108 + 320u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_328, _329)] = sun_rr_width(asuint(_62_m0[0u].x), float4(_114097, asfloat(_114094 ? 0u : 1065353216u), _114097, _114097));
                                     _185253 = _112901;
                                     _185258 = _113861;
                                     _185263 = _112804;
@@ -28968,7 +28969,7 @@ void comp_main()
                     precise float _115259 = _115258 * _115257;
                     precise float _115260 = _115259 + 1.0f;
                     uint _115261 = 114688u & (((_400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : ((_114777 ? (_114752 - _114545) : _114752) >= _114545))))) ? (1u + _114778) : _114778) << 14u);
-                    uint _115268 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_115245 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((16256u & (_392 << 7u)) | (127u & _391)) | _115261), 134217727u)).x);
+                    uint _115268 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_115245 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(sun_rr_noise(asuint(_62_m0[0u].x), asuint(_62_m0[0u].y), (((16256u & (_392 << 7u)) | (127u & _391)) | _115261), _391, _392), 134217727u)).x);
                     float _115277 = sqrt(_115260);
                     precise float _115278 = 0.5f + float(_115268 & 255u);
                     precise float _115279 = 0.5f + float((_115268 >> 8u) & 255u);
@@ -34136,7 +34137,7 @@ void comp_main()
                                 precise float _142349 = (-0.0f) - _142348;
                                 precise float _142350 = _142349 * _142348;
                                 precise float _142351 = _142350 + 1.0f;
-                                uint _142358 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_115245 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((16256u & (_114177 << 7u)) | (127u & _114176)) | _115261), 134217727u)).x);
+                                uint _142358 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_115245 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(sun_rr_noise(asuint(_62_m0[0u].x), asuint(_62_m0[0u].y), (((16256u & (_114177 << 7u)) | (127u & _114176)) | _115261), _114176, _114177), 134217727u)).x);
                                 float _142367 = sqrt(_142351);
                                 precise float _142368 = 0.5f + float(_142358 & 255u);
                                 precise float _142369 = 0.5f + float((_142358 >> 8u) & 255u);
@@ -39184,7 +39185,7 @@ void comp_main()
                                     _168122 = 0u;
                                 }
                                 uint _168126 = min((((_108 + 192u) >> 5u) << 2u), 2147483584u);
-                                uint _168132 = (_400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : (_114141 || _141359))))) ? 1065353216u : 1082130432u;
+                                uint _168132 = (_400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : (_114141 || _141359))))) ? 1065353216u : sun_rr_frames(asuint(_62_m0[0u].x), 1082130432u);
                                 uint _168801;
                                 uint _168802;
                                 if (_168023)
@@ -39928,7 +39929,7 @@ void comp_main()
                                 bool _170084 = _400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : (4294967295u == _170000))));
                                 heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_316 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_328, _329)] = asfloat(((_170001 | (_168063 ? 2u : 0u)) | _170002) | _170053).xxxx;
                                 float _170090 = asfloat(_170084 ? 0u : asuint((_170076 == 0.0f) ? 0.0f : _170077));
-                                heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_108 + 320u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_328, _329)] = float4(_170090, asfloat(_170084 ? 0u : 1065353216u), _170090, _170090);
+                                heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_108 + 320u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_328, _329)] = sun_rr_width(asuint(_62_m0[0u].x), float4(_170090, asfloat(_170084 ? 0u : 1065353216u), _170090, _170090));
                             }
                             _191202 = _191201;
                         }

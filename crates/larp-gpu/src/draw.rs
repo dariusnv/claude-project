@@ -3822,6 +3822,12 @@ impl State {
             // does not read the dword.
             return 0;
         }
+        if kind == crate::shader_replace::USER_SUN_RR {
+            return crate::rr::sun_word();
+        }
+        if kind == crate::shader_replace::USER_SUN_SEED {
+            return crate::frame::current() as u32;
+        }
         if kind != USER_VIEW_ADDRESS && kind != USER_VIEW_ADDRESS + 1 {
             return 0;
         }
