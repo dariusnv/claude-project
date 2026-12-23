@@ -112,6 +112,7 @@ mod proven_guards;
 mod quad_slope;
 mod ranges;
 mod redo;
+mod rejoin;
 mod retype;
 mod table;
 #[cfg(test)]
@@ -698,11 +699,15 @@ impl Module {
             if self.fold_ranges() {
                 self.rounds(passes);
             }
-            // Ladders of tests that pick a constant ([`ladder`]).
+            // Ladders of tests that pick a constant ([`ladder`]), and branches a branch before them
+            // decides ([`rejoin`]).
             self.drop_dead_insts();
             if self.ladders() {
                 self.rounds(passes);
                 self.drop_dead_insts();
+            }
+            if self.rejoin() {
+                self.rounds(passes);
             }
         }
         // Waterfall loops, one pass each ([`waterfall`]); the rounds take what is left of them.
