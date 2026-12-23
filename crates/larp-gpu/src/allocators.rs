@@ -15,8 +15,8 @@
 //! list opened on it holds a [`Lease`] until its recording is done with:
 //! the list is opened again (its submission has finished by then), given
 //! back once its flight has landed, or dropped. When the frame has moved on
-//! and every lease is back, the allocator is reset and kept for the next
-//! thread that needs one. The lists the card may still run hold their
+//! and every lease is back, the allocator is reset for reuse unless a
+//! spike grew it past the list limit. The lists the card may still run hold their
 //! leases, and only those: that is what keeps an allocator from being reset
 //! under them, whichever thread recorded, submitted or landed them.
 //!
@@ -65,8 +65,8 @@ struct State {
     /// In a thread's allocators for the frame ([`Taken`]): lists may still
     /// be opened on it.
     taken: bool,
-    /// The last frame a list was opened on it, for the counts.
-    frame: u64,
+    /// Lists opened since the last reset, including those closed and returned.
+    lists: u32,
     /// The stock of the thread that took it last: where it goes once reset.
     home: Option<Weak<Home>>,
 }
@@ -175,7 +175,6 @@ fn free(pooled: Arc<Pooled>) {
         Ok(()) => return,
         Err(pooled) => pooled,
     };
-    reset(&pooled);
     park(pooled);
 }
 
@@ -246,9 +245,18 @@ fn hand_over(pooled: Arc<Pooled>) -> Result<(), Arc<Pooled>> {
 /// living thread's stock waits for. The taker resets it.
 fn take_back(kind: usize, home: Option<&Arc<Home>>) -> Option<Arc<Pooled>> {
     let mut due = due();
-    let whose = |p: &Arc<Pooled>| lock(p).home.as_ref().and_then(Weak::upgrade);
-    let own = home.and_then(|h| due.by_kind[kind].iter().position(|p| whose(p).is_some_and(|w| Arc::ptr_eq(&w, h))));
-    let at = own.or_else(|| due.by_kind[kind].iter().position(|p| whose(p).is_none()))?;
+    // Leave spike allocations for the retire thread to release.
+    let available = |want: Option<&Arc<Home>>| {
+        due.by_kind[kind].iter().position(|p| {
+            let state = lock(p);
+            state.lists <= SPIKE_LISTS && match (state.home.as_ref().and_then(Weak::upgrade), want) {
+                (Some(own), Some(want)) => Arc::ptr_eq(&own, want),
+                (None, None) => true,
+                _ => false,
+            }
+        })
+    };
+    let at = home.and_then(|h| available(Some(h))).or_else(|| available(None))?;
     due.by_kind[kind].remove(at)
 }
 
@@ -269,18 +277,28 @@ fn retire() {
                 }
             }
         };
-        reset(&next);
         park(next);
     }
 }
 
-/// Keeps a reset allocator for reuse: in the stock of the thread that took
+/// Reset retains the driver's peak allocation. Give back an allocator
+/// after an unusually large batch, once all its leases are back.
+const SPIKE_LISTS: u32 = 512;
+
+/// Resets and keeps an allocator for reuse: in the stock of the thread that took
 /// it last, if that thread lives and keeps fewer than [`KEEP`], else in
 /// [`FREE`] up to [`MAX_FREE_ALLOCATORS`] per kind, releasing older excess
 /// allocators back to D3D12.
 fn park(pooled: Arc<Pooled>) {
     let kind = pooled.kind;
-    let home = lock(&pooled).home.as_ref().and_then(Weak::upgrade);
+    let home = {
+        let state = lock(&pooled);
+        if state.lists > SPIKE_LISTS {
+            return;
+        }
+        state.home.as_ref().and_then(Weak::upgrade)
+    };
+    reset(&pooled);
     if let Some(home) = home {
         let mut stock = home.stock.lock().unwrap_or_else(|e| e.into_inner());
         if stock[kind].len() < KEEP {
@@ -352,13 +370,13 @@ fn open_with<T>(
                 taken.let_go();
                 taken.frame = frame;
             }
-            let found = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned();
+            let found = taken.by_kind[kind].iter().find(|p| claim(p)).cloned();
             match found {
                 Some(p) => Ok(p),
                 None => {
                     let home = taken.home.get_or_insert_with(Arc::default).clone();
                     let p = take(kind, Some(&home))?;
-                    claim(&p, frame);
+                    claim(&p);
                     taken.by_kind[kind].push(p.clone());
                     Ok(p)
                 }
@@ -367,7 +385,7 @@ fn open_with<T>(
         .unwrap_or_else(|_| {
             // The thread is ending: one allocator for this list alone.
             let p = take(kind, None)?;
-            claim(&p, frame);
+            claim(&p);
             Ok(p)
         })?;
     let lease = Lease { pooled, recording: Arc::new(AtomicBool::new(true)) };
@@ -376,16 +394,14 @@ fn open_with<T>(
 }
 
 /// Claims `pooled` for a list to record on, if none is recording on it.
-fn claim(pooled: &Pooled, frame: u64) -> bool {
+fn claim(pooled: &Pooled) -> bool {
     let mut state = lock(pooled);
     if state.recording {
         return false;
     }
     state.recording = true;
     state.leases += 1;
-    if state.frame != frame {
-        state.frame = frame;
-    }
+    state.lists += 1;
     true
 }
 
@@ -412,6 +428,7 @@ fn take(kind: usize, home: Option<&Arc<Home>>) -> windows::core::Result<Arc<Pool
     };
     {
         let mut state = lock(&pooled);
+        state.lists = 0;
         state.taken = home.is_some();
         state.home = home.map(Arc::downgrade);
     }
