@@ -9610,7 +9610,7 @@ impl HostList {
             let buffer = unsafe { windows::core::InterfaceRef::from_raw(std::ptr::NonNull::new_unchecked(raw as *mut std::ffi::c_void)) };
             return Some((buffer, offset));
         }
-        let (buffer, offset, _, to) = self.scratch_view(len as u64)?;
+        let (buffer, offset, to) = self.constants_scratch(len)?;
         let mut deferred = self.deferred();
         Self::fill_in(&mut deferred, to, src, len, true);
         deferred.table_fills.insert(key, (buffer.as_raw() as usize, offset));
@@ -9848,6 +9848,18 @@ impl HostList {
         let (place, gpu, data) = self.scratch_at(len, true)?;
         let (buffer, offset) = place?;
         Some((buffer, offset, gpu, data))
+    }
+
+    /// [`Self::scratch_view`] for the `len` bytes (not 0) of a constant
+    /// view: the buffer, the offset and the CPU's pointer. The title's views
+    /// hold whole 16s, and the console reads zeros past them; the host's
+    /// hold whole 256s, so the bytes between are zeros, not what an earlier
+    /// list left there.
+    pub(crate) fn constants_scratch(&self, len: usize) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, *mut u8)> {
+        let (buffer, offset, _, to) = self.scratch_view(len as u64)?;
+        // SAFETY: the place just lent is whole 256s, `len` and more.
+        unsafe { std::ptr::write_bytes(to.add(len), 0, len.next_multiple_of(256) - len) };
+        Some((buffer, offset, to))
     }
 
     /// [`Self::scratch`]; with `place`, also the buffer, lent as

@@ -1871,7 +1871,7 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
 /// the copy on the card is kept.
 fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants> {
     let (buffer, offset) = piece_bytes(address, size as usize, || {
-        let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
+        let (buffer, offset, to) = list.constants_scratch(size as usize)?;
         Some(((buffer, offset), to))
     })?;
     Some(Constants::At(lent(&buffer), offset, false))
