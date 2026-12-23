@@ -98,6 +98,7 @@ use std::hash::{Hash, Hasher};
 mod bitcode_passes;
 mod bounded_loops;
 mod clamped_loads;
+mod carried;
 mod contract;
 mod cube;
 mod counters;
@@ -112,6 +113,7 @@ mod lanes;
 mod low_bits;
 mod mesh_counts;
 mod finite;
+mod float_ranges;
 mod once;
 mod picks;
 mod proven_guards;
@@ -785,6 +787,10 @@ impl Module {
         if passes & FOLD != 0 && !self.blocks.is_empty() && self.drop_turn_fixes() {
             self.rounds(passes);
         }
+        // Medians with ordered limits ([`float_ranges`]).
+        if passes & FOLD != 0 && !self.blocks.is_empty() && self.fold_float_ranges() {
+            self.rounds(passes);
+        }
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 && passes & FOLD != 0 {
             self.add_zero_to_legacy_muls();
             if crate::emit::tmp_off() & 8 == 0 {
@@ -846,6 +852,7 @@ impl Module {
                     changed |= self.merge_linear_blocks();
                     changed |= self.narrow_guarded_selects();
                     changed |= self.fold_uniform_wave_reads();
+                    changed |= self.fold_carried_conditions();
                 }
                 if !changed {
                     break;

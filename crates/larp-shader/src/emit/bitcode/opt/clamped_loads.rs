@@ -43,8 +43,9 @@ impl Module {
         let V::Inst(i) = held else { return None };
         let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
         let (at, room) = self.umin_args(*f, args)?;
-        let (most, less) = bin(room, Bin::Sub)?;
-        if less != shift || self.int_k(most).is_none() {
+        // (A constant one, for a shift of a few bytes, is past every host view too.)
+        let far = |v: V| self.int_k(v).is_some_and(|(_, k)| k as u32 >= RAW_MOST - 128);
+        if !far(room) && !bin(room, Bin::Sub).is_some_and(|(most, less)| less == shift && far(most)) {
             return None;
         }
         let (base, delta) = self.decompose_raw_offset(at);

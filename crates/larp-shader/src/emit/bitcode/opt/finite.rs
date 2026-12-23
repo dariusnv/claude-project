@@ -387,6 +387,7 @@ impl Module {
         }
         let bounds = self.exp_bounds();
         let usual = self.usual_bounds();
+        let ranges = self.float_ranges();
         let seen = self.zero_signs_seen();
 
         // What an infinite constant goes into: those guards stay. (NaN bits, all of them -1, are a
@@ -466,6 +467,7 @@ impl Module {
                 self.blocks[b].body.push(i);
                 let (low, high) = match needs[i as usize] {
                     0 => (None, false),
+                    _ if self.within_bound(i, &ranges) => (None, false),
                     need => self.limits_of(i, need),
                 };
                 if low.is_none() && !high {
