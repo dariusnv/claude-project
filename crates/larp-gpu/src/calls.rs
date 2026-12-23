@@ -17,7 +17,8 @@
 //! thread asks. Sections are open only under the submission lock; a call
 //! made under that lock is therefore behind every call lined before it
 //! and ahead of every one lined after. What must see the queues as they
-//! are (a present, tile mappings) drains the line first ([`drain`]).
+//! are (a present) drains the line first ([`drain`]). Tile mappings are
+//! lined up as the other calls are ([`tiles`]).
 //!
 //! Lists of the layer's own that a submission sends ahead of its lists (its
 //! texture uploads, the readback objects' bytes) need no call of their
@@ -139,10 +140,12 @@ enum Call {
     Lists { on: ID3D12CommandQueue, lists: Vec<Option<ID3D12CommandList>> },
     Signal { on: ID3D12CommandQueue, fence: ID3D12Fence, value: u64, failed: &'static str },
     Wait { on: ID3D12CommandQueue, fence: ID3D12Fence, value: u64, failed: &'static str },
+    Tiles { on: ID3D12CommandQueue, map: Box<dyn FnOnce(&ID3D12CommandQueue)> },
 }
 
 // SAFETY: queues, fences and lists are free-threaded objects of the device;
-// the lists are closed and only handed to a queue.
+// the lists are closed and only handed to a queue; a tile mapping holds
+// resources and heaps, free-threaded too, and plain values ([`tiles`]).
 unsafe impl Send for Call {}
 
 impl Call {
@@ -163,6 +166,7 @@ impl Call {
                     crate::host::fail(format_args!("{failed} ({e})"));
                 }
             }
+            Call::Tiles { on, map } => map(&on),
         }
     }
 }
@@ -437,6 +441,22 @@ pub(crate) unsafe fn wait(
     settle();
     // SAFETY: the caller's.
     unsafe { wait_now(on, fence, value) }
+}
+
+/// `map`, which updates tile mappings on the queue it is given, in its turn
+/// on `on`, behind the lists this thread holds.
+///
+/// # Safety
+/// `map` may run on another thread: it holds what it names, nothing but
+/// objects of the device and plain values.
+pub(crate) unsafe fn tiles(on: &ID3D12CommandQueue, map: impl FnOnce(&ID3D12CommandQueue) + 'static) {
+    flush();
+    if lining() {
+        LINE.put(Call::Tiles { on: on.clone(), map: Box::new(map) });
+    } else {
+        settle();
+        map(on);
+    }
 }
 
 fn started() {

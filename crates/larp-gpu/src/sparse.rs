@@ -1,5 +1,6 @@
-//! Buffers whose card memory follows their use: the blocks of ray tracing's structure memory
-//! (`crate::rt`), named by addresses that must not change but used in a part of their size.
+//! Buffers whose card memory follows their use: the blocks of ray tracing's structure memory and
+//! its positions' pool (`crate::rt`), named by addresses that must not change but used in a part
+//! of their size.
 //!
 //! A [`Sparse`] is a D3D12 reserved buffer (`CreateReservedResource`): its address range is its
 //! whole size, and card memory is mapped into it chunk by chunk, a chunk a whole number of
@@ -19,9 +20,9 @@
 //! the call, so that a want of heap memory is known where the work can still be refused. The
 //! span's drop counts the users down. A chunk is unmapped (no memory), taken (its piece, the
 //! mapping not yet on a queue) or mapped. A taken chunk whose users go to none gives its piece
-//! back at once: nothing on a queue maps it. A mapped chunk with no user for [`IDLE_US`] is
-//! unmapped: a structure freed and another built in its place a frame later costs no queue
-//! operation.
+//! back at once: nothing on a queue maps it. A mapped chunk with no user for its buffer's
+//! idle time ([`Sparse::new`]) is unmapped: a structure freed and another built in its place a
+//! frame later costs no queue operation.
 //!
 //! Acceleration structures (the ray-tracing specification, "Acceleration structure memory
 //! restrictions"): "if a tile is ever mapped into an ASB and a non-ASB simultaneously ... this
@@ -44,15 +45,15 @@
 //!
 //! Nothing here is written from the copy queue, which nothing above orders against the graphics
 //! queue: the buffers of streamed geometry's pieces (`crate::pieces`), which are, are committed
-//! whole, as the positions' pool is.
+//! whole.
 //!
 //! Lock order: [`SPARSE`] is taken under any of `crate::rt`'s locks (a span dropped with a
-//! structure's record, what a top level holds or what a heap slot shows, under the lock of
-//! what held it), never before one. Heap pieces are taken and given back outside
+//! structure's record, a range of the positions' pool, what a top level holds or what a heap
+//! slot shows, under the lock of what held it), never before one. Heap pieces are taken and given back outside
 //! the registry lock. The submission lock is held around
 //! [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -61,9 +62,6 @@ use windows::core::Interface;
 
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
-
-/// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
-const IDLE_US: u64 = 2_000_000;
 
 /// A reserved buffer, mapped where it is used. Its memory is let go when the last holder drops
 /// it: the owner and every [`Span`] of it.
@@ -88,32 +86,33 @@ pub(crate) struct Span {
     last: u32,
 }
 
-/// A chunk with memory: its users, its piece, whether its mapping was sent, and since when it
-/// has had no user (the time its last user went, in [`crate::host::now_us`]'s microseconds).
+/// A chunk with memory: its users, its piece, whether its mapping was sent, and, mapped with no
+/// user, when it is to be unmapped (in [`crate::host::now_us`]'s microseconds).
 struct Chunk {
     users: u32,
     tiles: crate::heaps::Tiles,
     mapped: bool,
-    idle_at: Option<u64>,
+    idle_until: Option<u64>,
 }
 
 /// A buffer alive, by its id: its chunks with memory, by index. `dead`: its owner and spans are
-/// gone; its mapped chunks are mapped to NULL at the next [`send`], then it goes.
+/// gone; its mapped chunks are mapped to NULL at the next [`send`], then it goes. `idle_us`: how
+/// long a mapped chunk of it stands with no user.
 struct Entry {
     resource: ID3D12Resource,
     chunk: u64,
+    idle_us: u64,
     chunks: BTreeMap<u32, Chunk>,
     dead: bool,
 }
 
 /// The buffers alive and the work for the next [`send`]: chunks taken (to be mapped), chunks
-/// whose last user went (by that time, oldest first; one used again since is passed over), and
-/// buffers ended with chunks mapped.
+/// with no user (by when they are to be unmapped), and buffers ended with chunks mapped.
 struct Registry {
     buffers: BTreeMap<u64, Entry>,
     next: u64,
     to_map: BTreeSet<(u64, u32)>,
-    idle: VecDeque<(u64, u64, u32)>,
+    idle: BTreeSet<(u64, u64, u32)>,
     dead: Vec<u64>,
 }
 
@@ -121,15 +120,15 @@ struct Registry {
 unsafe impl Send for Registry {}
 
 static SPARSE: Mutex<Registry> =
-    Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: VecDeque::new(), dead: Vec::new() });
+    Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: BTreeSet::new(), dead: Vec::new() });
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// When [`send`] has work, in [`crate::host::now_us`]'s microseconds: 0 while a chunk is taken
-/// or a buffer ended (work now), else when the oldest idle chunk has stood [`IDLE_US`], `u64::MAX`
-/// with none. Stored under [`SPARSE`]'s lock, read without it.
+/// or a buffer ended (work now), else no later than the first idle chunk is to be unmapped,
+/// `u64::MAX` with none. Stored under [`SPARSE`]'s lock, read without it.
 static NEXT_SEND_US: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Round a non-empty byte width up to whole chunks without overflowing.
@@ -160,9 +159,9 @@ fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> 
 
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
-    /// unordered access, nothing mapped. `None` where it cannot be made: the caller makes the
-    /// buffer whole.
-    pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES) -> Option<Arc<Sparse>> {
+    /// unordered access, nothing mapped; a mapped chunk is unmapped once it has had no user for
+    /// `idle_us` microseconds. `None` where it cannot be made: the caller makes the buffer whole.
+    pub(crate) fn new(size: u64, chunk: u64, idle_us: u64, state: D3D12_RESOURCE_STATES) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
         if chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
@@ -182,7 +181,7 @@ impl Sparse {
             r.next += 1;
             r.buffers.insert(
                 id,
-                Entry { resource: resource.clone(), chunk, chunks: BTreeMap::new(), dead: false },
+                Entry { resource: resource.clone(), chunk, idle_us, chunks: BTreeMap::new(), dead: false },
             );
             id
         };
@@ -229,15 +228,17 @@ impl Sparse {
                 taken.push(tiles);
             }
         };
-        let Registry { buffers, to_map, .. } = &mut *r;
+        let Registry { buffers, to_map, idle, .. } = &mut *r;
         let entry = buffers.get_mut(&self.id)?;
         for c in first..=last {
             if let Some(k) = entry.chunks.get_mut(&c) {
                 k.users += 1;
-                k.idle_at = None;
+                if let Some(until) = k.idle_until.take() {
+                    idle.remove(&(until, self.id, c));
+                }
             } else {
                 let tiles = taken.pop().unwrap();
-                entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+                entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_until: None });
                 to_map.insert((self.id, c));
             }
         }
@@ -312,13 +313,10 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32, freed: &mut Vec<cra
             continue;
         }
         if k.mapped {
-            let now = *now.get_or_insert_with(crate::host::now_us);
-            k.idle_at = Some(now);
-            idle.push_back((now, id, c));
-            // The queue is in time order: only its first chunk sets the time.
-            if idle.len() == 1 {
-                NEXT_SEND_US.fetch_min(now.saturating_add(IDLE_US), Ordering::Release);
-            }
+            let until = *now.get_or_insert_with(crate::host::now_us) + entry.idle_us;
+            k.idle_until = Some(until);
+            idle.insert((until, id, c));
+            NEXT_SEND_US.fetch_min(until, Ordering::Release);
         } else {
             freed.push(o.remove().tiles);
             to_map.remove(&(id, c));
@@ -337,7 +335,7 @@ struct Op {
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
-/// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
+/// its buffer's time, and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     let due = NEXT_SEND_US.load(Ordering::Acquire);
@@ -374,19 +372,19 @@ pub(crate) fn send(host: &crate::host::Host) {
         // dead-buffer disposals stay unbounded, and `NEXT_SEND_US` below keeps
         // any remaining due idle chunks scheduled for the next submission.
         let mut notices = 0usize;
-        while let Some(&(at, id, c)) = idle.front() {
+        while let Some(&(until, id, c)) = idle.first() {
             if notices >= 512 || unmaps.len() >= 64 {
                 break;
             }
             notices += 1;
-            if at.saturating_add(IDLE_US) > now {
+            if until > now {
                 break;
             }
-            idle.pop_front();
+            idle.pop_first();
             let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
             let k = match e.chunks.entry(c) {
                 std::collections::btree_map::Entry::Occupied(o)
-                    if o.get().mapped && o.get().users == 0 && o.get().idle_at == Some(at) =>
+                    if o.get().mapped && o.get().users == 0 && o.get().idle_until == Some(until) =>
                 {
                     o.remove()
                 }
@@ -408,15 +406,15 @@ pub(crate) fn send(host: &crate::host::Host) {
         let next = if !to_map.is_empty() || !dead.is_empty() {
             0
         } else {
-            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US))
+            idle.first().map_or(u64::MAX, |&(until, _, _)| until)
         };
         NEXT_SEND_US.store(next, Ordering::Release);
     }
     if !unmaps.is_empty() {
-        host.tiles_send(true, |queue| update(queue, &mut unmaps));
+        host.tiles_send(true, |queue| update(queue, unmaps));
     }
     if !maps.is_empty() {
-        host.tiles_send(false, |queue| update(queue, &mut maps));
+        host.tiles_send(false, |queue| update(queue, maps));
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {
@@ -424,9 +422,15 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
 }
 
-/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer). Ops whose
+/// `ops` on `queue`, in their turn among its calls ([`crate::calls::tiles`]).
+fn update(queue: &ID3D12CommandQueue, ops: Vec<Op>) {
+    // SAFETY: the ops hold their buffers and heaps, and hold nothing else but numbers.
+    unsafe { crate::calls::tiles(queue, move |queue| update_now(queue, ops)) }
+}
+
+/// `ops` on `queue`, now: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer). Ops whose
 /// tiles follow on in the buffer and, mapped, in the heap are one range.
-fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
+fn update_now(queue: &ID3D12CommandQueue, mut ops: Vec<Op>) {
     let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
     // By tile within a group: no tile is in two ops, so their order is free.
     ops.sort_by_key(|o| (key(o), o.tile));
@@ -463,9 +467,6 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
         unsafe {
-            // (A call to the queue that does not go through `crate::calls`:
-            // behind every call lined up before it.)
-            crate::calls::drain();
             queue.UpdateTileMappings(
                 &group[0].resource,
                 n,

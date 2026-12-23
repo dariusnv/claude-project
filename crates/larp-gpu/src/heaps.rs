@@ -30,7 +30,7 @@
 //!
 //! A piece may also be taken with no buffer in it ([`Tiles`]): the memory
 //! that tiles of a reserved buffer are mapped to, ray tracing's structure
-//! memory (`crate::sparse`), whose takers write every byte before it is
+//! memory and positions' pool (`crate::sparse`), whose takers write every byte before it is
 //! read too.
 //!
 //! **Heaps go back.** A piece is taken from the fullest heap that has room
