@@ -53,6 +53,7 @@ pub(crate) struct Code {
 
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
+const GI_ULTRA_PROBES: &[Code] = include!("by_hash/gi_ultra_probes.rs");
 
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
@@ -134,15 +135,20 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     // (the code's FNV only where a rule has its length)
     let (len, mut fnv) = (code.len(), None);
     CODE.iter()
+        .chain(GI_ULTRA_PROBES)
         .filter(move |r| r.len == len && r.fnv == *fnv.get_or_insert_with(|| code_key(code)))
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program.
-pub(crate) fn replace_code(code: &mut [u8]) {
+pub(crate) fn replace_code(code: &mut Vec<u8>) {
     let rules: Vec<&Code> = code_rules(code).collect();
     let vignette = vignette_guard(code);
     let dof = dof_clamps(code);
     for rule in rules {
+        // The probe programs jump to extra instructions at the original end.
+        if rule.from == rule.len {
+            code.resize(rule.to, 0);
+        }
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
             code[at..at + 4].copy_from_slice(&word.to_le_bytes());
