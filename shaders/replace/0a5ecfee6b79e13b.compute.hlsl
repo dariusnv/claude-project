@@ -95,7 +95,9 @@ bool tile_all_equal_f32(uint wave_id, bool lane_active, float val, inout uint pp
 {
     uint s = pp;
     pp ^= 1u;
-    if (WaveIsFirstLane())
+    // (one writer a wave: the first of the active lanes below may be another lane than this one)
+    bool none = !WaveActiveAnyTrue(lane_active);
+    if (none && WaveIsFirstLane())
     {
         g_red[s][wave_id]    = 0u;
         g_eq_val[s][wave_id] = 0u;
