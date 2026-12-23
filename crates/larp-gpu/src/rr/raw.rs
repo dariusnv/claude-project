@@ -279,6 +279,62 @@ fn constants(list: &HostList, view: View, required: u32) -> Option<Buffer> {
     offset.is_multiple_of(4).then_some(Buffer { resource, offset, len: required })
 }
 
+const RED: &str = "
+cbuffer Constants : register(b0) { uint2 size; };
+Texture2D<float4> source : register(t0);
+RWTexture2D<float> red : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (all(id.xy < size)) red[id.xy] = source[id.xy].r;
+}
+";
+
+fn red() -> Option<&'static Pass> {
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    PASS.get_or_init(|| make_pass(RED, 2, 1, 1).ok()).as_ref()
+}
+
+/// Makes the pipeline of [`red_into`], on the thread of `crate::ahead`.
+pub(crate) fn warm() {
+    let _ = red();
+}
+
+/// Writes the red of the top-left `size` of the title's texture `copy` into `to`, an R16_FLOAT
+/// texture of ours resting in the common layout, on `list`; both are kept by it. Some where that
+/// bound the pass's pipeline.
+pub(crate) fn red_into(list: &HostList, copy: &Arc<HostTexture>, to: &ID3D12Resource, size: [u32; 2]) -> Option<()> {
+    let pass = red()?;
+    let device = &crate::host::host()?.device;
+    let mut moves = Moves::<2>::new();
+    moves.add(list, copy, ACCESS_SHADER_RESOURCE)?;
+    moves.transition(to, barriers::LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS)?;
+    let slot = pass.next.fetch_add(1, Relaxed) % RING * 2;
+    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
+    let _pass = list.pass_own(crate::gpuprof::RECONSTRUCTION);
+    list.keep(&copy.texture);
+    list.keep(to);
+    // SAFETY: an open host list; live textures kept by it, viewed in the pass's own ring.
+    unsafe {
+        device.CreateShaderResourceView(&copy.texture, Some(&plain(copy.texture.GetDesc().Format)), cpu(0));
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: HIT_FORMAT,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        device.CreateUnorderedAccessView(to, None::<&ID3D12Resource>, Some(&uav), cpu(1));
+        let l = list.list();
+        moves.enter(&l);
+        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetPipelineState(&pass.pipeline);
+        l.SetComputeRoot32BitConstants(0, 2, size.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
+        l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+        moves.leave(&l);
+    }
+    Some(())
+}
+
 /// Both passes write over the title's resolve on its own list. Finish all
 /// checks before issuing a barrier or changing the pipeline.
 fn record(

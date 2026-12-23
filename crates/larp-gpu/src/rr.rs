@@ -499,7 +499,7 @@ fn transparency_snapshot(list: &HostList, color: This, depth: This) {
     let to = {
         let mut before = held(&BEFORE);
         if before.as_ref().is_none_or(|b| b.size != size) {
-            let Some(textures) = crate::rrhit::textures(size, DXGI_FORMAT_R16G16B16A16_FLOAT) else { return };
+            let Some(textures) = crate::rrhit::textures(size, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE) else { return };
             if let Some(old) = before.replace(Before { size, textures, taken: [(0, 0, 0); crate::rrhit::RING], next: 0 }) {
                 crate::host::retire(old.textures);
             }
@@ -1046,7 +1046,7 @@ fn record(
             host.device.CreateShaderResourceView(&source.texture, Some(read), cpu(i as u32));
         }
         // (A view of nothing where there is none: its loads read zero, and its flag says not to.)
-        host.device.CreateShaderResourceView(hit.as_ref().map(|h| &h.texture), Some(&plain(GUIDE_FORMAT)), cpu(3));
+        host.device.CreateShaderResourceView(hit.as_ref().map(|h| &h.texture), Some(&plain(HIT_FORMAT)), cpu(3));
         host.device.CreateShaderResourceView(
             depth.map(|(texture, _)| texture),
             Some(&plain(depth.map_or(DXGI_FORMAT_R32_FLOAT, |(_, format)| format))),

@@ -6548,11 +6548,9 @@ impl State {
 
     /// The title's resolve precedes any replacement on the same list.
     fn reflection_result(&mut self, list: &HostList, program: crate::rr::raw::Program) {
-        if program == crate::rr::raw::Program::Opaque {
-            self.capture_hit_distance(list, true);
-        }
+        let captured = program == crate::rr::raw::Program::Opaque && self.capture_hit_distance(list, true).is_some();
         let recorded = self.compute_views().and_then(|view| program.resolved(list, &view)).is_some();
-        if recorded {
+        if captured || recorded {
             self.after_foreign(list);
         }
     }
@@ -6574,12 +6572,11 @@ impl State {
 
     /// Captures what the reflections' resolve has of their hit distance (`crate::rrhit`), while
     /// Ray Reconstruction answers; `mirror`: the program that resolves them at the render size.
-    fn capture_hit_distance(&self, list: &HostList, mirror: bool) {
-        if let Some(render) = crate::rr::answering()
-            && let Some((source, said, camera)) = self.resolve_hit_distance(mirror)
-        {
-            crate::rrhit::capture(list, source, said, camera, render, mirror);
-        }
+    /// Some where `list` is left with a pipeline of ours ([`Self::after_foreign`]).
+    fn capture_hit_distance(&self, list: &HostList, mirror: bool) -> Option<()> {
+        let render = crate::rr::answering()?;
+        let (source, said, camera) = self.resolve_hit_distance(mirror)?;
+        crate::rrhit::capture(list, source, said, camera, render, mirror)
     }
 
     /// The hit-distance texture the reflections' temporal resolve is bound (`crate::rrhit`),
@@ -6799,13 +6796,6 @@ impl State {
         if !ran {
             return Err("the bind or the draw's buffers failed");
         }
-        // The reflections' temporal resolve while Ray Reconstruction answers: its hit distance
-        // is captured here, where the title still has it (`crate::rrhit`).
-        if kind == DISPATCH
-            && matches!(p.reflection, Some(crate::rr::raw::Program::Distance))
-        {
-            self.capture_hit_distance(list, false);
-        }
         // (An open list with everything set; the scratch buffer and host
         // copies are kept alive by the list, and the signature is cached.)
         if let Some(((param, dword), signature)) = parts {
@@ -6818,6 +6808,14 @@ impl State {
             self.sent.forget(true, param);
         } else {
             list.execute_indirect(signature, max, bounded, at, counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))));
+        }
+        // The reflections' temporal resolve while Ray Reconstruction answers: its hit distance
+        // is captured here, where the title still has it (`crate::rrhit`).
+        if kind == DISPATCH
+            && matches!(p.reflection, Some(crate::rr::raw::Program::Distance))
+            && self.capture_hit_distance(list, false).is_some()
+        {
+            self.after_foreign(list);
         }
         if let Some(program) = p.reflection.filter(|p| p.follows()) && count.is_none() && max != 0 {
             self.reflection_result(list, program);

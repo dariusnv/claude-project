@@ -7,8 +7,9 @@
 //! into its second root table is an RGBA16F texture whose reflection region holds the signed
 //! world-space hit distance in red, written by the spatial filter and written over later in the
 //! frame. At half resolution the region is the top-left quarter. At full resolution it is the whole
-//! texture. [`capture`] reads the reflections' size from the resolve's constant buffer, copies
-//! that region into one of a ring of textures of ours and stamps it with the frame; the guides'
+//! texture. [`capture`] reads the reflections' size from the resolve's constant buffer, writes
+//! that region's red into one of a ring of R16_FLOAT textures of ours (each value as it is, its
+//! sign with it) and stamps it with the frame; the guides'
 //! pass (`crate::rr`) takes the one of its own frame ([`newest`]) and none else, so a resolve
 //! that did not run or a capture that failed leaves no stale guide.
 //!
@@ -212,8 +213,8 @@ fn region(source: [u32; 2], said: Option<[f32; 2]>, render: [u32; 2]) -> Option<
     (!render.contains(&0) && source[0] <= render[0].div_ceil(2) && source[1] <= render[1].div_ceil(2)).then_some(source)
 }
 
-/// A ring of textures of ours of `size` and `format`, resting in the common layout.
-pub(crate) fn textures(size: [u32; 2], format: DXGI_FORMAT) -> Option<[ID3D12Resource; RING]> {
+/// A ring of textures of ours of `size`, `format` and `flags`, resting in the common layout.
+pub(crate) fn textures(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> Option<[ID3D12Resource; RING]> {
     let host = crate::host::host()?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -223,6 +224,7 @@ pub(crate) fn textures(size: [u32; 2], format: DXGI_FORMAT) -> Option<[ID3D12Res
         MipLevels: 1,
         Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: flags,
         ..Default::default()
     };
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -236,16 +238,23 @@ pub(crate) fn textures(size: [u32; 2], format: DXGI_FORMAT) -> Option<[ID3D12Res
     Some([make()?, make()?, make()?, make()?])
 }
 
-/// At the resolve's dispatch on `list`: copies the reflections' region of its hit-distance
-/// texture `source` (the title's; `said` its constant buffer's size; `mirror`:
-/// [`Capture::mirror`]) into the ring's next texture, for `render`, the size the title renders at.
-pub(crate) fn capture(list: &HostList, source: This, said: Option<[f32; 2]>, camera: Option<Camera>, render: [u32; 2], mirror: bool) {
-    let Some(copy) = crate::resource::host_copy(source) else { return };
+/// After the resolve's dispatch on `list`, which only reads it: the red of the reflections'
+/// region of its hit-distance texture `source` (the title's; `said` its constant buffer's size;
+/// `mirror`: [`Capture::mirror`]) goes into the ring's next texture, for `render`, the size the
+/// title renders at. Some where that bound a pipeline of ours on `list`.
+pub(crate) fn capture(
+    list: &HostList,
+    source: This,
+    said: Option<[f32; 2]>,
+    camera: Option<Camera>,
+    render: [u32; 2],
+    mirror: bool,
+) -> Option<()> {
+    let copy = crate::resource::host_copy(source)?;
     // (A texture of the layer's own is none of the title's reflections.)
     if copy.rest().is_some() {
-        return;
+        return None;
     }
-    let Some(layout) = list.first_layout_now(&copy).filter(|&l| l != crate::barriers::LAYOUT_UNDEFINED) else { return };
     // SAFETY: a live texture's description.
     let desc = unsafe { copy.texture.GetDesc() };
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -253,31 +262,33 @@ pub(crate) fn capture(list: &HostList, source: This, said: Option<[f32; 2]>, cam
         || desc.DepthOrArraySize != 1
         || desc.SampleDesc.Count != 1
         || desc.Width > u64::from(u32::MAX)
+        || desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
     {
-        return;
+        return None;
     }
-    let Some(size) = region([desc.Width as u32, desc.Height], said, render) else { return };
+    let size = region([desc.Width as u32, desc.Height], said, render)?;
     let frame = crate::frame::current();
     let (to, at) = {
         let mut ring = ring();
         if ring.as_ref().is_none_or(|r| r.size != size) {
-            let Some(textures) = textures(size, DXGI_FORMAT_R16G16B16A16_FLOAT) else { return };
+            let textures = textures(size, DXGI_FORMAT_R16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)?;
             if let Some(old) = ring.replace(Ring { size, textures, next: 0, newest: None }) {
                 crate::host::retire(old.textures);
             }
         }
-        let Some(r) = ring.as_mut() else { return };
+        let r = ring.as_mut()?;
         let at = r.next;
         r.next = (at + 1) % RING;
         // (Not the newest while it is written: set again below.)
         r.newest = None;
         (r.textures[at].clone(), at)
     };
-    copy_into(list, copy, layout, &to, size);
+    crate::rr::raw::red_into(list, &copy, &to, size)?;
     if let Some(r) = ring().as_mut().filter(|r| r.size == size) {
         r.newest = Some((at, frame, camera, mirror));
         EVER.store(true, Relaxed);
     }
+    Some(())
 }
 
 /// Copies the top-left `size` of the title's texture `copy`, in `layout` where `list` stands,

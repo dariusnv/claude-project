@@ -199,11 +199,13 @@ fn run() {
         let asked: [u64; N] = std::array::from_fn(|i| PENDING[i].load(Acquire));
         let i = match next_job(&asked, URGENT.load(Acquire), &later_until, now, now_ms()) {
             Pick::Run(i) => i,
-            // Idle the first time: the pipeline of the dispatch split, made
-            // before a recording thread needs it.
+            // Idle the first time: the pipelines of the dispatch split and of
+            // the reflections' hit distance, made before a recording thread
+            // needs them.
             _ if !warmed => {
                 warmed = true;
                 let _ = catch_unwind(crate::indirect::warm);
+                let _ = catch_unwind(crate::rr::raw::warm);
                 continue;
             }
             Pick::SleepUntil(t) => {
