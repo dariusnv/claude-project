@@ -35,6 +35,15 @@
 //!     host heaps keep the title's order for the title's own slots. A
 //!     computed view index is clamped to [`VIEW_TITLE_LIMIT`], the null
 //!     slot that ends the title's slots in the host heap.
+//!   - Views at entries fixed in the code are bound without that way through memory and the
+//!     heap where the program qualifies ([`Direct`]). A table's list as the constant buffer
+//!     `b<root parameter>, space 3`, entry n in dword n ([`HostShader::flat_tables`]). The
+//!     constants read most, by address, as `b<n>, space 2`: the user data has the rows of 16
+//!     bytes from the address bound to the constants ([`HostShader::promo_cbvs`],
+//!     [`USER_PROMO_DELTAS`]). The views of a long program with many of them in one
+//!     descriptor table, `t<n>` then `u<n>, space 4` ([`HostShader::static_views`]). The
+//!     bytes a raw view begins early by, in the user data ([`HostShader::view_shifts`],
+//!     [`USER_VIEW_SHIFTS`]).
 //! * **Immediate samplers** as static samplers `s<n>, space 0`, `n` the
 //!   position in [`HostShader::samplers`] (the console sampler words) and
 //!   [`HostShader::static_samplers`] (the same decoded into a D3D12 static
@@ -126,6 +135,7 @@ pub use shader::{
     LAYER_CONSTANTS_REGISTER, LAYER_CONSTANTS_SPACE, LAYER_CONSTANTS_BYTES,
     BYTES_IN_HEAP, BYTES_PLACE, CONSTANT_WINDOW, CONSTANT_WINDOWS, CONSTANTS_IN_HEAP, CONSTANTS_REACH, SINGLE_SLOTS, constant_window_slot, null_constants_slot, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+    FLAT_TABLE_MAX_ENTRIES, FLAT_TABLE_SPACE, PROMO_CBV_SPACE, PromoCbv, STATIC_VIEW_SPACE, StaticView, USER_PROMO_DELTAS, USER_VIEW_SHIFTS,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_HEAP_LIMIT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_TITLE_LIMIT, heap_view_slot,
     NULL_BUFFERS, NULL_BUFFERS_PAST_HEAP_VIEW, NullBuffer, NullChannels, null_buffer_slot,
 };
@@ -183,6 +193,19 @@ pub struct HostShader {
     /// Root UAVs (raw buffers) the shader reads or writes: `u<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_uavs: Vec<u8>,
+    /// View tables whose lists ([`SLOT_TABLES`]) the shader reads as constant buffers: root
+    /// parameter and the number of entries it reads up to, each list bound as `b<parameter>`
+    /// in [`FLAT_TABLE_SPACE`]. A shader that reads no list otherwise has no
+    /// [`SLOT_TABLES`] among its root SRVs.
+    pub flat_tables: Vec<(u8, u32)>,
+    /// Tables' constant views the host binds by address, by register.
+    pub promo_cbvs: Vec<PromoCbv>,
+    /// Tables' views the host copies into a descriptor table for the shader: the shader
+    /// resource views by register, then the unordered access views.
+    pub static_views: Vec<StaticView>,
+    /// The table entries (root parameter, entry) whose views' shifts the shader takes from the
+    /// [`USER_VIEW_SHIFTS`] dwords, in their order there.
+    pub view_shifts: Vec<(u8, u32)>,
     /// Table descriptors (root parameter, dword in the table), in order,
     /// whose buffer the shader moves sixteen bits a channel through as
     /// unsigned integers, through an unsigned handle: every access through
@@ -286,6 +309,25 @@ pub fn with_fp16_exports<R>(mask: u8, f: impl FnOnce() -> R) -> R {
     lower::with_fp16_exports(mask, f)
 }
 
+/// What a translation may have the host bind for it beside the lists of its view tables and
+/// the view heap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Direct {
+    /// Everything: lists as constant buffers, constant views by address, views in a
+    /// descriptor table, shifts in the user data.
+    All,
+    /// All but constant views by address.
+    NoConstants,
+    /// Nothing: the interface the replacement shaders are written for.
+    None,
+}
+
+/// Runs `f` (a [`translate`] or [`translate_quad_masked`]) with programs translated to bind
+/// what `direct` allows; [`Direct::All`] outside.
+pub fn with_direct<R>(direct: Direct, f: impl FnOnce() -> R) -> R {
+    lower::direct::with_direct(direct, f)
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels
@@ -321,6 +363,10 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
+        flat_tables: Vec::new(),
+        promo_cbvs: Vec::new(),
+        static_views: Vec::new(),
+        view_shifts: Vec::new(),
         half_views: Vec::new(),
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
@@ -438,11 +484,18 @@ fn same_bindings(a: &HostShader, b: &HostShader) -> bool {
             root_cbvs,
             root_srvs,
             root_uavs,
+            flat_tables,
+            promo_cbvs,
+            static_views,
+            view_shifts,
             half_views,
             constant_reads,
             slot_views,
         } = s;
-        (stage, user_data, samplers, static_samplers, root_cbvs, root_srvs, root_uavs, half_views, constant_reads, slot_views)
+        (
+            (stage, user_data, samplers, static_samplers, root_cbvs, root_srvs, root_uavs),
+            (flat_tables, promo_cbvs, static_views, view_shifts, half_views, constant_reads, slot_views),
+        )
     }
     rest(a) == rest(b)
 }
@@ -1206,6 +1259,10 @@ fn emit_program_as(
         root_cbvs: Vec::new(),
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
+        flat_tables: l.flat_tables,
+        promo_cbvs: l.promo_cbvs,
+        static_views: l.static_views,
+        view_shifts: l.view_shifts,
         half_views: l.half_views,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,

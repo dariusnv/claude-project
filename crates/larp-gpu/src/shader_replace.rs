@@ -233,6 +233,13 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     files().get(&(hash, stage))
 }
 
+/// Whether the folder has a file for program `hash` of `stage`. Such a program is translated
+/// to read everything through the view heap (`larp_shader::emit::Direct::None`): the files
+/// are written against that interface, and the root signature is made from the translation's.
+pub(crate) fn replaces(hash: &str, stage: &str) -> bool {
+    entry(hash, stage).is_some()
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     entry(hash, stage)
@@ -791,6 +798,10 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         half_views: Vec::new(),
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        flat_tables: Vec::new(),
+        promo_cbvs: Vec::new(),
+        static_views: Vec::new(),
+        view_shifts: Vec::new(),
     };
     for p in &native.layout {
         match p.root {

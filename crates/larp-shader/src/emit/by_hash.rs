@@ -564,6 +564,23 @@ pub(super) struct UnbiasedSamples {
     pub widths: [u32; 2],
 }
 
+/// Programs whose views of tables go into a descriptor table of their own
+/// (`lower::direct::select_static_views`) otherwise than the count of them says.
+const STATIC_VIEWS: &[(u64, StaticViews)] = include!("by_hash/static_views.rs");
+
+/// See [`STATIC_VIEWS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StaticViews {
+    /// The shader resource views the program uses most, this many, where all of them are more
+    /// than such a table holds, or a pixel program has more inputs than one with such a table
+    /// may.
+    Most(u8),
+    /// Every view, though they are few.
+    Few,
+    /// The shader resource views the program uses most, this many, though they are few.
+    FewSrvs(u8),
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -597,6 +614,8 @@ pub(super) struct Lowering {
     pub cube_array_sample: Option<usize>,
     /// [`UNBIASED_SAMPLES`].
     pub unbiased_samples: Option<UnbiasedSamples>,
+    /// [`STATIC_VIEWS`].
+    pub static_views: Option<StaticViews>,
 }
 
 const SHADOW_TILE_LIST: &[u64] = include!("by_hash/shadow_tile_list.rs");
@@ -623,6 +642,7 @@ fn lowering_of(h: u64) -> Lowering {
         folded_limits: FOLDED_LIMITS.contains(&h),
         cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h).map(|e| e.1),
         unbiased_samples: UNBIASED_SAMPLES.iter().find(|e| e.0 == h).map(|e| e.1),
+        static_views: STATIC_VIEWS.iter().find(|e| e.0 == h).map(|e| e.1),
     }
 }
 
@@ -645,6 +665,7 @@ thread_local! {
             folded_limits: false,
             cube_array_sample: None,
             unbiased_samples: None,
+            static_views: None,
         }) };
 }
 
@@ -785,7 +806,7 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, local_wave_body, uint_buffer, fire_list, folded_limits, cube_array_sample,
-            unbiased_samples,
+            unbiased_samples, static_views,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -833,6 +854,14 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
             for w in widths {
                 f.u32(w);
             }
+        }
+        if let Some(views) = static_views {
+            f.u64(22);
+            f.u64(match views {
+                StaticViews::Most(n) => u64::from(n),
+                StaticViews::Few => 0x100,
+                StaticViews::FewSrvs(n) => 0x200 | u64::from(n),
+            });
         }
     }
     if idle_lds_reads_of(h) {

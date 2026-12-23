@@ -79,6 +79,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/intersect.rs"),
         include_str!("emit/join.rs"),
         include_str!("emit/lower.rs"),
+        include_str!("emit/lower/direct.rs"),
         include_str!("emit/lower/perm.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),

@@ -1210,14 +1210,20 @@ fn compute_texture(t: &Texture) -> Texture {
 /// copy's read, and left the title's GPU-written counters (its weather and
 /// rain among them) read as stale zeros; waiting for the writers alone, not
 /// `SYNC_ALL`/`ACCESS_COMMON`, leaves the targets and depth draining on.
-pub(crate) fn card_copy_before(list: &HostList, src: &ID3D12Resource, dst: &ID3D12Resource, dst_readable: bool) {
-    let source = BufferBarrier {
+/// No `src`: the copy reads what the CPU wrote before the submission.
+pub(crate) fn card_copy_before(
+    list: &HostList,
+    src: Option<&ID3D12Resource>,
+    dst: &ID3D12Resource,
+    dst_readable: bool,
+) {
+    let source = src.map(|src| BufferBarrier {
         sync: [COPY_WRITERS_SYNC, SYNC_COPY],
         access: [COPY_WRITERS_ACCESS, ACCESS_COPY_SOURCE],
         resource: src.as_raw(),
         offset: 0,
         size: u64::MAX,
-    };
+    });
     let dest = BufferBarrier {
         sync: [CARD_CONSTANTS_SYNC, SYNC_COPY],
         access: [CARD_CONSTANTS_ACCESS, ACCESS_COPY_DEST],
@@ -1225,28 +1231,34 @@ pub(crate) fn card_copy_before(list: &HostList, src: &ID3D12Resource, dst: &ID3D
         offset: 0,
         size: u64::MAX,
     };
-    if dst_readable { buffer_barriers(list, &[dest, source]) } else { buffer_barriers(list, &[source]) }
+    match (dst_readable, source) {
+        (true, Some(source)) => buffer_barriers(list, &[dest, source]),
+        (true, None) => buffer_barriers(list, &[dest]),
+        (false, Some(source)) => buffer_barriers(list, &[source]),
+        (false, None) => {}
+    }
 }
 
 /// The barriers after that copy: `dst` readable by the list's shaders, and
 /// `src`'s later writers wait for the copy's read.
-pub(crate) fn card_copy_after(list: &HostList, src: &ID3D12Resource, dst: &ID3D12Resource) {
-    buffer_barriers(list, &[
-        BufferBarrier {
-            sync: [SYNC_COPY, CARD_CONSTANTS_SYNC],
-            access: [ACCESS_COPY_DEST, CARD_CONSTANTS_ACCESS],
-            resource: dst.as_raw(),
-            offset: 0,
-            size: u64::MAX,
-        },
-        BufferBarrier {
-            sync: [SYNC_COPY, COPY_WRITERS_SYNC],
-            access: [ACCESS_COPY_SOURCE, COPY_WRITERS_ACCESS],
-            resource: src.as_raw(),
-            offset: 0,
-            size: u64::MAX,
-        },
-    ]);
+pub(crate) fn card_copy_after(list: &HostList, src: Option<&ID3D12Resource>, dst: &ID3D12Resource) {
+    let dest = BufferBarrier {
+        sync: [SYNC_COPY, CARD_CONSTANTS_SYNC],
+        access: [ACCESS_COPY_DEST, CARD_CONSTANTS_ACCESS],
+        resource: dst.as_raw(),
+        offset: 0,
+        size: u64::MAX,
+    };
+    let Some(src) = src else {
+        return buffer_barriers(list, &[dest]);
+    };
+    buffer_barriers(list, &[dest, BufferBarrier {
+        sync: [SYNC_COPY, COPY_WRITERS_SYNC],
+        access: [ACCESS_COPY_SOURCE, COPY_WRITERS_ACCESS],
+        resource: src.as_raw(),
+        offset: 0,
+        size: u64::MAX,
+    }]);
 }
 
 /// Ahead of copies on `list`, a list of the layer's own, that read the

@@ -206,6 +206,8 @@ struct Heap {
     next: Apart<AtomicU32>,
     /// The heap's table of raw view shifts (`super::host::write_shift`).
     shifts: Option<Arc<super::host::Shifts>>,
+    /// Where the heap's views are made before they are copied to it.
+    shown: Option<Arc<super::host::Shown>>,
     /// Slots given back, handed out lowest first ([`FreeSlots`]).
     free: Apart<Mutex<FreeSlots>>,
     /// Of each staging slot, the serial of the set of views of per-frame
@@ -299,13 +301,14 @@ static REGION: Apart<OnceLock<Heap>> = Apart(OnceLock::new());
 /// apart) hold the staged views; its table of raw view shifts is
 /// `shifts`. The first view heap made gives them; a later one is told
 /// nothing.
-pub(crate) fn use_region(
+pub(super) fn use_region(
     heap: &ID3D12DescriptorHeap,
     cpu: usize,
     step: u32,
     base: u32,
     slots: u32,
     shifts: Option<Arc<super::host::Shifts>>,
+    shown: Option<Arc<super::host::Shown>>,
 ) {
     let _ = REGION.set(Heap {
         _heap: heap.clone(),
@@ -313,6 +316,7 @@ pub(crate) fn use_region(
         step: step as usize,
         next: Apart(AtomicU32::new(0)),
         shifts,
+        shown,
         free: Apart(Mutex::new(FreeSlots::new(slots))),
         base,
         slots,
@@ -338,6 +342,16 @@ fn heap() -> Option<&'static Heap> {
 #[inline]
 pub(crate) fn numbered_in(base: u32, slots: u32, index: u32) -> Option<usize> {
     index.checked_sub(base).filter(|&n| n < slots).map(|n| n as usize)
+}
+
+/// Makes staging slot `slot` show `view` by `make` (`super::host::Shown::make`).
+fn show<R>(
+    heap: &Heap,
+    slot: u32,
+    view: &View,
+    make: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<R>,
+) -> Option<R> {
+    heap.shown.as_ref()?.make(heap.base + slot, view, make)
 }
 
 /// Where staging slot `slot` is.
@@ -1963,14 +1977,13 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     let Some(slot) = with_mine(|m| m.slot(heap)) else {
         return Err(Got::Direct(view));
     };
-    let at = cpu(heap, slot);
     // Before the making: a change it does not see comes after.
     let stamp = SEQ.load(SeqCst);
     let null = of_nothing(&view);
     // With the bytes its raw view begins early by, for the slot's entry in
     // the heap's table of shifts.
     let mut on = None;
-    let resource = match super::host::make_noting(&view, at, &mut on) {
+    let resource = match show(heap, slot, &view, |at| super::host::make_noting(&view, at, &mut on)) {
         Some((resource, shift)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             resource
@@ -1978,7 +1991,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         // The title's own null view: the host's null view of its kind,
         // staged like any other.
         None if null => {
-            super::host::null_for(&view, at);
+            show(heap, slot, &view, |at| Some(super::host::null_for(&view, at)));
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
             None
         }
@@ -2178,7 +2191,7 @@ impl Mine {
         // Before the making: a change it does not see comes after.
         let stamp = SEQ.load(SeqCst);
         let mut on = None;
-        let Some((resource, shift)) = super::host::make_noting(&view, cpu(heap, slot), &mut on) else {
+        let Some((resource, shift)) = show(heap, slot, &view, |at| super::host::make_noting(&view, at, &mut on)) else {
             self.slots.push(slot);
             return Err(Got::Refused(view));
         };
