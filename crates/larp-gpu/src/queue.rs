@@ -648,10 +648,13 @@ pub(crate) struct Plane {
     resources: *const This,
     _source: *const u8,
     _placement: *const u8,
-    _colour_space: u32,
+    colour_space: u32,
     _rest: [u32; 7],
 }
 const _: () = assert!(std::mem::size_of::<Plane>() == 72);
+/// The colour space of a plane in HDR10
+/// (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
+const HDR10_COLOUR_SPACE: u32 = 12;
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
@@ -846,8 +849,19 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+/// The plane the others are laid over: the first in HDR10, else the first.
+/// In HDR the title gives its interface (8 bits) first and the scene second;
+/// with the interface as the base the window would be an SDR one, and the
+/// opaque scene would cover the interface.
+fn base_plane(planes: &[Plane]) -> usize {
+    planes
+        .iter()
+        .position(|p| p.colour_space == HDR10_COLOUR_SPACE && p.count > 0 && !p.resources.is_null())
+        .unwrap_or(0)
+}
+
 /// Shows the planes' first resources in our window, the others laid over
-/// the first (`crate::planes`).
+/// the base plane ([`base_plane`], `crate::planes`).
 ///
 /// shortcut: every plane whole over the whole window, whatever part and
 /// placement its parameters give; the sources expected in the common
@@ -889,7 +903,8 @@ extern "system" fn present(
     } else {
         &[]
     };
-    if let Some(plane) = all.first()
+    let base = base_plane(all);
+    if let Some(plane) = all.get(base)
         && plane.count > 0
         && !plane.resources.is_null()
         // SAFETY: the plane lists `count` resources.
@@ -897,13 +912,14 @@ extern "system" fn present(
         && let Some((texture, _)) = crate::resource::host_side(resource)
         && let Some(host) = crate::host::host()
     {
-        // The planes other than the first, in their order, each by its first
+        // The planes other than the base, in their order, each by its first
         // resource.
-        let over: Vec<_> = all[1..]
+        let over: Vec<_> = all
             .iter()
-            .filter(|plane| plane.count > 0 && !plane.resources.is_null())
+            .enumerate()
+            .filter(|&(i, plane)| i != base && plane.count > 0 && !plane.resources.is_null())
             // SAFETY: each plane lists `count` resources.
-            .filter_map(|plane| crate::resource::host_copy(unsafe { *plane.resources }))
+            .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
         host.present(&texture, &over);
         crate::reflex::frame_presented();
