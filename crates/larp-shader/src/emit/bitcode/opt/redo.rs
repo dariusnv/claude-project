@@ -724,7 +724,8 @@ impl Module {
         self.substitute(&repl);
 
         let mut hit = hit;
-        if self.pixel && together {
+        if hit == self.bool(false) {
+        } else if self.pixel && together {
             // Helper lanes too: a neighbour's derivative reads what they made.
             let (i32t, i8t) = (self.int(32), self.int(8));
             let one = self.cast(check, Cast::ZExt, hit, i32t);
@@ -754,7 +755,7 @@ impl Module {
     }
 
     /// `product`'s factors as `FMad(x, y, +0.0)`: one rounding, so an underflow keeps its sign.
-    fn signed_product(&mut self, product: V) -> Op {
+    pub(super) fn signed_product(&mut self, product: V) -> Op {
         let V::Inst(p) = product else { unreachable!() };
         let Op::Bin(Bin::Mul, x, y) = self.insts[p as usize].op else { unreachable!() };
         let (f32t, i32t) = (self.float(), self.int(32));
@@ -820,9 +821,6 @@ impl Module {
             }
         }
         for (&i, &copy) in &to_inst {
-            if self.hoisted.contains(&i) {
-                self.hoisted.insert(copy);
-            }
             if let Some(&a) = self.exact_rcps.get(&i) {
                 self.exact_rcps.insert(copy, value(a));
             }
@@ -878,6 +876,10 @@ impl Module {
             let mut waiting: Option<V> = None;
             // Tests go two to a compare: `uno` holds where either is a NaN.
             let test = |m: &mut Module, at: usize, hit: &mut V, x: V, y: V| {
+                // TEMP: plain products and no tests, to see what the tests and second runs cost.
+                if crate::emit::tmp_off() & 16 != 0 {
+                    return;
+                }
                 let t = m.cmp(at, pred::UNO, x, y);
                 if let V::Inst(i) = t {
                     m.redo_tests.insert(i);

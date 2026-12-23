@@ -104,9 +104,12 @@ mod flow;
 mod guarded_facts;
 mod lanes;
 mod mesh_counts;
+mod finite;
+mod once;
 mod proven_guards;
 mod ranges;
 mod redo;
+mod retype;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -711,6 +714,10 @@ impl Module {
         if passes & REUSE != 0 && self.dedup_lane_reads() {
             self.merge(passes);
         }
+        // Infinities bounded where they are made, and the zero guards that leaves needless ([`finite`]).
+        if passes & FOLD != 0 && !self.blocks.is_empty() && crate::emit::tmp_off() & 1 == 0 && self.finite_sources() {
+            self.rounds(passes);
+        }
         // Zero guards of legacy multiplies the values prove needless ([`proven_guards`]).
         if passes & FOLD != 0 && !self.blocks.is_empty() && self.drop_proven_guards() {
             self.rounds(passes);
@@ -718,11 +725,15 @@ impl Module {
         // The other guards leave the program's first run ([`redo`]). After the last round: the
         // two runs must not share their values, which would hold registers across the first.
         if passes & (FOLD | DEAD) == (FOLD | DEAD) && !self.blocks.is_empty() {
-            self.redo_on_nan(24);
+            if crate::emit::tmp_off() & 32 != 0 {
+                self.redo_on_nan(24);
+            }
         }
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 && passes & FOLD != 0 {
             self.add_zero_to_legacy_muls();
-            self.contract_products();
+            if crate::emit::tmp_off() & 8 == 0 {
+                self.contract_products();
+            }
         }
         if passes & DEAD != 0 {
             if passes & (HEAP_SIGN | TABLE_BASE) != 0 {
@@ -734,6 +745,14 @@ impl Module {
             self.dedup_discards();
             self.drop_dead();
             self.dedup_barriers();
+        }
+        // One type for each join and constant read, and joins of joins made one ([`retype`]).
+        if passes & (FOLD | DEAD) == (FOLD | DEAD) && !self.blocks.is_empty() {
+            if crate::emit::tmp_off() & 64 == 0 {
+                self.share_work();
+            }
+            self.merge_joins();
+            self.retype_words();
         }
         if passes & LOADS != 0 {
             self.sink();

@@ -43,6 +43,11 @@ impl ExpBound {
         }
     }
 
+    /// Whether two to the power of it is finite.
+    pub(super) fn finite_exp(self) -> bool {
+        self.pos <= 6
+    }
+
     pub(super) fn finite(self) -> bool {
         !self.nan && self.pos < UNBOUNDED && self.neg < UNBOUNDED
     }
@@ -349,6 +354,8 @@ impl Module {
                         let x = get(*x)?;
                         let pos = if x.pos == UNBOUNDED {
                             UNBOUNDED
+                        } else if x.pos <= 0 {
+                            ZERO
                         } else {
                             ceil_log2(x.pos) + 1
                         };

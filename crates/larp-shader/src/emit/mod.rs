@@ -163,6 +163,11 @@ pub fn loop_limit() -> u32 {
 pub fn shader_opt() -> u32 {
     bitcode::opt::ALL
 }
+// TEMP: steps left out of a test run: 1 redo, 2 buffers and mesh stages by address, 4 work behind branches, 8 FMad, 16 the redo's tests, 32 (on) the redo, 64 shared work.
+pub fn tmp_off() -> u32 {
+    static OFF: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("LARP_TMP_OFF").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
 
 /// The digest D3D12 checks in a DXBC container's header (bytes 4..20): the
 /// hash of the container's bytes from 20 on, as translations carry it
