@@ -394,12 +394,23 @@ struct Buffer {
     failed: bool,
 }
 
-/// A transient buffer's bytes, freed with the last reference to them: the
+/// Idle storage destinations by power of two, 4 KiB through 128 MiB.
+/// A vector owns the allocation only. Its initialized length stays zero.
+const READ_BYTES: usize = 128 << 20;
+struct ReadPool {
+    free: [Vec<Vec<u8>>; 16],
+    bytes: usize,
+}
+
+static READ_POOL: Mutex<ReadPool> = Mutex::new(ReadPool { free: [const { Vec::new() }; 16], bytes: 0 });
+
+/// A transient buffer's bytes, returned with the last reference to them: the
 /// map's, and one per storage request that names memory in them, from the
 /// request's enqueue to its end ([`Hold`]).
 struct Memory {
     at: *mut u8,
     len: usize,
+    block: Vec<u8>,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -412,8 +423,18 @@ impl Memory {
     /// `len` bytes, not set: a request's destination is written whole (the
     /// storage side zeroes what a read does not bring) before it is read.
     fn new(len: usize) -> Arc<Memory> {
-        let at = Box::into_raw(Box::<[u8]>::new_uninit_slice(len)).cast::<u8>();
-        Arc::new(Memory { at, len })
+        let mut block = if len > READ_BYTES {
+            Vec::with_capacity(len)
+        } else {
+            let cap = len.max(4096).next_power_of_two();
+            let class = cap.trailing_zeros() as usize - 12;
+            let spare = {
+                let mut pool = READ_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                pool.free[class].pop().inspect(|_| pool.bytes -= cap)
+            };
+            spare.unwrap_or_else(|| Vec::with_capacity(cap))
+        };
+        Arc::new(Memory { at: block.as_mut_ptr(), len, block })
     }
 
     /// The bytes, to read.
@@ -429,10 +450,14 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `new` made, freed only here.
-        drop(unsafe {
-            Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at.cast::<std::mem::MaybeUninit<u8>>(), self.len))
-        });
+        let cap = self.block.capacity();
+        if cap <= READ_BYTES {
+            let mut pool = READ_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.bytes + cap <= READ_BYTES {
+                pool.bytes += cap;
+                pool.free[cap.trailing_zeros() as usize - 12].push(std::mem::take(&mut self.block));
+            }
+        }
     }
 }
 

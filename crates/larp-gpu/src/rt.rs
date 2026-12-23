@@ -3134,6 +3134,28 @@ fn next_indexed<'a, T>(items: &'a [(usize, T)], cursor: &mut usize, index: usize
     Some(item)
 }
 
+/// Reuse the backing allocations across build calls on this thread.
+/// The lists hold no resources, pointers to geometry or ranges between calls.
+#[derive(Default)]
+#[allow(clippy::type_complexity)]
+struct BuildLists {
+    written: Vec<ID3D12Resource>,
+    tables: Vec<(usize, (u64, Arc<Holds>))>,
+    arrays_written: Vec<Arc<Range>>,
+    barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    descs: Vec<(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)>,
+    scratch_at: Vec<Result<(u64, u64), (u64, u64)>>,
+    // Destination size, bottom-level copies (job, range), and top levels
+    // whose heap views must be refreshed by `shown_built`.
+    sizes: Vec<u64>,
+    writes: Vec<(usize, Arc<Range>)>,
+    tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)>,
+}
+
+thread_local! {
+    static BUILD_LISTS: std::cell::Cell<BuildLists> = Default::default();
+}
+
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     let _pass = l.pass_own(crate::gpuprof::STRUCTURES);
@@ -3197,7 +3219,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     // The kept buffer's offsets: one per decode of the jobs that keep, in their order.
     let mut own_offsets = own_plan.into_iter();
     let mut passes = false;
-    let mut written: Vec<ID3D12Resource> = Vec::new();
+    let BuildLists {
+        mut written, mut tables, mut arrays_written, mut barriers, mut descs,
+        mut scratch_at, mut sizes, mut writes, mut tops,
+    } = BUILD_LISTS.take();
     // SAFETY: live buffers.
     let (call_base, own_base) = unsafe {
         (out.as_ref().map(|o| o.GetGPUVirtualAddress()), own.as_ref().map(|o| o.GetGPUVirtualAddress()))
@@ -3287,12 +3312,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     }
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array. Entries stay in job-index order for the cursor below.
-    type InstanceTable = (u64, Arc<Holds>);
-    let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
     // The table and offset views stay bound while the snapshot is current.
     let mut bound_table = 0;
-    // The instance arrays the dispatches below write.
-    let mut arrays_written: Vec<Arc<Range>> = Vec::new();
     // The instances pass is bound at the first top level that runs it: nothing between its
     // dispatches sets another root signature or pipeline.
     // What is left of the last instances' buffer (its next card address and bytes): the call's
@@ -3360,7 +3381,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
         tables.push((k, (out, live.holds.clone())));
     }
     if !written.is_empty() {
-        let mut barriers = Vec::with_capacity(written.len() + 1);
+        barriers.reserve(written.len() + 1);
         // (the pool: the instance arrays written above; a call of bottom levels alone wrote
         // none of it)
         if !tables.is_empty() {
@@ -3373,26 +3394,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
         unsafe { l.list().ResourceBarrier(&barriers) };
     }
     // The builds.
-    let mut descs = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate or a bottom-level update made a full build), and the bytes
     // the build needs of it.
-    let mut scratch_at: Vec<Result<(u64, u64), (u64, u64)>> = Vec::new();
     let mut scratch_len = 0u64;
     // The bytes of it given to bottom-level updates made full builds.
     let mut rebuild_len = 0u64;
-    // The bytes each build may write at its destination.
-    let mut sizes: Vec<u64> = Vec::new();
-    // The bottom levels' copies to write (job, range).
-    let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
     // A qword of the call's post-build buffer for each structure given its compacted size
     // ([`takes_size`]; one counted for a structure skipped below stays unused).
     let post = (sized > 0).then(|| post_build(u64::from(sized))).flatten();
     let mut slots = 0u32;
-    // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
-    // ([`shown_built`]), once the builds are recorded.
-    #[allow(clippy::type_complexity)]
-    let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
     // The rehydrates' structures to keep for reuse ([`SHARED`]), and the flag of this list's run.
     let mut to_keep: Vec<(blake3::Hash, Shared)> = Vec::new();
     let mut ran: Option<Arc<std::sync::atomic::AtomicBool>> = None;
@@ -3772,7 +3783,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     if let Some(scratch) = scratch {
         l.hold(Box::new(scratch));
     }
-    drop(jobs);
+    tops.clear();
+    writes.clear();
+    sizes.clear();
+    scratch_at.clear();
+    descs.clear();
+    barriers.clear();
+    arrays_written.clear();
+    tables.clear();
+    written.clear();
+    BUILD_LISTS.set(BuildLists { written, tables, arrays_written, barriers, descs, scratch_at, sizes, writes, tops });
     passes
 }
 
