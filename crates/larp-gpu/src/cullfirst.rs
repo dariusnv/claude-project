@@ -54,6 +54,13 @@ fn in_chain(name: &str) -> bool {
         || name == "CS_Visibility"
 }
 
+/// Whether the title's name says the program draws shadows
+/// (`MS_VS_CascadeShadows_draw`, ...). A far cascade is drawn once and kept:
+/// a caster skipped there stays missing until the cascade is drawn again.
+pub(crate) fn draws_shadows(container: &[u8]) -> bool {
+    program_name(container).is_some_and(|name| name.contains("Shadow"))
+}
+
 /// Only compute and pixel shaders in the original console container participate.
 pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
     matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)

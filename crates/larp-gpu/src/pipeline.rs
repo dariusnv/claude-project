@@ -63,6 +63,8 @@ pub(crate) struct Shader {
     /// A program in the title's dependent depth/culling chain
     /// (`crate::cullfirst`).
     pub(crate) cull: bool,
+    /// It draws the title's shadows (`crate::cullfirst::draws_shadows`).
+    pub(crate) shadow: bool,
     container: Vec<u8>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
@@ -105,6 +107,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 cull: crate::cullfirst::of_container(stage, bytes),
+                shadow: crate::cullfirst::draws_shadows(bytes),
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
@@ -135,6 +138,7 @@ pub(crate) fn fp16_variant(ps: &Arc<Shader>, mask: u8) -> Arc<Shader> {
                 stage: ps.stage,
                 hash: ps.hash.clone(),
                 cull: ps.cull,
+                shadow: ps.shadow,
                 container: ps.container.clone(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
@@ -306,6 +310,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         cull: false,
+        shadow: false,
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),

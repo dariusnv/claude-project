@@ -137,7 +137,7 @@ impl Pending {
         let key = key_of_described(shaders.iter().map(|s| (s.stage, s.hash.as_str())), described);
         let computes = matches!(shaders.as_slice(), [only] if only.stage == "compute");
         let lasting = computes
-            || shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()));
+            || shaders.iter().any(|s| s.shadow || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()));
         Pending {
             shaders,
             computes,
@@ -168,7 +168,8 @@ impl Pending {
         Pending {
             shaders: base.shaders.clone(),
             computes: base.computes,
-            lasting: base.lasting,
+            // (a shadow's draw runs with the base pipeline meanwhile)
+            lasting: base.lasting && !base.shaders.iter().any(|s| s.shadow),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
@@ -345,7 +346,8 @@ impl Pending {
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped: a dispatch's
     /// results are read by later passes and frames, and the title's
-    /// decoration bake draws its characters' skin once, while it loads.
+    /// decoration bake draws its characters' skin once, while it loads, and a
+    /// far shadow cascade is drawn once and kept.
     fn lasting(&self) -> bool {
         self.lasting
     }
