@@ -166,6 +166,27 @@ enum Quad {
     Pixels(u32, bool),
 }
 
+/// Whether a draw with `p` that the quad sample mask does this to is not to
+/// show until its variant is made. The title fades characters and distant
+/// models in and out by this mask, and without the variant every pixel is
+/// drawn: at one pixel of the quad or none, nothing is nearer to the mask
+/// than that. Not where the pixel stage stores for the pixels there are.
+fn faint(class: Quad, p: &HostPipeline) -> bool {
+    match class {
+        Quad::Whole => false,
+        Quad::Pixels(0, _) => true,
+        Quad::Pixels(pixels, _) => {
+            pixels.count_ones() == 1 && !p.stages.iter().any(|s| s.shader.stage == "pixel" && stores(s))
+        }
+    }
+}
+
+/// Whether the stage's code can store to memory or textures.
+fn stores(s: &crate::pipeline::host::Stage) -> bool {
+    let t = s.translated();
+    t.stores || t.stores_by_address || t.stores_images
+}
+
 /// The render targets last set on a host list (`State::targets_viewed`):
 /// setting the same again makes a host view per target and the depth
 /// view, and calls `OMSetRenderTargets`, for nothing. Forgotten where
@@ -241,6 +262,9 @@ pub(crate) struct State {
     /// What the mask does to a draw with the host pipeline at this address
     /// ([`State::quad_class`]), until the title sets a mask or a pipeline.
     quad_classed: Option<(usize, Quad)>,
+    /// The host list has empty scissor rectangles in place of the title's, for
+    /// a draw that is not to show ([`State::hide`]).
+    quad_hidden: bool,
     /// The pixels of the quad the draw being bound enables, for its pixel
     /// stage's dword (`larp_shader::emit::USER_QUAD_MASK`).
     quad_bits: u32,
@@ -2966,6 +2990,7 @@ impl State {
             depth_bounds,
             quad_mask,
             quad_classed,
+            quad_hidden,
             quad_bits,
             host_pipeline,
             host_roots,
@@ -3037,6 +3062,7 @@ impl State {
         *depth_bounds = None;
         *quad_mask = None;
         *quad_classed = None;
+        *quad_hidden = false;
         *quad_bits = 0;
         *host_pipeline = 0;
         *host_roots = [0; 2];
@@ -3118,6 +3144,7 @@ impl State {
             depth_bounds: _,
             quad_mask: _,
             quad_classed: _,
+            quad_hidden: _,
             quad_bits: _,
             host_pipeline: _,
             host_roots: _,
@@ -3334,29 +3361,57 @@ impl State {
         Quad::Pixels(pixels, fields.iter().any(|&f| f != 0 && f != all))
     }
 
-    /// A draw with `p`, the bound pipeline's, whose quad sample mask enables
-    /// no pixel and whose first stage stores nothing: it is not recorded (no
-    /// pixel of it exists, and its vertices leave nothing behind).
+    /// A draw with `p`, the bound pipeline's, that shows nothing and whose
+    /// first stage stores nothing: it is not recorded (its vertices leave
+    /// nothing behind). Its quad sample mask enables no pixel, or so few that
+    /// it does not show while its variant is being made ([`faint`]).
     fn masked_out(&mut self, p: &HostPipeline) -> bool {
-        self.quad_mask.is_some()
-            && matches!(self.quad_class(p), Quad::Pixels(0, _))
-            && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images)
+        if self.quad_mask.is_none() {
+            return false;
+        }
+        let class = self.quad_class(p);
+        faint(class, p)
+            && !p.stages.first().is_some_and(stores)
+            && (matches!(class, Quad::Pixels(0, _)) || self.quad_variant(p).1)
     }
 
     /// The quad mask variant (`crate::pipeline::quad_pipeline`) a draw with
     /// `p`, the bound pipeline's, runs with when the quad sample mask leaves
     /// out pixels of the quad, with their bits for its pixel stage; `None`
     /// where `p` itself runs it: otherwise, and while the variant is being
-    /// made or when it cannot be (drawn whole, as without the mask).
-    fn quad_variant(&mut self, p: &HostPipeline) -> Option<Arc<HostPipeline>> {
-        let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
-            return None;
+    /// made or when it cannot be (drawn whole, as without the mask). And
+    /// whether the draw is not to show: a [`faint`] one whose variant is being
+    /// made. One whose variant cannot be made shows whole.
+    fn quad_variant(&mut self, p: &HostPipeline) -> (Option<Arc<HostPipeline>>, bool) {
+        let class = self.quad_class(p);
+        let Quad::Pixels(pixels, _partial) = class else {
+            return (None, false);
         };
-        let variant = crate::pipeline::quad_pipeline(self.pipeline as This)
+        let this = self.pipeline as This;
+        match crate::pipeline::quad_pipeline(this) {
             // (the same geometry stage, or none, as the draw was checked for)
-            .filter(|v| v.rects == p.rects && v.mesh == p.mesh)?;
-        self.quad_bits = pixels;
-        Some(variant)
+            Some(v) if v.rects == p.rects && v.mesh == p.mesh => {
+                self.quad_bits = pixels;
+                (Some(v), false)
+            }
+            Some(_) => (None, false),
+            None => (None, faint(class, p) && !crate::pipeline::quad_refused(this)),
+        }
+    }
+
+    /// Before a draw that is not to show (`hidden`), or that is: as many empty
+    /// scissor rectangles as the title set in place of its own, so that the
+    /// draw runs for what its first stage stores alone, or the title's again.
+    fn hide(&mut self, list: &HostList, hidden: bool) {
+        if self.quad_hidden == hidden || self.scissors.is_empty() {
+            return;
+        }
+        self.quad_hidden = hidden;
+        if hidden {
+            crate::draw::scissors(list, &[RECT::default(); 16][..self.scissors.len().min(16)]);
+        } else {
+            crate::draw::scissors(list, &self.scissors);
+        }
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -3624,9 +3679,10 @@ impl State {
     }
 
     fn cache_scissors(&mut self, rects: &[RECT]) -> bool {
-        if !self.scissors.is_empty() && rects_eq(&self.scissors, rects) {
+        if !self.quad_hidden && !self.scissors.is_empty() && rects_eq(&self.scissors, rects) {
             return false;
         }
+        self.quad_hidden = false;
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         true
@@ -3740,6 +3796,7 @@ impl State {
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
         }
+        self.quad_hidden = false;
         if !self.scissors.is_empty() {
             crate::draw::scissors(list, &self.scissors);
         }
@@ -3928,11 +3985,12 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             return false;
         }
-        let variant = self.quad_variant(p);
+        let (variant, hidden) = self.quad_variant(p);
         let p = variant.as_deref().unwrap_or(p);
         if !self.bind(list, p, false) {
             return false;
         }
+        self.hide(list, hidden);
         if !self.input_buffers(list, p.slots, indexed) {
             return false;
         }

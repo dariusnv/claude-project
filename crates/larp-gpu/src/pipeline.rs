@@ -547,6 +547,12 @@ pub(crate) fn quad_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
+/// Whether the quad mask variant of a title pipeline, asked for before
+/// ([`quad_pipeline`]), cannot be made: that answer is final.
+pub(crate) fn quad_refused(this: This) -> bool {
+    pipeline(this).quad.get().is_some_and(|p| p.refused())
+}
+
 /// The stage's container, if it has one.
 fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
     if code.code.is_null() || code.size == 0 {

@@ -188,6 +188,11 @@ impl Pending {
         }
     }
 
+    /// Whether it cannot be made.
+    pub(super) fn refused(&self) -> bool {
+        self.made.0.get().is_some_and(Option::is_none)
+    }
+
     /// What identifies it across runs ([`key_of`]).
     pub(crate) fn key(&self) -> &str {
         &self.key
@@ -634,8 +639,9 @@ enum BudgetedWait {
 /// not made yet would be made on the thread that waits for it, the
 /// title's, a graphics compile of seconds with the
 /// whole frame held. Its draw has the base pipeline meanwhile
-/// (`draw::State::quad_pipeline`), covering the pixels the mask would leave
-/// out for the frames until the workers have made the variant. A lasting
+/// (`draw::State::quad_variant`), covering the pixels the mask would leave
+/// out for the frames until the workers have made the variant, or does not
+/// show where the mask leaves one pixel or none (`draw::faint`). A lasting
 /// one (its pixel program bakes into a target kept across frames) keeps the
 /// default wait: drawn whole there, the pixels the mask leaves out would
 /// stay.
