@@ -13589,9 +13589,16 @@ impl<'a> Lower<'a> {
     /// cap where the sum passes it or 2^32.
     fn shifted_at(&mut self, base: V, k: u32, shift: V) -> V {
         let c = self.cur;
-        let cap = self.s.m.i32(RAW_MOST - 64);
         let i32t = self.s.t.i32;
-        let room = self.s.m.bin(c, Bin::Sub, cap, shift);
+        // A shift known to be small (a view of the user data's: 12 at most) leaves the same room
+        // whatever it is: every offset from that bound on is past every host view, shifted or not.
+        let most = self.s.m.known_u32_max(shift, 2);
+        let room = if most < 64 {
+            self.s.m.i32(RAW_MOST - 64 - most)
+        } else {
+            let cap = self.s.m.i32(RAW_MOST - 64);
+            self.s.m.bin(c, Bin::Sub, cap, shift)
+        };
         let t = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[base, room]);
         let u = self.s.m.bin(c, Bin::Add, t, shift);
         let at = if k == 0 {
