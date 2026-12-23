@@ -103,6 +103,7 @@ mod flm_bounds;
 mod flow;
 mod guarded_facts;
 mod lanes;
+mod lds_bounds;
 mod mesh_counts;
 mod finite;
 mod once;
@@ -693,6 +694,10 @@ impl Module {
             }
             // Compares and clamps the values' ranges decide ([`ranges`]).
             if self.fold_ranges() {
+                self.rounds(passes);
+            }
+            // Bounds checks of group memory the index's range makes needless ([`lds_bounds`]).
+            if self.drop_lds_bounds() {
                 self.rounds(passes);
             }
         }
