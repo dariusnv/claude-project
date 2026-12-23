@@ -9559,6 +9559,12 @@ impl HostList {
         Self::fill_in(&mut self.deferred(), dst, src, len, table);
     }
 
+    /// [`Self::defer_fill`] done now, for a source the title may write again
+    /// before the submission.
+    pub(crate) fn fill_now(&self, dst: *mut u8, src: *const u8, len: usize) {
+        copy_mapped(dst, crate::pieces::readable(src as u64) as *const u8, len, false);
+    }
+
     fn fill_in(deferred: &mut Deferred, dst: *mut u8, src: *const u8, len: usize, table: bool) {
         // A piece's address is not memory: its system copy is read
         // (`crate::pieces`).

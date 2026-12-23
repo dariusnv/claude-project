@@ -2158,6 +2158,7 @@ impl Drop for Resource {
         // The views of it first: their kept views hold its host copy, which
         // then goes with the lists that hold it alone.
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         // Out of the first copies before its host copy retires: a later
         // submission must not start a copy from a texture being retired
         // (one that took it already holds it until it has run).

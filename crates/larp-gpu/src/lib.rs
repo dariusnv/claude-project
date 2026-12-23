@@ -54,6 +54,7 @@ mod finals;
 mod fillclose;
 mod formatviews;
 pub mod gpuprof;
+mod hairtables;
 mod halves;
 mod heappass;
 mod host;

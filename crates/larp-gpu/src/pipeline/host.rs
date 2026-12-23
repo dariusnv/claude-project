@@ -655,6 +655,8 @@ pub(crate) struct HostPipeline {
     /// The wait recorded after each dispatch of a compute pipeline, if its
     /// program has one (`crate::barriers::Wait::after_compute`).
     pub(crate) wait_after: Option<crate::barriers::Wait>,
+    /// It is the hair resolve (`crate::hairtables`).
+    pub(crate) hair: bool,
     /// A first `SetPipelineState` of it has returned ([`HostPipeline::first_bind`]).
     pub(crate) first_bind: AtomicBool,
     /// Its pass, for the pass profiler (`crate::gpuprof::pass_of`).
@@ -1012,6 +1014,7 @@ impl HostPipeline {
             });
             let wait_after =
                 bound.first().and_then(|stage| crate::barriers::Wait::after_compute(stage.shader.hash.as_str()));
+            let hair = bound.first().is_some_and(|stage| crate::hairtables::resolves(stage.shader.hash.as_str()));
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -1026,6 +1029,7 @@ impl HostPipeline {
 
                 group,
                 wait_after,
+                hair,
                 first_bind: AtomicBool::new(false),
                 pass: pass(shaders),
             });
@@ -1068,6 +1072,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 group: None,
                 wait_after: None,
+                hair: false,
                 first_bind: AtomicBool::new(false),
                 pass: pass(shaders),
             });
@@ -1194,6 +1199,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             group: None,
             wait_after: None,
+            hair: false,
             first_bind: AtomicBool::new(false),
                 pass: pass(shaders),
         })

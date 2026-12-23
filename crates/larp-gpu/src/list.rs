@@ -1398,7 +1398,8 @@ pub(crate) struct CopyLocation {
 }
 
 /// Texture to texture on the GPU; buffer to texture through an upload
-/// buffer filled at submission. Texture to buffer (read back) is not done
+/// buffer filled at submission (the hair's colours at once:
+/// `crate::hairtables`). Texture to buffer (read back) is not done
 /// yet.
 extern "system" fn copy_texture_region(
     this: This,
@@ -1442,6 +1443,13 @@ extern "system" fn copy_texture_region(
         let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
             return;
         };
+        let fill = |staging: *mut u8| {
+            if crate::hairtables::holds(dst.resource as usize) {
+                list.fill_now(staging, data, bytes as usize);
+            } else {
+                list.defer_fill(staging, data, bytes as usize, false);
+            }
+        };
         // Memory the GPU owns: from its host copy, on the card.
         let (buffer, offset) = if crate::regions::owned(data as usize, bytes as usize) {
             let Some(placed) = owned_footprint_source(list, host, data as u64, bytes) else {
@@ -1457,7 +1465,7 @@ extern "system" fn copy_texture_region(
             let offset = at.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
             // SAFETY: inside the place, 256 bytes longer than `bytes`.
             let staging = unsafe { staging.add((offset - at) as usize) };
-            list.defer_fill(staging, data, bytes as usize, false);
+            fill(staging);
             (buffer.to_owned(), offset)
         } else {
             let Some((buffer, staging)) = list.upload(host, bytes) else {
@@ -1465,7 +1473,7 @@ extern "system" fn copy_texture_region(
             };
             // The list owns this mapped D3D12 upload buffer: the host-upload
             // path.
-            list.defer_fill(staging, data, bytes as usize, false);
+            fill(staging);
             (buffer, 0)
         };
         from.resource = buffer.as_raw().cast_const().cast();

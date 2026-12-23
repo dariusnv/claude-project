@@ -3895,6 +3895,18 @@ impl State {
         ready
     }
 
+    /// The hair resolve is dispatched: the two colour textures its table
+    /// names (`crate::hairtables`).
+    fn note_hair_tables(&self) {
+        if let Some(&Root::Table(first)) = self.compute.first() {
+            crate::hairtables::note(crate::hairtables::VIEWS_AT.map(|at| {
+                let handle = first.checked_add(at)?;
+                self.heap_of(handle)?;
+                crate::descriptor::view(handle)
+            }));
+        }
+    }
+
     /// The bound heap holding `handle`.
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
         self.heaps
@@ -4749,6 +4761,9 @@ impl State {
         let part = crate::indirect::PART;
         if y > part || z > part || (x > part && p.group.is_none()) {
             return false;
+        }
+        if p.hair {
+            self.note_hair_tables();
         }
         if !self.bind(list, p, true) {
             return false;
@@ -6542,6 +6557,9 @@ impl State {
         };
         if !matches_kind {
             return Err("the bound pipeline is of another kind than the signature");
+        }
+        if p.hair {
+            self.note_hair_tables();
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         // (Held over the bind, which asks the memo again.)
