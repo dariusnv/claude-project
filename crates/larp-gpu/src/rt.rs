@@ -3263,6 +3263,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
     // wait: every list call of the title's settles that wait first (`crate::list::host_list`),
     // so none was recorded since the wait of the first call of that run.
     let mut waited = l.rt_owed.load(Ordering::Relaxed);
+    // The jobs whose kept indices are the standing structure's, not decoded below.
+    let took: Vec<bool> = jobs.iter().map(|j| j.kept.is_some()).collect();
     if jobs.iter().any(|j| j.kept.is_none() && !j.decodes.is_empty()) {
         ready.decode.bind(l);
         after_title_writes(l, &mut waited);
@@ -3558,18 +3560,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
             // The update and its kept indices were chosen from the map before this lock, and a
             // title thread may have taken out or replaced the structure since ([`released`]):
             // an update of one no longer there, or with indices not its own, is undefined on
-            // the card. Refused (the title's next build makes it again).
-            if (updating || job.kept.is_some())
+            // the card. Refused (the title's next build makes it again). Not a full build, whose
+            // kept indices are its own, decoded in this call: refused, a mesh that takes updates
+            // (a car's body) was never in the ray-traced scene.
+            if updating
                 && !current.is_some_and(|s| {
-                    updating
-                        && s.top == job.top
+                    s.top == job.top
                         && s.updatable
                         && s.gpu == gpu
-                        && match (&job.kept, &s.indices) {
-                            (Some(k), Some(i)) => Arc::ptr_eq(k, i),
-                            (Some(_), None) => false,
-                            (None, _) => true,
-                        }
+                        && (!took[k]
+                            || job.kept.as_ref().zip(s.indices.as_ref()).is_some_and(|(k, i)| Arc::ptr_eq(k, i)))
                 })
             {
                 _ended = refused(m, job.dest);
