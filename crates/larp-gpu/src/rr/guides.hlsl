@@ -41,7 +41,9 @@
 //
 // The specular motion vectors (after VODKA PRO, GCSC666/VODKA-PRO@0ea416a dlssrr.rs UNPACK_HLSL,
 // GPL-3.0): each reflection's virtual point, the hit distance on along the view ray past the surface
-// (a direction only where the reflection is of the sky, a hit of 9000 m and over), is taken to the
+// (a direction only where the reflection is of the sky, a hit of 9000 m and over; between the two,
+// the mean of the 5x5's inverse distances from the eye, the sky's zero, so an edge against the sky
+// has no step: after VODKA PRO@8bfd279 rr/motion.hlsl), is taken to the
 // previous frame with the matrix the title traced with (from a point relative to this frame's
 // camera to the previous frame's clip space, jitter and all). Its move there from the surface's is
 // added to the surface's own motion vector: whole up to roughness 0.30, none from 0.55. Elsewhere
@@ -151,13 +153,13 @@ float plane_distance(int2 q, float z, float3 center, float3 n)
 
 // The reflections' hit distance around pixel (zc its linear depth, 0 for none; center its point, n
 // and material_roughness its G-buffer's normal and roughness, roughness the one given): x the
-// guide's, y the distance the specular motion vectors take its reflection's virtual point at (0 for
-// none, HIT_SKY for the sky).
+// guide's, y the inverse of the distance from the eye the specular motion vectors take its
+// reflection's virtual point at (0 for the sky, below 0 for none).
 float2 hit_distance(uint2 pixel, float roughness, float zc, float3 center, float3 n, float material_roughness)
 {
     bool motion = (flags & SPEC_MOTION) != 0u && roughness < 0.55;
     if ((flags & HIT_BOUND) == 0u || (roughness >= 0.48 && !motion) || hit_size.x == 0u || hit_size.y == 0u)
-        return float2(HIT_FAR, 0.0);
+        return float2(HIT_FAR, -1.0);
     int2 hit_max = int2(hit_size) - 1;
     int2 full_max = int2(size) - 1;
     float2 uv = (float2(pixel) + 0.5) / float2(size);
@@ -165,10 +167,8 @@ float2 hit_distance(uint2 pixel, float roughness, float zc, float3 center, float
     float eps = max(zc * 0.015, 0.025);
     float inv_sum = 0.0;
     float w_sum = 0.0;
-    // The hits on geometry (their weights over distance, and their weight) and the sky's weight.
-    float geo_inv = 0.0;
-    float geo_w = 0.0;
-    float sky_w = 0.0;
+    float eye = length(center);
+    float virtual_sum = 0.0;
     [unroll] for (int dy = -2; dy <= 2; ++dy)
     {
         [unroll] for (int dx = -2; dx <= 2; ++dx)
@@ -194,42 +194,32 @@ float2 hit_distance(uint2 pixel, float roughness, float zc, float3 center, float
             }
             inv_sum += w / clamp(d, 0.12, HIT_FAR);
             w_sum += w;
-            if (d >= HIT_SKY)
-                sky_w += w;
-            else
-            {
-                geo_inv += w / max(d, 0.12);
-                geo_w += w;
-            }
+            if (d < HIT_SKY)
+                virtual_sum += w / (eye + max(d, 0.12));
         }
     }
     float guide = HIT_FAR;
     if (inv_sum > 0.0 && roughness < 0.48)
         guide = lerp(HIT_FAR, clamp(w_sum / inv_sum, 0.12, HIT_FAR), saturate((0.48 - roughness) / 0.12));
-    float reflected = 0.0;
-    if (motion && geo_w > 0.0 && geo_w >= sky_w)
-        reflected = geo_w / geo_inv;
-    else if (motion && sky_w > 0.0)
-        reflected = HIT_SKY;
-    return float2(guide, reflected);
+    return float2(guide, motion && w_sum > 0.0 ? virtual_sum / w_sum : -1.0);
 }
 
 // The specular motion vector of pixel, at linear depth z (0 for none), whose view ray is ray (of
-// length 1 along the camera's forward axis), of roughness roughness and reflection distance hit_d
-// (hit_distance's y); flat_weight scales the reflection's share.
-float2 specular_motion(uint2 pixel, float z, float3 ray, float roughness, float hit_d, float flat_weight)
+// length 1 along the camera's forward axis), of roughness roughness and inverse distance of the
+// reflection's virtual point inv_virtual (hit_distance's y); flat_weight scales the reflection's share.
+float2 specular_motion(uint2 pixel, float z, float3 ray, float roughness, float inv_virtual, float flat_weight)
 {
     float2 surface = motion_in.Load(int3(pixel, 0));
     if (!all(isfinite(surface)))
         surface = float2(0.0, 0.0);
-    if (z <= 0.0 || hit_d <= 0.001 || roughness >= 0.55)
+    if (z <= 0.0 || inv_virtual < 0.0 || roughness >= 0.55)
         return surface;
     float3 rel = z * ray;
     float4 prev_surface = rel.x * prev_m0 + rel.y * prev_m1 + rel.z * prev_m2 + prev_m3;
     float3 dir = normalize(ray);
-    float4 along = dir.x * prev_m0 + dir.y * prev_m1 + dir.z * prev_m2;
-    // The sky's is a direction: the camera's move does not shift it.
-    float4 prev_virtual = hit_d >= HIT_SKY ? along : prev_surface + hit_d * along;
+    // The virtual point over its distance: the sky's is a direction, which the camera's move does not
+    // shift.
+    float4 prev_virtual = dir.x * prev_m0 + dir.y * prev_m1 + dir.z * prev_m2 + inv_virtual * prev_m3;
     if (prev_surface.w <= 1e-4 || prev_virtual.w <= 1e-4)
         return surface;
     float2 delta = (prev_virtual.xy / prev_virtual.w - prev_surface.xy / prev_surface.w) * float2(0.5, -0.5) * float2(size);
@@ -315,7 +305,7 @@ void main(uint3 id : SV_DispatchThreadID)
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
         hit_out[id.xy] = 65504.0;
         if ((flags & SPEC_MOTION) != 0u)
-            spec_motion_out[id.xy] = specular_motion(id.xy, 0.0, float3(0.0, 0.0, 0.0), 1.0, 0.0, 0.0);
+            spec_motion_out[id.xy] = specular_motion(id.xy, 0.0, float3(0.0, 0.0, 0.0), 1.0, -1.0, 0.0);
         return;
     }
     float3 kept = 1.0 - s * s;
