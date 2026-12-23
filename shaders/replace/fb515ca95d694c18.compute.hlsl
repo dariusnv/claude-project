@@ -15450,7 +15450,7 @@ void comp_main()
                                         uint _179564;
                                         if (countbits(WaveActiveBallot(_316 ? false : (_318 ? false : (_320 ? false : (_321 ? false : _54392)))).x) != 0u)
                                         {
-                                            _179564 = (_316 ? false : (_318 ? false : (_320 ? false : (_321 ? false : (((countbits(WaveActiveBallot(_316 ? false : (_318 ? false : (_320 ? false : (_321 ? false : (_28066 ? false : _54392))))).x) != 0u) ? 0u : 1u) != 0u))))) ? 16u : 0u;
+                                            _179564 = 0u; // a block of leaves keeps its ray rate
                                         }
                                         else
                                         {
@@ -26490,7 +26490,7 @@ void comp_main()
                                         uint _176749;
                                         if (countbits(WaveActiveBallot(_316 ? false : (_318 ? false : (_320 ? false : (_321 ? false : _108200)))).x) != 0u)
                                         {
-                                            _176749 = (_316 ? false : (_318 ? false : (_320 ? false : (_321 ? false : (((countbits(WaveActiveBallot(_316 ? false : (_318 ? false : (_320 ? false : (_321 ? false : (_81736 ? false : _108200))))).x) != 0u) ? 0u : 1u) != 0u))))) ? 16u : 0u;
+                                            _176749 = 0u; // a block of leaves keeps its ray rate
                                         }
                                         else
                                         {
@@ -37074,7 +37074,7 @@ void comp_main()
                                     uint _174121;
                                     if (countbits(WaveActiveBallot(_316 ? false : (_318 ? false : (_320 ? false : (_321 ? false : _161530)))).x) != 0u)
                                     {
-                                        _174121 = (_316 ? false : (_318 ? false : (_320 ? false : (_321 ? false : (((countbits(WaveActiveBallot(_316 ? false : (_318 ? false : (_320 ? false : (_321 ? false : (_135454 ? false : _161530))))).x) != 0u) ? 0u : 1u) != 0u))))) ? 16u : 0u;
+                                        _174121 = 0u; // a block of leaves keeps its ray rate
                                     }
                                     else
                                     {

@@ -1,7 +1,7 @@
-// b0 row zero is unused by every RTShadowTrace32 program. The host writes the
-// Ray Reconstruction flag and the frame number there. A one-frame mean and
-// zero blur width leave each fresh sample for Ray Reconstruction to denoise.
-// The block's classification (width.y) and the ray schedule stay intact.
+// For the RTShadowTrace32 programs that trace every pixel each frame. Their b0 row zero is
+// unused: the host writes the Ray Reconstruction flag and the frame number there. A one-frame
+// mean and zero blur width leave each fresh sample for Ray Reconstruction to denoise. The
+// block's classification (width.y) stays as it is.
 bool sun_rr(uint word)
 {
     return word == 0x52523173u;

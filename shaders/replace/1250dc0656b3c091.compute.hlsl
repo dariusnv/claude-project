@@ -15962,7 +15962,7 @@ void comp_main()
                                         uint _183388;
                                         if (countbits(WaveActiveBallot(_317 ? false : (_319 ? false : (_321 ? false : (_322 ? false : _55590)))).x) != 0u)
                                         {
-                                            _183388 = (_317 ? false : (_319 ? false : (_321 ? false : (_322 ? false : (((countbits(WaveActiveBallot(_317 ? false : (_319 ? false : (_321 ? false : (_322 ? false : (_28096 ? false : _55590))))).x) != 0u) ? 0u : 1u) != 0u))))) ? 16u : 0u;
+                                            _183388 = 0u; // a block of leaves keeps its ray rate
                                         }
                                         else
                                         {
@@ -27568,7 +27568,7 @@ void comp_main()
                                         uint _180493;
                                         if (countbits(WaveActiveBallot(_317 ? false : (_319 ? false : (_321 ? false : (_322 ? false : _110577)))).x) != 0u)
                                         {
-                                            _180493 = (_317 ? false : (_319 ? false : (_321 ? false : (_322 ? false : (((countbits(WaveActiveBallot(_317 ? false : (_319 ? false : (_321 ? false : (_322 ? false : (_83077 ? false : _110577))))).x) != 0u) ? 0u : 1u) != 0u))))) ? 16u : 0u;
+                                            _180493 = 0u; // a block of leaves keeps its ray rate
                                         }
                                         else
                                         {
@@ -38463,7 +38463,7 @@ void comp_main()
                                     uint _177877;
                                     if (countbits(WaveActiveBallot(_317 ? false : (_319 ? false : (_321 ? false : (_322 ? false : _165105)))).x) != 0u)
                                     {
-                                        _177877 = (_317 ? false : (_319 ? false : (_321 ? false : (_322 ? false : (((countbits(WaveActiveBallot(_317 ? false : (_319 ? false : (_321 ? false : (_322 ? false : (_137868 ? false : _165105))))).x) != 0u) ? 0u : 1u) != 0u))))) ? 16u : 0u;
+                                        _177877 = 0u; // a block of leaves keeps its ray rate
                                     }
                                     else
                                     {
@@ -38513,7 +38513,24 @@ void comp_main()
 [numthreads(32, 1, 1)]
 void main(SPIRV_Cross_Input stage_input)
 {
-    gl_WorkGroupID = stage_input.gl_WorkGroupID;
     gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
+#ifdef LARP_SUN_TWO_GROUPS
+    // The half-rate program's dispatch has four groups a tile, this one's has eight. Groups
+    // 2 (g + b) and 2 (g + b) + 1 of this program, b the dispatch's first group (row 1, .w,
+    // which comp_main adds itself), are the two 8 x 4 halves of the rows group g + b of the
+    // half-rate program covers.
+    uint first = asuint(_62_m0[1u]).w;
+    [loop]
+    for (uint k = 0u; k < 2u; k++)
+    {
+        gl_WorkGroupID = uint3((2u * stage_input.gl_WorkGroupID.x) + first + k, stage_input.gl_WorkGroupID.yz);
+        rt_contribution = 0u;
+        rt_geometry = 0u;
+        rt_primitive = 0u;
+        comp_main();
+    }
+#else
+    gl_WorkGroupID = stage_input.gl_WorkGroupID;
     comp_main();
+#endif
 }

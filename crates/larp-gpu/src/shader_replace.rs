@@ -671,14 +671,14 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
-// The twenty tiled and untiled RTShadowTrace32 replacements read the title's
-// tables at user-data dwords 4 and 5. Their first cbuffer row is free.
+// The full-rate RTShadowTrace32 replacements and the two tiled half-rate ones that run their
+// code (sun_rr.hlsli). They read the title's tables at user-data dwords 4 and 5; their first
+// cbuffer row is free. The lower rates keep the console's mean and blur: most of their pixels
+// hold history, which is no sample of this frame.
 const SUN_SHADOWS: &[u64] = &[
-    0x1250dc0656b3c091, 0x221925bf9ed4e06e, 0x22f3f0f74693bff9, 0x43ce3255529b200a,
-    0x534b3645dd344ab2, 0x693d1d787d4a22eb, 0x7ec122fc9eedf367, 0x813783478ebb80e6,
-    0x881646f629ed5b13, 0x9701445db7a7e2f9, 0x9ad3577822ed8af2, 0xa41f0b553a07e79d,
-    0xa96bb7e19625fc8d, 0xb1e1f8b58b12a8bb, 0xc2d3fdeffa839418, 0xd50c03da6d935d87,
-    0xe9c39e7efe3c508d, 0xf656e96a62bb116b, 0xfb515ca95d694c18, 0xffd9788ba9fec033,
+    0x1250dc0656b3c091, 0x43ce3255529b200a, 0x534b3645dd344ab2, 0x813783478ebb80e6,
+    0x881646f629ed5b13, 0xa41f0b553a07e79d, 0xb1e1f8b58b12a8bb, 0xe9c39e7efe3c508d,
+    0xfb515ca95d694c18, 0xffd9788ba9fec033,
 ];
 
 pub(crate) const USER_SUN_RR: u32 = 0x110;

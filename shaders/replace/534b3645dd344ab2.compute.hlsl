@@ -9138,7 +9138,7 @@ void comp_main()
                                         uint _80957;
                                         if (countbits(WaveActiveBallot(_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : _25331)))).x) != 0u)
                                         {
-                                            _80957 = (_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : (((countbits(WaveActiveBallot(_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : (_13199 ? false : _25331))))).x) != 0u) ? 0u : 1u) != 0u))))) ? 16u : 0u;
+                                            _80957 = 0u; // a block of leaves keeps its ray rate
                                         }
                                         else
                                         {
@@ -16676,7 +16676,7 @@ void comp_main()
                                         uint _79986;
                                         if (countbits(WaveActiveBallot(_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : _49944)))).x) != 0u)
                                         {
-                                            _79986 = (_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : (((countbits(WaveActiveBallot(_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : (_37828 ? false : _49944))))).x) != 0u) ? 0u : 1u) != 0u))))) ? 16u : 0u;
+                                            _79986 = 0u; // a block of leaves keeps its ray rate
                                         }
                                         else
                                         {
@@ -24209,7 +24209,7 @@ void comp_main()
                                     uint _78996;
                                     if (countbits(WaveActiveBallot(_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : _74519)))).x) != 0u)
                                     {
-                                        _78996 = (_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : (((countbits(WaveActiveBallot(_311 ? false : (_313 ? false : (_315 ? false : (_316 ? false : (_62387 ? false : _74519))))).x) != 0u) ? 0u : 1u) != 0u))))) ? 16u : 0u;
+                                        _78996 = 0u; // a block of leaves keeps its ray rate
                                     }
                                     else
                                     {
