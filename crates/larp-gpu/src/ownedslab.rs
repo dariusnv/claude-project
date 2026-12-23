@@ -12,7 +12,9 @@
 //! starts with zeroed bytes, as a committed buffer did. When a copy does not
 //! fit, a new heap is made and the last one is let go here: each placed copy
 //! holds its heap ([`hold`]), so a heap goes with the last
-//! copy in it, after the card is done with that copy. A copy larger than
+//! copy in it, after the card is done with that copy. The heap placed in is
+//! let go too once no copy lives in it, where the next is made already or it
+//! has no room ([`trim_idle`]). A copy larger than
 //! [`LARGEST`] is committed as before, and so is one whose heap or placement
 //! the host refuses.
 //!
@@ -492,12 +494,23 @@ pub(crate) fn place(size: u64, kind: CopyKind) -> Option<(Slab, u64, Placed)> {
         }
         Ask::No => {}
     }
-    // (Weighed as a small heap whatever its pool: the copies in it hold it,
-    // so this release seldom frees it.)
     if let Some(heap) = p.gone {
-        crate::host::retire_release(HEAP as usize, heap);
+        crate::host::retire_release(pool.shape().heap as usize, heap);
     }
     p.placed
+}
+
+/// Lets go of each pool's heap placed in that holds no copy
+/// ([`Slabs::take_drained`]), once a second from `host::sweep`; one whose
+/// lock is taken waits for the next. A buffer the card may still use holds
+/// the heap itself ([`hold`]), so the reaper takes this reference at once.
+pub(crate) fn trim_idle() {
+    for slabs in &SLABS {
+        let drained = slabs.try_lock().ok().and_then(|mut s| Some((s.shape.heap, s.take_drained()?)));
+        if let Some((bytes, heap)) = drained {
+            crate::host::reap_now(bytes as usize, heap);
+        }
+    }
 }
 
 /// Why a heap is made ahead, and so whether one in the card's memory is
@@ -513,6 +526,19 @@ enum Reason {
 }
 
 impl<H: Clone> Slabs<H> {
+    /// The heap placed in, if every copy placed in it is gone and letting it
+    /// go costs no later copy its place: the heap made ahead takes over, or
+    /// it has no room left. (One with room and none ahead stays: a copy that
+    /// found neither would be committed.)
+    fn take_drained(&mut self) -> Option<H> {
+        let n = self.now.as_ref()?;
+        let spent = self.shape.heap - n.next < ALIGN;
+        if Arc::strong_count(&n.book) > 1 || !(spent || self.next.is_some()) {
+            return None;
+        }
+        self.now.take().map(|n| n.heap)
+    }
+
     /// Why a heap is to be made ahead now, if one is: none while one is
     /// ahead; none past the bound of the heaps kept (the miss flags then
     /// cleared: no miss is left to exempt a heap later); none for an ask

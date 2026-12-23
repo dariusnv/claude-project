@@ -986,6 +986,7 @@ fn sweep() {
     crate::resource::let_go_placed(finished);
     crate::shadow::trim_uploads(finished, now);
     crate::heaps::trim_idle();
+    crate::ownedslab::trim_idle();
 }
 
 /// The small lists whose submission has finished ([`SMALL_LISTS`]) give
