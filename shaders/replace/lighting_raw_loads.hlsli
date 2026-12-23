@@ -1,5 +1,5 @@
 // From dagorhir-larpiest/dagorhir@2a22c23 shaders/replace/lighting_raw_loads.hlsli (GPL-3.0), used by
-// 915ed81ea580a276 and 2fe078146e7045ff.
+// 915ed81ea580a276.
 #ifndef LARP_LIGHTING_RAW_LOADS_INCLUDED
 #define LARP_LIGHTING_RAW_LOADS_INCLUDED
 
