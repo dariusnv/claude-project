@@ -105,6 +105,7 @@ mod flow;
 mod guarded_facts;
 mod half_trips;
 mod inf_tests;
+mod ladder;
 mod lanes;
 mod mesh_counts;
 mod finite;
@@ -112,6 +113,7 @@ mod once;
 mod proven_guards;
 mod quads;
 mod ranges;
+mod rejoin;
 mod retype;
 mod table;
 mod turns;
@@ -708,6 +710,16 @@ impl Module {
             }
             // Compares and clamps the values' ranges decide ([`ranges`]).
             if self.fold_ranges() {
+                self.rounds(passes);
+            }
+            // Ladders of tests that pick a constant ([`ladder`]), and branches a branch before them
+            // decides ([`rejoin`]).
+            self.drop_dead_insts();
+            if self.ladders() {
+                self.rounds(passes);
+                self.drop_dead_insts();
+            }
+            if self.rejoin() {
                 self.rounds(passes);
             }
         }
