@@ -108,6 +108,7 @@ mod finite;
 mod once;
 mod own_table;
 mod proven_guards;
+mod quad_slope;
 mod ranges;
 mod redo;
 mod retype;
@@ -739,6 +740,10 @@ impl Module {
         if passes & DEAD != 0 {
             if passes & (HEAP_SIGN | TABLE_BASE) != 0 {
                 self.table_words(passes);
+            }
+            // Derivatives that follow from the lane's number ([`quad_slope`]).
+            if passes & FOLD != 0 && !self.blocks.is_empty() {
+                self.quad_slopes();
             }
             if passes & FOLD != 0 && !self.whole_quad.is_empty() {
                 self.fold_quad_derivatives();

@@ -8726,6 +8726,7 @@ impl<'a> Lower<'a> {
             self.s.m.select(e, small, tail, base)
         });
         self.s.flags |= flags::WAVE_OPS;
+        self.s.m.mark_wave_base(base);
         self.wave_base = Some(base);
         Some(base)
     }

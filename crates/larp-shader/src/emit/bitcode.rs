@@ -329,6 +329,8 @@ pub(crate) struct Module {
     redo_tests: std::collections::HashSet<u32>,
     /// Pixel blocks the lowering proved to run for whole quads (`opt::fold_quad_derivatives`).
     whole_quad: std::collections::HashSet<usize>,
+    /// First console threads of host waves of 32, multiples of 32 (`opt::quad_slope`).
+    wave_bases: std::collections::HashSet<u32>,
 }
 
 impl Module {
