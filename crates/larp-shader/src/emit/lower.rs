@@ -13074,6 +13074,44 @@ impl<'a> Lower<'a> {
         Ok(Some(found))
     }
 
+    /// By hash ([`super::by_hash::UNBIASED_SAMPLES`]): for the sample at byte `offset` of the
+    /// code, the bias that takes the title's for its upscaler back, in the current block:
+    /// `log2(output width / render width) + 1`, from the frame's constants, within what the
+    /// title's bias can be (0 to 2 levels). Constants that are not there read as 0: no bias
+    /// (the maximum drops the NaN).
+    fn upscaler_bias(&mut self, offset: usize) -> Result<Option<V>, Why> {
+        let Some(u) = super::by_hash::current_lowering().unbiased_samples.filter(|u| u.samples.contains(&offset)) else {
+            return Ok(None);
+        };
+        let load = self
+            .x
+            .p
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, block)| Some((b, block.insts.iter().position(|i| i.machine.offset == u.constants)?)))
+            .ok_or("the frame's constants")?;
+        let src = Source::Loaded { load, first: 0 };
+        let mut t = self.table_constants(&src)?.ok_or("the frame's constants")?;
+        let mut widths = [t.at; 2];
+        for (x, byte) in widths.iter_mut().zip(u.widths) {
+            self.note_constants(&src, Some(byte + 4));
+            let (row, int) = self.table_row(&mut t, byte >> 4);
+            let v = self.s.m.extract(self.cur, row, (byte >> 2) & 3);
+            *x = if int { self.as_float(v) } else { v };
+        }
+        let [render, output] = widths;
+        let c = self.cur;
+        let ratio = self.s.m.bin(c, Bin::SDiv, output, render);
+        let levels = self.unary(23, ratio); // log2
+        let one = self.s.m.f32(1.0f32.to_bits());
+        let bias = self.s.m.bin(c, Bin::Add, levels, one);
+        let none = self.s.m.f32(0);
+        let most = self.s.m.f32(2.0f32.to_bits());
+        let bias = self.binary(35, bias, none); // maximum
+        Ok(Some(self.binary(36, bias, most))) // minimum
+    }
+
     /// Row `row` of a table's constants, read at an offset fixed in the
     /// code, and whether the result holds integers (else floats to read as
     /// integers). For an entry all lanes share and a row in the constants'
@@ -16697,8 +16735,16 @@ impl<'a> Lower<'a> {
                 }
                 60 => {
                     args.extend(&os);
-                    args.push(clamp);
-                    Some(("sample.f32", 60))
+                    match self.upscaler_bias(inst.machine.offset)? {
+                        Some(bias) => {
+                            args.extend([bias, clamp]);
+                            Some(("sampleBias.f32", 61))
+                        }
+                        None => {
+                            args.push(clamp);
+                            Some(("sample.f32", 60))
+                        }
+                    }
                 }
                 61 => {
                     let bias = read_bias(self)?;

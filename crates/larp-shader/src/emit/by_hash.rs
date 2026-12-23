@@ -534,6 +534,28 @@ const LOCAL_WAVE_BODY: &[(u64, usize, usize)] = include!("by_hash/local_wave_bod
 /// entries.
 const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
 
+/// Pixel programs with samples that take back the level bias the title gives its samplers for
+/// its upscaler, `log2(render width / output width) - 1` (larp-gpu `sampler::level_bias`): each is
+/// made with a bias of its own of `log2(output width / render width) + 1`
+/// (`lower::Lower::upscaler_bias`), so it reads the level the render size calls for. For normal
+/// maps with detail a few texels wide: at the title's bias they alias at a grazing view, a
+/// highlight is not linear in the normal, and so no upscaler averages the rings and sparkles a
+/// lamp makes of them away. A bias eased by the player's setting is taken back whole all the
+/// same: these samples are then that much softer.
+const UNBIASED_SAMPLES: &[(u64, UnbiasedSamples)] = include!("by_hash/unbiased_samples.rs");
+
+/// What an entry of [`UNBIASED_SAMPLES`] names of its program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct UnbiasedSamples {
+    /// The byte offsets of the `image_sample`s.
+    pub samples: &'static [usize],
+    /// The byte offset of a load of the constant view with the two widths, from a fixed place
+    /// in a table.
+    pub constants: usize,
+    /// The bytes of the render width and the output width (floats) in it.
+    pub widths: [u32; 2],
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -565,6 +587,8 @@ pub(super) struct Lowering {
     pub folded_limits: bool,
     /// [`CUBE_ARRAYS`]: the sample's byte offset.
     pub cube_array_sample: Option<usize>,
+    /// [`UNBIASED_SAMPLES`].
+    pub unbiased_samples: Option<UnbiasedSamples>,
 }
 
 const SHADOW_TILE_LIST: &[u64] = include!("by_hash/shadow_tile_list.rs");
@@ -590,6 +614,7 @@ fn lowering_of(h: u64) -> Lowering {
         fire_list: FIRE_LISTS.contains(&h),
         folded_limits: FOLDED_LIMITS.contains(&h),
         cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h).map(|e| e.1),
+        unbiased_samples: UNBIASED_SAMPLES.iter().find(|e| e.0 == h).map(|e| e.1),
     }
 }
 
@@ -611,6 +636,7 @@ thread_local! {
             fire_list: false,
             folded_limits: false,
             cube_array_sample: None,
+            unbiased_samples: None,
         }) };
 }
 
@@ -750,6 +776,7 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, local_wave_body, uint_buffer, fire_list, folded_limits, cube_array_sample,
+            unbiased_samples,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -789,6 +816,14 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
         if let Some(offset) = cube_array_sample {
             f.u64(20);
             f.usize(offset);
+        }
+        if let Some(UnbiasedSamples { samples, constants, widths }) = unbiased_samples {
+            f.u64(21);
+            f.list(samples, |f, &s| f.usize(s));
+            f.usize(constants);
+            for w in widths {
+                f.u32(w);
+            }
         }
     }
     if idle_lds_reads_of(h) {
