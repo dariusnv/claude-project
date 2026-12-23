@@ -98,6 +98,7 @@ use std::hash::{Hash, Hasher};
 mod bitcode_passes;
 mod bounded_loops;
 mod contract;
+mod guarded;
 mod flm_bounds;
 mod flow;
 mod guarded_facts;
@@ -3269,7 +3270,8 @@ impl Module {
             }
         };
 
-        for id in 0..self.insts.len() as u32 {
+        // Not what is in no block: it may name a function that is gone.
+        for id in (0..self.insts.len() as u32).filter(|&id| def_block[id as usize] != usize::MAX) {
             if matches!(
                 self.insts[id as usize].op,
                 Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Extract(..) | Op::Select(..) | Op::Phi(..) | Op::Call(..)

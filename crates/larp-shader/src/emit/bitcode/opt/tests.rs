@@ -169,7 +169,7 @@ pub(super) fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
                     let a: Vec<u64> = args.iter().map(|&v| eval(&vals, v)).collect();
                     let name = m.funcs[*f as usize].name.as_str();
                     match name {
-                        "dx.op.loadInput.i32" => {
+                        "dx.op.loadInput.i32" | "dx.op.groupId.i32" => {
                             u64::from(inputs[(a[0] ^ a[1]) as usize % inputs.len()])
                         }
                         "dx.op.loadInput.f16" => {
@@ -185,6 +185,7 @@ pub(super) fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
                         "dx.op.bufferLoad.i32" => memory[(a[0] ^ a[1]) as usize % 16],
                         "dx.op.waveReadLaneFirst.i32" => a[0] ^ a[1],
                         "dx.op.createHandle" | "dx.op.annotateHandle" => 0,
+                        "dx.op.waveAnyTrue" => a[1],
                         "dx.op.rawBufferLoad.i32" => u64::from(inputs[a[2] as usize % inputs.len()]),
                         "dx.op.loadInput.f32" | "dx.op.sampleLevel.f32" => {
                             u64::from(inputs[a[1] as usize % inputs.len()])
@@ -774,4 +775,48 @@ fn a_read_leaves_a_loop_only_where_nothing_in_it_can_change_the_buffer() {
     assert_eq!(reads_left_in_the_loop(11, false), 0);
     assert_eq!(reads_left_in_the_loop(11, true), 1);
     assert_eq!(reads_left_in_the_loop(11 | 0x1000, false), 1);
+}
+
+/// Eighteen multiply-adds one side of a select reads, on a condition of the lane's own or of the
+/// wave, with or without a store between them. The blocks and votes the branch round them makes.
+fn branches_round_work(when: bool, uniform: bool, store_between: bool) -> (usize, usize) {
+    let shape = || {
+        let mut s = Floats::new();
+        let (b, i32t) = (s.b, s.m.int(32));
+        let ty = s.m.func_ty(i32t, vec![i32t, i32t]);
+        s.m.ptr(ty);
+        let name = if uniform { "dx.op.groupId.i32" } else { "dx.op.loadInput.i32" };
+        let read = s.m.function(name, ty, Some(Attr::ReadNone), false);
+        let zero = s.m.i32(0);
+        let word = s.m.call(b, read, vec![zero, zero]);
+        let c = s.m.cmp(b, pred::NE, word, zero);
+        let x = s.input(1);
+        let work = (0..18).fold(x, |a, _| s.op("dx.op.tertiary.f32", 46, &[a, x, x]));
+        if store_between {
+            s.store(1, x);
+        }
+        let r = if when { s.m.select(b, c, work, x) } else { s.m.select(b, c, x, work) };
+        s.store(0, r);
+        s.done()
+    };
+    let (plain, mut m) = (shape(), shape());
+    m.guard_select_work();
+    for word in [0, 1] {
+        let inputs = [word, 0.5f32.to_bits()];
+        assert_eq!(run(&m, &inputs), run(&plain, &inputs));
+    }
+    m.write();
+    let votes = m.blocks.iter().flat_map(|b| &b.body).filter(
+        |&&i| matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.waveAnyTrue"),
+    );
+    (m.blocks.len(), votes.count())
+}
+
+#[test]
+fn work_only_a_select_needs_goes_behind_a_branch_but_not_over_a_store() {
+    for when in [true, false] {
+        assert_eq!(branches_round_work(when, true, false), (3, 0));
+        assert_eq!(branches_round_work(when, false, false), (3, 1));
+        assert_eq!(branches_round_work(when, false, true), (1, 0));
+    }
 }
