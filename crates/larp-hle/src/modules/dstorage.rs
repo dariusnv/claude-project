@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -158,7 +158,10 @@ extern "system" fn create_status_array(
     _iid: *const Guid,
     out: Out,
 ) -> HRESULT {
-    let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
+    let entries = (0..capacity).map(|_| Entry {
+        result: AtomicI32::new(S_OK),
+        poll: AtomicU64::new(0),
+    }).collect();
     let array = Instance::create(
         Object::new(&STATUS_VTABLE),
         StatusArray { entries },
@@ -321,7 +324,13 @@ static FILE_VTABLE: Methods<8> = Methods([
 // Status arrays.
 
 struct StatusArray {
-    entries: Box<[AtomicI32]>,
+    entries: Box<[Entry]>,
+}
+
+struct Entry {
+    result: AtomicI32,
+    /// Odd until the first poll of this enqueue, then twice its time in microseconds.
+    poll: AtomicU64,
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -331,9 +340,15 @@ type Array = *mut Instance<StatusArray>;
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
     let entries = &unsafe { &*this }.state.entries;
-    entries
-        .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+    let Some(entry) = entries.get(index as usize) else { return E_INVALIDARG };
+    let token = entry.poll.load(Ordering::Acquire);
+    let result = entry.result.load(Ordering::Acquire);
+    if result == E_PENDING && token & 1 != 0 {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let us = START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1;
+        let _ = entry.poll.compare_exchange(token, us << 1, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    result
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -441,6 +456,8 @@ struct Lanes {
     starved: bool,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
+    /// Consecutive polled reads started ahead of the realtime ring head.
+    overrides: u8,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -549,6 +566,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: STAGING,
                     starved: false,
                     blocked: None,
+                    overrides: 0,
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
                     lane_now: [0; PRIORITY_CLASSES],
@@ -661,8 +679,22 @@ fn work(scheduler: &'static Scheduler, pace: Pace) {
 }
 
 impl Lanes {
+    /// Only reads ahead of the first status can help the title finish that wait.
+    fn polled_realtime(&self, winner: u64, fits: impl Fn(u64) -> bool) -> Option<u64> {
+        let (_, _, id) = self.lanes.iter().filter_map(|(&id, lane)| {
+            if id == winner || lane.class != 3 { return None; }
+            let (seq, request, ..) = lane.reads.front()?;
+            let (barrier, status) = lane.statuses.front()?;
+            if seq >= barrier { return None; }
+            let poll = status.entry().poll.load(Ordering::Relaxed);
+            (poll != 0 && poll & 1 == 0 && fits(staging_bytes(request))).then_some((poll, *seq, id))
+        }).min()?;
+        Some(id)
+    }
+
     /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
+    /// its earliest submitted lane for realtime or the lane that has
+    /// started the fewest bytes otherwise, if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
     /// front request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
     /// smaller front requests from other lanes to bypass, then pauses bypasses
@@ -683,7 +715,8 @@ impl Lanes {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        // The title retires the sixteen realtime streaming queues in submission order.
+        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, if l.class == 3 { 0 } else { l.clock }, seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
         let (_, winner_id, winner_seq, winner_staging) = self
@@ -699,7 +732,18 @@ impl Lanes {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
                 self.blocked = None;
             }
-            winner_id
+            // The ring polls only its head. Another polled realtime queue is
+            // a synchronous read. Help it up to three times before returning
+            // to the head, without replacing a staging bypass or changing class.
+            if self.lanes[&winner_id].class != 3 {
+                winner_id
+            } else if self.overrides < 3 && let Some(id) = self.polled_realtime(winner_id, fits) {
+                self.overrides += 1;
+                id
+            } else {
+                self.overrides = 0;
+                winner_id
+            }
         } else {
             // Preserve accumulated bypasses if another blocked leader takes
             // over while `staged > 0` so alternating leaders cannot starve.
@@ -876,7 +920,7 @@ impl Lane {
                 .into_values()
                 .next();
             status
-                .entry()
+                .entry().result
                 .store(first.unwrap_or(S_OK), Ordering::Release);
         }
     }
@@ -1092,7 +1136,7 @@ impl Drop for Status {
 }
 
 impl Status {
-    fn entry(&self) -> &AtomicI32 {
+    fn entry(&self) -> &Entry {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
     }
@@ -1118,7 +1162,10 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
     };
-    entry.store(E_PENDING, Ordering::Release);
+    // A poll delayed across completion and reuse cannot mark a new enqueue.
+    static TOKEN: AtomicU64 = AtomicU64::new(1);
+    entry.poll.store(TOKEN.fetch_add(2, Ordering::Relaxed), Ordering::Release);
+    entry.result.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
     queue(
         this,
