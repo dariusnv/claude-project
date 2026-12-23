@@ -5597,6 +5597,11 @@ impl Host {
             }
             let total = pieces.len() + up.len();
             if total > 0 {
+                // The memory of the pieces the copies go into: each took its
+                // chunks before its bytes were queued (`crate::pieces::make`).
+                if !pieces.is_empty() {
+                    crate::sparse::send(self);
+                }
                 if refills {
                     self.pieces_behind_queues();
                 }
@@ -7593,6 +7598,15 @@ impl Host {
         );
     }
 
+    /// Tile mappings of the reserved buffers the copy queue writes
+    /// (`crate::sparse`) go to that queue: ahead of the copies sent to it
+    /// after them, and, marked as copies are, ahead of every list sent from
+    /// here on ([`Host::behind_copies`]).
+    pub(crate) fn copy_tiles_send(&self, send: impl FnOnce(&ID3D12CommandQueue)) {
+        send(&self.copy_queue);
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+    }
+
     fn send_tile_mappings(
         unmaps: bool,
         wait_for_copies: impl FnOnce(),
@@ -8364,8 +8378,8 @@ impl Host {
         self.signal_copies();
         self.texture_send(this_submission, readbacks);
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
-        // what the lists of this submission and later ones use, on the
-        // graphics queue ahead of them.
+        // what the lists of this submission and later ones use, ahead of
+        // them.
         crate::sparse::send(self);
         let back = declared_writes(runs);
         let card = self.card_before(&back, flown);

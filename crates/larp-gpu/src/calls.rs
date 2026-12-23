@@ -444,13 +444,16 @@ pub(crate) unsafe fn wait(
 }
 
 /// `map`, which updates tile mappings on the queue it is given, in its turn
-/// on `on`, behind the lists this thread holds.
+/// on `on`, behind the lists this thread holds for `on`.
 ///
 /// # Safety
 /// `map` may run on another thread: it holds what it names, nothing but
 /// objects of the device and plain values.
 pub(crate) unsafe fn tiles(on: &ID3D12CommandQueue, map: impl FnOnce(&ID3D12CommandQueue) + 'static) {
-    flush();
+    if let Some(Held { lists, then, .. }) = take_held(Some(on)) {
+        issue(on, lists);
+        then.into_iter().for_each(|then| then());
+    }
     if lining() {
         LINE.put(Call::Tiles { on: on.clone(), map: Box::new(map) });
     } else {

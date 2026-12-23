@@ -259,7 +259,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let triangles_f32_i16 = crate::host::compute_pipeline(device, &fast, &triangles.root).ok()?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
-    let sparse = Sparse::new(size, POOL_CHUNK, POOL_IDLE_US, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let sparse = Sparse::new(size, POOL_CHUNK, POOL_IDLE_US, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, false);
     let pool = match &sparse {
         Some(s) => s.resource().clone(),
         None => buffer(size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?,
@@ -1398,7 +1398,7 @@ fn structure_buffer(size: u64, reserved: bool) -> Option<(ID3D12Resource, Option
     const STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     let mut aside = Vec::new();
     loop {
-        let sparse = if reserved { Sparse::new(size, BLOCK_CHUNK, BLOCK_IDLE_US, STATE) } else { None };
+        let sparse = if reserved { Sparse::new(size, BLOCK_CHUNK, BLOCK_IDLE_US, STATE, false) } else { None };
         let made = match sparse {
             Some(s) => (s.resource().clone(), Some(s)),
             None => (buffer(size, STATE)?, None),
