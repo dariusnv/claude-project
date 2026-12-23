@@ -89,7 +89,7 @@ const MALFORMED: Why = "lane pairs: the paired module is not well formed";
 
 /// Immediate dominators of the graph `succ` from `root` (Cooper, Harvey and Kennedy;
 /// `usize::MAX` for nodes not reached).
-fn idoms(succ: &[Vec<usize>], root: usize) -> Vec<usize> {
+pub(super) fn idoms(succ: &[Vec<usize>], root: usize) -> Vec<usize> {
     let n = succ.len();
     let mut seen = vec![false; n];
     let mut post = Vec::new();

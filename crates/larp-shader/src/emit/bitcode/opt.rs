@@ -114,6 +114,7 @@ mod table;
 #[cfg(test)]
 mod tests;
 mod udiv;
+mod votes;
 mod waterfall;
 
 use super::{
@@ -713,6 +714,10 @@ impl Module {
         // then made again of the one kept, which the merge takes.
         if passes & REUSE != 0 && self.dedup_lane_reads() {
             self.merge(passes);
+        }
+        // One vote for a mask ([`votes`]).
+        if passes & REUSE != 0 && self.dedup_votes() {
+            self.rounds(passes);
         }
         // Infinities bounded where they are made, and the zero guards that leaves needless ([`finite`]).
         if passes & FOLD != 0 && !self.blocks.is_empty() && crate::emit::tmp_off() & 1 == 0 && self.finite_sources() {
