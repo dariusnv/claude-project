@@ -491,7 +491,8 @@ pub(crate) struct TablePlan {
     pub(crate) halves: Vec<u32>,
     pub(crate) half_dwords: Vec<u32>,
     /// The entries whose dword the shader takes as a view's slot alone
-    /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64);
+    /// (`slot_views`) or whose reads need the view's end
+    /// ([`ended_entries`]), as bits (entry k is bit k % 64 of word k / 64);
     /// `every_slot`: every entry of the table. At the others a buffer
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
@@ -499,6 +500,32 @@ pub(crate) struct TablePlan {
     /// Whether it takes any entry as a slot (`every_slot`, or a bit of
     /// `slot_bits`).
     pub(crate) takes_slots: bool,
+}
+
+/// The entries of table `slot` whose reads run past the view's end and count
+/// on the zeros the console gives there, for a program that uses `used`
+/// through its tables: bytes named by their place have no end
+/// (`larp_shader::emit::BYTES_IN_HEAP`).
+///
+/// They are the paint records of batched props, trunks and trees (64 bytes
+/// each) in the programs that look up what a ray hit
+/// (`<material>:CS_RaytracingResolve_*`). An instance reads
+/// `records[list[n]]`, n being its number in the batch. For a batch without
+/// records of its own the title binds a single one and a list that counts
+/// 0, 1, 2, ...: every instance but the first reads past its end, and zero is
+/// the palette's first row.
+///
+/// The records' register differs from material to material, so the programs
+/// are told by two lists of the scene's records that all of them read (68
+/// and 116 bytes a record), and every list of 64-byte records of theirs
+/// counts: the paint's and the top levels' instances. The programs that trace
+/// the rays or make a G-buffer of the hits read the two lists as well: those
+/// with a 64-byte list (the instances again) get its end too, as on the
+/// console, and the shadow tracers have none.
+fn ended_entries(used: &[larp_shader::UsedResource], slot: u8) -> impl Iterator<Item = u32> + '_ {
+    let list = |u: &larp_shader::UsedResource, stride: u32| u.kind == larp_shader::ResourceType::Srv && u.stride == stride;
+    let looks_up_hits = [68, 116].iter().all(|&stride| used.iter().any(|u| list(u, stride)));
+    used.iter().filter(move |u| looks_up_hits && u.slot == slot && list(u, 64)).map(|u| u.table_offset_dwords / 8)
 }
 
 impl Plan {
@@ -549,12 +576,13 @@ impl Plan {
                 halves.sort_unstable();
                 halves.dedup();
                 let mut slot_bits = Vec::new();
-                for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
-                    let at = v.1 as usize / 64;
+                let slots = host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY);
+                for k in slots.map(|v| v.1).chain(ended_entries(&table_used, slot)) {
+                    let at = k as usize / 64;
                     if slot_bits.len() <= at {
                         slot_bits.resize(at + 1, 0u64);
                     }
-                    slot_bits[at] |= 1 << (v.1 % 64);
+                    slot_bits[at] |= 1 << (k % 64);
                 }
                 let every_slot = host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY));
                 let takes_slots = every_slot || slot_bits.iter().any(|&w| w != 0);
