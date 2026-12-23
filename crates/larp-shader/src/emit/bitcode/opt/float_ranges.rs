@@ -176,7 +176,13 @@ impl Module {
     /// Whether `c` is the sign of the product of `a` and `b`.
     fn is_sign_of_product(&self, c: V, a: V, b: V) -> bool {
         let zero = |v: V| self.float_k(v) == Some(0.0);
-        let Some(V::Inst(m)) = self.sign_of(c) else { return false };
+        let Some(V::Inst(mut m)) = self.sign_of(c) else { return false };
+        // A legacy product, its guard still round it: +0 where a factor is zero, as the sum has it.
+        if let Op::Select(guard, t, f @ V::Inst(plain)) = self.insts[m as usize].op
+            && self.match_legacy_mul_select(guard, t, f).is_some()
+        {
+            m = plain;
+        }
         match &self.insts[m as usize].op {
             Op::Bin(Bin::Mul, d, e) => (*d, *e) == (a, b) || (*d, *e) == (b, a),
             Op::Call(_, args) if self.dx_float(&self.insts[m as usize].op) == Some(46) => {
