@@ -775,6 +775,7 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.factor_select_i1();
                     changed |= self.simplify_select_trees();
+                    changed |= self.gather_nots();
                 }
                 changed |= self.merge(passes);
                 if passes & LOADS != 0 {
@@ -1872,6 +1873,35 @@ impl Module {
         } else {
             None
         }
+    }
+
+    /// [`FOLD`]: `!a & !b` of two bits is `!(a | b)`, and `!a | !b` is `!(a & b)`: a chain of
+    /// them is one test of the plain bits, the same value a chain made of those is.
+    fn gather_nots(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let mut k = 0;
+            while k < self.blocks[b].body.len() {
+                let i = self.blocks[b].body[k];
+                k += 1;
+                let Op::Bin(op @ (Bin::And | Bin::Or), x, y) = self.insts[i as usize].op else {
+                    continue;
+                };
+                let (Some(x), Some(y)) = (self.is_i1_not(x), self.is_i1_not(y)) else {
+                    continue;
+                };
+                let ty = self.insts[i as usize].ty;
+                let other = if op == Bin::And { Bin::Or } else { Bin::And };
+                let inner = self.insts.len() as u32;
+                self.insts.push(Inst { ty, op: Op::Bin(other, x, y) });
+                self.blocks[b].body.insert(k - 1, inner);
+                k += 1;
+                let yes = self.bool(true);
+                self.insts[i as usize].op = Op::Bin(Bin::Xor, V::Inst(inner), yes);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// [`FOLD`] of `and`, `or` and `xor` of integers beyond [`Module::simplify`]'s
