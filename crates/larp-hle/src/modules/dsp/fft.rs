@@ -104,23 +104,22 @@ pub(super) fn fft_plan() -> &'static FftPlan {
 }
 
 /// Packs `BLOCK_SIZE` real samples (followed by `BLOCK_SIZE` implicit zeros)
-/// into `z[j] = x[2j] + i * x[2j + 1]` in 10-bit bit-reversed order, with
-/// stage-0 (`half = 1`) butterflies pre-applied by duplicating each sample into
-/// its paired odd slot (`z[j + CFFT_HALF] == 0`).
+/// in bit-reversed order. Stage 0 duplicates each complex sample because
+/// its partner is zero. Stage 1 combines adjacent pairs with 1 and -i.
 #[inline]
 pub(super) fn pack_zero_padded_input(
     input: &[f32; super::BLOCK_SIZE],
     dst: &mut Spectrum,
     plan: &FftPlan,
 ) {
-    for q in 0..CFFT_HALF {
-        let j = plan.bit_rev_9[q] as usize;
-        let even = input[2 * j];
-        let odd = input[2 * j + 1];
-        dst.re[2 * q] = even;
-        dst.re[2 * q + 1] = even;
-        dst.im[2 * q] = odd;
-        dst.im[2 * q + 1] = odd;
+    for q in (0..CFFT_HALF).step_by(2) {
+        let a = 2 * plan.bit_rev_9[q] as usize;
+        let b = 2 * plan.bit_rev_9[q + 1] as usize;
+        let (ar, ai) = (input[a], input[a + 1]);
+        let (br, bi) = (input[b], input[b + 1]);
+        let at = 2 * q;
+        dst.re[at..at + 4].copy_from_slice(&[ar + br, ar + bi, ar - br, ar - bi]);
+        dst.im[at..at + 4].copy_from_slice(&[ai + bi, ai - br, ai - bi, ai + br]);
     }
 }
 
@@ -133,11 +132,11 @@ pub(super) fn bit_reverse_swap(buf: &mut Spectrum, plan: &FftPlan) {
 }
 
 /// In-place 1024-point radix-2 DIT FFT on bit-reversed SoA buffers (unnormalized).
-/// When `SKIP_STAGE0` is true, the caller already folded stage 0 during input
+/// When `PACKED` is true, the caller already folded stages 0 and 1 during input
 /// packing. Stages 0 to 2 work inside one 8-float lane (shuffles), the rest
 /// on whole lanes.
 #[target_feature(enable = "avx2,fma")]
-pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
+pub(super) fn fft1024<const INVERSE: bool, const PACKED: bool>(
     buf: &mut Spectrum,
     plan: &FftPlan,
 ) {
@@ -154,7 +153,7 @@ pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
     // 16-byte aligned.
     unsafe {
         // Stage 0: half = 1, twiddle 1.
-        if !SKIP_STAGE0 {
+        if !PACKED {
             let sign_odd = _mm256_setr_ps(0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0);
             for i in (0..CFFT_SIZE).step_by(8) {
                 let r = _mm256_load_ps(re.add(i));
@@ -168,7 +167,7 @@ pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
 
         // Stage 1: half = 2, twiddles 1 and -i (i inverse): in each group of
         // four, `[u0 + v0, u1 + t, u0 - v0, u1 - t]` with `t = ∓i * v1`.
-        {
+        if !PACKED {
             let (sign_re, sign_im) = if INVERSE {
                 (
                     _mm256_setr_ps(0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0, 0.0),
