@@ -10,9 +10,8 @@
 //! (no device of the host has it), and a thread on which the console needs
 //! no COM initialisation where the host does. Each failed the videos' sound
 //! alone, with the picture going on. The engine drops the flags, asks for
-//! Windows' default output, initialises COM and asks again when the host
-//! says it is missing, and as a last resort asks for the output's own
-//! channel count and rate. Every other method goes to the host as it is.
+//! Windows' default output, and initialises COM and asks again when the host
+//! says it is missing. Every other method goes to the host as it is.
 #![allow(non_snake_case)]
 // Title code calls these through its import table and the engine's method
 // table, passing pointers the real API would trust.
