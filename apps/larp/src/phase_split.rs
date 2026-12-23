@@ -24,10 +24,11 @@
 //!   to the function's end. Each lights' part records with a viewport of
 //!   its own ([`own_viewport`]).
 //! - The second lights' part starts once the first is at its end, the
-//!   third waits at its history call for the second to pass its marker,
-//!   the fourth waits for that before it starts, and the water's second
-//!   part waits for the first to start; the title's own record keeps the
-//!   wait on what the phase draws.
+//!   third waits at its history call, or at its reflections' lighting when
+//!   no mirror is on screen, for the second to pass its marker, the fourth
+//!   waits for that before it starts, and the water's second part waits for
+//!   the first to start; the title's own record keeps the wait on what the
+//!   phase draws.
 //! - The added records never go back to the title's pool ([`free_phase`]).
 //!
 //! Every replaced call is compared with the call the build has before it
@@ -48,6 +49,8 @@ const MARKER: usize = 0x0036_9A50;
 const DEPTH: usize = 0x050C_CB70;
 const LOCK_RT: usize = 0x052D_22E0;
 const HISTORY: usize = 0x0329_8510;
+/// The pass that lights the reflections' rays (no arguments).
+const REFLECTION_LIGHTING: usize = 0x0359_A320;
 /// The function that gives a phase record back to the title's pool.
 const RELEASE: usize = 0x04EA_5B20;
 /// Where the lights' second part starts.
@@ -482,7 +485,7 @@ unsafe extern "C" {
     fn larp_light_viewport();
 }
 
-/// Places the release's detour and the nine calls inside the two phases,
+/// Places the release's detour and the ten calls inside the two phases,
 /// for the image at `base` whose `frame_run_render_phases` is at `runner`;
 /// nothing for another build. An error leaves the title's code patched in
 /// part: the caller stops the start. Call before the title runs.
@@ -504,6 +507,7 @@ pub fn place(
         (0x015B_58AE, MARKER, past_46 as *const ()),
         (0x015B_5C66, MARKER, larp_light_49 as *const ()),
         (0x015B_6207, HISTORY, history as *const ()),
+        (0x015B_62EB, REFLECTION_LIGHTING, reflection_lighting as *const ()),
         (0x015B_63B4, LOCK_RT, larp_light_lock as *const ()),
         (0x0125_8B62, MARKER, larp_water_begin as *const ()),
         (0x0125_90BA, MARKER, larp_water_6d as *const ()),
@@ -749,6 +753,23 @@ extern "system" fn history(a: usize, b: usize, c: usize, d: usize) -> u64 {
         }
     }
     result
+}
+
+/// In place of the lights' call that lights the reflections' rays: the third
+/// part waits here too for the second to be past its marker. The first bind
+/// of a global block in a frame runs the block's setter on the binding
+/// thread's context, and for the reflections' block (0x2F) the title makes it
+/// at `0x15B5723`, in the second part ahead of its marker. The third's own
+/// first bind of it is in this call, and `0x15B61F4` jumps over the history
+/// call and its wait when no mirror is on screen: the setter then ran in the
+/// middle of the third's pass and replaced views bound there.
+extern "system" fn reflection_lighting() -> u64 {
+    if PART.get() == Part::B {
+        wait_for(Part::A2);
+    }
+    // SAFETY: the function the compared call named; it takes no arguments.
+    let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(image() + REFLECTION_LIGHTING) };
+    original()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
