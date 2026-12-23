@@ -494,7 +494,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 s = specular_in.Load(at).rgb;
     float z = (flags & DEPTH_BOUND) != 0u ? linear_depth(depth_in.Load(at)) : 0.0;
     Layer layer = layer_at(at.xy, z);
-    bool unwritten = !any(a.rgb) && !any(g) && !any(s);
+    bool unwritten = !any(a.rgb) && !any(g.gba) && !any(s);
     // No geometry wrote this pixel (the sky, the far background): no surface to describe. A mid grey
     // albedo, no specular reflectance, a zero normal and roughness and the largest hit distance a
     // half float holds, not what decoding zeros gives: NVIDIA's defaults for sky pixels (DLSS-RR
