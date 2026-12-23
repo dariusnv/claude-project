@@ -155,6 +155,7 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     crate::hooks::reflections(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::screen_fx(&hash, image.base());
+    crate::phone_exposure::install(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     larp_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize);
     larp_hle::rtguards::install(&hash, image.base(), image.info().size_of_image as usize);

@@ -1324,6 +1324,27 @@ pub struct Hooks {
     /// The ray-traced reflections' grid and its resolve (`apps/larp` `hooks.rs`
     /// `reflections`).
     pub reflections: Option<Reflections>,
+    /// The phone's exposure step (`apps/larp` `phone_exposure.rs`).
+    pub phone_exposure: Option<PhoneExposure>,
+}
+
+/// The title's timecycle modifier set and clear, both of which end in a request that the
+/// auto exposure drop its history (`apps/larp` `phone_exposure.rs`). From PengVIn 9293224
+/// (GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy)]
+pub struct PhoneExposure {
+    /// The set by hash `(hash)`, the script native's only callee: the modifier looked up, its
+    /// index stored as the script's modifier, then the request.
+    pub set: Function,
+    /// The clear `()`: no modifier and strength 1 stored, then the request.
+    pub clear: Function,
+    /// Offsets in the image of the counter the request sets (a u32, which the auto exposure
+    /// reads and counts down) and of the script's modifier index (an i32, -1 for none).
+    pub counter: usize,
+    pub script_modifier: usize,
+    /// The frames the set and the clear request, and the phone's modifier hash.
+    pub frames: u32,
+    pub phone: u32,
 }
 
 /// From fablinoo/kelvaroq@0.3.1-test.46 (`crates/kelvaroq-game/src/hooks/reflections.rs`;
@@ -2272,6 +2293,16 @@ const HOOKS: &[Hooks] = &[Hooks {
         // Three pushes.
         teardown: Function { rva: 0x358_D170, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
         lists: [[0x876_E640, 0x876_E660], [0x876_E680, 0x876_E6A0]],
+    }),
+    phone_exposure: Some(PhoneExposure {
+        // `sub rsp, 28h`, `mov edx, ecx`.
+        set: Function { rva: 0x3C2_3680, entry: &[0x48, 0x83, 0xEC, 0x28, 0x89, 0xCA], rip_relative: &[] },
+        // `mov rax, 3F800000FFFFFFFFh`.
+        clear: Function { rva: 0x3C3_5F40, entry: &[0x48, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x80, 0x3F], rip_relative: &[] },
+        counter: 0x765_9800,
+        script_modifier: 0xAB4_BB04,
+        frames: 3,
+        phone: 0x89FC_4A95,
     }),
     task_graph: Some(TaskGraph {
         pools: 0x71B_FD00,

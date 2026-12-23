@@ -15,6 +15,7 @@ mod nvprofile;
 mod startcheck;
 mod phase_split;
 mod phases;
+mod phone_exposure;
 mod pieces;
 mod record_pools;
 mod run;
