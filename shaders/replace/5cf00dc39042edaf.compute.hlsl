@@ -1737,8 +1737,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_
             float sum_v2 = WaveActiveSum(active ? (final_vis * final_vis) : 0.0f);
             uint  act_cnt = WaveActiveCountBits(active);
 
-            // Lane 0 (tid.x == 0 && tid.y == 0) decides constant vs allocated atlas tile (0x7880..0x7c28)
-            if (active && (lane == 0u))
+            // The first active lane (lane 0 can lie outside the viewport) decides constant vs allocated atlas tile (0x7880..0x7c28)
+            if (active && (lane == firstbitlow(WaveActiveBallot(active).x)))
             {
                 RWBuffer<float4> rw_cfg_f = ResourceDescriptorHeap[slot_t1_0e0];
                 RWByteAddressBuffer rw_cnt = ResourceDescriptorHeap[slot_t1_0e0];
