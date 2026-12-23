@@ -14,7 +14,7 @@
 //!   which way `c` goes, only that arm is read, with `d`, and `c` gets nothing
 //!   known.
 //! - `and(a, b)` (`i1`): `a` gets `d`, `b` gets `(T + conj(a), F)` (operands
-//!   in id order) when `b` is a defined value in every lane ([`defined`]);
+//!   in program order) when `b` is a defined value in every lane ([`defined`]);
 //!   `or(a, b)` the same with `(T, F + disj(a))`, since `b` matters only where
 //!   `a` is false.
 //! - a phi: the facts whose definition strictly dominates the phi's block
@@ -37,7 +37,9 @@
 use super::super::{Bin, Cast, Func, Module, Op, Term, TypeDef, V, for_each_operand};
 use super::{Effect, dominates, map_operands};
 
-const MAX_SET: usize = 16;
+const MAX_SET: usize = 32;
+/// How deep a mask made of masks is followed.
+const DEPTH: u8 = 24;
 
 /// Small sorted set of `i1` instruction ids; an insert into a full set is
 /// dropped (fewer facts: still exact).
@@ -72,10 +74,10 @@ impl Set {
         }
     }
 
-    /// The leaves of `v`'s tree of `bin` (`and` or `or`), at most 8 deep.
+    /// The leaves of `v`'s tree of `bin` (`and` or `or`), at most [`DEPTH`] deep.
     fn leaves(insts: &[super::super::Inst], v: V, bin: Bin) -> Self {
         let mut out = Self::EMPTY;
-        let mut stack = [(v, 8u8); 16];
+        let mut stack = [(v, DEPTH); 32];
         let mut sp = 1usize;
         while sp > 0 {
             sp -= 1;
@@ -240,9 +242,9 @@ fn implied_cond(m: &Module, c: V, d: &Facts) -> Option<bool> {
     if !d.known() {
         return None;
     }
-    if implied_true(&m.insts, c, &d.t, 8) {
+    if implied_true(&m.insts, c, &d.t, DEPTH) {
         Some(true)
-    } else if implied_false(m, c, d, 8) {
+    } else if implied_false(m, c, d, DEPTH) {
         Some(false)
     } else {
         None
@@ -456,11 +458,21 @@ impl Module {
         let tree = self.dominator_tree();
         let effects = self.effects();
         let mut def_block = vec![usize::MAX; self.insts.len()];
+        // Where each value is made, in program order: of an `and`'s two sides the one made first
+        // is the outer mask, as the lowering nests them.
+        let mut place = vec![0u32; self.insts.len()];
+        let mut count = 0;
         for &b in &tree.order {
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 def_block[i as usize] = b;
+                count += 1;
+                place[i as usize] = count;
             }
         }
+        let place = |v: V| match v {
+            V::Inst(i) => place[i as usize],
+            _ => 0,
+        };
 
         let defined = defined(self, &effects, &tree.order);
         let defined = |m: &Self, v: V| match v {
@@ -520,14 +532,14 @@ impl Module {
             let Some(own) = demand[i as usize] else { continue };
             let d = own.union(branches[def_block[i as usize]]);
             if let Some((bin, a, b)) = is_i1_and_or(self, i) {
-                let (first, second) = if a <= b { (a, b) } else { (b, a) };
+                let (first, second) = if place(a) <= place(b) { (a, b) } else { (b, a) };
                 let sd = if defined(self, second) {
                     second_arm(self, bin, d, first)
                 } else {
                     d
                 };
                 // Once a fact set is full the queue order decides which facts
-                // survive: `and` queues its operands by id, `or` in operand
+                // survive: `and` queues its operands by place, `or` in operand
                 // order as every other operation does.
                 let (da, db) = if a == first { (d, sd) } else { (sd, d) };
                 if bin == Bin::And {
@@ -626,7 +638,7 @@ impl Module {
                 let d = own.union(branches[b]);
                 if let Some((bin, a, b2)) = is_i1_and_or(self, i) {
                     let (a_first, first, second) =
-                        if a <= b2 { (true, a, b2) } else { (false, b2, a) };
+                        if place(a) <= place(b2) { (true, a, b2) } else { (false, b2, a) };
                     let sd = if defined(self, second) {
                         second_arm(self, bin, d, first)
                     } else {
