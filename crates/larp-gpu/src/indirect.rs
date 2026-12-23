@@ -187,11 +187,14 @@ pub(crate) fn render_bounds() -> bool {
 /// By hash, in order; each with what its record counts ([`Over`]).
 const OVER: &[(&str, Over)] = &[
     ("0ea6fac38d096770", Over::Content), // DenoiseShadowMaskLDSPacked: by content
+    ("0f303afc7d91c03a", Over::Content), // TrailMapBlitBlurCombineFade_indirect: 65,536 at any size
+    ("1a90e86251be0059", Over::Wide),    // IndirectApplyDiffusionInScattering: 130,680 at 2160p
     ("1f1fbd86759b3da2", Over::Tiles),   // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     ("2dc364df5d3278b8", Over::Gather),  // FinalGather_0_1_1_0: 115,200 at 1440p
     ("34992f2b65a789a5", Over::Tiles),   // TemporalResolve1_Alpha: 129,600 at 2160p
     ("559d9f0184e15fe3", Over::Content), // TraceShadowRays_Checkerboard: by content
     ("71883e40620a567a", Over::Tiles),   // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    ("731a39171b568298", Over::Wide),    // IndirectApplyDiffusionInScattering_HeatHaze: 130,680 at 2160p
     ("940c2635dc1312f4", Over::Gather),  // FinalGather_1_1_1_0: 115,200 at 1440p
     ("b96880482a17f632", Over::Tiles),   // ProjDecalReduceClassification_Vectorized: a group a listed tile
     ("c4183d3cbee28e8e", Over::Tiles),   // ProjDecalResolve_Vectorized: a group a listed tile
@@ -206,9 +209,13 @@ enum Over {
     /// At most one group for each 8x8 tile of the screen (the decal
     /// programs take theirs from a list with a word a tile).
     Tiles,
+    /// One group for each 8x8 tile of a target 32 pixels wider than the
+    /// screen: 58,320 at 2560x1440.
+    Wide,
     /// Eight groups for each 16x16 tile of the screen.
     Gather,
-    /// What the scene holds: no bound from the screen.
+    /// What the scene holds, or a map of a size of its own: no bound from
+    /// the screen.
     Content,
 }
 
@@ -219,6 +226,7 @@ impl Over {
         let tiles = |side: u32| u64::from(width.div_ceil(side)) * u64::from(height.div_ceil(side));
         match self {
             Over::Tiles => Some(tiles(8)),
+            Over::Wide => Some(u64::from((width + 32).div_ceil(8)) * u64::from(height.div_ceil(8))),
             Over::Gather => Some(tiles(16) * 8),
             Over::Content => None,
         }
