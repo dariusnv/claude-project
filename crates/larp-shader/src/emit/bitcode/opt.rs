@@ -86,6 +86,8 @@
 //!   nothing the loop makes (`Module::hoist`). The loop then reads the
 //!   table once, not once per turn; the driver's compiler cannot do this
 //!   itself, since it cannot tell that nothing writes the table.
+//!   A read of the title's buffers and textures moves too, where nothing in
+//!   the program, or nothing in the loop, can change what it reads.
 //! - [`HEAP_SIGN`] and [`TABLE_BASE`]: see `opt/table.rs`.
 //! - [`FLAT`]: see `opt/flow.rs`.
 //!
@@ -135,7 +137,7 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
-/// A read of the host's own tables that a loop repeats, done once before the loop.
+/// A read that gives the same value in every turn of a loop, done once before the loop.
 pub const HOIST: u32 = 128;
 /// A heap word's top bit tested by a signed compare (`opt/table.rs`).
 pub const HEAP_SIGN: u32 = 256;
@@ -435,6 +437,9 @@ enum UsageCall {
     Atomic64,
     TypedLoad,
 }
+
+/// A loop [`Module::hoist`] takes only the host's own tables out of, by its instructions.
+const MEGA_LOOP: usize = 1500;
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
@@ -5176,6 +5181,13 @@ impl Module {
     /// of the loop that ends, and the tables do not change, so it gives the same value
     /// there. Innermost loops first: a read invariant in an outer loop too moves again.
     /// Whether anything moved. (From Kelvaroq, `emit/bitcode/opt.rs` `hoist`.)
+    ///
+    /// So does a read of the title's buffers and textures that gives the same value in every
+    /// turn: one the program cannot change ([`FIXED`]'s), or one through a read-only view in a
+    /// loop that writes nothing and meets no barrier. The driver's compiler moves arithmetic
+    /// out of a loop but no such read: on an RTX 5080 (621.40) a loop of 200 turns round one
+    /// took 219 us with it inside and 79 us with it before. Not out of a loop of
+    /// [`MEGA_LOOP`] instructions or more, where what is held across it costs registers.
     fn hoist(&mut self) -> bool {
         use std::collections::HashSet;
         if self.blocks.is_empty() {
@@ -5183,6 +5195,7 @@ impl Module {
         }
         let effects = self.effects();
         let ff = self.fixed_funcs();
+        let (every, no_texture_stores) = (!self.stores_to_buffers(), !self.stores_to_textures());
         let tree = self.dominator_tree();
         let n = self.blocks.len();
         let mut block_of = vec![usize::MAX; self.insts.len()];
@@ -5238,11 +5251,21 @@ impl Module {
                 continue;
             }
             let blocks: Vec<usize> = tree.order.iter().copied().filter(|&b| inside[b]).collect();
+            let size: usize = blocks.iter().map(|&b| self.blocks[b].body.len()).sum();
+            let quiet = !blocks.iter().flat_map(|&b| &self.blocks[b].body).any(|&i| self.class(&effects, i) == Effect::Writes);
+            let same_each_turn = |i: u32| {
+                self.fixed_read(i, every, &ff)
+                    || no_texture_stores && self.fixed_texture_read(i)
+                    || quiet && (self.raw_srv_load(i) || self.fixed_texture_read(i))
+            };
             let reads: Vec<u32> = blocks
                 .iter()
                 .filter(|&&b| exits.iter().all(|&x| dominates(&tree.idom, b, x)))
                 .flat_map(|&b| self.blocks[b].body.iter().copied())
-                .filter(|&i| self.class(&effects, i) == Effect::Reads && self.fixed_read(i, false, &ff))
+                .filter(|&i| {
+                    self.class(&effects, i) == Effect::Reads
+                        && (self.fixed_read(i, false, &ff) || size < MEGA_LOOP && same_each_turn(i))
+                })
                 .collect();
             if reads.is_empty() {
                 continue;
@@ -5283,6 +5306,9 @@ impl Module {
                             && (reads.contains(&i)
                                 || self.movable(&effects, i) && (feeds.contains(&i) || made_from_out));
                         if goes {
+                            if reads.contains(&i) {
+                                self.hoisted.insert(i);
+                            }
                             self.blocks[pre].body.push(i);
                             block_of[i as usize] = pre;
                             out.insert(i);
@@ -5313,6 +5339,11 @@ impl Module {
                     && matches!(
                         self.funcs[*f as usize].name.as_str(),
                         "dx.op.binary.i32"
+                            | "dx.op.tertiary.i32"
+                            | "dx.op.binary.f32"
+                            | "dx.op.tertiary.f32"
+                            | "dx.op.cbufferLoadLegacy.i32"
+                            | "dx.op.cbufferLoadLegacy.f32"
                             | "dx.op.createHandleFromHeap"
                             | "dx.op.createHandleFromBinding"
                             | "dx.op.annotateHandle"
@@ -5494,7 +5525,9 @@ impl Module {
             .filter(|(c, (crosses, values))| {
                 let Op::Call(_, args) = &self.insts[**c as usize].op else { return false };
                 let address = args.iter().skip(2).filter(|a| matches!(a, V::Inst(_))).count();
-                *crosses && values.len() >= address + 2
+                // Not what [`Self::hoist`] took out of the loop: the title's own reads cost more
+                // done each turn than held across it.
+                *crosses && values.len() >= address + 2 && (!self.hoisted.contains(c) || self.fixed_read(**c, false, &ff))
             })
             .map(|(c, _)| *c)
             .collect();

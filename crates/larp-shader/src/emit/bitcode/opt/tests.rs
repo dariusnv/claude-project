@@ -184,6 +184,8 @@ pub(super) fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
                         ),
                         "dx.op.bufferLoad.i32" => memory[(a[0] ^ a[1]) as usize % 16],
                         "dx.op.waveReadLaneFirst.i32" => a[0] ^ a[1],
+                        "dx.op.createHandle" | "dx.op.annotateHandle" => 0,
+                        "dx.op.rawBufferLoad.i32" => u64::from(inputs[a[2] as usize % inputs.len()]),
                         "dx.op.loadInput.f32" | "dx.op.sampleLevel.f32" => {
                             u64::from(inputs[a[1] as usize % inputs.len()])
                         }
@@ -719,4 +721,57 @@ fn a_guard_moves_over_the_sum_where_the_addend_cannot_be_minus_zero() {
     assert_eq!((fmads(&m), guards(&m)), (1, 2));
     let m = same_on_awkward_floats(|| mac(false));
     assert_eq!(fmads(&m), 0);
+}
+
+/// A loop of four turns that sums a raw buffer's word 1, through a view that can be written or
+/// not, and stores the sum after it, or in each turn too. How many reads its body keeps.
+fn reads_left_in_the_loop(props: u32, store_inside: bool) -> usize {
+    let shape = || {
+        let Kit { mut m, b, writes, .. } = kit();
+        let i32t = m.int(32);
+        let handle = m.ptr(i32t);
+        let pair = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ty = m.func_ty(handle, vec![i32t]);
+        m.ptr(ty);
+        let create = m.function("dx.op.createHandle", ty, Some(Attr::ReadOnly), false);
+        let ty = m.func_ty(handle, vec![i32t, handle, pair]);
+        m.ptr(ty);
+        let annotate = m.function("dx.op.annotateHandle", ty, Some(Attr::ReadNone), false);
+        let ty = m.func_ty(i32t, vec![i32t, handle, i32t]);
+        m.ptr(ty);
+        let load = m.function("dx.op.rawBufferLoad.i32", ty, Some(Attr::ReadOnly), false);
+        let [zero, one, four, op, kind] = [0, 1, 4, 139, props].map(|k| m.i32(k));
+        let props = m.aggregate(pair, &[kind, zero]);
+        let h = m.call(b, create, vec![zero]);
+        let h = m.call(b, annotate, vec![op, h, props]);
+        let (head, exit) = (m.new_block(), m.new_block());
+        m.terminate(b, Term::Br(head));
+        let (count, sum) = (m.phi(head, i32t), m.phi(head, i32t));
+        let word = m.call(head, load, vec![op, h, one]);
+        let total = m.bin(head, Bin::Add, sum, word);
+        let next = m.bin(head, Bin::Add, count, one);
+        if store_inside {
+            m.call(head, writes, vec![count, total]);
+        }
+        let more = m.cmp(head, pred::IULT, next, four);
+        m.terminate(head, Term::CondBr(more, head, exit));
+        m.set_phi(count, vec![(zero, b), (next, head)]);
+        m.set_phi(sum, vec![(zero, b), (total, head)]);
+        m.call(exit, writes, vec![zero, total]);
+        m.terminate(exit, Term::Ret);
+        m
+    };
+    let (plain, mut m) = (shape(), shape());
+    m.optimise(HOIST);
+    let inputs = [3, 5, 7];
+    assert_eq!(run(&m, &inputs), run(&plain, &inputs));
+    let is_read = |&&i: &&u32| matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.i32");
+    m.blocks[1].body.iter().filter(is_read).count()
+}
+
+#[test]
+fn a_read_leaves_a_loop_only_where_nothing_in_it_can_change_the_buffer() {
+    assert_eq!(reads_left_in_the_loop(11, false), 0);
+    assert_eq!(reads_left_in_the_loop(11, true), 1);
+    assert_eq!(reads_left_in_the_loop(11 | 0x1000, false), 1);
 }
