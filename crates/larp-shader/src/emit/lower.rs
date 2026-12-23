@@ -1051,6 +1051,9 @@ struct Lower<'a> {
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
+    /// With `exchange`: the blocks whose wave-wide branch the next block's vote makes
+    /// needless ([`super::needless_votes`]).
+    needless_votes: HashSet<usize>,
     /// The console lane (0..63) of this thread, made in the entry block.
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
@@ -6136,6 +6139,10 @@ impl<'a> Lower<'a> {
             lane_batch: HashMap::new(),
             f64_sums: HashMap::new(),
             own_bits,
+            needless_votes: match &exchange {
+                Some((_, false, _)) if !LOCAL_WAVES.get() => super::needless_votes::find(p, x.st),
+                _ => HashSet::new(),
+            },
             exchange,
             xbanks,
             xpending: 0,
@@ -9003,6 +9010,11 @@ impl<'a> Lower<'a> {
         if !self.all_lanes(b) {
             need(b);
             return Err(WHY);
+        }
+        if self.needless_votes.contains(&b) && self.ways.get(b).copied().flatten().is_none() {
+            // on to the block behind it, which asks again
+            self.exit_met();
+            return Ok(self.s.m.bool(any));
         }
         let c = self.cur;
         // what the halves exchange is the ballot of "some lane speaks against" either way

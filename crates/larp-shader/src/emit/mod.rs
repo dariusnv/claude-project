@@ -116,6 +116,7 @@ pub mod hdr_join;
 mod join;
 mod lower;
 mod made;
+mod needless_votes;
 mod out_rows;
 mod own_bits;
 mod rect;
