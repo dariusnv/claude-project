@@ -31,7 +31,7 @@ use super::{FxHashMap, Module, Op, Tree, V, dominates, resolve};
 
 /// Whether a function reads a fixed lane of its value operand: the lane is an operand (a
 /// constant quad lane, a quad exchange, or a wave lane index).
-fn fixed_lane_read(name: &str) -> bool {
+pub(super) fn fixed_lane_read(name: &str) -> bool {
     let Some(short) = name.strip_prefix("dx.op.") else { return false };
     matches!(short.split('.').next(), Some("quadReadLaneAt" | "quadOp" | "waveReadLaneAt"))
 }

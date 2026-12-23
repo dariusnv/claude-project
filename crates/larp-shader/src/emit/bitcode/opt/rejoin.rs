@@ -11,7 +11,9 @@
 //! may hold only arithmetic that can be done before the first branch, which every lane that
 //! reaches it runs either way. Not where a block between the join and the one where all ways on from
 //! it meet again reads other lanes or waits for them: there the lanes of the two sides would no
-//! longer be together. From the meeting block on the same lanes are. Nor across a loop's edge.
+//! longer be together. From the meeting block on the same lanes are. (A read of
+//! one named lane, or of the lane's own number, does not ask which others run beside it.) Nor
+//! across a loop's edge.
 
 use super::*;
 
@@ -150,7 +152,9 @@ impl Module {
             Op::Call(f, args) => {
                 let name = &self.funcs[*f as usize].name;
                 let slope = name.starts_with("dx.op.unary.") && matches!(self.int_k(args[0]), Some((_, 83..=86)));
-                slope || quad[*f as usize] || effects[*f as usize] == Effect::Lanes || name.starts_with("dx.op.barrier")
+                let named = lanes::fixed_lane_read(name) || name == "dx.op.waveGetLaneIndex";
+                let lanes = quad[*f as usize] || effects[*f as usize] == Effect::Lanes;
+                slope || lanes && !named || name.starts_with("dx.op.barrier")
             }
             _ => false,
         };
