@@ -5033,6 +5033,10 @@ impl Module {
         for b in (0..self.blocks.len()).rev().filter(|&b| reached[b]) {
             for k in (0..self.blocks[b].body.len()).rev() {
                 let s = self.blocks[b].body[k];
+                // Nothing reads it any more: the one read left of what it read is another's.
+                if uses[s as usize] == 0 {
+                    continue;
+                }
                 let Op::Select(cond, t, f) = self.insts[s as usize].op else {
                     continue;
                 };
