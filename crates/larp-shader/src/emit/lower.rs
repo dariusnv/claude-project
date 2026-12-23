@@ -8345,18 +8345,8 @@ impl<'a> Lower<'a> {
         if let Some((v, (k1, x), (k2, y))) = bounds
             && !x.is_nan()
             && !y.is_nan()
-            // With two zero bounds the sign is the whole result. Keep the original order.
-            && (x != 0.0 || y != 0.0)
         {
-            let ((lower, lo), (upper, hi)) = if x.total_cmp(&y).is_le() {
-                ((k1, x), (k2, y))
-            } else {
-                ((k2, y), (k1, x))
-            };
-            // Saturate maps NaN to +0.0. A lower bound of -0.0 needs the clamp.
-            if lo.to_bits() == 0 && hi == 1.0 {
-                return self.unary(7, v);
-            }
+            let (lower, upper) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
             let raised = self.binary(35, v, lower);
             return self.binary(36, raised, upper);
         }
