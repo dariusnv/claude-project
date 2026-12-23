@@ -315,8 +315,6 @@ pub(crate) struct Module {
     /// Reciprocals the lowerer corrected to the rounded result (`Lower::rcp_rounded`): result
     /// to operand. `opt::udiv` knows a divide's reciprocal by it, not by the correction's shape.
     exact_rcps: FxHashMap<u32, V>,
-    /// Reads `opt::hoist` moved out of a loop, which `opt::reload_at_readers` leaves there.
-    hoisted: std::collections::HashSet<u32>,
     /// The output signature's elements whose values must be the same in every program that
     /// makes them (position, depth, clip and cull distances): `opt::contract` leaves what they
     /// are made of alone.

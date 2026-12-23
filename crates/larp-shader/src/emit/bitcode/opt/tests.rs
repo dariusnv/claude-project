@@ -169,7 +169,8 @@ pub(super) fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
                     let a: Vec<u64> = args.iter().map(|&v| eval(&vals, v)).collect();
                     let name = m.funcs[*f as usize].name.as_str();
                     match name {
-                        "dx.op.loadInput.i32" => {
+                        "dx.op.flattenedThreadIdInGroup.i32" => u64::from(inputs[0]),
+                        "dx.op.loadInput.i32" | "dx.op.groupId.i32" => {
                             u64::from(inputs[(a[0] ^ a[1]) as usize % inputs.len()])
                         }
                         "dx.op.loadInput.f16" => {
@@ -185,6 +186,7 @@ pub(super) fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
                         "dx.op.bufferLoad.i32" => memory[(a[0] ^ a[1]) as usize % 16],
                         "dx.op.waveReadLaneFirst.i32" => a[0] ^ a[1],
                         "dx.op.createHandle" | "dx.op.annotateHandle" => 0,
+                        "dx.op.waveAnyTrue" => a[1],
                         "dx.op.rawBufferLoad.i32" => u64::from(inputs[a[2] as usize % inputs.len()]),
                         "dx.op.loadInput.f32" | "dx.op.sampleLevel.f32" => {
                             u64::from(inputs[a[1] as usize % inputs.len()])
@@ -942,4 +944,103 @@ fn a_program_run_again_on_a_nan_stores_what_the_guarded_one_does() {
     }
     println!("{changed} programs changed, {again} of {} runs ran again", 1200 * 40);
     assert!(changed > 300 && again > 1000);
+}
+
+/// Eighteen multiply-adds one side of a select reads, on a condition of the lane's own or of the
+/// wave, with or without a store between them. The blocks and votes the branch round them makes.
+fn branches_round_work(when: bool, uniform: bool, store_between: bool) -> (usize, usize) {
+    let shape = || {
+        let mut s = Floats::new();
+        let (b, i32t) = (s.b, s.m.int(32));
+        let ty = s.m.func_ty(i32t, vec![i32t, i32t]);
+        s.m.ptr(ty);
+        let name = if uniform { "dx.op.groupId.i32" } else { "dx.op.loadInput.i32" };
+        let read = s.m.function(name, ty, Some(Attr::ReadNone), false);
+        let zero = s.m.i32(0);
+        let word = s.m.call(b, read, vec![zero, zero]);
+        let c = s.m.cmp(b, pred::NE, word, zero);
+        let x = s.input(1);
+        let work = (0..18).fold(x, |a, _| s.op("dx.op.tertiary.f32", 46, &[a, x, x]));
+        if store_between {
+            s.store(1, x);
+        }
+        let r = if when { s.m.select(b, c, work, x) } else { s.m.select(b, c, x, work) };
+        s.store(0, r);
+        s.done()
+    };
+    let (plain, mut m) = (shape(), shape());
+    m.guard_select_work();
+    for word in [0, 1] {
+        let inputs = [word, 0.5f32.to_bits()];
+        assert_eq!(run(&m, &inputs), run(&plain, &inputs));
+    }
+    m.write();
+    let votes = m.blocks.iter().flat_map(|b| &b.body).filter(
+        |&&i| matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.waveAnyTrue"),
+    );
+    (m.blocks.len(), votes.count())
+}
+
+#[test]
+fn work_only_a_select_needs_goes_behind_a_branch_but_not_over_a_store() {
+    for when in [true, false] {
+        assert_eq!(branches_round_work(when, true, false), (3, 0));
+        assert_eq!(branches_round_work(when, false, false), (3, 1));
+        assert_eq!(branches_round_work(when, false, true), (1, 0));
+    }
+}
+
+/// A mesh program whose vertex count is read at the thread's index, behind a branch on the group's
+/// index or the thread's, and shared from thread 0 through group memory. Whether the memory went,
+/// and the module.
+fn counts_shared(branch_on_thread: bool) -> (bool, Module) {
+    let Kit { mut m, b, .. } = kit();
+    let (i32t, void) = (m.int(32), m.void());
+    let call = |m: &mut Module, b: usize, name: &str, ret: Ty, attr: Attr, args: &[V]| {
+        let ty = m.func_ty(ret, args.iter().map(|_| i32t).collect());
+        m.ptr(ty);
+        let f = m.function(name, ty, Some(attr), false);
+        m.call(b, f, args.to_vec())
+    };
+    let (zero, one, code) = (m.i32(0), m.i32(1), m.i32(80));
+    let thread = call(&mut m, b, "dx.op.flattenedThreadIdInGroup.i32", i32t, Attr::ReadNone, &[zero]);
+    let group = call(&mut m, b, "dx.op.groupId.i32", i32t, Attr::ReadNone, &[one, zero]);
+    let c = m.cmp(b, pred::NE, if branch_on_thread { thread } else { group }, zero);
+    let (then, join) = (m.new_block(), m.new_block());
+    m.terminate(b, Term::CondBr(c, then, join));
+    let at = m.bin(then, Bin::Add, thread, one);
+    let read = call(&mut m, then, "dx.op.rawBufferLoad.i32", i32t, Attr::ReadOnly, &[zero, zero, at]);
+    m.terminate(then, Term::Br(join));
+    let count = m.phi(join, i32t);
+    m.set_phi(count, vec![(thread, b), (read, then)]);
+    let count = call(&mut m, join, "dx.op.waveReadLaneFirst.i32", i32t, Attr::NoUnwind, &[zero, count]);
+
+    let (store, after) = (m.new_block(), m.new_block());
+    let words = m.array(1, i32t);
+    let lds = m.global("lds", words, 3);
+    let c = m.cmp(join, pred::EQ, thread, zero);
+    m.terminate(join, Term::CondBr(c, store, after));
+    let place = m.element(store, lds, zero);
+    m.store(store, place, count);
+    m.terminate(store, Term::Br(after));
+    call(&mut m, after, "dx.op.barrier", void, Attr::NoUnwind, &[code, one]);
+    let place = m.element(after, lds, zero);
+    let count = m.load(after, place);
+    call(&mut m, after, "dx.op.setMeshOutputCounts", void, Attr::NoUnwind, &[code, count, thread]);
+    m.terminate(after, Term::Ret);
+    (m.counts_in_every_thread(), m)
+}
+
+#[test]
+fn every_thread_makes_thread_zeros_counts_where_the_way_there_is_the_groups() {
+    let (went, mut m) = counts_shared(false);
+    assert!(went);
+    m.optimise(ALL);
+    // Words 0 and 1 are the thread's index and the group's; thread 0 reads word 1 where the
+    // group's is not zero, and its own index, 0, where it is.
+    for (thread, group, count) in [(0, 0, 0), (2, 0, 0), (0, 9, 9), (2, 9, 9)] {
+        let trace = run(&m, &[thread, group, 5, 6]);
+        assert_eq!(trace[0], ("dx.op.setMeshOutputCounts".into(), vec![80, count, u64::from(thread)]));
+    }
+    assert!(!counts_shared(true).0);
 }

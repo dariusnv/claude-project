@@ -65,8 +65,7 @@
 //!   where ways meet that do begin a new stretch). Last, a read moves down
 //!   into the block below its own where its readers are, never into a
 //!   loop, while no write lies on a way between (`Module::sink`). Then a
-//!   read that gives the same value wherever it runs (a constant buffer's,
-//!   a fixed one of [`FIXED`]'s) whose fields a loop it is not in reads is
+//!   constant buffer's read whose fields a loop it is not in reads is
 //!   done again in the other blocks that read them, with the arithmetic
 //!   made of them alone, so the fields stop holding registers across the
 //!   loop (`Module::reload_at_readers`).
@@ -99,10 +98,12 @@ use std::hash::{Hash, Hasher};
 mod bitcode_passes;
 mod bounded_loops;
 mod contract;
+mod guarded;
 mod flm_bounds;
 mod flow;
 mod guarded_facts;
 mod lanes;
+mod mesh_counts;
 mod proven_guards;
 mod ranges;
 mod redo;
@@ -663,6 +664,10 @@ impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
         self.rounds(passes);
+        // Counts that need no group memory ([`mesh_counts`]).
+        if passes & FOLD != 0 && self.counts_in_every_thread() {
+            self.rounds(passes);
+        }
         // A flattened branch leaves its block to continue into the join, and its selects to
         // the folds.
         if passes & FLAT != 0 && self.flow() {
@@ -2915,6 +2920,90 @@ impl Module {
         }
     }
 
+    /// Whether lanes that reach block `b` came to its join by the same way in (`is_u(v, block)`:
+    /// `v` is the same in all of them, read there).
+    fn joined_alike(&self, tree: &Tree, b: usize, incoming: &[(V, usize)], is_u: &dyn Fn(V, usize) -> bool) -> bool {
+        if b == usize::MAX || b == 0 || tree.idom[b] == usize::MAX {
+            return false;
+        }
+        // Every branch on the ways from the join's dominator (or,
+        // round a loop, from its header) to each way in is on such
+        // a value, or its two sides meet again before the join.
+        let n_blocks = self.blocks.len();
+        let mut visited = vec![false; n_blocks];
+        let mut can_escape = vec![false; n_blocks];
+        let mut region = Vec::new();
+        let mut stack = Vec::new();
+        for &(_, pred) in incoming {
+            if pred >= n_blocks || tree.idom[pred] == usize::MAX {
+                return false;
+            }
+            let stop = if dominates(&tree.idom, b, pred) { b } else { tree.idom[b] };
+            for &u in &region {
+                visited[u] = false;
+                can_escape[u] = false;
+            }
+            region.clear();
+            stack.clear();
+            stack.push(pred);
+            visited[pred] = true;
+            region.push(pred);
+            while let Some(x) = stack.pop() {
+                if x == stop {
+                    continue;
+                }
+                if x == 0 {
+                    return false;
+                }
+                for &p in &tree.preds[x] {
+                    if !visited[p] {
+                        visited[p] = true;
+                        region.push(p);
+                        stack.push(p);
+                    }
+                }
+            }
+            let mut changed_esc = true;
+            while changed_esc {
+                changed_esc = false;
+                for &u in &region {
+                    if u == pred || u == stop || can_escape[u] {
+                        continue;
+                    }
+                    let escapes = successors(self.blocks[u].term).iter().any(|&s| {
+                        !visited[s]
+                            || (stop == b && s == stop)
+                            || (s != pred && s != stop && can_escape[s])
+                    });
+                    if escapes {
+                        can_escape[u] = true;
+                        changed_esc = true;
+                    }
+                }
+            }
+            for &x in &region {
+                let Some(Term::CondBr(c, t, f)) = self.blocks[x].term else {
+                    continue;
+                };
+                if is_u(c, x) {
+                    continue;
+                }
+                if x == pred || x == stop {
+                    return false;
+                }
+                if !visited[t]
+                    || !visited[f]
+                    || (stop == b && (t == stop || f == stop))
+                    || can_escape[t]
+                    || can_escape[f]
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Which values are the same in every lane of a wave that runs them,
     /// where they are read: the group's index, wave results, constant-buffer
     /// and read-only buffer reads and arithmetic of such values, and a join
@@ -2923,6 +3012,12 @@ impl Module {
     /// rounds (a branch out of it on a value that is not, or a loop with
     /// more than one way in) is not, read after the loop.
     fn wave_uniformity(&self) -> WaveUniformity {
+        self.uniformity(false)
+    }
+
+    /// [`Self::wave_uniformity`], or with `group` the same of every thread of the group: a
+    /// wave's result is then no such value, but for the first lane's read of one.
+    fn uniformity(&self, group: bool) -> WaveUniformity {
         let mut uni = vec![false; self.insts.len()];
         let tree = (!self.blocks.is_empty()).then(|| self.dominator_tree());
         let mut def_block = vec![usize::MAX; self.insts.len()];
@@ -3139,100 +3234,21 @@ impl Module {
                 Op::Cast(_, v) | Op::Extract(v, _) => is_u(*v),
                 Op::Select(c, t, f) => {
                     (is_u(*t) && is_u(*f))
-                        && (is_u(*c) || self.wave_rlf_arg(*t) == Some(*f) || self.wave_rlf_arg(*f) == Some(*t))
+                        && (is_u(*c) || !group && (self.wave_rlf_arg(*t) == Some(*f) || self.wave_rlf_arg(*f) == Some(*t)))
                 }
                 Op::Phi(incoming) => {
                     let Some(ref tree) = tree else {
                         return false;
                     };
-                    let b = use_b;
-                    if b == usize::MAX || b == 0 || tree.idom[b] == usize::MAX {
-                        return false;
-                    }
-                    if !incoming.iter().all(|&(v, pred)| is_u_at(v, pred, uni, loop_div_exit) && is_u(v)) {
-                        return false;
-                    }
-                    // Every branch on the ways from the join's dominator (or,
-                    // round a loop, from its header) to each way in is on such
-                    // a value, or its two sides meet again before the join.
-                    let n_blocks = self.blocks.len();
-                    let mut visited = vec![false; n_blocks];
-                    let mut can_escape = vec![false; n_blocks];
-                    let mut region = Vec::new();
-                    let mut stack = Vec::new();
-                    for &(_, pred) in incoming {
-                        if pred >= n_blocks || tree.idom[pred] == usize::MAX {
-                            return false;
-                        }
-                        let stop = if dominates(&tree.idom, b, pred) { b } else { tree.idom[b] };
-                        for &u in &region {
-                            visited[u] = false;
-                            can_escape[u] = false;
-                        }
-                        region.clear();
-                        stack.clear();
-                        stack.push(pred);
-                        visited[pred] = true;
-                        region.push(pred);
-                        while let Some(x) = stack.pop() {
-                            if x == stop {
-                                continue;
-                            }
-                            if x == 0 {
-                                return false;
-                            }
-                            for &p in &tree.preds[x] {
-                                if !visited[p] {
-                                    visited[p] = true;
-                                    region.push(p);
-                                    stack.push(p);
-                                }
-                            }
-                        }
-                        let mut changed_esc = true;
-                        while changed_esc {
-                            changed_esc = false;
-                            for &u in &region {
-                                if u == pred || u == stop || can_escape[u] {
-                                    continue;
-                                }
-                                let escapes = successors(self.blocks[u].term).iter().any(|&s| {
-                                    !visited[s]
-                                        || (stop == b && s == stop)
-                                        || (s != pred && s != stop && can_escape[s])
-                                });
-                                if escapes {
-                                    can_escape[u] = true;
-                                    changed_esc = true;
-                                }
-                            }
-                        }
-                        for &x in &region {
-                            let Some(Term::CondBr(c, t, f)) = self.blocks[x].term else {
-                                continue;
-                            };
-                            if is_u_at(c, x, uni, loop_div_exit) {
-                                continue;
-                            }
-                            if x == pred || x == stop {
-                                return false;
-                            }
-                            if !visited[t]
-                                || !visited[f]
-                                || (stop == b && (t == stop || f == stop))
-                                || can_escape[t]
-                                || can_escape[f]
-                            {
-                                return false;
-                            }
-                        }
-                    }
-                    true
+                    incoming.iter().all(|&(v, pred)| is_u_at(v, pred, uni, loop_div_exit) && is_u(v))
+                        && self.joined_alike(tree, use_b, incoming, &|v, at| is_u_at(v, at, uni, loop_div_exit))
                 }
                 Op::Call(f, args) => {
                     let name = self.funcs[*f as usize].name.as_str();
                     let short = name.strip_prefix("dx.op.").unwrap_or(name);
-                    if short.starts_with("groupId.")
+                    if group && short.starts_with("wave") {
+                        short.starts_with("waveReadLaneFirst.") && args.get(1).is_some_and(|&v| is_u(v))
+                    } else if short.starts_with("groupId.")
                         || short.starts_with("waveReadLaneFirst.")
                         || short.starts_with("waveActiveAllEqual.")
                         || short.starts_with("waveActiveOp.")
@@ -3246,7 +3262,7 @@ impl Module {
                     } else if short.starts_with("cbufferLoadLegacy.") {
                         args.get(1).is_some_and(|&h| is_u(h)) && args.get(2).is_some_and(|&row| is_u(row))
                     } else if short == "createHandleFromHeap" {
-                        args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0)))
+                        !group && args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0)))
                             || args.get(1).is_some_and(|&idx| is_u(idx))
                     } else if short == "annotateHandle" {
                         args.get(1).is_some_and(|&h| is_u(h))
@@ -3276,7 +3292,8 @@ impl Module {
             }
         };
 
-        for id in 0..self.insts.len() as u32 {
+        // Not what is in no block: it may name a function that is gone.
+        for id in (0..self.insts.len() as u32).filter(|&id| def_block[id as usize] != usize::MAX) {
             if matches!(
                 self.insts[id as usize].op,
                 Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Extract(..) | Op::Select(..) | Op::Phi(..) | Op::Call(..)
@@ -5312,9 +5329,6 @@ impl Module {
                             && (reads.contains(&i)
                                 || self.movable(&effects, i) && (feeds.contains(&i) || made_from_out));
                         if goes {
-                            if reads.contains(&i) {
-                                self.hoisted.insert(i);
-                            }
                             self.blocks[pre].body.push(i);
                             block_of[i as usize] = pre;
                             out.insert(i);
@@ -5403,28 +5417,25 @@ impl Module {
             .collect()
     }
 
-    /// [`LOADS`], last: a read that gives the same value wherever it runs
-    /// (a constant buffer's; a buffer's that [`Self::fixed_read`] calls
-    /// fixed: any buffer of a program that stores to none, the host's own
-    /// tables in any program) is done again in each other block that reads
-    /// its fields, before the first reader there, and those readers take
-    /// the new fields; so is arithmetic made of such fields alone (and
-    /// constants), which cannot trap (no division), done again after them.
-    /// The values then live only in their own block, and the read's handle
-    /// and address live in their place: it is done for a read whose fields
-    /// (or values made of them) a loop it is not in reads, where at least
-    /// two more of them than address operands are read in other blocks. A
-    /// value made of several reads is made again where each of them is. The
-    /// read's operands are those of the first read where the new one runs
-    /// (they dominate it). Not for a reader that is a quad, derivative or
-    /// wave operation (it reads the value of lanes that may not run its
-    /// block), a join or a branch. The driver keeps such values in
-    /// registers from the read to the last reader: FinalGather's dozen
-    /// fields of a matrix, read before its loops and read in each of them
-    /// and after, held its program at 82 registers a thread, two above the
-    /// 80 that let a core hold a sixth warp of it on each of its four parts
-    /// (registers go by eights; the range capture saw it at 20 warps a core,
-    /// waiting on registers to start one 62% of the time).
+    /// [`LOADS`], last: a constant buffer's read is done again in each other
+    /// block that reads its fields, before the first reader there, and those
+    /// readers take the new fields; so is arithmetic made of such fields
+    /// alone (and constants), which cannot trap (no division), done again
+    /// after them. The values then live only in their own block, and the
+    /// read's handle and address live in their place: it is done for a read
+    /// whose fields (or values made of them) a loop it is not in reads,
+    /// where at least two more of them than address operands are read in
+    /// other blocks. A value made of several reads is made again where each
+    /// of them is. The read's operands are those of the first read where the
+    /// new one runs (they dominate it). Not for a reader that is a quad,
+    /// derivative or wave operation (it reads the value of lanes that may
+    /// not run its block), a join or a branch. The driver keeps such values
+    /// in registers from the read to the last reader.
+    ///
+    /// Not a raw buffer's read, though one that nothing changes gives the
+    /// same value too: that is a trip to memory and its instructions each
+    /// time. Done again, such reads made the terrain's mesh programs
+    /// (a6a6702e5c2a8ba9, df4b2c7798c14c90) 1.7 times their size.
     fn reload_at_readers(&mut self) -> bool {
         if self.blocks.is_empty() {
             return false;
@@ -5433,8 +5444,6 @@ impl Module {
         let loops = self.loops(&tree);
         let quad = self.quad_funcs();
         let effects = self.effects();
-        let ff = self.fixed_funcs();
-        let every = !self.stores_to_buffers();
         let cbuffer: Vec<bool> =
             self.funcs.iter().map(|f| f.name.starts_with("dx.op.cbufferLoadLegacy.")).collect();
         let math: Vec<bool> = self
@@ -5461,7 +5470,7 @@ impl Module {
                     Op::Extract(V::Inst(c), _) => match self.insts[*c as usize].op {
                         Op::Call(f, _)
                             if home[*c as usize] != usize::MAX
-                                && (cbuffer[f as usize] || self.fixed_read(*c, every, &ff)) =>
+                                && cbuffer[f as usize] =>
                         {
                             Some(vec![*c])
                         }
@@ -5531,9 +5540,7 @@ impl Module {
             .filter(|(c, (crosses, values))| {
                 let Op::Call(_, args) = &self.insts[**c as usize].op else { return false };
                 let address = args.iter().skip(2).filter(|a| matches!(a, V::Inst(_))).count();
-                // Not what [`Self::hoist`] took out of the loop: the title's own reads cost more
-                // done each turn than held across it.
-                *crosses && values.len() >= address + 2 && (!self.hoisted.contains(c) || self.fixed_read(**c, false, &ff))
+                *crosses && values.len() >= address + 2
             })
             .map(|(c, _)| *c)
             .collect();
