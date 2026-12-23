@@ -28,7 +28,7 @@ StructuredBuffer<uint> src_args : register(t0);
 RWStructuredBuffer<uint> dst_args : register(u0);
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+static const uint SPLIT = 3;
 [numthreads(1, 1, 1)]
 void main() {
     uint3 given = uint3(src_args[0], src_args[1], src_args[2]);
@@ -97,7 +97,7 @@ fn make() -> windows::core::Result<Split> {
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
 /// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+pub(crate) const SPLIT: u32 = 3;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -105,7 +105,7 @@ pub(crate) const PART_BYTES: u64 = 12;
 /// a program with a group base runs (`larp_shader::emit::USER_GROUP_BASE`),
 /// one of [`OVER`], into a device-local scratch buffer: [`SPLIT`] records
 /// follow each other there, of which the first has the first [`PART`] groups
-/// in x and the next the ones after (empty if there are none). The console
+/// in x and each next one the ones after (empty if there are none). The console
 /// runs 115,200 groups in one dispatch (the title's final gather of indirect
 /// light: 8 for each 16x16 tile of 2560x1440); clamped to what the host
 /// runs, the tiles at the bottom of the screen kept what they showed before.
@@ -186,20 +186,46 @@ pub(crate) fn render_bounds() -> bool {
 /// not known here) every one is executed in parts.
 /// By hash, in order; each with what its record counts ([`Over`]).
 const OVER: &[(&str, Over)] = &[
+    ("002e93a6cc2aa355", Over::Content), // CS_TraceShadowRays, lamp shadows by tile records: by content
+    ("06bb6e728c7c99bf", Over::Gather),  // RayMiss, 32 missed rays a group: 115,200 at 1440p where all of it reflects sky
+    ("07c93bfb77fecebb", Over::Content), // as 002e93a6cc2aa355
+    ("08e50a381bf0a55d", Over::Content), // RaytraceVBuffer_RayBinning, a group for at most 32 rays of one bin and direction
+    ("0e64f14fae060d04", Over::Content), // as 002e93a6cc2aa355
     ("0ea6fac38d096770", Over::Content), // DenoiseShadowMaskLDSPacked: by content
     ("0f303afc7d91c03a", Over::Content), // TrailMapBlitBlurCombineFade_indirect: 65,536 at any size
+    ("0fa0a1fcb90a8d21", Over::Gather),  // RaytraceVBuffer_ShaderBinning: 115,200 at 1440p
     ("1a90e86251be0059", Over::Wide),    // IndirectApplyDiffusionInScattering: 130,680 at 2160p
     ("1f1fbd86759b3da2", Over::Tiles),   // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     ("2dc364df5d3278b8", Over::Gather),  // FinalGather_0_1_1_0: 115,200 at 1440p
+    ("306e8053bb5c7b83", Over::Content), // ScreenProbes_TraceRays_RayBinning, as 08e50a381bf0a55d
     ("34992f2b65a789a5", Over::Tiles),   // TemporalResolve1_Alpha: 129,600 at 2160p
+    ("381ef16494cc782d", Over::Gather),  // RaytraceVBuffer_ShaderBinning_WithFar, as 0fa0a1fcb90a8d21
+    ("3adb6fc86da11a5b", Over::Content), // ScreenProbes_TraceRays_RayBinning, as 08e50a381bf0a55d
+    ("3b91b8b7fbd36f87", Over::Gather),  // ResolveGBuffer_Water at full resolution: 115,200 at 1440p
+    ("41d9434155880e8a", Over::Content), // RaytraceVBuffer_RayBinning, as 08e50a381bf0a55d
+    ("4be59685cba35bdf", Over::Gather),  // ResolveScreenSpace_GBufferSSR, as 06bb6e728c7c99bf
+    ("526c84818961beb6", Over::Gather),  // RaytraceVBuffer_Voxels, as 0fa0a1fcb90a8d21
     ("559d9f0184e15fe3", Over::Content), // TraceShadowRays_Checkerboard: by content
+    ("697f2629f7dc5be0", Over::Content), // RaytraceVBuffer_Voxels_RayBinning, as 08e50a381bf0a55d
+    ("6d7fe7745ab9c6d8", Over::Content), // RaytraceVBuffer_RayBinning, as 08e50a381bf0a55d
     ("71883e40620a567a", Over::Tiles),   // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
     ("731a39171b568298", Over::Wide),    // IndirectApplyDiffusionInScattering_HeatHaze: 130,680 at 2160p
+    ("8e5d070d8d4793ea", Over::Content), // RaytraceVBuffer_RayBinning, as 08e50a381bf0a55d
     ("940c2635dc1312f4", Over::Gather),  // FinalGather_1_1_1_0: 115,200 at 1440p
+    ("96ccb14ef981fd85", Over::Content), // as 002e93a6cc2aa355
+    ("9ac4b1d124bf5473", Over::Content), // ScreenProbes_TraceRays_RayBinning, as 08e50a381bf0a55d
+    ("a6478bc7f3711c07", Over::Gather),  // ResolveGBuffer_Opaque, as 3b91b8b7fbd36f87
+    ("b1eb5db361c10621", Over::Content), // lamp shadow filter (Ultra), a group a record: 130,859 seen (Nerr)
     ("b96880482a17f632", Over::Tiles),   // ProjDecalReduceClassification_Vectorized: a group a listed tile
+    ("bb85ae39b74872a7", Over::Gather),  // ResolveGBuffer_Alpha, as 3b91b8b7fbd36f87
+    ("c07823591d4c66c0", Over::Content), // lamp shadow filter, a group for two records
     ("c4183d3cbee28e8e", Over::Tiles),   // ProjDecalResolve_Vectorized: a group a listed tile
     ("cad2edef5ecea3ba", Over::Tiles),   // Transmission: 129,600 at 2160p
+    ("dbdbf36298727135", Over::Content), // as 002e93a6cc2aa355
     ("e4a9f58e3acfcf7b", Over::Tiles),   // ProjDecalResolve_Scalarized: a group a listed tile
+    ("e6ac855a4cddb16d", Over::Content), // lamp shadows by tile records
+    ("eb9a057a81d18c42", Over::Content), // TraceShadowRays_ScreenSpaceOnlyFullRes: by content
+    ("f22a76fcb967ee59", Over::Content), // ScreenProbes_TraceRays_RayBinning, as 08e50a381bf0a55d
 ];
 
 /// What the record of one of [`OVER`] counts, which says how far it can go
@@ -212,7 +238,8 @@ enum Over {
     /// One group for each 8x8 tile of a target 32 pixels wider than the
     /// screen: 58,320 at 2560x1440.
     Wide,
-    /// Eight groups for each 16x16 tile of the screen.
+    /// Eight groups for each 16x16 tile of the screen (the final gathers, the
+    /// reflections' G-buffer resolves).
     Gather,
     /// What the scene holds, or a map of a size of its own: no bound from
     /// the screen.
