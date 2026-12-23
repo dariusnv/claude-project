@@ -19,6 +19,7 @@ zlib-rs.workspace = true
 larp-deflate.workspace = true
 blake3.workspace = true
 tracing.workspace = true
+windows = { workspace = true, features = ["Foundation_Collections", "Gaming_Input", "Win32_System_Com"] }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Globalization",

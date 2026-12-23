@@ -259,6 +259,7 @@ dependencies = [
  "larp-pe",
  "opus-pure",
  "tracing",
+ "windows",
  "windows-sys",
  "zlib-rs",
 ]

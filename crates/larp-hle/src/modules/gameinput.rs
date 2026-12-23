@@ -21,10 +21,12 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod motors;
+
 /// Stops the rumble motors of the connected pads. Safe to call from any
 /// exit path (`lifecycle::end`, `kernel::exit`, a host GPU failure).
 pub fn shutdown() {
-    host::stop_xinput_rumble();
+    motors::stop();
 }
 
 /// Ctrl+C and closing the console stop the pads' motors too.
@@ -272,8 +274,7 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency and the two trigger motors, as a console's
-            // pad has; the trigger motors' levels are dropped (`set_rumble`).
+            // Low and high frequency and the two trigger motors.
             rumble_motors: if index < PADS { 0xF } else { 0 },
             ..Default::default()
         };
@@ -463,11 +464,10 @@ struct State {
 pub struct Hub {
     object: Object,
     devices: [Device; DEVICES],
-    /// The motor levels the title asked for last on each pad and the rumble
-    /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
-    /// the high's.
+    /// The motor levels the title asked for last on each pad
+    /// ([`motors::Levels`], 16 bits each).
     rumble: [AtomicU64; PADS],
-    /// Set by `set_rumble` and cleared by the rumble thread so idle periods
+    /// Set by `ask_rumble` and cleared by the rumble thread so idle periods
     /// park with zero wakeups.
     rumble_pending: AtomicBool,
     rumble_thread: OnceLock<Thread>,
@@ -538,25 +538,30 @@ impl Hub {
             }
         });
         let rumble = std::thread::spawn(move || {
+            motors::start();
             loop {
                 while !hub.rumble_pending.swap(false, Ordering::AcqRel) {
                     std::thread::park();
                 }
-                hub.rumble();
+                for (slot, levels) in hub.rumble.iter().enumerate() {
+                    let levels = levels.load(Ordering::Acquire);
+                    motors::set(slot, std::array::from_fn(|i| (levels >> (16 * i)) as u16));
+                }
             }
         });
         let _ = hub.rumble_thread.set(rumble.thread().clone());
         hub
     }
 
-    /// Sets on the host the motor levels the title asked for since the last
-    /// time, the newest per pad.
-    fn rumble(&self) {
-        for (slot, wanted) in self.rumble.iter().enumerate() {
-            let wanted = wanted.swap(0, Ordering::Acquire);
-            if wanted & RUMBLE_SET != 0 {
-                host::rumble(slot, (wanted >> 16) as u16, wanted as u16);
-            }
+    /// Leaves a pad's motor levels for the rumble thread and wakes it when
+    /// they are new.
+    fn ask_rumble(&self, slot: usize, levels: motors::Levels) {
+        let levels = levels.iter().rev().fold(0, |all, &level| all << 16 | u64::from(level));
+        if self.rumble[slot].swap(levels, Ordering::AcqRel) != levels
+            && !self.rumble_pending.swap(true, Ordering::AcqRel)
+            && let Some(thread) = self.rumble_thread.get()
+        {
+            thread.unpark();
         }
     }
 
@@ -574,7 +579,15 @@ impl Hub {
         // The title gets pads at rest and no keys while the settings menu
         // or the pipeline progress screen has the input.
         let blocked = menu_input(&pads, f9, key_held) || larp_gpu::pipeline::holding_input();
-        let events = self.state().poll(&self.devices, pads, blocked);
+        let mut state = self.state();
+        for (slot, pad) in pads.iter().enumerate() {
+            // The motors of a pad that came or went are at rest.
+            if state.slots[slot].connected != pad.is_some() {
+                self.ask_rumble(slot, [0; 4]);
+            }
+        }
+        let events = state.poll(&self.devices, pads, blocked);
+        drop(state);
         self.deliver(events);
     }
 
@@ -1061,15 +1074,13 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: the trigger motors' levels (the last two; the title sends them
-// in slot 0x50 as well) are dropped: XInput has no trigger motors.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
     if device.index >= PADS {
         return;
     }
-    let [low, high, ..] = if params.is_null() {
+    let levels = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
@@ -1079,17 +1090,9 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls
     // this from its input update, and the host's call can block.
-    let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
-    let hub = device.hub();
-    hub.rumble[device.index].store(wanted, Ordering::Release);
-    if !hub.rumble_pending.swap(true, Ordering::AcqRel)
-        && let Some(thread) = hub.rumble_thread.get()
-    {
-        thread.unpark();
-    }
+    device.hub().ask_rumble(device.index, levels.map(speed));
 }
 
-const RUMBLE_SET: u64 = 1 << 32;
 extern "system" fn unsupported(_: *const c_void) -> HRESULT {
     E_NOTIMPL
 }
