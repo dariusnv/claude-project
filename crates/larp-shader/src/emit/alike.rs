@@ -28,7 +28,8 @@
 //! bits): a branch on such a scalar counts as one at which lanes may part, so no barrier is
 //! put behind it.
 //!
-//! Only used for the programs `by_hash` names (`by_hash::ALIKE`).
+//! Used for the programs `by_hash` names (`by_hash::ALIKE`), and for descriptors joined where
+//! only some lanes run ([`one_edge_joins`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -63,6 +64,25 @@ pub(super) struct Alike {
     pub all: Vec<bool>,
     /// The `v_readfirstlane` results that are the lane's own value (`find`'s `own_reads`).
     own: Vec<Value>,
+    /// Per block with joins: the blocks between it and its dominator.
+    joins: HashMap<usize, Vec<usize>>,
+}
+
+/// Per block of `p` whether the lanes that run it, all of the wave or some, came to it by one
+/// edge: no branch between it and its dominator is one at which lanes may part. A value it joins
+/// is then the same in each of them if each value joined is. Not the header of a loop, nor a
+/// block in a loop that lanes leave at different rounds (they would bring it from different
+/// rounds). None with an indirect exit.
+pub(super) fn one_edge_joins(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<Vec<bool>> {
+    let a = find(p, st, own_reads)?;
+    Some(
+        (0..p.blocks.len())
+            .map(|b| {
+                a.joins.get(&b).is_some_and(|between| !between.is_empty() && between.iter().all(|&x| a.together[x]))
+                    && a.inside[b].iter().all(|&l| a.loops[l].header != b && a.left_together[l])
+            })
+            .collect(),
+    )
 }
 
 impl Alike {
@@ -377,6 +397,7 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
         regions,
         all: vec![true; n],
         own: own_reads.to_vec(),
+        joins,
     };
     loop {
         // the branches the whole wave takes one way, and where it stands together
@@ -416,10 +437,10 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
                         let entries = block.preds.iter().filter(|&&q| reached(q)).count() - latches;
                         let inner = latches <= 1
                             || (0..n).all(|x| !lo.blocks[x] || a.together[x]);
-                        let outer = entries <= 1 || joins[&b].iter().all(|&x| lo.blocks[x] || a.together[x]);
+                        let outer = entries <= 1 || a.joins[&b].iter().all(|&x| lo.blocks[x] || a.together[x]);
                         inner && outer
                     }
-                    None => joins[&b].iter().all(|&x| a.together[x]),
+                    None => a.joins[&b].iter().all(|&x| a.together[x]),
                 };
                 for phi in &block.phis {
                     if !a.same.contains(&phi.value) {
