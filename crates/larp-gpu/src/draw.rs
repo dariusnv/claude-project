@@ -4798,6 +4798,9 @@ impl State {
             // (An open list with everything set.)
             _ => list.dispatch(x, y, z),
         }
+        if let Some(program) = p.reflection.filter(|p| p.follows()) && x != 0 && y != 0 && z != 0 {
+            self.reflection_result(list, program);
+        }
         if let Some(wait) = p.wait_after {
             crate::barriers::wait(list, wait);
         }
@@ -6485,6 +6488,24 @@ impl State {
         ran
     }
 
+    /// The title's resolve precedes any replacement on the same list.
+    fn reflection_result(&mut self, list: &HostList, program: crate::rr::raw::Program) {
+        let heap = match self.heaps[0] {
+            0 => return,
+            h => crate::descriptor::heap(h as This),
+        };
+        let view = |(slot, dwords): (usize, u64)| {
+            let Root::Table(base) = self.roots_ref(true).get(slot)? else { return None };
+            let handle = base.checked_add(dwords * 4)?;
+            heap.index(*base)?;
+            heap.index(handle)?;
+            crate::descriptor::view(handle)
+        };
+        if program.resolved(list, &view).is_some() {
+            self.after_foreign(list);
+        }
+    }
+
     /// The hit-distance texture the reflections' temporal resolve is bound (`crate::rrhit`),
     /// and the reflections' size in its constant buffer where that is read: from the compute
     /// root's tables, each view in the bound view heap; and the camera its reflections were
@@ -6731,6 +6752,9 @@ impl State {
             self.sent.forget(true, param);
         } else {
             list.execute_indirect(signature, max, bounded, at, counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))));
+        }
+        if let Some(program) = p.reflection.filter(|p| p.follows()) && count.is_none() && max != 0 {
+            self.reflection_result(list, program);
         }
         if let Some(wait) = p.wait_after.filter(|_| kind == DISPATCH) {
             crate::barriers::wait(list, wait);

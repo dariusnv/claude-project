@@ -224,7 +224,7 @@ pub(crate) fn capture(list: &HostList, source: This, said: Option<[f32; 2]>, cam
     if copy.rest().is_some() {
         return;
     }
-    let Some(layout) = list.layouts_now(&copy).layout_of(0) else { return };
+    let Some(layout) = list.first_layout_now(&copy).filter(|&l| l != crate::barriers::LAYOUT_UNDEFINED) else { return };
     // SAFETY: a live texture's description.
     let desc = unsafe { copy.texture.GetDesc() };
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -278,17 +278,19 @@ pub(crate) fn copy_into(list: &HostList, copy: Arc<HostTexture>, layout: u32, to
     // layout a copy reads and back around the copy, ours from its rest to copy destination and
     // back. The bound pipeline and roots are not touched.
     unsafe {
-        let mut there = vec![ours_there];
-        there.extend(around.as_ref().map(|[to, _]| *to));
         let l = list.list();
-        crate::barriers::record_textures(&l, &there);
-        l.CopyTextureRegion(&location(to), 0, 0, 0, &location(&copy.texture), Some(&whole));
-        let mut back = vec![ours_back];
-        back.extend(around.as_ref().map(|[_, back]| *back));
-        crate::barriers::record_textures(&l, &back);
+        if let Some([enter, leave]) = around {
+            crate::barriers::record_textures(&l, &[ours_there, enter]);
+            l.CopyTextureRegion(&location(to), 0, 0, 0, &location(&copy.texture), Some(&whole));
+            crate::barriers::record_textures(&l, &[ours_back, leave]);
+        } else {
+            crate::barriers::record_textures(&l, &[ours_there]);
+            l.CopyTextureRegion(&location(to), 0, 0, 0, &location(&copy.texture), Some(&whole));
+            crate::barriers::record_textures(&l, &[ours_back]);
+        }
     }
     list.keep(to);
-    list.hold(Box::new(copy));
+    list.keep(&copy.texture);
 }
 
 /// The capture of this frame, its size and its dispatch's camera, kept by `list`.

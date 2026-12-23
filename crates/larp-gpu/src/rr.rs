@@ -264,7 +264,7 @@ pub(crate) fn forget() {
         b.taken = [(0, 0, 0); crate::rrhit::RING];
     }
     *held(&LAST_MATRICES) = None;
-    raw::history(false);
+    raw::forget();
     crate::rrhit::forget();
 }
 
@@ -361,33 +361,81 @@ fn sources(list: &HostList, d: &Dispatch) -> Result<Sources, Miss> {
     // The layouts the title's barriers have them in here: those of the
     // lists submitted, with this list's own on top. (A texture of the
     // layer's own is moved for the read by `HostList::uses`.)
-    let mut there = Vec::new();
-    let mut back = Vec::new();
+    let mut moves = Moves::new();
     for copy in s.copies.iter().filter(|copy| copy.rest().is_none()) {
-        let layout = list.layouts_now(copy).layout_of(0).ok_or(Miss::Unreadable)?;
-        if layout == crate::barriers::LAYOUT_UNDEFINED {
-            return Err(Miss::Unreadable);
-        }
-        if !crate::barriers::holds(layout, ACCESS_SHADER_RESOURCE) {
-            let [to, from] = crate::barriers::around(&copy.texture, FIRST_SUBRESOURCE, layout, ACCESS_SHADER_RESOURCE);
-            there.push(to);
-            back.push(from);
-        }
+        moves.add(list, copy, ACCESS_SHADER_RESOURCE).ok_or(Miss::Unreadable)?;
     }
     for (target, copy) in s.targets.iter().zip(&s.copies) {
         list.uses(*target as This, copy, NON_PIXEL_SHADER_RESOURCE);
     }
-    Ok(Sources { copies: s.copies.clone(), there, back })
+    Ok(Sources { copies: s.copies.clone(), moves })
 }
 
 /// Mip 0 of array slice 0 of plane 0: what the guides' pass reads of a G-buffer target.
 const FIRST_SUBRESOURCE: [u32; 6] = [0, 1, 0, 1, 0, 1];
 
+fn plain(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() } },
+    }
+}
+
+/// The transitions of one dispatch. A UAV write after another write in
+/// the same layout needs ordering on entry only.
+struct Moves<const N: usize> {
+    there: [crate::barriers::Texture; N],
+    back: [crate::barriers::Texture; N],
+    count: usize,
+    restore: usize,
+}
+
+impl<const N: usize> Moves<N> {
+    fn new() -> Self {
+        Self { there: [Default::default(); N], back: [Default::default(); N], count: 0, restore: 0 }
+    }
+
+    fn add(&mut self, list: &HostList, copy: &Arc<HostTexture>, access: u32) -> Option<()> {
+        self.transition(&copy.texture, list.first_layout_now(copy)?, access)
+    }
+
+    fn transition(&mut self, texture: &ID3D12Resource, layout: u32, access: u32) -> Option<()> {
+        if layout == crate::barriers::LAYOUT_UNDEFINED { return None; }
+        if !crate::barriers::holds(layout, access)
+            && !self.there[..self.count].iter().any(|b| b.resource == texture.as_raw())
+        {
+            let [to, from] = crate::barriers::around(texture, FIRST_SUBRESOURCE, layout, access);
+            self.there[self.count] = to;
+            self.back[self.restore] = from;
+            self.count += 1;
+            self.restore += 1;
+        }
+        Some(())
+    }
+
+    fn order(&mut self, texture: &ID3D12Resource, layout: u32) {
+        self.there[self.count] = crate::barriers::Texture {
+            sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_UNORDERED_ACCESS; 2], layout: [layout; 2],
+            resource: texture.as_raw(), sub: FIRST_SUBRESOURCE, flags: 0,
+        };
+        self.count += 1;
+    }
+
+    fn enter(&self, list: &ID3D12GraphicsCommandList) {
+        crate::barriers::record_textures(list, &self.there[..self.count]);
+    }
+
+    fn leave(&self, list: &ID3D12GraphicsCommandList) {
+        crate::barriers::record_textures(list, &self.back[..self.restore]);
+    }
+}
+
 /// What [`sources`] found.
 struct Sources {
     copies: [Arc<HostTexture>; 3],
-    there: Vec<crate::barriers::Texture>,
-    back: Vec<crate::barriers::Texture>,
+    moves: Moves<3>,
 }
 
 // ---------------------------------------------------------------------------
@@ -440,7 +488,7 @@ fn transparency_snapshot(list: &HostList, color: This, depth: This) {
     {
         return;
     }
-    let Some(layout) = list.layouts_now(&copy).layout_of(0).filter(|&l| l != crate::barriers::LAYOUT_UNDEFINED) else {
+    let Some(layout) = list.first_layout_now(&copy).filter(|&l| l != crate::barriers::LAYOUT_UNDEFINED) else {
         return;
     };
     let size = [desc.Width as u32, desc.Height];
@@ -688,10 +736,10 @@ unsafe impl Sync for Pass {}
 
 fn pass() -> Result<&'static Pass, String> {
     static PASS: OnceLock<Result<Pass, String>> = OnceLock::new();
-    PASS.get_or_init(make_pass).as_ref().map_err(Clone::clone)
+    PASS.get_or_init(|| make_pass(SOURCE, CONSTANT_WORDS, READS, GUIDES_MADE as u32)).as_ref().map_err(Clone::clone)
 }
 
-fn make_pass() -> Result<Pass, String> {
+fn make_pass(source: &str, words: u32, reads: u32, writes: u32) -> Result<Pass, String> {
     let host = crate::host::host().ok_or("no host device")?;
     let device = &host.device;
     let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -703,9 +751,9 @@ fn make_pass() -> Result<Pass, String> {
         OffsetInDescriptorsFromTableStart: at,
     };
     let ranges =
-        [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, READS), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, READS, GUIDES_MADE as u32)];
+        [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, reads), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, reads, writes)];
     let params = [
-        crate::host::root_param_constants(0, CONSTANT_WORDS),
+        crate::host::root_param_constants(0, words),
         D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
             Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -715,13 +763,13 @@ fn make_pass() -> Result<Pass, String> {
         },
     ];
     let root = crate::host::root_signature_from_params(device, &params).map_err(|e| format!("its root signature ({e})"))?;
-    let pipeline = crate::host::compute_pipeline(device, SOURCE, &root).map_err(|e| format!("its pipeline ({e})"))?;
+    let pipeline = crate::host::compute_pipeline(device, source, &root).map_err(|e| format!("its pipeline ({e})"))?;
     // SAFETY: plain heap creation and queries.
     unsafe {
         let views: ID3D12DescriptorHeap = device
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
-                NumDescriptors: RING * VIEWS,
+                NumDescriptors: RING * (reads + writes),
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })
@@ -864,25 +912,14 @@ fn record(
     let host = crate::host::host().ok_or("no host device")?;
     let guides = textures_for(render)?;
     let mut srgb = false;
-    let mut reads = Vec::with_capacity(3);
+    let mut reads = [D3D12_SHADER_RESOURCE_VIEW_DESC::default(); 3];
     for (i, source) in sources.iter().enumerate() {
         // SAFETY: a live host texture.
         let format = unsafe { source.texture.GetDesc() }.Format.0;
         let (view, decodes) = read_format(format, i == 0).ok_or_else(|| format!("target {i} of the G-buffer is of format {format}"))?;
         srgb |= i == 0 && decodes;
-        reads.push(D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT(view),
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() } },
-        });
+        reads[i] = plain(DXGI_FORMAT(view));
     }
-    let plain = |format| D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: format,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() } },
-    };
     let hit = crate::rrhit::newest(list);
     let hit_size = hit.as_ref().map_or([0, 0], |h| h.1);
     let traced = hit.as_ref().and_then(|h| h.2).and_then(|c| m.traced(&c).map(|m| (m, c.previous)));
@@ -997,7 +1034,7 @@ fn record(
         for (i, guide) in guides.iter().enumerate() {
             host.device.CreateUnorderedAccessView(guide, None::<&ID3D12Resource>, Some(&write(i)), cpu(READS + i as u32));
         }
-        crate::barriers::record_textures(l, &found.there);
+        found.moves.enter(l);
         crate::barriers::record_textures(l, &guides.each_ref().map(|g| guide_barrier(g, true)));
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
@@ -1006,7 +1043,7 @@ fn record(
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         l.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
         crate::barriers::record_textures(l, &guides.each_ref().map(|g| guide_barrier(g, false)));
-        crate::barriers::record_textures(l, &found.back);
+        found.moves.leave(l);
     }
     for g in &guides {
         list.keep(g);
@@ -1134,14 +1171,16 @@ pub(crate) fn sun_word() -> u32 {
 /// The frame of the last dispatch the guides were given to.
 static LAST_READY: AtomicU64 = AtomicU64::new(0);
 
+/// Whether Ray Reconstruction answered a dispatch within the last frames.
+fn answered_lately() -> bool {
+    let last = LAST_READY.load(Relaxed);
+    WATCH.load(Relaxed) && last != 0 && crate::frame::current().saturating_sub(last) <= 4
+}
+
 /// The render size Ray Reconstruction answered at within the last frames: the reflections'
 /// hit distance is captured for it (`crate::rrhit`). None while it does not answer.
 pub(crate) fn answering() -> Option<[u32; 2]> {
-    if !WATCH.load(Relaxed) {
-        return None;
-    }
-    let last = LAST_READY.load(Relaxed);
-    if last == 0 || crate::frame::current().saturating_sub(last) > 4 {
+    if !answered_lately() {
         return None;
     }
     held(&GUIDES).as_ref().map(|g| g.render).filter(|r| !r.contains(&0))

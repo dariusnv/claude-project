@@ -1701,6 +1701,11 @@ impl HostTexture {
         self.layouts.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// The submitted layout at mip, slice and plane zero.
+    pub(crate) fn first_layout(&self) -> Option<u32> {
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).layout_of(0)
+    }
+
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {

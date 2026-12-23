@@ -9085,6 +9085,24 @@ impl HostList {
         }
     }
 
+    /// The last barrier on mip, slice and plane zero, without copying the other layouts.
+    pub(crate) fn first_layout_now(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for (held, sub, layout) in entries.iter().rev() {
+            let [mip, mips, slice, slices, plane, planes] = *sub;
+            let covers = if mips == 0 {
+                matches!(mip, 0 | u32::MAX)
+            } else {
+                mip == 0 && slice == 0 && plane == 0 && slices != 0 && planes != 0
+            };
+            if covers && std::sync::Arc::ptr_eq(held, copy) {
+                return Some(*layout);
+            }
+        }
+        drop(entries);
+        copy.first_layout()
+    }
+
     /// Current per-subresource layouts of `copy` at this point in the list's
     /// recording: submitted layouts with this list's barrier entries applied.
     pub(crate) fn layouts_now(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> crate::resource::Layouts {
