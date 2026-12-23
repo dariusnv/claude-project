@@ -8238,6 +8238,20 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, r, sign)
     }
 
+    /// [`Self::f16_bits`] toward zero of an `f` interpolated between halves, so of at most
+    /// 65504: its low 13 mantissa bits cleared, which leaves the conversion nothing to round.
+    /// Below 2^-14, where a half has fewer bits, it still rounds as the host does, by less
+    /// than a half's last place there (2^-24). (`opt::half_trips` takes the conversion off
+    /// where the program widens it again.)
+    fn f16_of_halves(&mut self, f: V) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let keep = self.s.m.i32(0xFFFF_E000);
+        let x = self.s.m.bin(c, Bin::And, x, keep);
+        let x = self.as_float(x);
+        self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[x])
+    }
+
     /// `f` rounded toward zero to an f16 and widened again, as an f32: [`Self::f16_bits`]
     /// toward zero and `legacyF16ToF32`, bit for bit over every f32, in integer operations
     /// and no conversion. The f16 value is `f` with its low mantissa bits cleared: 13 of them
@@ -16081,7 +16095,11 @@ impl<'a> Lower<'a> {
                         None => Ok(None),
                     }
                 };
-                let to_f16 = |l: &mut Self, f: V| l.f16_narrow(f);
+                let scaled = matches!(&inst.fields, Fields::Valu(v) if v.omod != 0);
+                let to_f16 = |l: &mut Self, f: V| match l.mode16 {
+                    Some(3) if !scaled => l.f16_of_halves(f),
+                    _ => l.f16_narrow(f),
+                };
                 let h = 2 * attribute.channel + u8::from(attribute.high);
                 let c = self.cur;
                 if name == "v_interp_p1ll_f16" {

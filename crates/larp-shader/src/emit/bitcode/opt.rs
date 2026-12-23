@@ -102,6 +102,7 @@ mod guarded;
 mod flm_bounds;
 mod flow;
 mod guarded_facts;
+mod half_trips;
 mod lanes;
 mod mesh_counts;
 mod finite;
@@ -667,6 +668,10 @@ impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
         self.rounds(passes);
+        // Floats made halves and floats again ([`half_trips`]).
+        if passes & FOLD != 0 && self.drop_half_trips() {
+            self.rounds(passes);
+        }
         // Counts that need no group memory ([`mesh_counts`]).
         if passes & FOLD != 0 && self.counts_in_every_thread() {
             self.rounds(passes);
