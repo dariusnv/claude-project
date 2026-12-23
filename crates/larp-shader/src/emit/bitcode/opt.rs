@@ -97,6 +97,7 @@ use std::hash::{Hash, Hasher};
 
 mod bitcode_passes;
 mod bounded_loops;
+mod clamped_loads;
 mod contract;
 mod guarded;
 mod flm_bounds;
@@ -713,6 +714,10 @@ impl Module {
         // then made again of the one kept, which the merge takes.
         if passes & REUSE != 0 && self.dedup_lane_reads() {
             self.merge(passes);
+        }
+        // Dwords beside each other, each loaded at a bounded offset of its own ([`clamped_loads`]).
+        if passes & (LOADS | DEAD) == (LOADS | DEAD) && self.merge_clamped_loads() {
+            self.rounds(passes);
         }
         // Infinities bounded where they are made, and the zero guards that leaves needless ([`finite`]).
         if passes & FOLD != 0 && !self.blocks.is_empty() && crate::emit::tmp_off() & 1 == 0 && self.finite_sources() {
