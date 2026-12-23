@@ -65,8 +65,7 @@
 //!   where ways meet that do begin a new stretch). Last, a read moves down
 //!   into the block below its own where its readers are, never into a
 //!   loop, while no write lies on a way between (`Module::sink`). Then a
-//!   read that gives the same value wherever it runs (a constant buffer's,
-//!   a fixed one of [`FIXED`]'s) whose fields a loop it is not in reads is
+//!   constant buffer's read whose fields a loop it is not in reads is
 //!   done again in the other blocks that read them, with the arithmetic
 //!   made of them alone, so the fields stop holding registers across the
 //!   loop (`Module::reload_at_readers`).
@@ -5306,9 +5305,6 @@ impl Module {
                             && (reads.contains(&i)
                                 || self.movable(&effects, i) && (feeds.contains(&i) || made_from_out));
                         if goes {
-                            if reads.contains(&i) {
-                                self.hoisted.insert(i);
-                            }
                             self.blocks[pre].body.push(i);
                             block_of[i as usize] = pre;
                             out.insert(i);
@@ -5397,28 +5393,25 @@ impl Module {
             .collect()
     }
 
-    /// [`LOADS`], last: a read that gives the same value wherever it runs
-    /// (a constant buffer's; a buffer's that [`Self::fixed_read`] calls
-    /// fixed: any buffer of a program that stores to none, the host's own
-    /// tables in any program) is done again in each other block that reads
-    /// its fields, before the first reader there, and those readers take
-    /// the new fields; so is arithmetic made of such fields alone (and
-    /// constants), which cannot trap (no division), done again after them.
-    /// The values then live only in their own block, and the read's handle
-    /// and address live in their place: it is done for a read whose fields
-    /// (or values made of them) a loop it is not in reads, where at least
-    /// two more of them than address operands are read in other blocks. A
-    /// value made of several reads is made again where each of them is. The
-    /// read's operands are those of the first read where the new one runs
-    /// (they dominate it). Not for a reader that is a quad, derivative or
-    /// wave operation (it reads the value of lanes that may not run its
-    /// block), a join or a branch. The driver keeps such values in
-    /// registers from the read to the last reader: FinalGather's dozen
-    /// fields of a matrix, read before its loops and read in each of them
-    /// and after, held its program at 82 registers a thread, two above the
-    /// 80 that let a core hold a sixth warp of it on each of its four parts
-    /// (registers go by eights; the range capture saw it at 20 warps a core,
-    /// waiting on registers to start one 62% of the time).
+    /// [`LOADS`], last: a constant buffer's read is done again in each other
+    /// block that reads its fields, before the first reader there, and those
+    /// readers take the new fields; so is arithmetic made of such fields
+    /// alone (and constants), which cannot trap (no division), done again
+    /// after them. The values then live only in their own block, and the
+    /// read's handle and address live in their place: it is done for a read
+    /// whose fields (or values made of them) a loop it is not in reads,
+    /// where at least two more of them than address operands are read in
+    /// other blocks. A value made of several reads is made again where each
+    /// of them is. The read's operands are those of the first read where the
+    /// new one runs (they dominate it). Not for a reader that is a quad,
+    /// derivative or wave operation (it reads the value of lanes that may
+    /// not run its block), a join or a branch. The driver keeps such values
+    /// in registers from the read to the last reader.
+    ///
+    /// Not a raw buffer's read, though one that nothing changes gives the
+    /// same value too: that is a trip to memory and its instructions each
+    /// time. Done again, such reads made the terrain's mesh programs
+    /// (a6a6702e5c2a8ba9, df4b2c7798c14c90) 1.7 times their size.
     fn reload_at_readers(&mut self) -> bool {
         if self.blocks.is_empty() {
             return false;
@@ -5427,8 +5420,6 @@ impl Module {
         let loops = self.loops(&tree);
         let quad = self.quad_funcs();
         let effects = self.effects();
-        let ff = self.fixed_funcs();
-        let every = !self.stores_to_buffers();
         let cbuffer: Vec<bool> =
             self.funcs.iter().map(|f| f.name.starts_with("dx.op.cbufferLoadLegacy.")).collect();
         let math: Vec<bool> = self
@@ -5455,7 +5446,7 @@ impl Module {
                     Op::Extract(V::Inst(c), _) => match self.insts[*c as usize].op {
                         Op::Call(f, _)
                             if home[*c as usize] != usize::MAX
-                                && (cbuffer[f as usize] || self.fixed_read(*c, every, &ff)) =>
+                                && cbuffer[f as usize] =>
                         {
                             Some(vec![*c])
                         }
@@ -5525,9 +5516,7 @@ impl Module {
             .filter(|(c, (crosses, values))| {
                 let Op::Call(_, args) = &self.insts[**c as usize].op else { return false };
                 let address = args.iter().skip(2).filter(|a| matches!(a, V::Inst(_))).count();
-                // Not what [`Self::hoist`] took out of the loop: the title's own reads cost more
-                // done each turn than held across it.
-                *crosses && values.len() >= address + 2 && (!self.hoisted.contains(c) || self.fixed_read(**c, false, &ff))
+                *crosses && values.len() >= address + 2
             })
             .map(|(c, _)| *c)
             .collect();
