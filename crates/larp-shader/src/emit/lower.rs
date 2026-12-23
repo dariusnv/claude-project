@@ -11581,6 +11581,15 @@ impl<'a> Lower<'a> {
                     }
                     Ok(())
                 }
+                "s_cselect_b64" => {
+                    let cond = self.scc_in(inst)?;
+                    for (h, v) in [(0, lo), (1, hi)] {
+                        let (a, b) = (half(self, 0, h)?, half(self, 1, h)?);
+                        let r = self.s.m.select(c, cond, a, b);
+                        self.set(v, Val::I32(r));
+                    }
+                    Ok(())
+                }
                 _ => Err(name),
             };
         }
