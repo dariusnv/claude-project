@@ -112,6 +112,7 @@ mod inf_tests;
 mod ladder;
 mod lanes;
 mod low_bits;
+mod lds_bounds;
 mod mesh_counts;
 mod finite;
 mod float_ranges;
@@ -127,6 +128,7 @@ mod reciprocal;
 mod retype;
 mod table;
 mod turns;
+mod truths;
 #[cfg(test)]
 mod tests;
 mod udiv;
@@ -723,6 +725,10 @@ impl Module {
             if self.fold_ranges() {
                 self.rounds(passes);
             }
+            // Bounds checks of group memory the index's range makes needless ([`lds_bounds`]).
+            if self.drop_lds_bounds() {
+                self.rounds(passes);
+            }
             // The limit's counter is the loop's own where it has one ([`counters`]).
             if self.join_twin_counters() {
                 self.rounds(passes);
@@ -805,6 +811,10 @@ impl Module {
         }
         // Medians with ordered limits ([`float_ranges`]).
         if passes & FOLD != 0 && !self.blocks.is_empty() && self.fold_float_ranges() {
+            self.rounds(passes);
+        }
+        // Truth kept in numbers ([`truths`]), once the products' guards are told by their shape.
+        if passes & (FOLD | DEAD) == (FOLD | DEAD) && self.fold_truths() {
             self.rounds(passes);
         }
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 && passes & FOLD != 0 {
