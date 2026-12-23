@@ -85,7 +85,6 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _50[512];
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1226;
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1240;
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1353;
@@ -416,7 +415,6 @@ void comp_main()
                 bool _1418;
                 if (_1124 ? false : _1123)
                 {
-                    _50[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                     bool _1359;
                     if (((((((_1148 <= _1149) && (!(isnan(_876) || isnan(_876)))) && (!(isnan(_879) || isnan(_879)))) && (!(isnan(_880) || isnan(_880)))) && (!(isnan(_1177) || isnan(_1177)))) && (!(isnan(_1178) || isnan(_1178)))) && (!(isnan(_1179) || isnan(_1179))))
                     {
@@ -464,7 +462,6 @@ void comp_main()
                 else
                 {
                     uint _1190 = (countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u;
-                    _50[_1190] = 4294967295u;
                     bool _1223 = ((((((_1148 <= _1149) && (!(isnan(_876) || isnan(_876)))) && (!(isnan(_879) || isnan(_879)))) && (!(isnan(_880) || isnan(_880)))) && (!(isnan(_1177) || isnan(_1177)))) && (!(isnan(_1178) || isnan(_1178)))) && (!(isnan(_1179) || isnan(_1179)));
                     bool _1234;
                     if (_1223)
@@ -513,7 +510,6 @@ void comp_main()
                         }
                         else
                         {
-                            _50[_1190] = 4294967295u;
                             bool _1247;
                             if (_1223)
                             {

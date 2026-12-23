@@ -50,7 +50,6 @@ TextureCube<float4> heap_texcube(uint i) { TextureCube<float4> r = ResourceDescr
 Texture3D<uint4> heap_tex3du(uint i) { Texture3D<uint4> r = ResourceDescriptorHeap[i]; return r; }
 RWTexture2D<float4> heap_rwtex2d(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 
-groupshared uint _67[128];
 groupshared uint march_k[84];
 
 static uint3 gl_WorkGroupID;
@@ -28045,10 +28044,6 @@ void comp_main()
     float _50806 = (_50791 || (_50802 == 0.0f)) ? 0.0f : _50803;
     uint _50807 = asuint(_50806);
     precise float _50809 = 0.7153999805450439453125f * _50794;
-    _67[(_50745 + 128u) >> 2u] = _50801;
-    _67[(_50745 + 132u) >> 2u] = _50795;
-    _67[(_50745 + 136u) >> 2u] = _50807;
-    _67[_50743 >> 2u] = asuint(mad(0.07209999859333038330078125f, _50806, mad(0.2125000059604644775390625f, _50800, (_50794 == 0.0f) ? 0.0f : _50809)));
     uint _50941;
     uint _50942;
     uint _50943;
