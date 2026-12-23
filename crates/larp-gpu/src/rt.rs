@@ -3702,7 +3702,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>) -> bool {
         // alone, where the list next records anything else ([`Owed`]).
         match apart {
             Some(ranges) => owe(l, top, ranges, joined),
-            None => l4.ResourceBarrier(&[uav_barrier()]),
+            None => after_builds(l),
         }
     }
     for (dest, resource, gpu, span, holds) in &tops {
@@ -3911,9 +3911,42 @@ pub(crate) fn settle(l: &HostList) -> bool {
     if !l.rt_owed.swap(false, Ordering::Relaxed) {
         return false;
     }
-    // SAFETY: an open list (the wait is owed only while it records, `HostList::close`).
-    unsafe { l.list().ResourceBarrier(&[uav_barrier()]) };
+    after_builds(l);
     true
+}
+
+/// The first build's global UAV wait already ordered earlier title shaders.
+/// Until settlement only our compute passes and builds (including size
+/// writes) can add UAV or structure accesses. A structure copy settles
+/// first and has its own barriers. Both host queues run DIRECT lists.
+///
+/// Keep the wait global through list close. Other lists in the submission
+/// may read or replace a structure or its pool range. Scratch can be
+/// reused as title buffer memory, including inputs, indirect arguments
+/// or either side of a copy. No texture aliases it. Cross-queue ordering
+/// remains with the submissions' structure and buffer dependencies.
+fn after_builds(l: &HostList) {
+    use crate::barriers::*;
+    const BUILD: u32 = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    const COPY_AS: u32 = D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    const POST: u32 = D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0 as u32;
+    const UAV_AS: u32 = ACCESS_UNORDERED_ACCESS
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32;
+    let wait = Global {
+        sync: [
+            BUILD | POST | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+            BUILD | POST | COPY_AS | SYNC_ALL_SHADING | SYNC_COPY | SYNC_EXECUTE_INDIRECT
+                | D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32,
+        ],
+        access: [
+            UAV_AS,
+            UAV_AS | ACCESS_SHADER_RESOURCE | ACCESS_INDIRECT_ARGUMENT | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST
+                | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0 as u32 | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 as u32
+                | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32,
+        ],
+    };
+    l.barrier_groups(&[wait], &[]);
 }
 
 /// Before the first of a call's own passes that run ahead of its builds (the decodes, the
