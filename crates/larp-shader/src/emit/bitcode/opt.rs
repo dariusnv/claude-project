@@ -115,6 +115,7 @@ mod redo;
 mod rejoin;
 mod retype;
 mod table;
+mod twins;
 #[cfg(test)]
 mod tests;
 mod udiv;
@@ -770,6 +771,11 @@ impl Module {
                 self.share_work();
             }
             self.merge_joins();
+            // Two regions that do the same work on different ways made one ([`twins`]).
+            if self.join_twins() {
+                self.rounds(passes);
+                self.merge_joins();
+            }
             self.retype_words();
         }
         if passes & LOADS != 0 {
