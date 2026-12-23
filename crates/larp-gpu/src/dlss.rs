@@ -797,6 +797,12 @@ struct Run {
 /// The resets of a run that are honoured before the history is kept.
 const RUN_WARMUP: u64 = 3;
 
+/// The jitter phases for a render and output width: 8 times the ratio of
+/// pixel areas, rounded up, as NVIDIA's DLSS guide asks.
+fn phase_count(render: u32, upscale: u32) -> i32 {
+    (8.0f32 * (upscale as f32 / render as f32).powf(2.0)).ceil() as i32
+}
+
 /// Which of the jitter offsets the title is answered with ([`query`]) `jitter` is, for a
 /// render and output width: its index and the count of phases. `None`: none of them (the title
 /// jitters by something else, and nothing is known of its frames' order).
@@ -804,7 +810,7 @@ fn jitter_phase(jitter: [f32; 2], render: u32, upscale: u32) -> Option<(i32, i32
     if render == 0 {
         return None;
     }
-    let count = (8.0f32 * (upscale as f32 / render as f32).powf(2.0)).round() as i32;
+    let count = phase_count(render, upscale);
     (0..count).find(|&i| jitter == [halton(i + 1, 2) - 0.5, halton(i + 1, 3) - 0.5]).map(|i| (i, count))
 }
 
@@ -1012,12 +1018,8 @@ pub extern "system" fn query(_context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas, rounded (DLSS
-            // Quality's 2560/1707 gave 17.99, truncated to 17, under the
-            // 18 NVIDIA asks for at that ratio).
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)).round() as i32;
             // SAFETY: the title's out pointer.
-            unsafe { out.write(count) };
+            unsafe { out.write(phase_count(render, display)) };
             FFX_OK
         }
         QUERY_JITTER_OFFSET => {
