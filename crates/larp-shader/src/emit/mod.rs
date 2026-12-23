@@ -515,10 +515,15 @@ fn tried_forms(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
-    // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
-    // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
-    // two host waves exchange them.
+    // Each host wave as a wave of its own, where the program's wave-wide values are the
+    // allocation idiom's ([`lower::wave_local`]: `s_ff1` picks the lane that reserves) and it
+    // has no group memory its lanes could be sharing without a barrier: before the form that has the two host waves exchange masks and
+    // the reservation's base, which lost slots on an NVIDIA card (2620618869072a85,
+    // 1aa247ed3653b616) and stands at barriers for nothing.
+    let reserves = p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_ff1_i32_b64");
+    let no_lds = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.lds_bytes() == 0);
     let idiom_alone = match by_hash::rule(c) {
+        None => reserves && no_lds && lower::wave_local(p, st).is_ok(),
         Some(by_hash::Rule::LocalWaves) => lower::wave_local(p, st).is_ok(),
         Some(by_hash::Rule::LocalWavesRead) => true,
         _ => false,
