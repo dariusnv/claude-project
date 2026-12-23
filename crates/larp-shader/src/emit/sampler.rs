@@ -5,7 +5,7 @@
 //! anisotropy (9-11), comparison function (12-14), reduction (29-30: 0
 //! filtering, 1 minimum, 2 maximum). Word 1: minimum and maximum LOD
 //! (0-11, 12-23, unsigned 4.8). Word 2: LOD bias (0-13, signed 5.8),
-//! magnification and minification filters (20-21, 22-23: point, linear,
+//! secondary bias (14-19, signed 1.4), magnification and minification filters (20-21, 22-23: point, linear,
 //! anisotropic point, anisotropic linear), mip filter (26-27: none, point,
 //! linear). Word 3: border colour (30-31: transparent black, opaque black,
 //! opaque white, custom).
@@ -58,10 +58,13 @@ impl StaticSampler {
         } else {
             (lod(bits(w[1], 0, 12)), lod(bits(w[1], 12, 12)))
         };
+        // The two fixed-point biases add before the host clamps the level bias.
+        let primary = ((w[2] << 18) as i32 >> 18) as f32 / 256.0;
+        let secondary = ((w[2] << 12) as i32 >> 26) as f32 / 16.0;
         StaticSampler {
             filter,
             address: [0, 3, 6].map(|at| address(bits(w[0], at, 3))),
-            mip_lod_bias: ((bits(w[2], 0, 14) << 18) as i32 >> 18) as f32 / 256.0,
+            mip_lod_bias: (primary + secondary).clamp(-16.0, 15.99),
             max_anisotropy: 1 << bits(w[0], 9, 3).min(4),
             comparison: bits(w[0], 12, 3) + 1,
             // shortcut: a custom border colour (type 3, a table entry) becomes
