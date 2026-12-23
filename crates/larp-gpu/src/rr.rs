@@ -223,8 +223,9 @@ pub(crate) fn targets_set(list: &HostList, views: &[crate::descriptor::RtvRecord
         epoch: EPOCH.load(Relaxed),
     };
     let targets = targets.map(|t| t as usize);
-    let bound = BOUND.fetch_add(1, Relaxed) + 1;
+    // (counted under the lock: a count a dispatch reads there has its candidate seen)
     let mut seen = held(&SEEN);
+    let bound = BOUND.fetch_add(1, Relaxed) + 1;
     if let Some(s) = seen.iter_mut().find(|s| s.targets == targets && s.candidate.depth == candidate.depth) {
         s.candidate = candidate;
         s.bound = bound;
@@ -355,10 +356,11 @@ const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
 /// the guides' pass and back after it. A target the title left UNDEFINED holds nothing to read.
 fn sources(list: &HostList, d: &Dispatch) -> Result<Sources, Miss> {
     let seen = held(&SEEN);
+    let previous = BOUND_AT_DISPATCH.swap(BOUND.load(Relaxed), Relaxed);
     let candidates: Vec<Candidate> = seen.iter().map(|s| s.candidate).collect();
     let picked = pick(&candidates, d.depth as usize, d.render, crate::frame::current(), EPOCH.load(Relaxed));
     let s = &seen[picked.ok_or(Miss::Gbuffer)?];
-    if s.bound <= BOUND_AT_DISPATCH.load(Relaxed) {
+    if s.bound <= previous {
         return Err(Miss::NotRedrawn);
     }
     // The layouts the title's barriers have them in here: those of the
@@ -1155,7 +1157,10 @@ pub(crate) fn ready(list: &HostList, d: &Dispatch) -> Option<Ready> {
         .ok_or(Miss::Camera)
         .and_then(|c| matrices(&c, d.planes, d.fov, d.depth_inverted).ok_or(Miss::Matrices))
         .and_then(|m| sources(list, d).map(|s| (m, s)));
-    BOUND_AT_DISPATCH.store(BOUND.load(Relaxed), Relaxed);
+    // (one that got as far as the G-buffer counted there)
+    if let Err(Miss::Camera | Miss::Matrices) = found {
+        BOUND_AT_DISPATCH.store(BOUND.load(Relaxed), Relaxed);
+    }
     let kept = held(&GUIDES).as_ref().is_some_and(|g| g.render == d.render);
     let continuing = d.running && held(&LAST_MATRICES).is_some();
     let step = held(&FOLLOW).step(found.is_ok(), continuing, kept, now);
