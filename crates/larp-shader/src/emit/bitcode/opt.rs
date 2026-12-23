@@ -130,6 +130,7 @@ mod turns;
 #[cfg(test)]
 mod tests;
 mod udiv;
+mod votes;
 mod waterfall;
 
 use super::{
@@ -782,6 +783,10 @@ impl Module {
         if passes & FOLD != 0 {
             self.reciprocals_of_powers();
         }
+        // One vote for a mask ([`votes`]).
+        if passes & REUSE != 0 && self.dedup_votes() {
+            self.rounds(passes);
+        }
         // Infinities bounded where they are made, and the zero guards that leaves needless ([`finite`]).
         if passes & FOLD != 0 && !self.blocks.is_empty() && crate::emit::tmp_off() & 1 == 0 && self.finite_sources() {
             self.rounds(passes);
@@ -827,6 +832,18 @@ impl Module {
             }
             self.merge_joins();
             self.retype_words();
+            // Products now part of a sum, and values that lost their casts, have fewer readers.
+            for _ in 0..4 {
+                if !self.simplify_guarded_uses() {
+                    break;
+                }
+                self.prune();
+                // Not REUSE: it would make the adds of [`Self::add_zero_to_legacy_muls`] one.
+                self.merge(passes & FOLD);
+                self.drop_dead_insts();
+            }
+            self.merge_joins();
+            self.drop_dead_insts();
         }
         if passes & LOADS != 0 {
             self.hold_less();

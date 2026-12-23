@@ -14,13 +14,20 @@
 //!   which way `c` goes, only that arm is read, with `d`, and `c` gets nothing
 //!   known.
 //! - `and(a, b)` (`i1`): `a` gets `d`, `b` gets `(T + conj(a), F)` (operands
-//!   in id order) when `b` passes the bounded poison-free cone check; `or(a,
-//!   b)` the same with `(T, F + disj(a))`, since `b` matters only where `a`
-//!   is false.
+//!   in program order) when `b` is a defined value in every lane ([`defined`]);
+//!   `or(a, b)` the same with `(T, F + disj(a))`, since `b` matters only where
+//!   `a` is false.
 //! - a phi: the facts whose definition strictly dominates the phi's block
-//!   (`gb != b`), on every incoming value.
+//!   (`gb != b`), and what the branches above say in the block the value comes
+//!   from.
 //! - a pure per-lane operation that cannot trap or touch neighbor lanes: `d` on
 //!   every operand; any other: nothing.
+//!
+//! Every operand also gets what the branches above its reader say ([`branch_facts`]):
+//! the lanes that run a block are those its branches let in. Not the operand of an
+//! operation that takes other lanes' values (waves, quads, derivatives). The coordinates of
+//! a read get those facts alone, not `d`: a lane whose result nobody wants still reads, and
+//! must not do so from a place it did not read before.
 //!
 //! Every transfer only adds facts up to [`MAX_SET`], computing a sound,
 //! deterministic post-fixpoint (work-list order matters only when [`MAX_SET`]
@@ -30,7 +37,9 @@
 use super::super::{Bin, Cast, Func, Module, Op, Term, TypeDef, V, for_each_operand};
 use super::{Effect, dominates, map_operands};
 
-const MAX_SET: usize = 16;
+const MAX_SET: usize = 32;
+/// How deep a mask made of masks is followed.
+const DEPTH: u8 = 24;
 
 /// Small sorted set of `i1` instruction ids; an insert into a full set is
 /// dropped (fewer facts: still exact).
@@ -65,10 +74,10 @@ impl Set {
         }
     }
 
-    /// The leaves of `v`'s tree of `bin` (`and` or `or`), at most 8 deep.
+    /// The leaves of `v`'s tree of `bin` (`and` or `or`), at most [`DEPTH`] deep.
     fn leaves(insts: &[super::super::Inst], v: V, bin: Bin) -> Self {
         let mut out = Self::EMPTY;
-        let mut stack = [(v, 8u8); 16];
+        let mut stack = [(v, DEPTH); 32];
         let mut sp = 1usize;
         while sp > 0 {
             sp -= 1;
@@ -129,6 +138,13 @@ impl Facts {
         t: Set::EMPTY,
         f: Set::EMPTY,
     };
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            t: self.t.union(other.t),
+            f: self.f.union(other.f),
+        }
+    }
 
     fn known(&self) -> bool {
         self.t.len > 0 || self.f.len > 0
@@ -226,9 +242,9 @@ fn implied_cond(m: &Module, c: V, d: &Facts) -> Option<bool> {
     if !d.known() {
         return None;
     }
-    if implied_true(&m.insts, c, &d.t, 8) {
+    if implied_true(&m.insts, c, &d.t, DEPTH) {
         Some(true)
-    } else if implied_false(m, c, d, 8) {
+    } else if implied_false(m, c, d, DEPTH) {
         Some(false)
     } else {
         None
@@ -300,13 +316,20 @@ fn can_propagate(m: &Module, funcs: &[Func], effects: &[Effect], i: u32) -> bool
                 matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv | Bin::URem)
             }
             TypeDef::Int(_) => {
-                matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                !matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem)
             }
             _ => false,
         },
         Op::Cast(cast, _) => matches!(
             cast,
-            Cast::Trunc | Cast::ZExt | Cast::SExt | Cast::UiToFp | Cast::SiToFp | Cast::Bitcast
+            Cast::Trunc
+                | Cast::ZExt
+                | Cast::SExt
+                | Cast::UiToFp
+                | Cast::SiToFp
+                | Cast::FpToUi
+                | Cast::FpToSi
+                | Cast::Bitcast
         ),
         Op::Cmp(..) | Op::Extract(..) | Op::Select(..) => true,
         Op::Call(f, args) => {
@@ -321,33 +344,109 @@ fn can_propagate(m: &Module, funcs: &[Func], effects: &[Effect], i: u32) -> bool
     }
 }
 
-fn is_poison_free_cone(m: &Module, effects: &[Effect], v: V, depth: u8) -> bool {
-    match v {
-        V::Global(_) | V::Func(_) => true,
-        V::Const(c) => {
-            !matches!(m.consts.get(c as usize), Some((_, super::super::Const::Undef)) | None)
+/// Whether an operation reads or writes for its own lane alone, at operands of its own.
+fn own_lane_access(m: &Module, effects: &[Effect], i: u32) -> bool {
+    match &m.insts[i as usize].op {
+        Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+        Op::Call(f, _) => {
+            let name = m.funcs[*f as usize].name.as_str();
+            let base = name.strip_prefix("dx.op.").unwrap_or(name).split('.').next().unwrap_or("");
+            matches!(effects[*f as usize], Effect::Reads | Effect::Writes)
+                && matches!(
+                    base,
+                    "textureLoad" | "sampleLevel" | "sampleCmpLevelZero" | "textureGather" | "textureGatherCmp"
+                        | "bufferLoad" | "rawBufferLoad" | "textureStore" | "bufferStore" | "rawBufferStore"
+                )
         }
-        V::Inst(id) => {
-            if depth == 0 {
-                return false;
-            }
-            let inst = &m.insts[id as usize];
-            match &inst.op {
-                Op::Load(_) => true,
-                Op::Call(f, _) if effects[*f as usize] == Effect::Reads => true,
-                _ if can_propagate(m, &m.funcs, effects, id) => {
-                    let mut ok = true;
-                    for_each_operand(&inst.op, |op_v| {
-                        if ok {
-                            ok = is_poison_free_cone(m, effects, op_v, depth - 1);
-                        }
-                    });
-                    ok
+        _ => false,
+    }
+}
+
+/// Which instructions give a defined value in every lane, whatever the lane holds: not an
+/// undefined constant, a shift by the width or more or a whole division, nor what is computed
+/// of one. What is read, from memory or another lane, is defined, and so is a float made an
+/// integer: D3D's conversions saturate, which the lowering counts on.
+fn defined(m: &Module, effects: &[Effect], order: &[usize]) -> Vec<bool> {
+    let mut ok = vec![true; m.insts.len()];
+    loop {
+        let mut changed = false;
+        for &b in order {
+            for &i in m.blocks[b].phis.iter().chain(&m.blocks[b].body) {
+                if !ok[i as usize] {
+                    continue;
                 }
-                _ => false,
+                let inst = &m.insts[i as usize];
+                let whole = matches!(m.types[inst.ty.0 as usize], TypeDef::Int(_));
+                let (mut holds, computed) = match &inst.op {
+                    Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr, _, by) => {
+                        let bits = m.int_bits(inst.ty).unwrap_or(0);
+                        (m.unsigned_max(*by, bits, 4) < u64::from(bits), true)
+                    }
+                    Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, ..) if whole => (false, true),
+                    Op::Call(f, args) => {
+                        let name = m.funcs[*f as usize].name.as_str();
+                        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                        let pure = effects[*f as usize] == Effect::Pure;
+                        (true, pure && m.is_speculatable_pure_call(name, args))
+                    }
+                    Op::Load(_) | Op::Gep(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => (true, false),
+                    _ => (true, true),
+                };
+                if computed && holds {
+                    for_each_operand(&inst.op, |v| {
+                        holds &= match v {
+                            V::Inst(j) => ok[j as usize],
+                            V::Const(c) => !matches!(m.consts[c as usize].1, super::super::Const::Undef),
+                            _ => true,
+                        };
+                    });
+                }
+                if !holds {
+                    ok[i as usize] = false;
+                    changed = true;
+                }
             }
+        }
+        if !changed {
+            return ok;
         }
     }
+}
+
+/// What a way from block `p` to block `b` adds to the facts `d` of `p`, in each lane that goes
+/// it: the branch's condition and, of a vote, every lane's own (all held, or none did). A pixel's
+/// helper lanes run on without a vote of their own: there (`votes` false) a vote says nothing.
+fn along(m: &Module, d: Facts, p: usize, b: usize, votes: bool) -> Facts {
+    let Some(Term::CondBr(c, t, f)) = m.blocks[p].term else { return d };
+    if t == f {
+        return d;
+    }
+    let vote = |name: &str| match c {
+        V::Inst(i) if votes => match &m.insts[i as usize].op {
+            Op::Call(f, args) if m.funcs[*f as usize].name == name => args.last().copied(),
+            _ => None,
+        },
+        _ => None,
+    };
+    if b == t {
+        let d = arm_true(m, d, c);
+        vote("dx.op.waveAllTrue").map_or(d, |x| arm_true(m, d, x))
+    } else {
+        let d = arm_false(m, d, c);
+        vote("dx.op.waveAnyTrue").map_or(d, |x| arm_false(m, d, x))
+    }
+}
+
+/// Per block, what the branches on every way to it say in each lane that runs it.
+fn branch_facts(m: &Module, tree: &super::Tree, votes: bool) -> Vec<Facts> {
+    let mut facts = vec![Facts::NONE; m.blocks.len()];
+    for &b in tree.order.iter().skip(1) {
+        facts[b] = match tree.preds[b][..] {
+            [p] => along(m, facts[p], p, b, votes),
+            _ => facts[tree.idom[b]],
+        };
+    }
+    facts
 }
 
 impl Module {
@@ -359,11 +458,40 @@ impl Module {
         let tree = self.dominator_tree();
         let effects = self.effects();
         let mut def_block = vec![usize::MAX; self.insts.len()];
+        // Where each value is made, in program order: of an `and`'s two sides the one made first
+        // is the outer mask, as the lowering nests them.
+        let mut place = vec![0u32; self.insts.len()];
+        let mut count = 0;
         for &b in &tree.order {
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 def_block[i as usize] = b;
+                count += 1;
+                place[i as usize] = count;
             }
         }
+        let place = |v: V| match v {
+            V::Inst(i) => place[i as usize],
+            _ => 0,
+        };
+
+        let defined = defined(self, &effects, &tree.order);
+        let defined = |m: &Self, v: V| match v {
+            V::Inst(i) => defined[i as usize],
+            V::Const(c) => !matches!(m.consts[c as usize].1, super::super::Const::Undef),
+            _ => true,
+        };
+        let votes = !self.funcs.iter().any(|f| f.name.starts_with("dx.op.storeOutput"));
+        let branches = branch_facts(self, &tree, votes);
+        // What the operands of `i` (no select, `and`, `or` or phi) may assume.
+        let handed = |m: &Self, i: u32, d: Facts| {
+            if can_propagate(m, &m.funcs, &effects, i) {
+                d.union(branches[def_block[i as usize]])
+            } else if own_lane_access(m, &effects, i) {
+                branches[def_block[i as usize]]
+            } else {
+                Facts::NONE
+            }
+        };
 
         let mut demand: Vec<Option<Facts>> = vec![None; self.insts.len()];
         let mut in_work = vec![false; self.insts.len()];
@@ -401,16 +529,17 @@ impl Module {
 
         while let Some(i) = work.pop() {
             in_work[i as usize] = false;
-            let Some(d) = demand[i as usize] else { continue };
+            let Some(own) = demand[i as usize] else { continue };
+            let d = own.union(branches[def_block[i as usize]]);
             if let Some((bin, a, b)) = is_i1_and_or(self, i) {
-                let (first, second) = if a <= b { (a, b) } else { (b, a) };
-                let sd = if is_poison_free_cone(self, &effects, second, 8) {
+                let (first, second) = if place(a) <= place(b) { (a, b) } else { (b, a) };
+                let sd = if defined(self, second) {
                     second_arm(self, bin, d, first)
                 } else {
                     d
                 };
                 // Once a fact set is full the queue order decides which facts
-                // survive: `and` queues its operands by id, `or` in operand
+                // survive: `and` queues its operands by place, `or` in operand
                 // order as every other operation does.
                 let (da, db) = if a == first { (d, sd) } else { (sd, d) };
                 if bin == Bin::And {
@@ -438,19 +567,16 @@ impl Module {
                 Op::Phi(inc) => {
                     let pb = def_block[i as usize];
                     let prop = Facts {
-                        t: d.t.filter_dom(&def_block, &tree.idom, pb),
-                        f: d.f.filter_dom(&def_block, &tree.idom, pb),
+                        t: own.t.filter_dom(&def_block, &tree.idom, pb),
+                        f: own.f.filter_dom(&def_block, &tree.idom, pb),
                     };
-                    for &(v, _) in inc {
+                    for &(v, p) in inc {
+                        let prop = along(self, prop.union(branches[p]), p, pb, votes);
                         push(&mut demand, &mut in_work, &mut work, v, prop);
                     }
                 }
                 op => {
-                    let prop = if can_propagate(self, &self.funcs, &effects, i) {
-                        d
-                    } else {
-                        Facts::NONE
-                    };
+                    let prop = handed(self, i, own);
                     for_each_operand(op, |v| {
                         push(&mut demand, &mut in_work, &mut work, v, prop);
                     });
@@ -488,15 +614,12 @@ impl Module {
                     t: d.t.filter_dom(&def_block, &tree.idom, b),
                     f: d.f.filter_dom(&def_block, &tree.idom, b),
                 };
-                if !pd.known() {
-                    continue;
-                }
                 let Op::Phi(ref inc) = self.insts[p as usize].op else {
                     continue;
                 };
                 let mut updated: Option<Vec<(V, usize)>> = None;
-                for (idx, &(v, _)) in inc.iter().enumerate() {
-                    let nv = subst(self, v, &pd);
+                for (idx, &(v, p)) in inc.iter().enumerate() {
+                    let nv = subst(self, v, &along(self, pd.union(branches[p]), p, b, votes));
                     if nv != v {
                         updated.get_or_insert_with(|| inc.clone())[idx].0 = nv;
                     }
@@ -511,11 +634,12 @@ impl Module {
         for &b in tree.order.iter().rev() {
             for n in (0..self.blocks[b].body.len()).rev() {
                 let i = self.blocks[b].body[n];
-                let Some(d) = demand[i as usize] else { continue };
+                let Some(own) = demand[i as usize] else { continue };
+                let d = own.union(branches[b]);
                 if let Some((bin, a, b2)) = is_i1_and_or(self, i) {
                     let (a_first, first, second) =
-                        if a <= b2 { (true, a, b2) } else { (false, b2, a) };
-                    let sd = if is_poison_free_cone(self, &effects, second, 8) {
+                        if place(a) <= place(b2) { (true, a, b2) } else { (false, b2, a) };
+                    let sd = if defined(self, second) {
                         second_arm(self, bin, d, first)
                     } else {
                         d
@@ -535,8 +659,17 @@ impl Module {
                 }
                 match self.insts[i as usize].op {
                     Op::Select(c, t, f) => {
+                        if let Some(want) = implied_cond(self, c, &branches[b]) {
+                            // One way in every lane that runs the block.
+                            if t != f {
+                                let v = subst(self, if want { t } else { f }, &d);
+                                self.insts[i as usize].op = Op::Select(c, v, v);
+                                changed = true;
+                            }
+                            continue;
+                        }
                         if implied_cond(self, c, &d).is_some() {
-                            // Every live consumer unwraps `i` directly.
+                            // The consumers unwrap `i` directly.
                             continue;
                         }
                         let td = arm_true(self, d, c);
@@ -550,7 +683,8 @@ impl Module {
                         }
                     }
                     _ => {
-                        if !d.known() || !can_propagate(self, &self.funcs, &effects, i) {
+                        let d = handed(self, i, own);
+                        if !d.known() {
                             continue;
                         }
                         let mut op = self.insts[i as usize].op.clone();
