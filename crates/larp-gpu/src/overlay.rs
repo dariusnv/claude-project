@@ -385,6 +385,8 @@ fn raster(panel: &Panel, scale: f32) -> Picture {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Texel {
     Rgba8,
+    /// Ten bits a channel of PQ, the HDR10 back buffer's (`crate::hdr`).
+    Rgb10a2,
     /// Four half floats; the colours are made linear.
     Rgba16f,
     /// Eight-bit, for blending (the performance panel's texture): the
@@ -419,7 +421,7 @@ fn half(v: f32) -> u16 {
 /// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
 /// The colours are display values: stored as they are in the eight-bit
 /// format (which the title's frame fills with display values), made linear
-/// for the float one.
+/// for the float one and PQ for the HDR10 one.
 ///
 /// # Safety
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
@@ -437,6 +439,8 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
     let halves: [u16; 256] =
         if texel == Texel::Rgba16f { std::array::from_fn(|v| half(linear(v as u8))) } else { [0; 256] };
     let opaque = half(1.0);
+    // A panel has few colours (its tones and their edges): each one's word made once.
+    let mut words = std::collections::HashMap::new();
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
@@ -449,6 +453,10 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         .add(4 * x)
                         .cast::<[u8; 4]>()
                         .write_unaligned([r, g, b, 255]),
+                    Texel::Rgb10a2 => {
+                        let word = *words.entry([r, g, b]).or_insert_with(|| crate::hdr::pq_word([r, g, b]));
+                        out.add(4 * x).cast::<u32>().write_unaligned(word);
+                    }
                     Texel::Translucent => {
                         let v = if [r, g, b] == BACKGROUND {
                             let weigh = |c: u8| ((u16::from(c) * HUD_ALPHA + 127) / 255) as u8;
@@ -592,6 +600,7 @@ mod copy {
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
             DXGI_FORMAT_R8G8B8A8_UNORM => Texel::Rgba8,
+            DXGI_FORMAT_R10G10B10A2_UNORM if crate::hdr::active() => Texel::Rgb10a2,
             DXGI_FORMAT_R16G16B16A16_FLOAT => Texel::Rgba16f,
             _ => return None,
         })
@@ -772,9 +781,11 @@ mod copy {
         height: u32,
     ) {
         // Eight bits a channel of display values, read as they are over a
-        // back buffer that holds display values, made linear over a float one.
+        // back buffer that holds display values, made linear over a float one;
+        // the draw encodes them for an HDR10 one.
         let viewed = match format {
             DXGI_FORMAT_R8G8B8A8_UNORM => DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R10G10B10A2_UNORM if crate::hdr::active() => DXGI_FORMAT_R8G8B8A8_UNORM,
             DXGI_FORMAT_R16G16B16A16_FLOAT => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
             _ => return,
         };

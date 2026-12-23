@@ -334,7 +334,7 @@ const fn untested(
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
 /// resolutions, refresh rate, the window, triple buffering) and the HDR
-/// fields (the layer's swap chain is not an HDR one).
+/// fields (Windows HDR decides, and the layer's levels are fixed).
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "resolution",

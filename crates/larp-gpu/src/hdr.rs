@@ -20,6 +20,21 @@ const PEAK: f32 = 450.0;
 /// (`planes.rs`'s `over_pq` has it as a number).
 const WHITE: f32 = 200.0;
 
+/// An 8-bit display colour (gamma 2.2, BT.709) as a texel of the HDR10 back buffer: PQ in
+/// BT.2020 at ten bits a channel, opaque, white at [`WHITE`] nits.
+pub(crate) fn pq_word(rgb: [u8; 3]) -> u32 {
+    let display = rgb.map(|c| (f64::from(c) / 255.0).powf(2.2));
+    let code = |row: [f64; 3]| {
+        let nits = f64::from(WHITE) * (row[0] * display[0] + row[1] * display[1] + row[2] * display[2]);
+        let p = (nits / 10000.0).powf(0.1593017578125);
+        (((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p)).powf(78.84375) * 1023.0).round() as u32
+    };
+    let r = code([0.6274039, 0.3292830, 0.0433131]);
+    let g = code([0.0690973, 0.9195404, 0.0113623]);
+    let b = code([0.0163914, 0.0880133, 0.8955953]);
+    r | g << 10 | b << 20 | 3 << 30
+}
+
 /// Eight rows at b13 space50, in RenoDXConfig order (shaders/hdr/join.hlsl).
 pub(crate) fn constants() -> [u32; larp_shader::emit::LAYER_CONSTANTS_BYTES as usize / 4] {
     let mut values = [
