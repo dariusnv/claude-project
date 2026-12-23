@@ -227,7 +227,7 @@ pub(crate) fn record(list: &HostList, textures: &[(&str, *mut c_void, [u32; 2])]
             l.SetComputeRootUnorderedAccessView(2, made.GetGPUVirtualAddress());
             l.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
             l.ResourceBarrier(&[crate::host::transition(&made, writes, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            l.CopyBufferRegion(&*back.buffer, 0, &made, 0, size);
+            l.CopyBufferRegion(&*back, 0, &made, 0, size);
             if written {
                 l.ResourceBarrier(&[crate::host::transition(texture, reads, writes)]);
             }
