@@ -30,7 +30,9 @@ pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
             what: "a spilled user-data table",
         });
     }
-    ir::build(&native.patched_code(), native.wave64, native.vgprs)
+    let mut p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
+    crate::cell_sun::take_shares(&mut p);
+    Ok(p)
 }
 
 /// Whether `native` is a compute program that keeps its root parameters in
