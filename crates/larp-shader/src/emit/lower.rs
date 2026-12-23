@@ -6970,7 +6970,7 @@ impl<'a> Lower<'a> {
             self.s.one_mode_per_row();
         }
         let dxil = {
-            self.s.finish()
+            self.s.finish_with(&mut promo_cbvs)
         };
         Ok(Lowered {
             split_counters,
@@ -8759,6 +8759,7 @@ impl<'a> Lower<'a> {
             self.s.m.select(e, small, tail, base)
         });
         self.s.flags |= flags::WAVE_OPS;
+        self.s.m.mark_wave_base(base);
         self.wave_base = Some(base);
         Some(base)
     }

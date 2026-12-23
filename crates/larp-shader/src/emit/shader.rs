@@ -1079,7 +1079,13 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with(&mut [])
+    }
+
+    /// [`Self::finish`], and the ends of what the finished program reads through `promoted`, the
+    /// constant views bound by address.
+    pub fn finish_with(mut self, promoted: &mut [PromoCbv]) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -1127,6 +1133,12 @@ impl Shader {
         // After the clean-up and before the metadata and PSV0, which name the group size the
         // fold may change.
         self.try_fold_mesh_wave32(passes);
+        for p in promoted {
+            let handle = self.promo_cbvs.iter().find(|c| c.0.reg == p.reg).map(|c| c.1);
+            if let Some(end) = handle.and_then(|h| self.m.constant_bytes_read(h)) {
+                p.max_bytes = p.max_bytes.min(end.max(4));
+            }
+        }
         self.m.native_low_precision = self.flags & flags::NATIVE_LOW_PRECISION != 0;
         let mut resources = None;
         let mut bindings = Vec::new();

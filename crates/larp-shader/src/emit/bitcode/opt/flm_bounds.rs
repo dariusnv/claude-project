@@ -432,16 +432,30 @@ impl Module {
 
     /// The bounds in ordinary use, once what makes infinities is bounded (`finite.rs`): what is
     /// loaded is about [`LOADED`], a bounded source under [`SOURCE`], a loop's sum under
-    /// [`LOOPED`]. What is unbounded here can overflow by its own arithmetic: three bounded
-    /// sources in one product.
-    pub(super) fn usual_bounds(&self) -> Vec<Option<ExpBound>> {
-        self.exp_bounds_where(true)
+    /// [`LOOPED`]. Whether each instruction is a sum or product that can overflow all the same, as
+    /// one of three bounded sources; what reads it takes it as bounded like a source.
+    pub(super) fn overflows(&self) -> Vec<bool> {
+        let st = self.exp_bounds_where(true);
+        let over = |i: usize| self.arithmetic(i) && self.inst_bound(i, &st).is_some_and(ExpBound::infinite);
+        (0..self.insts.len()).map(over).collect()
+    }
+
+    /// Whether `i` is a float sum or product.
+    fn arithmetic(&self, i: usize) -> bool {
+        match &self.insts[i].op {
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, ..) => self.is_f32(self.insts[i].ty),
+            Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.tertiary.f32" => {
+                self.int_k(args[0]) == Some((32, 46))
+            }
+            _ => false,
+        }
     }
 
     fn usual(&self, i: usize, b: ExpBound) -> ExpBound {
         let top = |e: i16| ExpBound { pos: b.pos.min(e), neg: b.neg.min(e), nan: false };
         match &self.insts[i].op {
-            Op::Phi(_) if b.infinite() => ExpBound { nan: b.nan, ..top(LOOPED) },
+            Op::Phi(_) if b.infinite() => top(LOOPED),
+            _ if b.infinite() && self.arithmetic(i) => top(SOURCE),
             Op::Bin(Bin::SDiv, _, d) if self.is_f32(self.insts[i].ty) && self.float_k(*d).is_none() => top(SOURCE),
             op => match self.unary_code(op) {
                 Some((21 | 23..=25, _)) => top(SOURCE),

@@ -129,6 +129,9 @@ mod retype;
 mod table;
 mod turns;
 mod truths;
+mod own_table;
+mod quad_slope;
+mod twins;
 #[cfg(test)]
 mod tests;
 mod udiv;
@@ -827,6 +830,10 @@ impl Module {
             if passes & (HEAP_SIGN | TABLE_BASE) != 0 {
                 self.table_words(passes);
             }
+            // Derivatives that follow from the lane's number ([`quad_slope`]).
+            if passes & FOLD != 0 && !self.blocks.is_empty() {
+                self.quad_slopes();
+            }
             if passes & FOLD != 0 && !self.whole_quad.is_empty() {
                 self.fold_quad_derivatives();
                 self.read_lanes_late();
@@ -841,6 +848,11 @@ impl Module {
                 self.share_work();
             }
             self.merge_joins();
+            // Two regions that do the same work on different ways made one ([`twins`]).
+            if self.join_twins() {
+                self.rounds(passes);
+                self.merge_joins();
+            }
             self.retype_words();
             // Products now part of a sum, and values that lost their casts, have fewer readers.
             for _ in 0..4 {
@@ -876,6 +888,7 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.factor_select_i1();
                     changed |= self.simplify_select_trees();
+                    changed |= self.gather_nots();
                 }
                 changed |= self.merge(passes);
                 if passes & LOADS != 0 {
@@ -886,6 +899,7 @@ impl Module {
                     changed |= self.retype_float_phis();
                     changed |= self.bitcast_selects();
                     changed |= self.split_i64_pairs();
+                    changed |= self.narrow_addresses();
                     changed |= self.simplify_guarded_uses();
                     changed |= self.prune();
                     changed |= self.merge_linear_blocks();
@@ -1997,6 +2011,35 @@ impl Module {
         } else {
             None
         }
+    }
+
+    /// [`FOLD`]: `!a & !b` of two bits is `!(a | b)`, and `!a | !b` is `!(a & b)`: a chain of
+    /// them is one test of the plain bits, the same value a chain made of those is.
+    fn gather_nots(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let mut k = 0;
+            while k < self.blocks[b].body.len() {
+                let i = self.blocks[b].body[k];
+                k += 1;
+                let Op::Bin(op @ (Bin::And | Bin::Or), x, y) = self.insts[i as usize].op else {
+                    continue;
+                };
+                let (Some(x), Some(y)) = (self.is_i1_not(x), self.is_i1_not(y)) else {
+                    continue;
+                };
+                let ty = self.insts[i as usize].ty;
+                let other = if op == Bin::And { Bin::Or } else { Bin::And };
+                let inner = self.insts.len() as u32;
+                self.insts.push(Inst { ty, op: Op::Bin(other, x, y) });
+                self.blocks[b].body.insert(k - 1, inner);
+                k += 1;
+                let yes = self.bool(true);
+                self.insts[i as usize].op = Op::Bin(Bin::Xor, V::Inst(inner), yes);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// [`FOLD`] of `and`, `or` and `xor` of integers beyond [`Module::simplify`]'s
@@ -3384,6 +3427,9 @@ impl Module {
             match &self.insts[id as usize].op {
                 Op::Bin(_, a, b) | Op::Cmp(_, a, b) => is_u(*a) && is_u(*b),
                 Op::Cast(_, v) | Op::Extract(v, _) => is_u(*v),
+                // A place in the program's own constant table, and what lies there.
+                Op::Gep(_, p, index) => is_u(*p) && index.iter().all(|&v| is_u(v)),
+                Op::Load(p) => self.in_constant_table(*p) && is_u(*p),
                 Op::Select(c, t, f) => {
                     (is_u(*t) && is_u(*f))
                         && (is_u(*c) || !group && (self.wave_rlf_arg(*t) == Some(*f) || self.wave_rlf_arg(*f) == Some(*t)))
@@ -3448,7 +3494,15 @@ impl Module {
         for id in (0..self.insts.len() as u32).filter(|&id| def_block[id as usize] != usize::MAX) {
             if matches!(
                 self.insts[id as usize].op,
-                Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Extract(..) | Op::Select(..) | Op::Phi(..) | Op::Call(..)
+                Op::Bin(..)
+                    | Op::Cmp(..)
+                    | Op::Cast(..)
+                    | Op::Extract(..)
+                    | Op::Select(..)
+                    | Op::Phi(..)
+                    | Op::Call(..)
+                    | Op::Gep(..)
+                    | Op::Load(..)
             ) {
                 uni[id as usize] = true;
             }
@@ -3477,6 +3531,15 @@ impl Module {
         let div_exit_loops =
             loops.into_iter().zip(loop_div_exit).filter_map(|(lp, div)| div.then_some(lp.in_loop)).collect();
         WaveUniformity { uni, def_block, div_exit_loops }
+    }
+
+    /// Whether `p` points into a constant table of the program's own.
+    fn in_constant_table(&self, p: V) -> bool {
+        match p {
+            V::Global(g) => self.globals[g as usize].init.is_some(),
+            V::Inst(i) => matches!(self.insts[i as usize].op, Op::Gep(_, base, _) if self.in_constant_table(base)),
+            _ => false,
+        }
     }
 
     /// [`FOLD`]: `waveReadLaneFirst`, `waveReadLaneAt`, `waveAnyTrue` and the wave's `and`,
@@ -6185,6 +6248,56 @@ impl Module {
     /// memory stays declared whether it is read or not.
     fn drop_unused_tables(&mut self) {
         self.drop_unused_globals(|g| g.init.is_none());
+    }
+
+    /// The end of the bytes read through the constant buffer handle `h`, whose reads are of rows
+    /// `x + k`, `k` a constant, `x` where the bytes begin; none where a read has another form. (The compiler loads
+    /// four dwords where the program uses three.)
+    pub(crate) fn constant_bytes_read(&self, h: V) -> Option<u32> {
+        let binding = |v: V| {
+            let args = |v: V, name: &str| match v {
+                V::Inst(i) => match &self.insts[i as usize].op {
+                    Op::Call(f, args) if self.funcs[*f as usize].name == name => Some(args[1]),
+                    _ => None,
+                },
+                _ => None,
+            };
+            args(args(v, "dx.op.annotateHandle")?, "dx.op.createHandleFromBinding")
+        };
+        let own = binding(h)?;
+        let mut rows: FxHashMap<u32, u32> = FxHashMap::default();
+        for &i in self.blocks.iter().flat_map(|b| &b.body) {
+            let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+            if !self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy") || binding(args[1])? != own {
+                continue;
+            }
+            // (`x` is a field of a word of the user data.)
+            let field = |v: V| matches!(v, V::Inst(x) if matches!(self.insts[x as usize].op, Op::Bin(Bin::And | Bin::LShr, ..)));
+            let k = match args[2] {
+                x if field(x) => 0,
+                V::Inst(at) => match self.insts[at as usize].op {
+                    Op::Bin(Bin::Add, x, k) if field(x) => self.int_k(k)?.1,
+                    _ => return None,
+                },
+                k => self.int_k(k)?.1,
+            };
+            rows.insert(i, k as u32);
+        }
+        let mut end = 0;
+        for &i in self.blocks.iter().flat_map(|b| b.phis.iter().chain(&b.body)) {
+            match self.insts[i as usize].op {
+                Op::Extract(V::Inst(r), n) if rows.contains_key(&r) => end = end.max(rows[&r] * 16 + 4 * (n as u32 + 1)),
+                Op::Extract(..) => {}
+                ref op => {
+                    let mut whole = false;
+                    for_each_operand(op, |v| whole |= matches!(v, V::Inst(r) if rows.contains_key(&r)));
+                    if whole {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(end)
     }
 
     /// Group-shared memory the program only ever stores to (every read of it folded away):

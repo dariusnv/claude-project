@@ -16,8 +16,8 @@
 //! What the bound changes: a product of an infinity and a number is a very large number instead,
 //! which compares, clamps and saturates the same way. Compares and tests of the value itself read
 //! it as it was. What a program loads is taken as finite. The sign of a zero stays the console's
-//! where something can tell it (`FMad(x, y, +0.0)`). Guards of factors whose own arithmetic can
-//! overflow all the same, as a product of three reciprocals, stay.
+//! where something can tell it (`FMad(x, y, +0.0)`). A sum or product that can overflow all the
+//! same, as one of three reciprocals, makes infinities too.
 
 use super::*;
 
@@ -201,11 +201,16 @@ impl Module {
     }
 
     /// [`Self::specials_of`] of every instruction.
-    fn specials(&self, bounds: &[Option<flm_bounds::ExpBound>], readers: &[Vec<u32>]) -> Vec<u8> {
+    fn specials(&self, bounds: &[Option<flm_bounds::ExpBound>], over: &[bool], readers: &[Vec<u32>]) -> Vec<u8> {
         let mut set = vec![0u8; self.insts.len()];
         let mut work: Vec<u32> = self.blocks.iter().rev().flat_map(|b| b.phis.iter().chain(&b.body).rev().copied()).collect();
         while let Some(i) = work.pop() {
-            let new = set[i as usize] | self.specials_of(i, bounds, &|v| self.special_operand(v, &set));
+            let own = match over[i as usize] && !self.bounded_finite(V::Inst(i), bounds) {
+                true if self.nonneg(V::Inst(i)) => POS,
+                true => INF,
+                false => 0,
+            };
+            let new = set[i as usize] | own | self.specials_of(i, bounds, &|v| self.special_operand(v, &set));
             if new != set[i as usize] {
                 set[i as usize] = new;
                 work.extend(&readers[i as usize]);
@@ -391,7 +396,7 @@ impl Module {
             return false;
         }
         let bounds = self.exp_bounds();
-        let usual = self.usual_bounds();
+        let over = self.overflows();
         let ranges = self.float_ranges();
         let seen = self.zero_signs_seen();
 
@@ -431,9 +436,7 @@ impl Module {
             }
         }
         let clean = |v: V| match v {
-            V::Inst(i) => {
-                !dirty[i as usize] && self.bounded_finite(v, &usual) || self.bounded_finite(v, &bounds)
-            }
+            V::Inst(i) => !dirty[i as usize] || self.bounded_finite(v, &bounds),
             _ => !bad(v),
         };
         guards.retain(|&(_, _, x, y)| clean(x) && clean(y));
@@ -442,7 +445,7 @@ impl Module {
         }
 
         // What their factors must not be, and back from there to what makes it.
-        let set = self.specials(&bounds, &readers);
+        let set = self.specials(&bounds, &over, &readers);
         let of = |v: V| self.special_operand(v, &set);
         let mut needs = vec![0u8; n];
         let mut work = Vec::new();
@@ -473,6 +476,7 @@ impl Module {
                 let (low, high) = match needs[i as usize] {
                     0 => (None, false),
                     _ if self.within_bound(i, &ranges) => (None, false),
+                    need if over[i as usize] => ((need & NEG != 0).then_some(-BOUND), need & POS != 0),
                     need => self.limits_of(i, need),
                 };
                 if low.is_none() && !high {
