@@ -97,6 +97,7 @@ use std::hash::{Hash, Hasher};
 
 mod bitcode_passes;
 mod bounded_loops;
+mod clamped_loads;
 mod contract;
 mod cube;
 mod guarded;
@@ -107,6 +108,7 @@ mod half_trips;
 mod inf_tests;
 mod ladder;
 mod lanes;
+mod low_bits;
 mod mesh_counts;
 mod finite;
 mod once;
@@ -748,6 +750,14 @@ impl Module {
         }
         // Reciprocals tested for an infinity ([`inf_tests`]), before those have a bound.
         if passes & FOLD != 0 && self.drop_infinity_tests() {
+            self.rounds(passes);
+        }
+        // Dwords beside each other, each loaded at a bounded offset of its own ([`clamped_loads`]).
+        if passes & (LOADS | DEAD) == (LOADS | DEAD) && self.merge_clamped_loads() {
+            self.rounds(passes);
+        }
+        // Integer work above the bits that are read ([`low_bits`]).
+        if passes & FOLD != 0 && self.read_low_bits() {
             self.rounds(passes);
         }
         // Infinities bounded where they are made, and the zero guards that leaves needless ([`finite`]).

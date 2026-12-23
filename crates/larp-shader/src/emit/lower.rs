@@ -5456,20 +5456,23 @@ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
 }
 
 thread_local! {
-    /// See [`with_fp16_exports`].
-    static FP16_EXPORTS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// See [`with_float_exports`].
+    static FLOAT_EXPORTS: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
 }
 
-/// Runs `f` with pixel programs lowered for render targets of 16-bit floats (or the packed
-/// 11/10-bit and shared-exponent ones) at the target slots whose bits `mask` has: a float
+/// Runs `f` with pixel programs lowered for render targets of floats. Bits 0 to 7 of `mask`:
+/// the target slots of 16-bit floats (or the packed 11/10-bit and shared-exponent ones); bits
+/// 8 to 15: those of 32-bit floats, whose exports are kept finite. Targets in neither store
+/// integers or fractions: the host turns a NaN into 0 there and an infinity into the end of
+/// the range as it stores them, and their exports go out as they are. For 16 bits, a float
 /// the program exports to such a target is first made the 16-bit float the console's
 /// hardware stores (rounded toward zero, so a finite value past 65504 stays 65504) and
 /// widened again. The host's own conversion makes those values infinities, which later
 /// passes turn into NaNs. From Kelvaroq (`with_fp16_exports`).
-pub(super) fn with_fp16_exports<R>(mask: u8, f: impl FnOnce() -> R) -> R {
-    let was = FP16_EXPORTS.replace(mask);
+pub(super) fn with_float_exports<R>(mask: u16, f: impl FnOnce() -> R) -> R {
+    let was = FLOAT_EXPORTS.replace(mask);
     let r = f();
-    FP16_EXPORTS.set(was);
+    FLOAT_EXPORTS.set(was);
     r
 }
 
@@ -8279,44 +8282,6 @@ impl<'a> Lower<'a> {
         self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[x])
     }
 
-    /// `f` rounded toward zero to an f16 and widened again, as an f32: [`Self::f16_bits`]
-    /// toward zero and `legacyF16ToF32`, bit for bit over every f32, in integer operations
-    /// and no conversion. The f16 value is `f` with its low mantissa bits cleared: 13 of them
-    /// from 2^-14 up, `126 - e` below (the f16 denormals' step is 2^-24), all of them and the
-    /// exponent where that reaches 24 (`f` below 2^-24, and the f32 denormals the host
-    /// flushes: a zero of `f`'s sign). A finite `f` past 65504 gives 65504, an infinity
-    /// itself, a NaN the top of its payload quieted.
-    fn f16_rtz_widened(&mut self, f: V) -> V {
-        let c = self.cur;
-        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let x = self.as_int(f);
-        let magnitude = k(self, 0x7FFF_FFFF);
-        let a = self.s.m.bin(c, Bin::And, x, magnitude);
-        let (k23, k126, k13, k31, all) = (k(self, 23), k(self, 126), k(self, 13), k(self, 31), k(self, u32::MAX));
-        let e = self.s.m.bin(c, Bin::LShr, a, k23);
-        let s = self.s.m.bin(c, Bin::Sub, k126, e);
-        let i32t = self.s.t.i32;
-        let s = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[s, k13]);
-        let none = self.s.m.cmp(c, pred::SGT, s, k23);
-        let s = self.s.m.select(c, none, k31, s);
-        let keep = self.s.m.bin(c, Bin::Shl, all, s);
-        let m = self.s.m.bin(c, Bin::And, x, keep);
-        let sign = k(self, 0x8000_0000);
-        let sign = self.s.m.bin(c, Bin::And, x, sign);
-        let (past, span) = (k(self, 0x477F_E001), k(self, 0x7F80_0000 - 0x477F_E001));
-        let over = self.s.m.bin(c, Bin::Sub, a, past);
-        let big = self.s.m.cmp(c, pred::IULT, over, span);
-        let most = k(self, 0x477F_E000);
-        let most = self.s.m.bin(c, Bin::Or, sign, most);
-        let m = self.s.m.select(c, big, most, m);
-        let infinity = k(self, 0x7F80_0000);
-        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
-        let quiet = k(self, 0x40_0000);
-        let q = self.s.m.bin(c, Bin::Or, m, quiet);
-        let m = self.s.m.select(c, is_nan, q, m);
-        self.as_float(m)
-    }
-
     /// DXIL `Ibfe` (51) when `signed`, else `Ubfe` (52): `width[4:0]` bits
     /// of `a` from bit `off[4:0]`, sign-extended from the field's top bit
     /// when `signed`; 0 for width 0. A field that runs past bit 31 is `a`
@@ -8385,10 +8350,21 @@ impl<'a> Lower<'a> {
         let x = self.s.m.select(c, nan, zero, x);
         let lo = self.s.m.f32((-60000.0f32).to_bits());
         let hi = self.s.m.f32(60000.0f32.to_bits());
-        let under = self.s.m.cmp(c, pred::OLT, x, lo);
-        let x = self.s.m.select(c, under, lo, x);
-        let over = self.s.m.cmp(c, pred::OGT, x, hi);
-        self.s.m.select(c, over, hi, x)
+        let f32t = self.s.t.f32;
+        let x = self.s.op(c, "binary.f32", Attr::ReadNone, f32t, 35, &[x, lo]);
+        self.s.op(c, "binary.f32", Attr::ReadNone, f32t, 36, &[x, hi])
+    }
+
+    /// A float of at most 60000 in magnitude ([`Self::finite_fp16`]) cut toward zero to what an
+    /// f16 holds: its low 13 mantissa bits go. That is the f16 rounded toward zero from 2^-14
+    /// up. Below, the f16 denormals' step is coarser than the cut, and the host's store rounds
+    /// what is left to one of the two next to it, 2^-24 apart.
+    fn f16_cut(&mut self, x: V) -> V {
+        let c = self.cur;
+        let bits = self.as_int(x);
+        let keep = self.s.m.i32(0xFFFF_E000);
+        let bits = self.s.m.bin(c, Bin::And, bits, keep);
+        self.as_float(bits)
     }
 
     /// A float for a 32-bit float target or UAV kept finite: an arithmetic NaN becomes 0 and
@@ -18311,19 +18287,21 @@ impl<'a> Lower<'a> {
             } else {
                 x
             };
-            // A float for a render target is kept finite ([`Self::finite_fp16`],
+            // A float for a render target of floats is kept finite ([`Self::finite_fp16`],
             // [`Self::finite_f32`]); one for a target of 16-bit floats is then made as the
-            // console stores it ([`with_fp16_exports`]; an f16 export is one already).
-            let fp16 = suffix == ".f32" && kind == 16 && slot < 8 && FP16_EXPORTS.get() >> slot & 1 != 0;
-            let x = if suffix != ".f32" || mesh || kind != 16 {
-                x
-            } else if !fp16 {
-                self.finite_f32(x)
-            } else if half.is_some() {
-                self.finite_fp16(x)
+            // console stores it ([`with_float_exports`]; an f16 export is one already).
+            let targets = if suffix == ".f32" && !mesh && kind == 16 && slot < 8 {
+                FLOAT_EXPORTS.get() >> slot
             } else {
+                0
+            };
+            let x = if targets & 1 != 0 {
                 let x = self.finite_fp16(x);
-                self.f16_rtz_widened(x)
+                if half.is_some() { x } else { self.f16_cut(x) }
+            } else if targets & 0x100 != 0 {
+                self.finite_f32(x)
+            } else {
+                x
             };
             let mut args = vec![
                 self.s.m.i32(id as u32),
