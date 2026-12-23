@@ -144,12 +144,11 @@ unsafe fn wake(binding: &Binding, wanted: impl Fn() -> bool) {
     if rest > 0
         && let Some((index, pool)) = unsafe { linked(binding.pools) }
     {
-        let target = (pool.busy + rest).min(pool.workers);
+        // (the second pool's signal counts its own ready jobs too)
+        let (slot, own) = if index == 1 { (1, pool.ready) } else { (2, 0) };
+        let target = (pool.busy + own + rest).min(pool.workers);
         if target > pool.busy {
-            match &mut plan[1] {
-                Some((_, own)) if index == 1 => *own = (*own).max(target),
-                _ => plan[2] = Some((index, target)),
-            }
+            plan[slot] = Some((index, target));
         }
     }
     if plan.iter().all(Option::is_none) {
