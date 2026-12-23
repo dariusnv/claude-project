@@ -920,7 +920,6 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     if len == 0 {
         return;
     }
-    RESERVED.fetch_add(1, Relaxed);
     own(base, len, kind, flags, protect, title_placed);
     wc_heap(base, len, kind, flags, protect);
     coherent(base, len, protect);
@@ -939,6 +938,8 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     }
     publish_exec_read(&EXEC_READ_FAST, &regions);
     publish_graphics_heap(&GRAPHICS_HEAP_FAST, &regions);
+    // Last: what a reader keeps under the new count is the new table's.
+    RESERVED.fetch_add(1, Release);
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
@@ -979,7 +980,7 @@ static RESERVED: AtomicU64 = AtomicU64::new(0);
 
 /// The count of reservations told so far.
 pub(crate) fn told() -> u64 {
-    RESERVED.load(Relaxed)
+    RESERVED.load(Acquire)
 }
 
 /// The reservations made with these XMem flags, as (base, bytes).
