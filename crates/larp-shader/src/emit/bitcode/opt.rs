@@ -104,6 +104,7 @@ mod flm_bounds;
 mod flow;
 mod guarded_facts;
 mod lanes;
+mod low_bits;
 mod mesh_counts;
 mod finite;
 mod once;
@@ -717,6 +718,10 @@ impl Module {
         }
         // Dwords beside each other, each loaded at a bounded offset of its own ([`clamped_loads`]).
         if passes & (LOADS | DEAD) == (LOADS | DEAD) && self.merge_clamped_loads() {
+            self.rounds(passes);
+        }
+        // Integer work above the bits that are read ([`low_bits`]).
+        if passes & FOLD != 0 && self.read_low_bits() {
             self.rounds(passes);
         }
         // Infinities bounded where they are made, and the zero guards that leaves needless ([`finite`]).
