@@ -9526,6 +9526,13 @@ impl HostList {
         unsafe {
             crate::barriers::card_copy_before(self, &shadow.buffer, buffer, *readable);
             self.list().CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
+            // Zeros between the title's bytes and the view's end, as `constants_scratch` has:
+            // the buffer is the list's last recording's otherwise.
+            if len < room
+                && let Some(zeros) = crate::shadow::zeros_buffer()
+            {
+                self.list().CopyBufferRegion(buffer, at + len, zeros, 0, room - len);
+            }
             crate::barriers::card_copy_after(self, &shadow.buffer, buffer);
             *readable = true;
             self.card_reads.push((

@@ -987,23 +987,26 @@ pub fn ended(object: usize) {
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
 /// piece is gone by then. `refill`: the piece's bytes were up before
-/// ([`filled`]).
+/// ([`filled`]). The first time, zeros go up behind them to the piece's end: a constant view shows
+/// whole 256s, and what an earlier piece left there would be read past the title's bytes.
 fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, refill: bool) {
     if len == 0 {
         return;
     }
-    wait_for_room(len as u64);
-    let upload = upload(len as u64);
+    let whole = if refill { len } else { len.next_multiple_of(UNIT as usize) };
+    wait_for_room(whole as u64);
+    let upload = upload(whole as u64);
     if upload.is_some() {
-        crate::perf::flow(crate::perf::Flow::Buffers, len as u64);
+        crate::perf::flow(crate::perf::Flow::Buffers, whole as u64);
     }
     let Some((buffer, offset, data)) = upload else {
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once)");
-        release_room(len as u64);
+        release_room(whole as u64);
         return;
     };
-    // SAFETY: the upload memory cut for these `len` bytes.
-    let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
+    // SAFETY: the upload memory cut for these `whole` bytes.
+    let (into, past) = unsafe { std::slice::from_raw_parts_mut(data, whole) }.split_at_mut(len);
+    past.fill(0);
     // Memory that could not be read whole (a page let go meanwhile): its
     // readable pages, zeros for the others, not the upload memory's old
     // bytes (larpcity@a6e488ff6).
@@ -1017,7 +1020,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, refill: bool
         .and_then(|s| s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset))))
     else {
         drop(g);
-        release_room(len as u64);
+        release_room(whole as u64);
         return;
     };
     let (to, offset_in) = to;
@@ -1029,7 +1032,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, refill: bool
         from: buffer,
         offset,
         at: offset_in + at,
-        len: len as u64,
+        len: whole as u64,
     });
     p.refills |= refill;
     drop(p);
