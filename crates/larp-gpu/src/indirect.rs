@@ -226,6 +226,7 @@ const OVER: &[(&str, Over)] = &[
     ("e6ac855a4cddb16d", Over::Content), // lamp shadows by tile records
     ("eb9a057a81d18c42", Over::Content), // TraceShadowRays_ScreenSpaceOnlyFullRes: by content
     ("f22a76fcb967ee59", Over::Content), // ScreenProbes_TraceRays_RayBinning, as 08e50a381bf0a55d
+    ("f41afb810c1e29c6", Over::Gather),  // GenerateShaderBins_Tiled, 8x4 rays a group: 115,200 at 1440p
 ];
 
 /// What the record of one of [`OVER`] counts, which says how far it can go
