@@ -8,7 +8,7 @@
 use super::super::by_hash::{self, StaticViews};
 use super::super::shader::{
     FLAT_TABLE_MAX_ENTRIES, MAX_FLAT_TABLES_COMPUTE, MAX_FLAT_TABLES_GRAPHICS, MAX_STATIC_SRVS_CS, MAX_STATIC_SRVS_PS,
-    MAX_STATIC_UAVS, PROMO_CBV_MAX_BYTES, USER_PROMO_DELTAS, USER_VIEW_SHIFTS,
+    MAX_STATIC_UAVS, PROMO_CBV_MAX_BYTES, ROOT_ENTRY, USER_PROMO_DELTAS, USER_VIEW_SHIFTS,
 };
 use super::super::{Direct, PromoCbv, StaticView};
 use super::*;
@@ -18,6 +18,23 @@ pub(super) type Place = (u8, u16);
 
 thread_local! {
     static DIRECT: std::cell::Cell<Direct> = const { std::cell::Cell::new(Direct::All) };
+    static MOST_OF: std::cell::Cell<usize> = const { std::cell::Cell::new(MOST_PROMOS) };
+}
+
+/// Runs `f` with programs lowered to bind at most `most` views by address.
+pub(in super::super) fn with_most_promos<R>(most: usize, f: impl FnOnce() -> R) -> R {
+    let was = MOST_OF.replace(most);
+    let r = f();
+    MOST_OF.set(was);
+    r
+}
+
+/// Whether a program of `stage` has the title's user data in as few dwords as it reads, not at
+/// the places the title gives them: in a graphics pipeline, whose stages share a root signature.
+/// (A replacement's code, bound as [`Direct::None`], reads the title's places; so do the
+/// compute programs whose dwords the host changes by their number.)
+pub(super) fn user_data_packed(stage: HwStage) -> bool {
+    stage != HwStage::Cs && DIRECT.get() != Direct::None
 }
 
 /// Runs `f` with programs lowered to bind what `direct` says.
@@ -47,8 +64,24 @@ fn place_of(x: &Parts, scalar: &HashMap<Site, Address>, src: &Source) -> Option<
     Some((rp.slot, entry as u16))
 }
 
+/// The place of what the program may bind by address: [`place_of`], or a buffer the title
+/// gives as a root view ([`ROOT_ENTRY`]), with the byte in it that `src` begins at.
+fn address_place(x: &Parts, scalar: &HashMap<Site, Address>, src: &Source) -> Option<(Place, u32)> {
+    let Source::Built { address, .. } = src else {
+        return Some((place_of(x, scalar, src)?, 0));
+    };
+    let rp = x.native.layout.get(address.param).filter(|p| p.root == RootType::Descriptor)?;
+    address.dynamic.is_none().then_some(((rp.slot, ROOT_ENTRY), address.offset))
+}
+
 /// The kind the used-resource list gives the view at `place`.
 fn kind_of(x: &Parts, place: Place) -> Option<ResourceType> {
+    if place.1 == ROOT_ENTRY {
+        let rp = x.native.layout.iter().find(|p| p.root == RootType::Descriptor && p.slot == place.0)?;
+        // (A constant view the title gives by address is one already.)
+        let kind = x.native.used.iter().find(|u| u.user_data == rp.user_data)?.kind;
+        return (kind == ResourceType::Srv).then_some(kind);
+    }
     let dword = u32::from(place.1) * 8;
     let user_data = x.native.layout.iter().find(|p| p.root == RootType::Table && p.slot == place.0)?.user_data;
     x.native
@@ -87,34 +120,48 @@ fn accesses<'x>(
         })
 }
 
-/// The constant views the program reads through root constant buffer views: those it reads at
-/// the most offsets fixed in its code, as many as the root signature and the card's uniform
-/// registers have room for. None in the stages before the pixel program, which would have the
-/// host set them for every draw to save few reads.
+/// The dwords of the 64 of a root signature that a program of `stage` may take with what it
+/// binds by address: a mesh and a pixel program share one.
+pub(in super::super) fn root_room(stage: HwStage) -> u32 {
+    match stage {
+        HwStage::Cs => 60,
+        HwStage::Ps => 30,
+        _ => 34,
+    }
+}
+
+/// The most views a program binds by address: two rows to a dword of [`USER_PROMO_DELTAS`].
+pub(in super::super) const MOST_PROMOS: usize = 8;
+
+/// The constant views and buffers the program reads through root constant buffer views: those
+/// it reads at the most offsets fixed in its code, as many as [`with_most_promos`] and the
+/// card's uniform registers have room for. (LMB binds constant views alone, and none in the
+/// stages before the pixel program. An RTX 5080 reads a value all threads share from a constant
+/// buffer for nothing and from a raw buffer at the price of any load, and the title keeps most
+/// of what a draw's threads share, materials and frame constants, in buffers.)
 pub(super) fn select_promo_cbvs(
     x: &Parts,
     descriptors: &HashMap<(Site, bool), &Source>,
     scalar: &HashMap<Site, Address>,
     static_views: bool,
 ) -> BTreeMap<Place, PromoCbv> {
-    let (most, budget) = match x.native.stage {
-        HwStage::Cs => (8, 60),
-        HwStage::Ps => (4, 36),
-        _ => return BTreeMap::new(),
-    };
+    let most = MOST_OF.get();
     if DIRECT.get() != Direct::All {
         return BTreeMap::new();
     }
     // Load sites, dwords read, the end of the bytes read.
     let mut found: BTreeMap<Place, (u32, u32, u32)> = BTreeMap::new();
     let mut refused: HashSet<Place> = HashSet::new();
-    for (inst, place) in accesses(x, descriptors, scalar, false) {
+    let through = x.p.blocks.iter().enumerate().flat_map(|(b, block)| {
+        block.insts.iter().enumerate().map(move |(i, inst)| ((b, i), inst))
+    });
+    for (site, inst) in through {
+        let Some((place, base)) = descriptors.get(&(site, false)).and_then(|s| address_place(x, scalar, s)) else {
+            continue;
+        };
         let writes = || inst.name().contains("store") || inst.name().contains("atomic");
         match &inst.fields {
-            _ if kind_of(x, place) != Some(ResourceType::Cbv) => {
-                refused.insert(place);
-            }
-            Fields::Image { .. } => {
+            _ if !matches!(kind_of(x, place), Some(ResourceType::Cbv | ResourceType::Srv)) => {
                 refused.insert(place);
             }
             Fields::Buffer { .. } if writes() => {
@@ -129,7 +176,7 @@ pub(super) fn select_promo_cbvs(
                     Some("x16") => 16,
                     _ => continue,
                 };
-                let at = *offset as u32;
+                let at = (*offset as u32).wrapping_add(base);
                 if let Some(end) = at.checked_add(4 * count).filter(|&e| at % 4 == 0 && e <= PROMO_CBV_MAX_BYTES) {
                     let f = found.entry(place).or_default();
                     *f = (f.0 + 1, f.1 + count, f.2.max(end));
@@ -146,18 +193,15 @@ pub(super) fn select_promo_cbvs(
     let tables: HashSet<u8> = of(RootType::Table).collect();
     let flat = 2 * tables.len().min(most_flat_tables(x.native.stage)) as u32;
     let table = u32::from(static_views);
-    // The root signature: the user data with the host's own dwords and the deltas, the root
-    // views, the lists, the table of views.
-    let taken = user + 4 + 3 + 2 * of(RootType::Descriptor).count() as u32 + flat + table;
-    let room = u32::saturating_sub(budget, taken) / 2;
     // The uniform registers an RTX 50 card has for a program before it spills to vector ones.
     let registers = u32::saturating_sub(44, flat + (user / 2).min(16) + 2 * table) / 4;
     ranked
         .into_iter()
-        .take(room.min(registers).min(most) as usize)
+        .take(most.min(registers as usize))
         .enumerate()
         .map(|(reg, (place, (_, _, max_bytes)))| {
-            (place, PromoCbv { table_slot: place.0, entry_idx: place.1, reg: reg as u8, max_bytes })
+            let raw = kind_of(x, place) == Some(ResourceType::Srv);
+            (place, PromoCbv { table_slot: place.0, entry_idx: place.1, reg: reg as u8, max_bytes, raw })
         })
         .collect()
 }
@@ -323,12 +367,14 @@ impl Lower<'_> {
     /// The `count` dwords from byte `from` of the constant view `src`, in the current block, if
     /// it is bound by address and they lie in what the host was told of it.
     pub(super) fn promoted(&mut self, src: &Source, from: u32, count: u32) -> Option<Vec<V>> {
-        let cbv = *self.promo_plan.get(&self.place(src)?)?;
+        let cbv = *self.promo_plan.get(&address_place(self.x, self.scalar, src)?.0)?;
         let end = from.checked_add(4 * count)?;
         if from % 4 != 0 || end > cbv.max_bytes {
             return None;
         }
-        self.note_constants(src, Some(end));
+        if !cbv.raw {
+            self.note_constants(src, Some(end));
+        }
         let delta = match self.promo_deltas.get(&cbv.reg) {
             Some(&delta) => delta,
             None => {
@@ -521,12 +567,13 @@ mod tests {
     #[test]
     fn a_constant_view_read_at_fixed_offsets_is_bound_by_address() {
         let l = lowered(&reads_constant(ResourceType::Cbv, 0x44, false), Direct::All);
-        assert_eq!(l.promo_cbvs, [PromoCbv { table_slot: 0, entry_idx: 0, reg: 0, max_bytes: 0x48 }]);
-        // Read at an offset the code computes, past what a constant buffer shows, or no constant view.
+        assert_eq!(l.promo_cbvs, [PromoCbv { table_slot: 0, entry_idx: 0, reg: 0, max_bytes: 0x48, raw: false }]);
+        let l = lowered(&reads_constant(ResourceType::Srv, 0x44, false), Direct::All);
+        assert_eq!(l.promo_cbvs, [PromoCbv { table_slot: 0, entry_idx: 0, reg: 0, max_bytes: 0x48, raw: true }]);
+        // Read at an offset the code computes, or past what a constant buffer shows.
         for (kind, at, computed) in [
             (ResourceType::Cbv, 0x44, true),
             (ResourceType::Cbv, PROMO_CBV_MAX_BYTES, false),
-            (ResourceType::Srv, 0x44, false),
         ] {
             assert!(lowered(&reads_constant(kind, at, computed), Direct::All).promo_cbvs.is_empty());
         }

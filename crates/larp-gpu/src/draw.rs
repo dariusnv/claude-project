@@ -484,6 +484,17 @@ struct DirectArgs {
     shifts: [u32; 3],
 }
 
+// TEMP
+fn promo_note(kind: usize, at: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static N: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+    N[kind * 4 + if at % 256 == 0 { 0 } else if at % 16 == 0 { 1 } else { 2 }].fetch_add(1, Relaxed);
+    static T: AtomicU64 = AtomicU64::new(0);
+    if T.fetch_add(1, Relaxed) % 4_000_000 == 0 {
+        tracing::warn!("promo places [heap 256,16,4 | copy 256,16,4 | short 256,16,4] {:?}", N.each_ref().map(|n| n.load(Relaxed)));
+    }
+}
+
 /// The most a root constant buffer view shows.
 const CONSTANTS_WINDOW: u64 = 64 << 10;
 
@@ -4302,6 +4313,22 @@ impl State {
             } else {
                 None
             };
+            // Buffers the title gives by address, bound as constants: on 256 bytes, the rows
+            // from there to the buffer's first in the user data.
+            let mut root_deltas = [0u32; 4];
+            for &(cbv, param) in stage.promo_cbvs.iter().filter(|c| c.0.entry_idx == larp_shader::emit::ROOT_ENTRY) {
+                let gpu = match self.roots_ref(compute).get(usize::from(cbv.table_slot)) {
+                    Some(&Root::View(address, size)) => self.root_srv(list, address, size, false),
+                    _ => None,
+                };
+                let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
+                    return false;
+                };
+                promo_note(2, gpu);
+                root_deltas[usize::from(cbv.reg / 2)] |= ((gpu & 255) as u32 / 16) << (12 * u32::from(cbv.reg % 2));
+                // SAFETY: an open list; the copy is held as a root view's is.
+                unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu & !255) };
+            }
             if let Some((param, dwords)) = stage.user_data {
                 let mut values_buf = UserDataValues::take(dwords as usize, &mut self.scratch.values);
                 let values = values_buf.as_mut_slice();
@@ -4317,7 +4344,10 @@ impl State {
                         // (Found with the lists.)
                         let direct = self.scratch.tables.as_deref().filter(|_| plan.lists).map(|t| &t.direct);
                         let found = match (kind, direct) {
-                            (larp_shader::emit::USER_PROMO_DELTAS, Some(d)) => Some(d.deltas[u.dword as usize]),
+                            (larp_shader::emit::USER_PROMO_DELTAS, d) => {
+                                let listed = d.map_or(0, |d| d.deltas[u.dword as usize]);
+                                Some(listed | root_deltas[u.dword as usize])
+                            }
                             (larp_shader::emit::USER_VIEW_SHIFTS, Some(d)) => Some(d.shifts[u.dword as usize]),
                             _ => None,
                         };
@@ -5555,7 +5585,7 @@ impl State {
         starts: &[Placed],
         args: &mut DirectArgs,
     ) -> Option<bool> {
-        use larp_shader::emit::CONSTANTS_IN_HEAP;
+        use larp_shader::emit::{BYTES_PLACE, CONSTANTS_IN_HEAP};
         args.constants.clear();
         (args.table, args.deltas, args.shifts) = Default::default();
         let plan = &*stage.plan;
@@ -5583,18 +5613,42 @@ impl State {
             args.constants.push((param, chunk + placed.offset));
         }
         let mut lasts = true;
-        for &(cbv, param) in &stage.promo_cbvs {
+        for &(cbv, param) in stage.promo_cbvs.iter().filter(|c| c.0.entry_idx != larp_shader::emit::ROOT_ENTRY) {
             let word = word(self, cbv.table_slot, u32::from(cbv.entry_idx));
             let reach = u64::from(cbv.max_bytes).next_multiple_of(16);
             let (gpu, rows) = if word & CONSTANTS_IN_HEAP != 0 {
                 let (base, width) = crate::heapfeed::card_place()?;
-                let offset = u64::from(word & !CONSTANTS_IN_HEAP) * 16;
-                if offset + reach <= width {
+                // (A buffer's bytes may begin on any 4 bytes.)
+                let place = if cbv.raw { word & BYTES_PLACE } else { 0 };
+                let offset = u64::from(word & !CONSTANTS_IN_HEAP & !place) * 16
+                    + 4 * u64::from(place >> BYTES_PLACE.trailing_zeros());
+                promo_note(0, offset);
+                if offset.is_multiple_of(16) && offset + reach <= width {
                     constants_window(base, offset, reach, width, self.sent.constants_at(compute, param))
                 } else {
                     let (buffer, ..) = crate::heapfeed::card_buffer()?;
                     lasts = false;
-                    (list.zero_tailed(&buffer, offset, width.saturating_sub(offset), reach, true)?, 0)
+                    let have = width.saturating_sub(offset).min(reach);
+                    (list.zero_tailed(&buffer, offset, have, reach, true)?, 0)
+                }
+            } else if let Some(view) = Some(cbv.raw)
+                .filter(|&raw| raw && !self.const_places.contains_key(&(heap_key, word)))
+                .and_then(|_| self.entry_view(compute, cbv.table_slot, u32::from(cbv.entry_idx)))
+            {
+                // A buffer's view, in a host copy of its own.
+                match crate::descriptor::host::buffer_copy(&view) {
+                    Some((shadow, address, len)) => {
+                        let gpu = shadow.gpu(address);
+                        promo_note(1, gpu);
+                        if gpu.is_multiple_of(16) && reach <= len {
+                            (gpu & !255, ((gpu & 255) / 16) as u32)
+                        } else {
+                            lasts = false;
+                            let offset = shadow.offset_in(address)?;
+                            (list.zero_tailed(&shadow.buffer, offset, len.min(reach), reach, true)?, 0)
+                        }
+                    }
+                    None => (crate::shadow::zeros()?, 0),
                 }
             } else {
                 match self.const_places.get(&(heap_key, word)) {
@@ -5625,6 +5679,14 @@ impl State {
         Some(lasts)
     }
 
+    /// The view the title put at entry `entry` of the table at root parameter `slot`.
+    fn entry_view(&self, compute: bool, slot: u8, entry: u32) -> Option<View> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        crate::descriptor::view(table + u64::from(entry) * 32)
+    }
+
     /// The first slot of the descriptor table of a program whose own views (`plan`'s
     /// `static_views`) its lists name by `named`: copies of those views, a null view of the
     /// declared kind where an entry shows none or one of another kind. Made once in the list for
@@ -5647,10 +5709,7 @@ impl State {
             if word & CONSTANTS_IN_HEAP == 0 {
                 return self.const_places.get(&(heap_key, word)).map(|at| (at.buffer(), at.offset, at.room));
             }
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(v.table_slot)) else {
-                return None;
-            };
-            let Some(View::Constant(_, size)) = crate::descriptor::view(table + u64::from(v.entry_idx) * 32) else {
+            let Some(View::Constant(_, size)) = self.entry_view(compute, v.table_slot, u32::from(v.entry_idx)) else {
                 return None;
             };
             let (buffer, ..) = crate::heapfeed::card_buffer()?;

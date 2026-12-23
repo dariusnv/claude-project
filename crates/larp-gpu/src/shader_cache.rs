@@ -291,7 +291,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
     }
     word(&mut out, s.promo_cbvs.len() as u32);
     for c in &s.promo_cbvs {
-        for v in [u32::from(c.table_slot), u32::from(c.entry_idx), u32::from(c.reg), c.max_bytes] {
+        for v in [u32::from(c.table_slot), u32::from(c.entry_idx), u32::from(c.reg), c.max_bytes, u32::from(c.raw)] {
             word(&mut out, v);
         }
     }
@@ -390,6 +390,7 @@ fn decode(mut bytes: Vec<u8>) -> Option<HostShader> {
             entry_idx: u16::try_from(r.word()?).ok()?,
             reg: u8::try_from(r.word()?).ok()?,
             max_bytes: r.word()?,
+            raw: r.word()? != 0,
         });
     }
     let mut static_views = Vec::new();
@@ -442,7 +443,7 @@ mod tests {
             constant_reads: Vec::new(),
             slot_views: vec![(2, 7)],
             flat_tables: vec![(2, 41), (3, 1)],
-            promo_cbvs: vec![PromoCbv { table_slot: 2, entry_idx: 40, reg: 3, max_bytes: 65_280 }],
+            promo_cbvs: vec![PromoCbv { table_slot: 2, entry_idx: 40, reg: 3, max_bytes: 65_280, raw: true }],
             static_views: vec![
                 StaticView { reg: 0, table_slot: 2, entry_idx: 300, uav: false, shape: 11, comp_ty: 0, comp_count: 0 },
                 StaticView { reg: 0, table_slot: 3, entry_idx: 0, uav: true, shape: 2, comp_ty: 9, comp_count: 4 },

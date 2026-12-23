@@ -7290,6 +7290,9 @@ impl<'a> Lower<'a> {
             RootType::Constants | RootType::Table => {}
             _ => return Val::Missing("a root descriptor"),
         }
+        if direct::user_data_packed(self.x.native.stage) {
+            return Val::I32(self.host_word(rp.root, rp.slot, dword));
+        }
         let index = u32::from(rp.user_data) + dword;
         self.user_reads.insert(
             index,
@@ -7315,7 +7318,8 @@ impl<'a> Lower<'a> {
         let index = match known {
             Some(index) => index,
             None => {
-                let layout = &self.x.native.layout;
+                let packed = direct::user_data_packed(self.x.native.stage);
+                let layout = if packed { &[][..] } else { &self.x.native.layout[..] };
                 let mut index = layout
                     .iter()
                     .map(|e| u32::from(e.user_data) + e.sgprs)
@@ -12044,6 +12048,22 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        let constant = match addr {
+            V::Const(_)
+                if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
+            {
+                Some(*offset as u32)
+            }
+            _ => None,
+        };
+        if let Some(from) = constant
+            && let Some(xs) = self.promoted(src, from, count)
+        {
+            for (k, x) in xs.into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
             // The console's range check gives zero for the bytes past the
             // title's view; the whole-heap form of a table entry
@@ -12063,22 +12083,6 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let xs = self.raw_load_dwords(c, h, at_base, at_k, shift, count);
-            for (k, x) in xs.into_iter().enumerate() {
-                self.write(inst, Reg::S(code + k as u8), x, None);
-            }
-            return Ok(());
-        }
-        let constant = match addr {
-            V::Const(_)
-                if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
-            {
-                Some(*offset as u32)
-            }
-            _ => None,
-        };
-        if let Some(from) = constant
-            && let Some(xs) = self.promoted(src, from, count)
-        {
             for (k, x) in xs.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }

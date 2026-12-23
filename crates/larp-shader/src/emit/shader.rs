@@ -40,18 +40,24 @@ pub const MAX_STATIC_SRVS_PS: usize = 64;
 /// The most unordered access views a program has there.
 pub const MAX_STATIC_UAVS: usize = 16;
 
-/// A constant view of a table that the program reads through a root constant buffer view of
+/// See [`PromoCbv::entry_idx`]: no entry of a table ([`FLAT_TABLE_MAX_ENTRIES`]).
+pub const ROOT_ENTRY: u16 = u16::MAX;
+
+/// A constant view or a buffer of a table that the program reads through a root constant buffer view of
 /// its own, `b<reg>` in [`PROMO_CBV_SPACE`]. The host binds the 256 bytes the constants begin
 /// in, or an earlier address, and gives the 16-byte rows between the two in the
 /// [`USER_PROMO_DELTAS`] dwords.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PromoCbv {
-    /// The table's root parameter and the view's entry in it.
+    /// The table's root parameter and the view's entry in it; [`ROOT_ENTRY`] for the buffer
+    /// that root parameter itself gives.
     pub table_slot: u8,
     pub entry_idx: u16,
     pub reg: u8,
     /// The end of the bytes the program reads through it.
     pub max_bytes: u32,
+    /// The view is a buffer's, a shader resource view.
+    pub raw: bool,
 }
 
 /// A view of a table at a place fixed in the code that the program reads or writes through a

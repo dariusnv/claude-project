@@ -580,7 +580,7 @@ impl Plan {
             .flat_tables
             .iter()
             .copied()
-            .chain(host.promo_cbvs.iter().map(|c| (c.table_slot, u32::from(c.entry_idx) + 1)))
+            .chain(host.promo_cbvs.iter().filter(|c| c.entry_idx != larp_shader::emit::ROOT_ENTRY).map(|c| (c.table_slot, u32::from(c.entry_idx) + 1)))
             .chain(host.static_views.iter().map(|v| (v.table_slot, u32::from(v.entry_idx) + 1)))
             .chain(host.view_shifts.iter().map(|&(slot, entry)| (slot, entry + 1)))
             .collect();
@@ -1769,7 +1769,7 @@ mod tests {
         let heap = t.user_data_dwords() + 2 + (2 + 1) + (1 + 2);
         assert_eq!(root_dwords(&t), heap);
         t.flat_tables = vec![(4, 9)];
-        t.promo_cbvs = vec![PromoCbv { table_slot: 4, entry_idx: 8, reg: 0, max_bytes: 64 }];
+        t.promo_cbvs = vec![PromoCbv { table_slot: 4, entry_idx: 8, reg: 0, max_bytes: 64, raw: false }];
         let view = StaticView { reg: 0, table_slot: 4, entry_idx: 1, uav: false, shape: 2, comp_ty: 9, comp_count: 4 };
         t.static_views = vec![view, StaticView { uav: true, entry_idx: 2, ..view }];
         assert_eq!(root_dwords(&t), heap + 2 + 2 + 1);

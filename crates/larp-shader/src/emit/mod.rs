@@ -135,7 +135,7 @@ pub use shader::{
     LAYER_CONSTANTS_REGISTER, LAYER_CONSTANTS_SPACE, LAYER_CONSTANTS_BYTES,
     BYTES_IN_HEAP, BYTES_PLACE, CONSTANT_WINDOW, CONSTANT_WINDOWS, CONSTANTS_IN_HEAP, CONSTANTS_REACH, SINGLE_SLOTS, constant_window_slot, null_constants_slot, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    FLAT_TABLE_MAX_ENTRIES, FLAT_TABLE_SPACE, PROMO_CBV_SPACE, PromoCbv, STATIC_VIEW_SPACE, StaticView, USER_PROMO_DELTAS, USER_VIEW_SHIFTS,
+    FLAT_TABLE_MAX_ENTRIES, FLAT_TABLE_SPACE, PROMO_CBV_SPACE, PromoCbv, ROOT_ENTRY, STATIC_VIEW_SPACE, StaticView, USER_PROMO_DELTAS, USER_VIEW_SHIFTS,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_HEAP_LIMIT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_TITLE_LIMIT, heap_view_slot,
     NULL_BUFFERS, NULL_BUFFERS_PAST_HEAP_VIEW, NullBuffer, NullChannels, null_buffer_slot,
 };
@@ -1232,7 +1232,21 @@ fn emit_program_as(
         outputs,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    // Lowered again with fewer views bound by address where a root signature has no room for all.
+    let mut most = lower::direct::MOST_PROMOS;
+    let l = loop {
+        let l = lower::direct::with_most_promos(most, || {
+            lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))
+        })?;
+        let user = l.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4);
+        let views = l.root_srvs.len() + l.root_uavs.len() + l.flat_tables.len() + l.promo_cbvs.len();
+        let taken = user + 2 * views as u32 + u32::from(!l.static_views.is_empty());
+        let over = taken.saturating_sub(lower::direct::root_room(native.stage));
+        if over == 0 || l.promo_cbvs.is_empty() {
+            break l;
+        }
+        most = l.promo_cbvs.len().saturating_sub(over.div_ceil(2) as usize);
+    };
     if (l.split_counters || l.loop_barriers)
         && let Some(digest) = l.dxil.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok())
     {
