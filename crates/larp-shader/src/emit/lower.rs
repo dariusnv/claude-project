@@ -1032,6 +1032,9 @@ struct Lower<'a> {
     whole_blocks: &'a std::cell::OnceCell<Option<Vec<bool>>>,
     /// Memoized [`Self::joined_alike`] results by `Source` pointer so shared DAG nodes are O(1).
     joined_alike_memo: std::cell::RefCell<HashMap<*const Source, bool>>,
+    /// Per IR block whether the lanes that join there came by one edge
+    /// ([`super::alike::one_edge_joins`]), made at the first descriptor join that asks.
+    one_edge: std::cell::OnceCell<Option<Vec<bool>>>,
     /// Set by [`Self::split_join`] when at least one widenable descriptor join was recorded via
     /// [`need`]; checked after lowering all blocks (before `self.s.finish()`) so every split-join
     /// site in the program is collected in a single pass.
@@ -6155,6 +6158,7 @@ impl<'a> Lower<'a> {
             },
             whole_blocks: &fixed.whole_blocks,
             joined_alike_memo: std::cell::RefCell::new(HashMap::new()),
+            one_edge: std::cell::OnceCell::new(),
             split_join_needed: std::cell::Cell::new(false),
             alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
@@ -12892,16 +12896,8 @@ impl<'a> Lower<'a> {
         if self.joined_alike(src) {
             return Ok(false);
         }
-        // (a group of one console wave: in a group of several the waves would decide the
-        // branch each on its own, and a group barrier in its region would wait for waves that
-        // never enter it, as [`super::widen`] says)
-        let wave = if self.x.native.wave64 { 64 } else { 32 };
         let whole = self.whole_blocks();
-        let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.group_threads() <= wave)
-            && !self.x.native.wave64
-            && !LANE_PAIRS.get()
-            && !LOCAL_WAVES.get()
-            && whole.is_some();
+        let widenable = self.one_wave_group() && whole.is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Ok(true);
         }
@@ -12935,13 +12931,27 @@ impl<'a> Lower<'a> {
         Ok(true)
     }
 
+    /// A compute program in its plain form whose thread group is one console wave, and that
+    /// wave one host wave. (In a group of several the waves would decide a branch each on its
+    /// own, and a group barrier in its region would wait for waves that never enter it, as
+    /// [`super::widen`] says.)
+    fn one_wave_group(&self) -> bool {
+        matches!(self.x.native.io, StageIo::Cs(cs) if cs.group_threads() <= 32)
+            && !self.x.native.wave64
+            && !LANE_PAIRS.get()
+            && !LOCAL_WAVES.get()
+    }
+
     /// Whether every lane that reaches a use of the scalar descriptor `src`
     /// holds the same one. The console keeps it in SGPRs, one for the wave,
     /// but a branch on a lane mask (`s_cbranch_execz`, `vccz`) is the lane's
     /// own branch here ([`crate::structure`]), so a descriptor joined where
     /// such a branch's lanes meet again is the one each lane's own path
     /// brought: that join counts only where every predecessor is a block all
-    /// lanes run (as for [`lane_uniform`]). The choice of a select is SCC,
+    /// lanes run (as for [`lane_uniform`]), or, in a [`Self::one_wave_group`], where the
+    /// branches between the join and its dominator are all on scalars the lanes hold alike:
+    /// the lanes that are there, some or all, then came by one edge
+    /// ([`super::alike::one_edge_joins`]). The choice of a select is SCC,
     /// the same in every lane. A handle made from a descriptor that is not
     /// alike is marked non-uniform (`NonUniformResourceIndex`).
     fn joined_alike(&self, src: &Source) -> bool {
@@ -12953,7 +12963,16 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let wb = self.whole_blocks();
                 let whole = |q: &usize| wb.is_some_and(|w| w.get(*q).copied().unwrap_or(false));
-                self.x.p.blocks[*block].preds.iter().all(whole) && args.iter().all(|a| self.joined_alike(a))
+                let one_edge = || {
+                    self.one_wave_group()
+                        && self
+                            .one_edge
+                            .get_or_init(|| super::alike::one_edge_joins(self.x.p, self.x.st, &self.x.res.waterfall.reads))
+                            .as_ref()
+                            .is_some_and(|j| j[*block])
+                };
+                (self.x.p.blocks[*block].preds.iter().all(whole) || one_edge())
+                    && args.iter().all(|a| self.joined_alike(a))
             }
             Source::LanePhi { .. } => false,
             Source::Loaded { .. } | Source::Built { .. } | Source::Constant(_) => true,

@@ -103,6 +103,7 @@ mod contract;
 mod cube;
 mod counters;
 mod guarded;
+mod guarded_joins;
 mod flm_bounds;
 mod flow;
 mod guarded_facts;
@@ -115,6 +116,7 @@ mod mesh_counts;
 mod finite;
 mod float_ranges;
 mod hold_less;
+mod float_folds;
 mod once;
 mod picks;
 mod proven_guards;
@@ -782,6 +784,10 @@ impl Module {
         }
         // Infinities bounded where they are made, and the zero guards that leaves needless ([`finite`]).
         if passes & FOLD != 0 && !self.blocks.is_empty() && crate::emit::tmp_off() & 1 == 0 && self.finite_sources() {
+            self.rounds(passes);
+        }
+        // Bare clamps written as the maximum of a value with itself ([`float_folds`]).
+        if passes & FOLD != 0 && !self.blocks.is_empty() && self.drop_self_maxima() {
             self.rounds(passes);
         }
         // Zero guards of legacy multiplies the values prove needless ([`proven_guards`]).
@@ -2051,7 +2057,7 @@ impl Module {
             Op::Bin(op, a, b) => {
                 // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
                 // every `x` (a negative zero, a signalling NaN).
-                let bits = self.int_bits(ty)?;
+                let Some(bits) = self.int_bits(ty) else { return self.fold_float_bin(op, a, b) };
                 let (ka, kb) = (self.int_k(a).map(|k| k.1), self.int_k(b).map(|k| k.1));
                 let all = mask(bits);
                 if let (Some(x), Some(y)) = (ka, kb) {
@@ -2672,6 +2678,10 @@ impl Module {
             return None;
         };
         let name = self.funcs[*f as usize].name.as_str();
+        if matches!(name, "dx.op.unary.f32" | "dx.op.binary.f32") {
+            let (name, args) = (name.to_string(), args.clone());
+            return self.fold_float_call(&name, &args);
+        }
         let k = |v: V| self.int_k(v).filter(|k| k.0 == 32).map(|k| k.1 as u32);
         let r = match (name, &args[..]) {
             // Countbits, FirstbitLo (-1 for none), Bfrev.

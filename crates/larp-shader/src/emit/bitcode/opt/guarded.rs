@@ -154,13 +154,13 @@ impl Module {
         worth.then_some((cost, work))
     }
 
-    fn is_cbuffer_read(&self, i: u32) -> bool {
+    pub(super) fn is_cbuffer_read(&self, i: u32) -> bool {
         matches!(&self.insts[i as usize].op, Op::Call(f, _) if self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoad"))
     }
 
     /// What instruction `i` costs, about; `None` if it has an effect or reads another lane, or
     /// is not known to be free of both.
-    fn cost_if_movable(&self, i: u32, effects: &[Effect]) -> Option<u32> {
+    pub(super) fn cost_if_movable(&self, i: u32, effects: &[Effect]) -> Option<u32> {
         if matches!(self.class(effects, i), Effect::Writes | Effect::Lanes) {
             return None;
         }
@@ -243,4 +243,4 @@ impl Module {
     }
 }
 
-const TEXTURE_COST: u32 = 10;
+pub(super) const TEXTURE_COST: u32 = 10;
