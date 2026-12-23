@@ -98,6 +98,7 @@ use std::hash::{Hash, Hasher};
 mod bitcode_passes;
 mod bounded_loops;
 mod contract;
+mod cube;
 mod guarded;
 mod flm_bounds;
 mod flow;
@@ -665,6 +666,13 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        // Cube samples at a direction the program had whole ([`cube`]): before the facts of
+        // branches take faces out that a sample's direction cannot be on, which hides its shape.
+        if passes & (FOLD | DEAD) == (FOLD | DEAD) && self.samples_cube_faces() {
+            self.merge(passes & !FACTS);
+            self.merge(passes & !FACTS);
+            self.cube_directions();
+        }
         self.rounds(passes);
         // Counts that need no group memory ([`mesh_counts`]).
         if passes & FOLD != 0 && self.counts_in_every_thread() {
@@ -712,6 +720,11 @@ impl Module {
         // then made again of the one kept, which the merge takes.
         if passes & REUSE != 0 && self.dedup_lane_reads() {
             self.merge(passes);
+        }
+        // The cube samples whose shape shows only now.
+        if passes & (FOLD | DEAD) == (FOLD | DEAD) && self.cube_directions() {
+            self.drop_dead_insts();
+            self.rounds(passes);
         }
         // Infinities bounded where they are made, and the zero guards that leaves needless ([`finite`]).
         if passes & FOLD != 0 && !self.blocks.is_empty() && crate::emit::tmp_off() & 1 == 0 && self.finite_sources() {
@@ -1740,6 +1753,30 @@ impl Module {
         safe.then_some(f)
     }
 
+    /// `select(frc(x) >= 1.0, k, frc(x))` is `frc(x)` where `x` is not below zero: the guard is
+    /// for a tiny negative `x`, whose fraction rounds to 1. Of any other it is exact and under 1
+    /// (or a NaN, which the compare lets through too).
+    fn fold_fract_select(&self, cond: V, f: V) -> Option<V> {
+        let (V::Inst(c), V::Inst(r)) = (cond, f) else { return None };
+        let Op::Cmp(pred::OGE, l, k) = self.insts[c as usize].op else { return None };
+        let Op::Call(g, args) = &self.insts[r as usize].op else { return None };
+        let fract = self.funcs[*g as usize].name == "dx.op.unary.f32" && self.int_k(args[0]) == Some((32, 22));
+        (fract && l == f && self.float_k(k) == Some(1.0) && self.not_below_zero(args[1])).then_some(f)
+    }
+
+    /// Whether `v` is at least zero, of either sign, or a NaN.
+    fn not_below_zero(&self, v: V) -> bool {
+        if self.float_nonneg_info(v, 8).nonneg_zero {
+            return true;
+        }
+        let V::Inst(i) = v else { return false };
+        let Op::Call(g, args) = &self.insts[i as usize].op else { return false };
+        // A maximum with a constant.
+        self.funcs[*g as usize].name == "dx.op.binary.f32"
+            && self.int_k(args[0]) == Some((32, 35))
+            && args[1..].iter().any(|&k| self.float_k(k).is_some_and(|k| k >= 0.0))
+    }
+
     /// Whether constant `v` of type `from` has a constant of type `to` with
     /// its bits. An integer with a signalling NaN's bits has none: a float
     /// constant with them may come out quieted.
@@ -2332,7 +2369,7 @@ impl Module {
                     }
                 }
                 if matches!(self.types[ty.0 as usize], TypeDef::Float)
-                    && let Some(prod) = self.fold_legacy_mul_select(c, t, f)
+                    && let Some(prod) = self.fold_legacy_mul_select(c, t, f).or_else(|| self.fold_fract_select(c, f))
                 {
                     return Some(prod);
                 }
