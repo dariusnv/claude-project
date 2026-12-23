@@ -880,15 +880,17 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         new
     };
 
-    // 3. The setters.
-    larp_loader::replay_bytes(tls, s.flag_at, s.index_at);
-    let dirty = LIVE.get().map_or(0, |live| live.homes[s.dirty_words]);
-    larp_loader::replay_dirty(std::array::from_fn(|row| dirty + s.tables[s.dirty_words].rows[row]));
-    let starts: Vec<usize> = s.replay.iter().map(|&(start, _)| start).collect();
-    let functions: Vec<(usize, usize, u32)> = ends(&starts)?.iter().zip(s.replay).map(|(&(start, end), &(_, dirty))| (start, end, dirty)).collect();
-    let failed = unsafe { larp_loader::replay_install(&functions) };
-    if let Some((at, e)) = failed.first() {
-        return Err(format!("{} of {} setters not detoured, the first at {at:#x}: {e}", failed.len(), s.replay.len()));
+    // 3. The setters, run again for the added threads: with none added they stay the title's own.
+    if LIVE.get().is_some_and(|live| !live.added.is_empty()) {
+        larp_loader::replay_bytes(tls, s.flag_at, s.index_at);
+        let dirty = LIVE.get().map_or(0, |live| live.homes[s.dirty_words]);
+        larp_loader::replay_dirty(std::array::from_fn(|row| dirty + s.tables[s.dirty_words].rows[row]));
+        let starts: Vec<usize> = s.replay.iter().map(|&(start, _)| start).collect();
+        let functions: Vec<(usize, usize, u32)> = ends(&starts)?.iter().zip(s.replay).map(|(&(start, end), &(_, dirty))| (start, end, dirty)).collect();
+        let failed = unsafe { larp_loader::replay_install(&functions) };
+        if let Some((at, e)) = failed.first() {
+            return Err(format!("{} of {} setters not detoured, the first at {at:#x}: {e}", failed.len(), s.replay.len()));
+        }
     }
 
     // 5. Arrays inside objects, and elements the title constructs.
