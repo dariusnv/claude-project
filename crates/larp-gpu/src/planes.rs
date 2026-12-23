@@ -21,6 +21,11 @@
 //! is drawn in one draw that does the blend's arithmetic itself
 //! ([`record_composite`]).
 //!
+//! An HDR10 back buffer (`crate::hdr`) holds PQ in BT.2020, and the base
+//! plane comes in that already. A blended plane holds display values: it is
+//! encoded for that back buffer, its white at `crate::hdr::WHITE` nits, and
+//! drawn on its own rather than in the one draw.
+//!
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture.
 
@@ -80,6 +85,21 @@ float4 fetch(Texture2D<float4> t, float2 uv) {
 float4 texel(Corner c) : SV_Target {
     return fetch(plane, c.uv);
 }
+// An interface plane over an HDR10 back buffer: its display values (gamma 2.2,
+// BT.709) without the weight of their alpha, in BT.2020 and PQ with white at
+// `crate::hdr::WHITE` nits, then weighted again for the blend.
+float4 over_pq(Corner c) : SV_Target {
+    float4 ui = fetch(plane, c.uv);
+    float alpha = saturate(ui.a);
+    float3 display = pow(saturate(ui.rgb / max(alpha, 1e-4)), 2.2);
+    float3 wide = float3(
+        dot(display, float3(0.6274039, 0.3292830, 0.0433131)),
+        dot(display, float3(0.0690973, 0.9195404, 0.0113623)),
+        dot(display, float3(0.0163914, 0.0880133, 0.8955953)));
+    float3 p = pow(saturate(wide * 200.0 / 10000.0), 0.1593017578125);
+    float3 pq = pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+    return float4(pq * alpha, alpha);
+}
 // The picture and one interface plane over it in one draw (`record_composite`),
 // as the two would leave the target: the picture as it lands in it (each
 // texel read as it is where the picture has the target's size, as a copy
@@ -113,18 +133,21 @@ float4 composite10(Corner c) : SV_Target {
 const VIEWS: u32 = 64;
 
 /// What a pipeline draws: one plane in place of the target, one blended
-/// over it, or the picture and an interface plane over it in one draw.
+/// over it (also as PQ, for an HDR10 target), or the picture and an
+/// interface plane over it in one draw.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Plane,
     Over,
+    OverPq,
     Composite,
 }
 
 /// What the planes are drawn with: the heap of their views, the root
 /// signature, and a pipeline for each back buffer format and kind of draw
 /// (`None`: the host refused), made from the vertex and pixel shader
-/// compiled once for all of them (the composite's per format).
+/// compiled once for all of them (the composite's per format, the PQ one's
+/// with its pipeline).
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -246,19 +269,23 @@ impl Pass {
                 self.shaders.get_or_init(|| (vs, ps))
             }
         };
-        let composite;
+        let own;
         let ps = match kind {
             Kind::Composite => {
                 let entry = if format == DXGI_FORMAT_R10G10B10A2_UNORM { s!("composite10") } else { s!("composite8") };
-                composite = crate::host::compile(SOURCE, entry, s!("ps_5_1"))?;
-                &composite
+                own = crate::host::compile(SOURCE, entry, s!("ps_5_1"))?;
+                &own
+            }
+            Kind::OverPq => {
+                own = crate::host::compile(SOURCE, s!("over_pq"), s!("ps_5_1"))?;
+                &own
             }
             _ => ps,
         };
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: (kind == Kind::Over).into(),
+            BlendEnable: matches!(kind, Kind::Over | Kind::OverPq).into(),
             SrcBlend: D3D12_BLEND_ONE,
             DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
             BlendOp: D3D12_BLEND_OP_ADD,
@@ -330,13 +357,20 @@ pub(crate) fn record_at(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
-    draw(host, list, back, at, format, &[(plane, viewed)], if blend { Kind::Over } else { Kind::Plane })
+    let kind = match blend {
+        false => Kind::Plane,
+        true if format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::active() => Kind::OverPq,
+        true => Kind::Over,
+    };
+    draw(host, list, back, at, format, &[(plane, viewed)], kind)
 }
 
 /// Whether [`record_composite`] draws into a back buffer of `format`: 8 or
-/// 10 bits a channel, whose levels it rounds the picture to.
+/// 10 bits a channel, whose levels it rounds the picture to, and holding
+/// display values as the interface does (HDR10 holds PQ).
 pub(crate) fn composes(format: DXGI_FORMAT) -> bool {
-    matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM)
+    !crate::hdr::active()
+        && matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM)
 }
 
 /// The picture `picture` (viewed as `format`) and the interface plane

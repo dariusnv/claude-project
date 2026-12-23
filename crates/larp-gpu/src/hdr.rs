@@ -16,6 +16,8 @@ use windows::core::Interface;
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 const PEAK: f32 = 450.0;
+/// White of the game's picture, of its interface and of the layer's panels, in nits
+/// (`planes.rs`'s `over_pq` has it as a number).
 const WHITE: f32 = 200.0;
 
 /// Eight rows at b13 space50, in RenoDXConfig order (shaders/hdr/join.hlsl).
