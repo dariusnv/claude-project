@@ -98,6 +98,7 @@ use std::hash::{Hash, Hasher};
 mod bitcode_passes;
 mod bounded_loops;
 mod contract;
+mod cube;
 mod guarded;
 mod flm_bounds;
 mod flow;
@@ -666,6 +667,13 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        // Cube samples at a direction the program had whole ([`cube`]): before the facts of
+        // branches take faces out that a sample's direction cannot be on, which hides its shape.
+        if passes & (FOLD | DEAD) == (FOLD | DEAD) && self.samples_cube_faces() {
+            self.merge(passes & !FACTS);
+            self.merge(passes & !FACTS);
+            self.cube_directions();
+        }
         self.rounds(passes);
         // Counts that need no group memory ([`mesh_counts`]).
         if passes & FOLD != 0 && self.counts_in_every_thread() {
@@ -713,6 +721,11 @@ impl Module {
         // then made again of the one kept, which the merge takes.
         if passes & REUSE != 0 && self.dedup_lane_reads() {
             self.merge(passes);
+        }
+        // The cube samples whose shape shows only now.
+        if passes & (FOLD | DEAD) == (FOLD | DEAD) && self.cube_directions() {
+            self.drop_dead_insts();
+            self.rounds(passes);
         }
         // Infinities bounded where they are made, and the zero guards that leaves needless ([`finite`]).
         if passes & FOLD != 0 && !self.blocks.is_empty() && crate::emit::tmp_off() & 1 == 0 && self.finite_sources() {
