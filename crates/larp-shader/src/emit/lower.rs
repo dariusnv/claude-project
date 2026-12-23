@@ -14144,12 +14144,20 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
-                if name == "v_cvt_rpi_i32_f32" {
-                    let h = self.s.m.f32(0.5f32.to_bits());
-                    a = self.s.m.bin(c, Bin::Add, a, h);
-                }
                 if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
-                    a = self.unary(27, a);
+                    let whole = self.unary(27, a);
+                    // To the nearest, halves up. Not the floor of a + 0.5: that sum is itself
+                    // rounded, up to 1 just below a half, and to even from 2^23 on. a - floor(a)
+                    // is exact but just below 0, where it rounds to at most 1, still up.
+                    a = if name == "v_cvt_rpi_i32_f32" {
+                        let (half, one) = (self.s.m.f32(0.5f32.to_bits()), self.s.m.f32(1f32.to_bits()));
+                        let part = self.s.m.bin(c, Bin::Sub, a, whole);
+                        let up = self.s.m.cmp(c, pred::OGE, part, half);
+                        let next = self.s.m.bin(c, Bin::Add, whole, one);
+                        self.s.m.select(c, up, next, whole)
+                    } else {
+                        whole
+                    };
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
                 // hardware does (checked on the RX 6700 XT and WARP).
