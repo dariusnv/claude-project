@@ -103,6 +103,7 @@ mod flm_bounds;
 mod flow;
 mod guarded_facts;
 mod half_trips;
+mod inf_tests;
 mod lanes;
 mod mesh_counts;
 mod finite;
@@ -719,6 +720,10 @@ impl Module {
         // then made again of the one kept, which the merge takes.
         if passes & REUSE != 0 && self.dedup_lane_reads() {
             self.merge(passes);
+        }
+        // Reciprocals tested for an infinity ([`inf_tests`]), before those have a bound.
+        if passes & FOLD != 0 && self.drop_infinity_tests() {
+            self.rounds(passes);
         }
         // Infinities bounded where they are made, and the zero guards that leaves needless ([`finite`]).
         if passes & FOLD != 0 && !self.blocks.is_empty() && crate::emit::tmp_off() & 1 == 0 && self.finite_sources() {
