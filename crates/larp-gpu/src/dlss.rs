@@ -1584,6 +1584,28 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             history = feature.kind == Kind::Reconstruction && succeeded(result) && !reset;
             result
         };
+        #[cfg(feature = "inspect")]
+        if crate::inspect::wanted() {
+            let mut textures = vec![("color", color, render), ("depth", depth, render), ("motion", vectors, render)];
+            let mut camera = String::new();
+            if let Some(g) = guides.as_ref() {
+                textures.extend([("diffuse", g.diffuse, render), ("specular", g.specular, render), ("normals", g.normals, render)]);
+                textures.extend(g.hit_distance.map(|t| ("hit", t, render)));
+                textures.extend(g.spec_motion.map(|t| ("specmotion", t, render)));
+                if let Some([before, mask]) = g.transparency {
+                    textures.extend([("opaque", before, render), ("transparency", mask, render)]);
+                }
+                camera = format!(",\"view\":{:?},\"clip\":{:?}", g.matrices[0], g.matrices[1]);
+            }
+            let (planes, fov): ([f32; 2], f32) = ([read(desc, 0x19C), read(desc, 0x1A0)], read(desc, 0x1A4));
+            let numbers = format!(
+                "\"frame\":{},\"render\":{render:?},\"output\":{upscale:?},\"jitter\":{jitter:?},\"scale\":{scale:?},\"reset\":{reset},\
+                 \"planes\":{planes:?},\"fov\":{fov:?},\"rr\":{}{camera}",
+                crate::frame::current(),
+                feature.kind == Kind::Reconstruction,
+            );
+            crate::inspect::record(list, &textures, (out, upscale), &numbers);
+        }
         if let Some(there) = moved {
             let back = crate::barriers::Transition { before: there.after, after: there.before, ..there };
             crate::barriers::title_transitions(list, &[back]);

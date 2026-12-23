@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The picture checks' build (`tools/inspect`): never in a play build.
+inspect = []
+
 [dependencies]
 blake3.workspace = true
 tracing.workspace = true

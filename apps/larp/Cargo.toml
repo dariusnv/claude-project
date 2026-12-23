@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The picture checks' build (`tools/inspect`): never in a play build.
+inspect = ["larp-hle/inspect"]
+
 [dependencies]
 larp-core.workspace = true
 larp-loader.workspace = true

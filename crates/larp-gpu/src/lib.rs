@@ -76,6 +76,8 @@ pub mod query;
 pub mod queue;
 mod record;
 mod queues;
+#[cfg(feature = "inspect")]
+mod inspect;
 mod nativecolour;
 mod nvperf;
 pub mod reflex;
