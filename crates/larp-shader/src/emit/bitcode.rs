@@ -314,6 +314,10 @@ pub(crate) struct Module {
     /// Reciprocals the lowerer corrected to the rounded result (`Lower::rcp_rounded`): result
     /// to operand. `opt::udiv` knows a divide's reciprocal by it, not by the correction's shape.
     exact_rcps: FxHashMap<u32, V>,
+    /// The output signature's elements whose values must be the same in every program that
+    /// makes them (position, depth, clip and cull distances): `opt::contract` leaves what they
+    /// are made of alone.
+    pub(crate) strict_outputs: Vec<u32>,
     /// Whether the module is a pixel program (helper lanes: `opt::bounded_loops` proves no
     /// first-lane loop bound there).
     pub(crate) pixel: bool,

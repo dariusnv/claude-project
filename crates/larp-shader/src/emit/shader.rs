@@ -936,6 +936,9 @@ impl Shader {
         if passes != 0 {
             self.m.pixel = self.pixel;
             self.m.threads = self.threads;
+            // Position, clip and cull distance, and the depths.
+            let strict = |e: &SigElement| matches!(e.kind, 3 | 6 | 7 | 17 | 18 | 19);
+            self.m.strict_outputs = (0u32..).zip(&self.outputs).filter(|(_, e)| strict(e)).map(|(i, _)| i).collect();
             self.m.optimise(passes);
             // A compute program whose every read of its group-shared memory folded away: no
             // stores to it and none declared.

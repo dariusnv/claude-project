@@ -96,6 +96,7 @@ use std::hash::{Hash, Hasher};
 
 mod bitcode_passes;
 mod bounded_loops;
+mod contract;
 mod flm_bounds;
 mod flow;
 mod guarded_facts;
@@ -705,6 +706,7 @@ impl Module {
         }
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 && passes & FOLD != 0 {
             self.add_zero_to_legacy_muls();
+            self.contract_products();
         }
         if passes & DEAD != 0 {
             if passes & (HEAP_SIGN | TABLE_BASE) != 0 {

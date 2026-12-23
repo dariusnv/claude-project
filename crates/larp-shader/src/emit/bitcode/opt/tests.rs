@@ -617,6 +617,11 @@ fn guards(m: &Module) -> usize {
     ops.filter(|op| matches!(op, Op::Cmp(pred::OEQ, ..))).count()
 }
 
+fn fmads(m: &Module) -> usize {
+    let ops = m.blocks.iter().flat_map(|b| &b.body).map(|&i| &m.insts[i as usize].op);
+    ops.filter(|op| matches!(op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.tertiary.f32")).count()
+}
+
 /// `shape` stores the same optimised as not, on every triple of awkward floats (one NaN is as
 /// good as another), and the optimised module.
 fn same_on_awkward_floats(shape: fn() -> Module) -> Module {
@@ -673,4 +678,45 @@ fn a_guard_goes_only_where_both_factors_are_proven_finite_and_no_zero_sign_shows
         s.done()
     });
     assert_eq!(guards(&m), 2);
+}
+
+#[test]
+fn products_contract_but_not_into_strict_outputs_nor_against_themselves() {
+    // `store` 1 is a position; 2 is `x*z - z*x`, exactly zero.
+    fn shape() -> Module {
+        let mut s = Floats::new();
+        let (x, y, z) = (s.input(0), s.input(1), s.input(2));
+        for id in 0..2 {
+            let (x, b) = (s.op("dx.op.binary.f32", 35 + id, &[x, z]), s.b);
+            let m = s.m.bin(b, Bin::Mul, x, y);
+            let sum = s.m.bin(b, Bin::Add, m, z);
+            s.store(id, sum);
+        }
+        let b = s.b;
+        let (p, q) = (s.m.bin(b, Bin::Mul, x, z), s.legacy_mul(z, x));
+        let minus = s.m.f32(0x8000_0000);
+        let q = s.m.bin(b, Bin::Sub, minus, q);
+        let r = s.m.bin(b, Bin::Add, p, q);
+        s.store(2, r);
+        s.m.strict_outputs = vec![1];
+        s.done()
+    }
+    assert_eq!(fmads(&same_on_awkward_floats(shape)), 1);
+}
+
+#[test]
+fn a_guard_moves_over_the_sum_where_the_addend_cannot_be_minus_zero() {
+    fn mac(z_is_abs: bool) -> Module {
+        let mut s = Floats::new();
+        let (x, y, z) = (s.input(0), s.input(1), s.input(2));
+        let z = if z_is_abs { s.op("dx.op.unary.f32", 6, &[z]) } else { z };
+        let p = s.legacy_mul(x, y);
+        let sum = s.m.bin(s.b, Bin::Add, p, z);
+        s.store(0, sum);
+        s.done()
+    }
+    let m = same_on_awkward_floats(|| mac(true));
+    assert_eq!((fmads(&m), guards(&m)), (1, 2));
+    let m = same_on_awkward_floats(|| mac(false));
+    assert_eq!(fmads(&m), 0);
 }
