@@ -397,6 +397,10 @@ pub(super) enum Rule {
     /// and the reservation's base through group memory, and loses one host wave's slots on a
     /// host: the entry's comment says what was seen.
     LocalWaves,
+    /// [`Rule::LocalWaves`] for a program whose code was read and has the idiom alone, but that
+    /// `lower::wave_local` refuses: it does not tell apart the lanes of two branches that use
+    /// one register, a slot in one and plain data in the other.
+    LocalWavesRead,
 }
 
 const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
@@ -772,6 +776,7 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
             Rule::ConsoleBranches => 2,
             Rule::WaveWideMade => 3,
             Rule::LocalWaves => 4,
+            Rule::LocalWavesRead => 5,
         });
     }
     // the lowering lists

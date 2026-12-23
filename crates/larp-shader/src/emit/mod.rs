@@ -518,11 +518,12 @@ fn tried_forms(
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
-    if by_hash::rule(c) == Some(by_hash::Rule::LocalWaves)
-        && native.stage == HwStage::Cs
-        && native.wave64
-        && lower::wave_local(p, st).is_ok()
-    {
+    let idiom_alone = match by_hash::rule(c) {
+        Some(by_hash::Rule::LocalWaves) => lower::wave_local(p, st).is_ok(),
+        Some(by_hash::Rule::LocalWavesRead) => true,
+        _ => false,
+    };
+    if idiom_alone && native.stage == HwStage::Cs && native.wave64 {
         let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
             return local.map(|(shader, _)| shader);

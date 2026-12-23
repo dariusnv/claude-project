@@ -302,9 +302,13 @@
     (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
     // CS_RTConstantCostShadowsTileClassificationNormalCones (8 x 8 threads: one console wave), the
     // classifier of that path. Without a rule it ran as approximate local waves, each half-wave
-    // classifying its four rows of the tile. It has no code that moves values between lanes and
-    // lane pairs take it with no barrier (as vodka and larpcity fa3870da run it).
-    (0x2620_6188_6907_2a85, Rule::LanePairs),
+    // classifying its four rows of the tile. Its only wave-wide values are the reservations of
+    // its seven tile lists (0x2980-0x2ee8), made in the loop over a tile's lights, so a host
+    // wave can reserve its own slots. (`wave_local` refuses it: v40 and v41 are a slot for the
+    // lanes that append and the tile's corner for those of class 0, 0x2f4c.) As lane pairs, and as one wave exchanging through group
+    // memory, runs of neighbouring lanes lost their slots: black 16 x 16 squares on lamp-lit
+    // ground at night (RTX 5080, driver 621.40), as with CS TV_GenerateTiles above.
+    (0x2620_6188_6907_2a85, Rule::LocalWavesRead),
     // Six more programs of one console wave to a group (64 threads) that ran as approximate
     // local waves, each 32-lane half giving its own wave-wide values, and that lane pairs take
     // with no barrier now that the pairing joins the least, the greatest and the bit reductions
