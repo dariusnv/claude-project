@@ -105,6 +105,7 @@ mod guarded_facts;
 mod lanes;
 mod mesh_counts;
 mod finite;
+mod hold_less;
 mod once;
 mod proven_guards;
 mod ranges;
@@ -759,6 +760,7 @@ impl Module {
             self.retype_words();
         }
         if passes & LOADS != 0 {
+            self.hold_less();
             self.sink();
             if self.reload_at_readers() {
                 self.drop_dead_insts();
