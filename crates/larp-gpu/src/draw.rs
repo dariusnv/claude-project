@@ -321,6 +321,8 @@ pub(crate) struct State {
     /// and the count of changes (`crate::descriptor::stage::seq`) the slot
     /// was made under.
     shown_slots: crate::host::FastMap<(usize, View, u64), u32>,
+    /// Texture object SRVs by heap, held host texture and description.
+    texture_slots: crate::host::FastMap<(usize, usize, Option<[u32; 10]>), u32>,
     /// Root constant buffer views filled into the list's scratch memory
     /// ([`root_view`]), by (address, bytes): the host address of the fill
     /// and the list's refresh key (`HostList::refresh_key`) it was made
@@ -2986,6 +2988,7 @@ impl State {
             list_views,
             const_at_cache,
             shown_slots,
+            texture_slots,
             root_fills,
             upload_blocks,
             part,
@@ -3065,6 +3068,7 @@ impl State {
         list_views.reuse();
         const_at_cache.reuse();
         shown_slots.reuse();
+        texture_slots.reuse();
         root_fills.reuse();
         upload_blocks.reuse();
         *part = 0;
@@ -3146,6 +3150,7 @@ impl State {
             recycled_clean: _,
             const_at_cache: _,
             shown_slots: _,
+            texture_slots: _,
             root_fills: _,
             table_slab: _,
             memory_ready_cache,
@@ -5992,13 +5997,7 @@ impl State {
             Some(view) => {
                 let index = match kept_as(Own::View) {
                     Some(index) => index,
-                    None => {
-                        let index = self.single(heap_key, host)?;
-                        if let Some(resource) = host.make_held(index, &view) {
-                            self.held.push(HeldResource(resource));
-                        }
-                        index
-                    }
+                    None => self.held_slot(host, heap_key, &view)?,
                 };
                 let steady = after(&view, None);
                 Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
@@ -6061,12 +6060,32 @@ impl State {
         if let Some(&index) = key.as_ref().and_then(|k| self.shown_slots.get(k)) {
             return Some(index);
         }
-        let index = self.single(heap_key, host)?;
-        if let Some(resource) = host.make_held(index, shown) {
-            self.held.push(HeldResource(resource));
-        }
+        let index = self.held_slot(host, heap_key, shown)?;
         if let Some(key) = key {
             self.shown_slots.insert(key, index);
+        }
+        Some(index)
+    }
+
+    /// A texture object's host copy is fixed once made. Share its descriptor
+    /// across records, leaving each caller to make the view readable again.
+    fn held_slot(&mut self, host: &crate::descriptor::host::HostHeap, heap_key: usize, view: &View) -> Option<u32> {
+        let key = match view {
+            View::Shader(r, desc) => crate::resource::host_resource(*r as This)
+                .map(|texture| (heap_key, texture.as_raw() as usize, *desc)),
+            _ => None,
+        };
+        if let Some(&index) = key.as_ref().and_then(|k| self.texture_slots.get(k)) {
+            return Some(index);
+        }
+        let index = self.single(heap_key, host)?;
+        if let Some(resource) = host.make_held(index, view) {
+            // Null and substitute views hold no resource. Only a successful
+            // make pins the address in the key until the list is released.
+            if let Some(key) = key {
+                self.texture_slots.insert(key, index);
+            }
+            self.held.push(HeldResource(resource));
         }
         Some(index)
     }
