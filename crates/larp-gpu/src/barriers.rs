@@ -569,7 +569,22 @@ impl Global {
     /// access of `other`'s (COMMON is any access, and is held only by
     /// COMMON).
     fn covers(&self, other: &Global) -> bool {
-        let sync = |wide: u32, narrow: u32| wide & SYNC_ALL != 0 || (narrow & SYNC_ALL == 0 && narrow & !wide == 0);
+        // DRAW and ALL_SHADING include these individual stages on a direct
+        // list. Neither covers a copy, an indirect fetch or a build. Keep
+        // every access check, including the clamp's added shader read.
+        let sync = |mut wide: u32, narrow: u32| {
+            if wide & SYNC_ALL != 0 || narrow & !wide == 0 {
+                return true;
+            }
+            const VERTEX_PIXEL: u32 = 0x8 | 0x10;
+            if wide & SYNC_DRAW != 0 {
+                wide |= 0x4 | VERTEX_PIXEL | SYNC_DEPTH_STENCIL | 0x40;
+            }
+            if wide & SYNC_ALL_SHADING != 0 {
+                wide |= VERTEX_PIXEL | SYNC_COMPUTE_SHADING;
+            }
+            narrow & !wide == 0
+        };
         let access = |wide: u32, narrow: u32| wide == ACCESS_COMMON || (narrow != ACCESS_COMMON && narrow & !wide == 0);
         (0..2).all(|i| sync(self.sync[i], other.sync[i]) && access(self.access[i], other.access[i]))
     }
@@ -853,17 +868,30 @@ impl Read {
         } else if !self.zero.contains(&r.resource) {
             self.zero.push(r.resource);
         }
-        if same {
-            self.same.push(self.textures.len());
-        }
-        self.textures.push(Texture {
+        let barrier = Texture {
             sync: [before.2, sync_after],
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource: host,
             sub,
             flags: r.flags,
-        });
+        };
+        // One transition over the exact union. Only consecutive ranges
+        // within this call join. Neither the scopes nor the order change.
+        // Leave the indexed same-layout entries and twin copies alone.
+        if before.0 != after.0 && !depth_unordered && r.flags == 0
+            && let Some(last) = self.textures.last_mut()
+            && last.resource == host && last.layout == barrier.layout
+            && last.sync == barrier.sync && last.access == barrier.access && last.flags == 0
+            && let Some(joined) = adjacent_range(last.sub, sub)
+        {
+            last.sub = joined;
+        } else {
+            if same {
+                self.same.push(self.textures.len());
+            }
+            self.textures.push(barrier);
+        }
         let layout = stated_layout([before.0, after.0]);
         let written = written_layout(r.layout[1]);
         if let Some(last) = self.says.last_mut()
