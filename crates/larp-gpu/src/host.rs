@@ -1711,6 +1711,9 @@ pub(crate) struct HostList {
     /// the buffer, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
     card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    /// As `card_constants`: the constants bound by address whose view ends before what the
+    /// program reads, with zeros behind them ([`HostList::zero_tailed`]).
+    tailed_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -5492,6 +5495,7 @@ impl Host {
             leases: Mutex::new([lease, None, None]),
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
+            tailed_constants: Mutex::default(),
             card_reads: Held::default(),
             repeat: std::sync::atomic::AtomicU8::new(0),
             card_fills: Mutex::default(),
@@ -8972,12 +8976,14 @@ impl HostList {
         self.card_declared.clear();
         self.card_closed.clear();
         self.repeat.store(0, Ordering::Relaxed);
-        if wrote & touched::CARD_CONSTANTS != 0
-            && let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        {
-            // Every submission of the list has run: the buffer is free, and
+        if wrote & touched::CARD_CONSTANTS != 0 {
+            // Every submission of the list has run: the buffers are free, and
             // in the common state again.
-            (c.1, c.2) = (0, false);
+            for run in [&self.card_constants, &self.tailed_constants] {
+                if let Some(c) = run.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    (c.1, c.2) = (0, false);
+                }
+            }
         }
         if wrote & touched::STRUCTURES != 0 {
             let mut s = self.structures.lock().unwrap_or_else(|e| e.into_inner());
@@ -9581,7 +9587,7 @@ impl HostList {
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
-            crate::barriers::card_copy_before(self, &shadow.buffer, buffer, *readable);
+            crate::barriers::card_copy_before(self, Some(&shadow.buffer), buffer, *readable);
             self.list().CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             // Zeros between the title's bytes and the view's end, as `constants_scratch` has:
             // the buffer is the list's last recording's otherwise.
@@ -9590,7 +9596,7 @@ impl HostList {
             {
                 self.list().CopyBufferRegion(buffer, at + len, zeros, 0, room - len);
             }
-            crate::barriers::card_copy_after(self, &shadow.buffer, buffer);
+            crate::barriers::card_copy_after(self, Some(&shadow.buffer), buffer);
             *readable = true;
             self.card_reads.push((
                 std::ptr::from_ref(shadow) as usize,
@@ -9599,6 +9605,45 @@ impl HostList {
             ));
             // SAFETY: the list's buffer, kept while the list lives.
             Some((windows::core::InterfaceRef::from_raw(std::ptr::NonNull::new_unchecked(buffer.as_raw())), at))
+        }
+    }
+
+    /// The first `have` bytes at byte `offset` of `src` with zeros behind them up to `len`,
+    /// copied on the card where the list stands: the GPU address of the copy, on 256 bytes. A
+    /// constant buffer bound by address has no end, and the title's view reads zeros past its
+    /// own. `lasting`: shaders and copies of any list may write `src`, a host copy's buffer;
+    /// else it is the list's own.
+    pub(crate) fn zero_tailed(&self, src: &ID3D12Resource, offset: u64, have: u64, len: u64, lasting: bool) -> Option<u64> {
+        const SIZE: u64 = 1 << 20;
+        let host = host()?;
+        let zeros = crate::shadow::zeros_buffer()?;
+        self.touch(touched::CARD_CONSTANTS);
+        // (The list's scratch memory is written by the CPU alone, its constants buffer by copies.)
+        let copied = |c: &Option<(ID3D12Resource, u64, bool)>| c.as_ref().is_some_and(|c| c.0 == *src);
+        let written = lasting || copied(&self.card_constants.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut c = self.tailed_constants.lock().unwrap_or_else(|e| e.into_inner());
+        if c.is_none() {
+            *c = Some((host.uav_buffer(SIZE)?, 0, false));
+        }
+        let (buffer, used, readable) = c.as_mut()?;
+        let (at, room) = (*used, len.next_multiple_of(256));
+        if at + room > SIZE {
+            return None;
+        }
+        *used += room;
+        let _pass = self.pass_own(crate::gpuprof::CONSTANTS);
+        let source = written.then_some(src);
+        // SAFETY: an open list; live buffers the list or the process holds, and ranges inside
+        // them (the zeros are 64 KiB, more than any constant buffer's reach).
+        unsafe {
+            crate::barriers::card_copy_before(self, source, buffer, *readable);
+            if have != 0 {
+                self.list().CopyBufferRegion(&*buffer, at, src, offset, have);
+            }
+            self.list().CopyBufferRegion(&*buffer, at + have, zeros, 0, room - have);
+            crate::barriers::card_copy_after(self, source, buffer);
+            *readable = true;
+            Some(buffer.GetGPUVirtualAddress() + at)
         }
     }
 

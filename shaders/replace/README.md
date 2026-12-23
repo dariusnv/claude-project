@@ -30,6 +30,9 @@ interface and nothing else. So:
   does not translate"); without one the log says "shader replacement not used".
 - A replacement cannot bind something the translation does not, with one addition: the host structures a ray
   query traces, which a declaration beside the replacement adds (below, "Ray tracing").
+- A program with a file here is translated to read all its views and constants through the view heap, which is
+  the interface described below. Other programs have part of them bound directly (`larp_shader::emit::Direct`),
+  and a replacement cannot take those bindings.
 - What the layer knows of the program's memory writes comes from the console code: write only where the
   console program writes.
 - No root signature in the HLSL (`[RootSignature(...)]`): a container with an `RTS0` part is refused.

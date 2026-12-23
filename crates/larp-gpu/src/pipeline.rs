@@ -20,6 +20,8 @@ use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use larp_shader::emit::Direct;
+
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
@@ -69,6 +71,9 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// The translations that bind less by themselves ([`Shader::bound_as`]): the program's and
+    /// its quad mask variant's, each without constants bound by address, then with nothing.
+    less: [[OnceLock<Option<Translated>>; 2]; 2],
     /// Not 0 in a pixel program's variant for 16-bit float render targets at these slots
     /// ([`fp16_variant`]): its translations make their exports there as the console's.
     pub(crate) fp16: u8,
@@ -111,6 +116,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                less: Default::default(),
                 fp16: 0,
                 rules: OnceLock::new(),
                 builder: OnceLock::new(),
@@ -142,6 +148,7 @@ pub(crate) fn fp16_variant(ps: &Arc<Shader>, mask: u8) -> Arc<Shader> {
                 container: ps.container.clone(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                less: Default::default(),
                 fp16: mask,
                 rules: OnceLock::new(),
                 builder: OnceLock::new(),
@@ -226,7 +233,7 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let mut done = translate(self, false);
+                let mut done = translate(self, false, self.direct());
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
                 let mut without = false;
@@ -276,9 +283,36 @@ impl Shader {
                 if self.stage != "pixel" || self.translated()?.replaced {
                     return None;
                 }
-                translate(self, true).ok()
+                translate(self, true, self.direct()).ok()
             })
             .as_ref()
+    }
+
+    /// What its first translation may bind without the view heap: everything, but for a
+    /// program with a replacement (`shader_replace::replaces`).
+    fn direct(&self) -> Direct {
+        if crate::shader_replace::replaces(&self.hash, self.stage) { Direct::None } else { Direct::All }
+    }
+
+    /// [`Shader::translated`], or with `quad` [`Shader::quad_translated`], that binds no more
+    /// than `direct` says: what a pipeline whose root signature has no room for all its
+    /// stages bind runs (`host::HostPipeline::new`).
+    pub(crate) fn bound_as(&self, quad: bool, direct: Direct) -> Option<&Translated> {
+        let t = if quad { self.quad_translated() } else { self.translated() }?;
+        let h = &t.host;
+        let constants = !h.promo_cbvs.is_empty();
+        let (more, k) = match direct {
+            Direct::All => (false, 0),
+            Direct::NoConstants => (constants, 0),
+            Direct::None => (
+                constants || !h.flat_tables.is_empty() || !h.static_views.is_empty() || !h.view_shifts.is_empty(),
+                1,
+            ),
+        };
+        if !more {
+            return Some(t);
+        }
+        self.less[usize::from(quad)][k].get_or_init(|| translate(self, quad, direct).ok()).as_ref()
     }
 }
 
@@ -314,6 +348,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        less: Default::default(),
         fp16: 0,
         rules: OnceLock::new(),
         builder: OnceLock::new(),
@@ -354,8 +389,8 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 
 /// The translation of `s`'s container, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`); either for the 16-bit float targets `s`
-/// is the variant of ([`fp16_variant`]).
-fn translate(s: &Shader, quad_masked: bool) -> Result<Translated, String> {
+/// is the variant of ([`fp16_variant`]). `direct`: what it may bind without the view heap.
+fn translate(s: &Shader, quad_masked: bool, direct: Direct) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     let container = &s.container[..];
     let c = Container::parse(container).map_err(|e| e.to_string())?;
@@ -363,7 +398,7 @@ fn translate(s: &Shader, quad_masked: bool) -> Result<Translated, String> {
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container, || s.rules(&programs), quad_masked, s.fp16)?;
+    let host = crate::shader_cache::host_shader(container, || s.rules(&programs), quad_masked, s.fp16, direct)?;
     Ok(native_half(host, programs))
 }
 

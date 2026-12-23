@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use larp_pipeline::{Cache, CacheKey};
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
+use larp_shader::emit::{Direct, HostShader, PromoCbv, StaticSampler, StaticView, UserData};
 use larp_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -76,30 +76,38 @@ fn build() -> &'static [u8; 32] {
 /// to it (`larp_shader::emit::rules_for`). With `quad_masked`, a pixel program's quad mask
 /// variant (`larp_shader::emit::translate_quad_masked`); with `fp16` not 0, the variant
 /// for 16-bit float targets at those slots (`larp_shader::emit::with_fp16_exports`). Each
-/// variant is an entry of its own, beside the program's translation.
+/// variant is an entry of its own, beside the program's translation, and so is a program
+/// that binds less than it could by `direct` (`larp_shader::emit::with_direct`).
 pub(crate) fn host_shader(
     container: &[u8],
     rules: impl FnOnce() -> [u8; 32],
     quad_masked: bool,
     fp16: u8,
+    direct: Direct,
 ) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
         timed(c, |c| {
-            larp_shader::emit::with_fp16_exports(fp16, || {
-                if quad_masked {
-                    larp_shader::emit::translate_quad_masked(c)
-                } else {
-                    larp_shader::emit::translate(c)
-                }
+            larp_shader::emit::with_direct(direct, || {
+                larp_shader::emit::with_fp16_exports(fp16, || {
+                    if quad_masked {
+                        larp_shader::emit::translate_quad_masked(c)
+                    } else {
+                        larp_shader::emit::translate(c)
+                    }
+                })
             })
             .map_err(|e| e.to_string())
         })
     };
     let id = match (quad_masked, fp16) {
-        (false, 0) => "shader.dxil".to_owned(),
-        (true, 0) => "shader-quad-mask.dxil".to_owned(),
-        (false, mask) => format!("shader-fp16-{mask:02x}.dxil"),
-        (true, mask) => format!("shader-quad-mask-fp16-{mask:02x}.dxil"),
+        (false, 0) => "shader".to_owned(),
+        (true, 0) => "shader-quad-mask".to_owned(),
+        (false, mask) => format!("shader-fp16-{mask:02x}"),
+        (true, mask) => format!("shader-quad-mask-fp16-{mask:02x}"),
+    } + match direct {
+        Direct::All => ".dxil",
+        Direct::NoConstants => "-no-constants.dxil",
+        Direct::None => "-heap.dxil",
     };
     translation(container, rules, &id, translate)
 }
@@ -179,7 +187,7 @@ pub(crate) fn flush_index() {
     }
 }
 
-const MAGIC: &[u8; 4] = b"VSH2";
+const MAGIC: &[u8; 4] = b"VSH3";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -274,6 +282,24 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    for list in [&s.flat_tables, &s.view_shifts] {
+        word(&mut out, list.len() as u32);
+        for &(slot, n) in list {
+            word(&mut out, u32::from(slot));
+            word(&mut out, n);
+        }
+    }
+    word(&mut out, s.promo_cbvs.len() as u32);
+    for c in &s.promo_cbvs {
+        for v in [u32::from(c.table_slot), u32::from(c.entry_idx), u32::from(c.reg), c.max_bytes] {
+            word(&mut out, v);
+        }
+    }
+    word(&mut out, s.static_views.len() as u32);
+    for v in &s.static_views {
+        out.extend([v.reg, v.table_slot, u8::from(v.uav), v.shape, v.comp_ty, v.comp_count]);
+        out.extend(v.entry_idx.to_le_bytes());
+    }
     word(&mut out, s.dxil.len() as u32);
     out.extend(MAGIC);
     out
@@ -350,6 +376,30 @@ fn decode(mut bytes: Vec<u8>) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let mut lists = [Vec::new(), Vec::new()];
+    for list in &mut lists {
+        for _ in 0..r.word()? {
+            list.push((u8::try_from(r.word()?).ok()?, r.word()?));
+        }
+    }
+    let [flat_tables, view_shifts] = lists;
+    let mut promo_cbvs = Vec::new();
+    for _ in 0..r.word()? {
+        promo_cbvs.push(PromoCbv {
+            table_slot: u8::try_from(r.word()?).ok()?,
+            entry_idx: u16::try_from(r.word()?).ok()?,
+            reg: u8::try_from(r.word()?).ok()?,
+            max_bytes: r.word()?,
+        });
+    }
+    let mut static_views = Vec::new();
+    for _ in 0..r.word()? {
+        let &[reg, table_slot, uav, shape, comp_ty, comp_count, lo, hi] = r.take(8)? else {
+            return None;
+        };
+        let entry_idx = u16::from_le_bytes([lo, hi]);
+        static_views.push(StaticView { reg, table_slot, entry_idx, uav: uav != 0, shape, comp_ty, comp_count });
+    }
     if !r.0.is_empty() {
         return None;
     }
@@ -366,6 +416,39 @@ fn decode(mut bytes: Vec<u8>) -> Option<HostShader> {
         half_views,
         constant_reads,
         slot_views,
+        flat_tables,
+        promo_cbvs,
+        static_views,
+        view_shifts,
     })
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_entry_keeps_what_the_program_binds_without_the_view_heap() {
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: vec![1, 2, 3],
+            user_data: vec![UserData { index: 4, slot: 0, root: RootType::Other(larp_shader::emit::USER_PROMO_DELTAS), dword: 1 }],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: vec![1],
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            half_views: Vec::new(),
+            constant_reads: Vec::new(),
+            slot_views: vec![(2, 7)],
+            flat_tables: vec![(2, 41), (3, 1)],
+            promo_cbvs: vec![PromoCbv { table_slot: 2, entry_idx: 40, reg: 3, max_bytes: 65_280 }],
+            static_views: vec![
+                StaticView { reg: 0, table_slot: 2, entry_idx: 300, uav: false, shape: 11, comp_ty: 0, comp_count: 0 },
+                StaticView { reg: 0, table_slot: 3, entry_idx: 0, uav: true, shape: 2, comp_ty: 9, comp_count: 4 },
+            ],
+            view_shifts: vec![(2, 300)],
+        };
+        assert_eq!(decode(encode(&shader)), Some(shader));
+    }
+}

@@ -157,6 +157,90 @@ pub(crate) struct HostHeap {
     /// View heaps: the views of constants made once for every list
     /// ([`HostHeap::constants_once`]).
     constants: Mutex<ConstantsOnce>,
+    /// View heaps: the views lists name, where a copy can read them ([`Shown`]).
+    shown: Option<std::sync::Arc<Shown>>,
+}
+
+/// The title's views in the single and the staged slots of a view heap, made in a heap the
+/// CPU reads and copied from there to their slots: a program's own descriptor table
+/// (`larp_shader::emit::StaticView`) is copied together from them, and D3D12 reads no
+/// descriptor back from a heap shaders see. (After LMB.)
+///
+/// A slot's view has one maker at a time and stands while a list may name the slot, as in the
+/// visible heap.
+pub(super) struct Shown {
+    _heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    /// Where the visible heap has the first of these slots, that slot, and the step of both.
+    visible: usize,
+    base: u32,
+    step: usize,
+    /// What each slot shows: 0 for none of the title's views, else [`SHOWS`] with the bits of
+    /// its kind.
+    kinds: Box<[std::sync::atomic::AtomicU8]>,
+}
+
+const SHOWS: u8 = 1;
+const SHOWS_UAV: u8 = 2;
+const SHOWS_BUFFER: u8 = 4;
+
+impl Shown {
+    fn new(visible: usize, base: u32, step: u32, slots: u32) -> windows::core::Result<Option<Self>> {
+        let Some(host) = host() else { return Ok(None) };
+        // SAFETY: plain heap creation, and the start of the heap made.
+        let (heap, cpu) = unsafe {
+            let heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: slots,
+                ..Default::default()
+            })?;
+            let cpu = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            (heap, cpu)
+        };
+        let kinds = (0..slots).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
+        Ok(Some(Self { _heap: heap, cpu, visible, base, step: step as usize, kinds }))
+    }
+
+    fn at(&self, index: u32) -> Option<usize> {
+        index.checked_sub(self.base).map(|n| n as usize).filter(|&n| n < self.kinds.len())
+    }
+
+    /// Makes heap slot `index` show `view` by `make`, which makes a descriptor where it is
+    /// told; what `make` gives. With none the slot stays as it is.
+    pub(super) fn make<R>(
+        &self,
+        index: u32,
+        view: &View,
+        make: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<R>,
+    ) -> Option<R> {
+        let n = self.at(index)?;
+        let from = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + n * self.step };
+        let made = make(from)?;
+        // SAFETY: a slot of the visible heap, and the descriptor just made in a heap shaders
+        // do not see.
+        unsafe {
+            host()?.device.CopyDescriptorsSimple(
+                1,
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.visible + n * self.step },
+                from,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+        let kind = match view {
+            View::Shader(..) | View::Placed(false, ..) => SHOWS,
+            View::Unordered(..) | View::Placed(true, ..) => SHOWS | SHOWS_UAV,
+            _ => 0,
+        };
+        let buffer = if view.is_buffer() { SHOWS_BUFFER } else { 0 };
+        self.kinds[n].store(if kind == 0 { 0 } else { kind | buffer }, std::sync::atomic::Ordering::Release);
+        Some(made)
+    }
+
+    fn forget(&self, index: u32) {
+        if let Some(n) = self.at(index) {
+            self.kinds[n].store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 /// Views of constants in a host buffer that outlives the lists made once
@@ -430,6 +514,17 @@ impl HostHeap {
             (SINGLES, larp_shader::emit::VIEW_TITLE_LIMIT + 1)
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
+        let shown = if sampler {
+            None
+        } else {
+            match Shown::new(cpu + dynamic_base as usize * step as usize, dynamic_base, step, SINGLES + STAGED) {
+                Ok(shown) => shown.map(std::sync::Arc::new),
+                Err(e) => {
+                    tracing::warn!(error = %e, count, "host view heap: the heap its views are copied from is not made");
+                    return None;
+                }
+            }
+        };
         let h = HostHeap {
             heap,
             pass: Default::default(),
@@ -480,6 +575,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             constants: Default::default(),
+            shown,
         };
         // A sampler heap's slots past the title's keep the plain sampler made
         // above: only the title's are made null.
@@ -495,7 +591,7 @@ impl HostHeap {
             (first..=larp_shader::emit::null_constants_slot()).for_each(|slot| h.null_constants_at(slot));
             h.null_buffers();
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
-            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
+            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts, h.shown.clone());
         }
         Some(h)
     }
@@ -1034,12 +1130,12 @@ impl HostHeap {
         let kept = if !self.sampler && sampler_in_views(view) {
             None
         } else {
-            make(view, self.cpu(index))
+            self.show(index, view, |at| make(view, at))
         };
         if kept.is_none() {
             // (The host holds a stand-in for as long as it lives: the list
             // need not.)
-            let _ = neutral_for(view, self.cpu(index));
+            self.show(index, view, |at| Some(neutral_for(view, at)));
         }
         self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
         let kept = kept.map(|k| k.0);
@@ -1049,8 +1145,55 @@ impl HostHeap {
     /// Makes slot `index` (as [`HostHeap::make_held`]) a null view of the
     /// kind `view` is.
     pub(crate) fn make_null_for(&self, index: u32, view: &View) {
-        null_for(view, self.cpu(index));
+        self.show(index, view, |at| Some(null_for(view, at)));
         self.set_shift(index, 0);
+    }
+
+    /// Makes slot `index` show `view` by `make`, where a list's own table can be copied from
+    /// it ([`Shown`]).
+    fn show<R>(
+        &self,
+        index: u32,
+        view: &View,
+        make: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<R>,
+    ) -> Option<R> {
+        match &self.shown {
+            Some(shown) => shown.make(index, view, make),
+            None => make(self.cpu(index)),
+        }
+    }
+
+    /// Where the title's view at slot `index` can be copied from, if one of the kind `view`
+    /// takes is there (unordered or not, of a buffer or a texture).
+    pub(crate) fn shown(&self, index: u32, view: &larp_shader::emit::StaticView) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let shown = self.shown.as_ref()?;
+        let n = shown.at(index)?;
+        let uav = if view.uav { SHOWS_UAV } else { 0 };
+        let buffer = if view.shape >= SHAPE_TYPED_BUFFER { SHOWS_BUFFER } else { 0 };
+        (shown.kinds[n].load(std::sync::atomic::Ordering::Acquire) == SHOWS | uav | buffer)
+            .then(|| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shown.cpu + n * shown.step })
+    }
+
+    /// Makes slot `index` (a dynamic one) the null view of what `view` declares.
+    pub(crate) fn null_static_at(&self, index: u32, view: &larp_shader::emit::StaticView) {
+        let Some(host) = host() else { return };
+        let at = self.cpu(index);
+        // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+        unsafe {
+            if view.uav {
+                let desc = null_static_uav_desc(view);
+                host.device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&desc), at);
+            } else {
+                let desc = null_static_srv_desc(view);
+                host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at);
+            }
+        }
+    }
+
+    /// The shift of the view at slot `index` ([`HostHeap::set_shift`]).
+    pub(crate) fn shift_at(&self, index: u32) -> u32 {
+        let held = self.shifts.as_ref().and_then(|s| s.1.held.get(index as usize));
+        held.map_or(0, |h| h.load(std::sync::atomic::Ordering::Relaxed).into())
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
@@ -1186,6 +1329,9 @@ impl HostHeap {
         };
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
+        if let Some(shown) = &self.shown {
+            shown.forget(index);
+        }
     }
 
     /// Makes slot `index` (a dynamic one) a constant buffer view of `len`
@@ -1217,6 +1363,9 @@ impl HostHeap {
     pub(crate) fn null_raw_at(&self, index: u32) {
         null_buffer_view(self.cpu(index));
         self.set_shift(index, 0);
+        if let Some(shown) = &self.shown {
+            shown.forget(index);
+        }
         self.keep(index, None);
     }
 
@@ -3492,6 +3641,58 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
             },
         },
     }
+}
+
+/// The DXIL shapes from which on a view is of a buffer: a typed one, then a raw one.
+const SHAPE_TYPED_BUFFER: u8 = 10;
+const SHAPE_RAW_BUFFER: u8 = 11;
+
+/// The format a null view of `view` has: of its declared component type (DXIL's: 4 signed, 5
+/// unsigned, else float).
+fn null_static_format(view: &larp_shader::emit::StaticView) -> DXGI_FORMAT {
+    match view.comp_ty {
+        4 => DXGI_FORMAT_R32_SINT,
+        5 => DXGI_FORMAT_R32_UINT,
+        _ => DXGI_FORMAT_R32_FLOAT,
+    }
+}
+
+/// The null shader resource view of what `view` declares.
+fn null_static_srv_desc(view: &larp_shader::emit::StaticView) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let format = null_static_format(view);
+    let dimension = match view.shape {
+        SHAPE_RAW_BUFFER => return null_buffer_view_desc(),
+        SHAPE_TYPED_BUFFER => return null_typed_buffer_view_desc(format),
+        1 => D3D12_SRV_DIMENSION_TEXTURE1D,
+        4 => D3D12_SRV_DIMENSION_TEXTURE3D,
+        5 => D3D12_SRV_DIMENSION_TEXTURECUBE,
+        6 => D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+        7 => D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+        9 => D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+        _ => D3D12_SRV_DIMENSION_TEXTURE2D,
+    };
+    let mut words = [0; 10];
+    words[1] = dimension.0 as u32;
+    let mut desc = null_like_desc(&words).unwrap_or_else(null_view_desc);
+    desc.Format = format;
+    desc
+}
+
+/// The null unordered access view of what `view` declares.
+fn null_static_uav_desc(view: &larp_shader::emit::StaticView) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    let format = null_static_format(view);
+    let dimension = match view.shape {
+        SHAPE_RAW_BUFFER => return null_raw_uav_desc(),
+        SHAPE_TYPED_BUFFER => return null_typed_uav_desc(format),
+        1 => D3D12_UAV_DIMENSION_TEXTURE1D,
+        4 => D3D12_UAV_DIMENSION_TEXTURE3D,
+        6 => D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+        7 => D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+        _ => D3D12_UAV_DIMENSION_TEXTURE2D,
+    };
+    let mut desc = null_uav_desc(Some(dimension.0 as u32), None);
+    desc.Format = format;
+    desc
 }
 
 /// Marks the dynamic slots `at..at + n` (from `base` on in `kept`) free

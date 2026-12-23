@@ -33,6 +33,9 @@ mod halves;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
+/// What is read of the view tables without the view heap, a child module likewise.
+#[path = "lower/direct.rs"]
+pub(super) mod direct;
 /// The banks of exchange dwords and the exchanges made together, a child module likewise.
 #[path = "exchanges.rs"]
 mod exchanges;
@@ -81,6 +84,12 @@ pub(crate) struct Lowered {
     pub cmp_samplers: u64,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
+    /// See [`super::HostShader::flat_tables`].
+    pub flat_tables: Vec<(u8, u32)>,
+    pub promo_cbvs: Vec<super::PromoCbv>,
+    pub static_views: Vec<super::StaticView>,
+    /// See [`super::HostShader::view_shifts`].
+    pub view_shifts: Vec<(u8, u32)>,
     /// See [`super::HostShader::half_views`].
     pub half_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::constant_reads`].
@@ -900,6 +909,16 @@ struct Lower<'a> {
     params: &'a HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// The constant views bound by address ([`direct::select_promo_cbvs`]), and the rows
+    /// before their constants, by register.
+    promo_plan: BTreeMap<direct::Place, super::PromoCbv>,
+    promo_deltas: HashMap<u8, V>,
+    /// The views that may go into the program's own descriptor table
+    /// ([`direct::select_static_views`]), and those that did: what of and the handle.
+    static_plan: direct::StaticPlan,
+    static_views: HashMap<direct::Place, ((u32, u32), V)>,
+    /// See [`super::HostShader::view_shifts`].
+    view_shifts: Vec<(u8, u32)>,
     /// Table places the code moves halves through
     /// ([`super::HostShader::half_views`]), as lowered so far.
     half_views: std::collections::BTreeSet<(u8, u32)>,
@@ -6040,6 +6059,9 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        let static_plan = direct::select_static_views(x, &fixed.descriptors, &fixed.scalar);
+        let promo_plan =
+            direct::select_promo_cbvs(x, &fixed.descriptors, &fixed.scalar, !static_plan.places.is_empty());
         Lower {
             s,
             x,
@@ -6062,6 +6084,11 @@ impl<'a> Lower<'a> {
             params: &fixed.params,
             user_data: None,
             user_reads: BTreeMap::new(),
+            promo_plan,
+            promo_deltas: HashMap::new(),
+            static_plan,
+            static_views: HashMap::new(),
+            view_shifts: Vec::new(),
             half_views: Default::default(),
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
@@ -6885,6 +6912,12 @@ impl<'a> Lower<'a> {
         self.s.samplers = self.samplers.len() as u32;
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+        let mut flat_tables: Vec<(u8, u32)> = self.s.flat_tables.iter().map(|t| (t.0, t.1)).collect();
+        flat_tables.sort_unstable();
+        let mut promo_cbvs: Vec<super::PromoCbv> = self.s.promo_cbvs.iter().map(|c| c.0).collect();
+        promo_cbvs.sort_unstable_by_key(|c| c.reg);
+        let mut static_views: Vec<super::StaticView> = self.s.static_views.iter().map(|v| v.0).collect();
+        static_views.sort_unstable_by_key(|v| (v.uav, v.reg));
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         if self.s.pixel {
@@ -6900,6 +6933,10 @@ impl<'a> Lower<'a> {
             cmp_samplers,
             root_srvs,
             root_uavs,
+            flat_tables,
+            promo_cbvs,
+            static_views,
+            view_shifts: std::mem::take(&mut self.view_shifts),
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
@@ -7315,22 +7352,7 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
-        // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
-        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
-            row
-        } else {
-            let zero = match self.user_zero {
-                Some(z) => z,
-                None => {
-                    self.user_zero_loading = true;
-                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
-                    self.user_zero_loading = false;
-                    self.user_zero = Some(z);
-                    z
-                }
-            };
-            self.s.m.bin(entry, Bin::Add, row, zero)
-        };
+        let row = self.past_user_zero(row);
         let r = self.s.op(
             entry,
             "cbufferLoadLegacy.i32",
@@ -7340,6 +7362,25 @@ impl<'a> Lower<'a> {
             &[h, row],
         );
         self.s.m.extract(entry, r, index % 4)
+    }
+
+    /// The constant buffer row `row` plus a dword the host sets to 0
+    /// ([`super::shader::USER_ZERO`], which says why), in the entry block.
+    fn past_user_zero(&mut self, row: V) -> V {
+        if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            return row;
+        }
+        let zero = match self.user_zero {
+            Some(z) => z,
+            None => {
+                self.user_zero_loading = true;
+                let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                self.user_zero_loading = false;
+                self.user_zero = Some(z);
+                z
+            }
+        };
+        self.s.m.bin(self.s.entry, Bin::Add, row, zero)
     }
 
     /// Whether some instruction computes with `v` (scalar or vector
@@ -12035,6 +12076,14 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
+        if let Some(from) = constant
+            && let Some(xs) = self.promoted(src, from, count)
+        {
+            for (k, x) in xs.into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
         if let Some(mut t) = self.table_constants(src)? {
@@ -12705,6 +12754,9 @@ impl<'a> Lower<'a> {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props, is_buffer.is_some());
                 if let Some(&h) = self.handles.get(&key) {
+                    return Ok(h);
+                }
+                if !sampler && let Some(h) = self.static_view(src, props) {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
@@ -13438,29 +13490,40 @@ impl<'a> Lower<'a> {
                 if let Some(&v) = self.shifts.get(&key) {
                     return Ok(Some(v));
                 }
-                let index = self.heap_index(*load, *first, false)?;
-                let v = self.listed_shift(src, index);
+                let user = self.user_shift(src);
+                // A view that may go into the program's own table is one of the host's, not
+                // bytes in the heap view.
+                let v = match user {
+                    Some(shift) if self.place(src).is_some_and(|p| self.static_plan.places.contains(&p)) => {
+                        self.note_slot(src);
+                        shift
+                    }
+                    _ => {
+                        let index = self.heap_index(*load, *first, false)?;
+                        self.listed_shift(src, index, user)
+                    }
+                };
                 self.shifts.insert(key, v);
                 return Ok(Some(v));
             }
             Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
             Source::LanePhi { .. } => self.lane_heap_index(src, false)?,
         };
-        Ok(Some(self.listed_shift(src, index)))
+        Ok(Some(self.listed_shift(src, index, None)))
     }
 
     /// [`Self::view_shift`] of `index`, the word of `src`: of a view read
     /// through a table's list, the offset of its bytes in the heap view
     /// where the word names them there ([`Self::in_heap`],
     /// [`Self::heap_bytes`]), as the raw handle of [`Self::listed`] is then
-    /// the heap view's.
-    fn listed_shift(&mut self, src: &Source, index: V) -> V {
+    /// the heap view's. `known`: the shift of the view itself ([`Self::user_shift`]).
+    fn listed_shift(&mut self, src: &Source, index: V, known: Option<V>) -> V {
         if !self.through_tables(src, false) {
             return self.shift_at(index);
         }
         let (in_heap, _, _) = self.in_heap(index);
         let offset = self.heap_bytes(index);
-        let shift = self.shift_at(index);
+        let shift = known.unwrap_or_else(|| self.shift_at(index));
         self.s.m.select(self.cur, in_heap, offset, shift)
     }
 
@@ -13629,25 +13692,30 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
-        // A table's view at a fixed entry: its list word at the list's byte,
-        // made once ([`Self::list_base`]), plus 4 per entry.
+        // A table's view at a fixed entry: its list word from the list as a constant buffer
+        // ([`Self::flat_word`]), else at the list's byte, made once ([`Self::list_base`]),
+        // plus 4 per entry.
         if root == RootType::Table
             && !sampler
             && a.dynamic.is_none()
             && let Some(total) = a.offset.checked_add(4 * u32::from(first))
             && total & 31 == 0
             && total <= 1 << 24
-            && let Some(base) = self.list_base(a.param)
         {
-            let c = self.cur;
-            let byte = match total >> 3 {
-                0 => base,
-                k => {
-                    let k = self.s.m.i32(k);
-                    self.s.m.bin(c, Bin::Add, base, k)
-                }
-            };
-            return Ok(self.list_word(byte));
+            if let Some(word) = self.flat_word(self.x.native.layout[a.param].slot, total / 32) {
+                return Ok(word);
+            }
+            if let Some(base) = self.list_base(a.param) {
+                let c = self.cur;
+                let byte = match total >> 3 {
+                    0 => base,
+                    k => {
+                        let k = self.s.m.i32(k);
+                        self.s.m.bin(c, Bin::Add, base, k)
+                    }
+                };
+                return Ok(self.list_word(byte));
+            }
         }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem {
