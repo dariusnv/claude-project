@@ -230,8 +230,11 @@ fn float_op(code: u64, a: &[u64]) -> f32 {
         (6, [x]) => x.abs(),
         (7, [x]) if x.is_nan() => 0.0,
         (7, [x]) => x.clamp(0.0, 1.0),
+        (24, [x]) => x.sqrt(),
+        (25, [x]) => 1.0 / x.sqrt(),
         (35, [x, y]) => x.max(*y),
         (36, [x, y]) => x.min(*y),
+        (46, [x, y, z]) if *z == 0.0 => x.mul_add(*y, *z),
         (46, [x, y, z]) => x * y + z,
         _ => panic!("a float operation the interpreter does not run"),
     }
@@ -774,4 +777,155 @@ fn a_read_leaves_a_loop_only_where_nothing_in_it_can_change_the_buffer() {
     assert_eq!(reads_left_in_the_loop(11, false), 0);
     assert_eq!(reads_left_in_the_loop(11, true), 1);
     assert_eq!(reads_left_in_the_loop(11 | 0x1000, false), 1);
+}
+
+/// Statements over a few float registers, legacy multiplies most of all, with branches, a loop
+/// a compare of floats leaves, and stores between them.
+fn legacy_program(seed: u64) -> Module {
+    struct Prog {
+        s: Floats,
+        rng: u64,
+        regs: Vec<V>,
+    }
+    impl Prog {
+        fn next(&mut self, n: u64) -> u64 {
+            self.rng ^= self.rng << 13;
+            self.rng ^= self.rng >> 7;
+            self.rng ^= self.rng << 17;
+            (self.rng >> 11) % n
+        }
+        fn reg(&mut self) -> V {
+            let n = self.next(self.regs.len() as u64) as usize;
+            self.regs[n]
+        }
+        fn block(&mut self, len: u64) {
+            for _ in 0..len {
+                let (x, y) = (self.reg(), self.reg());
+                let to = self.next(self.regs.len() as u64) as usize;
+                let b = self.s.b;
+                self.regs[to] = match self.next(12) {
+                    0..=4 => self.s.legacy_mul(x, y),
+                    5 | 6 => self.s.m.bin(b, Bin::Add, x, y),
+                    7 => self.s.op("dx.op.binary.f32", 35, &[x, y]),
+                    8 => self.s.saturate(x),
+                    9 => self.s.op("dx.op.unary.f32", 25, &[x]),
+                    10 => {
+                        let c = self.s.m.cmp(b, pred::OLT, x, y);
+                        self.s.m.select(b, c, y, x)
+                    }
+                    _ => {
+                        let k = self.s.m.f32((-2.5f32).to_bits());
+                        self.s.m.bin(b, Bin::SDiv, k, x)
+                    }
+                };
+            }
+        }
+        fn join(&mut self, at: usize, ways: &[(usize, Vec<V>)]) {
+            let f32t = self.s.m.float();
+            for r in 0..self.regs.len() {
+                let p = self.s.m.phi(at, f32t);
+                let V::Inst(i) = p else { unreachable!() };
+                self.s.m.insts[i as usize].op = Op::Phi(ways.iter().map(|w| (w.1[r], w.0)).collect());
+                self.regs[r] = p;
+            }
+        }
+    }
+    let mut s = Floats::new();
+    let regs = (0..5).map(|k| s.input(k)).collect();
+    let mut p = Prog { s, rng: seed * 0x9E37_79B9_7F4A_7C15 | 1, regs };
+    p.block(4);
+    for part in 0..3 {
+        let (x, y) = (p.reg(), p.reg());
+        let before = p.s.b;
+        let c = p.s.m.cmp(before, pred::OGT, x, y);
+        if p.next(3) > 0 {
+            let (then, after) = (p.s.m.new_block(), p.s.m.new_block());
+            p.s.m.terminate(before, Term::CondBr(c, then, after));
+            let kept = p.regs.clone();
+            p.s.b = then;
+            p.block(6);
+            p.s.m.terminate(then, Term::Br(after));
+            let made = p.regs.clone();
+            p.s.b = after;
+            p.join(after, &[(before, kept), (then, made)]);
+        } else {
+            // At most three turns, fewer where the compare says so.
+            let (head, after) = (p.s.m.new_block(), p.s.m.new_block());
+            p.s.m.terminate(before, Term::Br(head));
+            let i32t = p.s.m.int(32);
+            let kept = p.regs.clone();
+            let turn = p.s.m.phi(head, i32t);
+            p.join(head, &[(before, kept.clone()), (head, kept.clone())]);
+            let joins = p.regs.clone();
+            p.s.b = head;
+            p.block(5);
+            let (one, three) = (p.s.m.i32(1), p.s.m.i32(3));
+            let next = p.s.m.bin(head, Bin::Add, turn, one);
+            let first = p.s.m.i32(0);
+            let V::Inst(t) = turn else { unreachable!() };
+            p.s.m.insts[t as usize].op = Op::Phi(vec![(first, before), (next, head)]);
+            for (r, j) in joins.iter().enumerate() {
+                let V::Inst(j) = *j else { unreachable!() };
+                p.s.m.insts[j as usize].op = Op::Phi(vec![(kept[r], before), (p.regs[r], head)]);
+            }
+            let (x, y) = (p.reg(), p.reg());
+            let more = p.s.m.cmp(head, pred::OLT, x, y);
+            let left = p.s.m.cmp(head, pred::IULT, next, three);
+            let more = p.s.m.bin(head, Bin::And, more, left);
+            p.s.m.terminate(head, Term::CondBr(more, head, after));
+            p.s.b = after;
+        }
+        if part == 1 {
+            // A store the second run may have to do in the first's place.
+            let (i32t, f32t, void) = (p.s.m.int(32), p.s.m.float(), p.s.m.void());
+            let ty = p.s.m.func_ty(void, vec![i32t, i32t, i32t, i32t, f32t]);
+            p.s.m.ptr(ty);
+            let f = p.s.m.function("dx.op.rawBufferStore.f32", ty, Some(Attr::NoUnwind), false);
+            let v = p.reg();
+            let (code, slot, zero) = (p.s.m.i32(140), p.s.m.i32(9), p.s.m.i32(0));
+            let b = p.s.b;
+            p.s.m.call(b, f, vec![code, slot, zero, zero, v]);
+        }
+        p.block(5);
+    }
+    for r in 0..5 {
+        let v = p.regs[r];
+        p.s.store(r as u32, v);
+    }
+    p.s.done()
+}
+
+#[test]
+fn a_program_run_again_on_a_nan_stores_what_the_guarded_one_does() {
+    const AWKWARD: [f32; 10] = [0.0, -0.0, 1.0, -5.0, 0.1, 1e30, -3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    // The last store of each output; one NaN is as good as another.
+    let stored = |m: &Module, inputs: &[u32]| {
+        let mut last = std::collections::BTreeMap::new();
+        for (name, a) in run(m, inputs) {
+            assert_ne!(name, "still running");
+            if a.len() == 5 {
+                last.insert(a[1], if f32::from_bits(a[4] as u32).is_nan() { 0x7FC0_0000 } else { a[4] });
+            }
+        }
+        last
+    };
+    let (mut changed, mut again) = (0, 0);
+    for seed in 1..=600u64 {
+        let plain = legacy_program(seed);
+        let mut m = legacy_program(seed);
+        m.redo_on_nan(0);
+        m.drop_dead();
+        changed += u32::from(m.blocks.len() > plain.blocks.len());
+        for k in 0..40u64 {
+            let inputs: Vec<u32> = (0..5u64)
+                .map(|n| AWKWARD[((seed * 7 + k * 31 + n * (k + 3)) * 0x9E37 >> 5) as usize % 10].to_bits())
+                .collect();
+            let (want, got) = (stored(&plain, &inputs), stored(&m, &inputs));
+            assert_eq!(got, want, "seed {seed}, inputs {inputs:x?}");
+            again += u32::from(run(&m, &inputs).len() > run(&plain, &inputs).len());
+        }
+        m.write();
+    }
+    println!("{changed} programs changed, {again} of {} runs ran again", 600 * 40);
+    assert!(changed > 300 && again > 1000);
 }

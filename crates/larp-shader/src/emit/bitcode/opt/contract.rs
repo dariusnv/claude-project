@@ -17,6 +17,8 @@ struct Product {
     x: V,
     y: V,
     zero_test: Option<V>,
+    /// `FMad(x, y, +0.0)`: `+0` where a factor is zero ([`super::redo`]).
+    plus_zero: bool,
 }
 
 impl Module {
@@ -33,7 +35,10 @@ impl Module {
                 work.push(i);
             }
         };
-        let insts = || self.blocks.iter().flat_map(|b| &b.body).map(|&i| &self.insts[i as usize].op);
+        let own_test = |i: u32| self.redo_tests.contains(&i);
+        let insts = || {
+            self.blocks.iter().flat_map(|b| &b.body).filter(|&&i| !own_test(i)).map(|&i| &self.insts[i as usize].op)
+        };
         for op in insts() {
             match op {
                 Op::Cmp(pred::ORD | pred::UNO, a, b) => {
@@ -104,12 +109,19 @@ impl Module {
             return None;
         }
         match self.insts[i as usize].op {
-            Op::Bin(Bin::Mul, x, y) => Some(Product { x, y, zero_test: None }),
+            Op::Bin(Bin::Mul, x, y) => Some(Product { x, y, zero_test: None, plus_zero: false }),
+            Op::Call(f, ref args)
+                if self.funcs[f as usize].name == "dx.op.tertiary.f32"
+                    && self.int_k(args[0]).is_some_and(|(_, k)| k == 46)
+                    && self.is_pos_zero_f32_const(args[3]) =>
+            {
+                Some(Product { x: args[1], y: args[2], zero_test: None, plus_zero: true })
+            }
             Op::Select(c, t, f) => {
                 let _ = self.match_legacy_mul_select(c, t, f)?;
                 let V::Inst(m) = f else { return None };
                 let Op::Bin(Bin::Mul, x, y) = self.insts[m as usize].op else { return None };
-                own(m).then_some(Product { x, y, zero_test: Some(c) })
+                own(m).then_some(Product { x, y, zero_test: Some(c), plus_zero: false })
             }
             _ => None,
         }
@@ -169,13 +181,13 @@ impl Module {
                     }
                     _ => None,
                 };
-                let Some((Product { mut x, mut y, zero_test }, c, negated)) = sum else {
+                let Some((Product { mut x, mut y, zero_test, plus_zero: signed }, c, negated)) = sum else {
                     body.push(i);
                     continue;
                 };
                 let same = self.factors(c).is_some_and(|(p, q)| (p, q) == (x, y) || (q, p) == (x, y));
                 let plus_zero = self.float_k(c) == Some(0.0);
-                let guard_ok = zero_test.is_none() || !seen[i as usize] || !self.maybe_neg_zero(c, 6);
+                let guard_ok = zero_test.is_none() && !signed || !seen[i as usize] || !self.maybe_neg_zero(c, 6);
                 if same || plus_zero || !guard_ok {
                     body.push(i);
                     continue;

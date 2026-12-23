@@ -947,6 +947,9 @@ impl Shader {
                 self.lds_dwords = 0;
             }
             let used = self.m.usage();
+            if used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
+            }
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),

@@ -326,6 +326,8 @@ pub(crate) struct Module {
     /// The thread group's size, if the program has one (`opt::ranges` bounds the thread's
     /// index in the group by it).
     pub(crate) threads: Option<[u32; 3]>,
+    /// The NaN tests `opt::redo` made: they ask nothing of how a value is rounded.
+    redo_tests: std::collections::HashSet<u32>,
     /// Pixel blocks the lowering proved to run for whole quads (`opt::fold_quad_derivatives`).
     whole_quad: std::collections::HashSet<usize>,
 }
@@ -1274,7 +1276,7 @@ impl Module {
     /// two counts run (none for a culled meshlet): the lanes past both write nothing that counts.
     ///
     /// Refused, leaving the module as it was: LDS, memory writes, barriers, discards, quad
-    /// and wave operations but `waveReadLaneFirst`, `threadId`, `threadIdInGroup` but its x,
+    /// and wave operations but `waveReadLaneFirst` and `waveAnyTrue`, `threadId`, `threadIdInGroup` but its x,
     /// outputs written before the counts, counts or branches before them that depend on the
     /// lane, a count call not made exactly once, and `waveReadLaneFirst` beside two returns
     /// that lanes of one pass may reach apart (a lane that returns goes on to its next pass,
@@ -1310,7 +1312,7 @@ impl Module {
                             || ["barrier", "discard", "bufferStore", "rawBufferStore", "textureStore", "atomic", "quad"]
                                 .iter()
                                 .any(|p| short.starts_with(p))
-                            || short.starts_with("wave") && code != Some(118)
+                            || short.starts_with("wave") && !matches!(code, Some(113 | 118))
                             || code == Some(93)
                         {
                             return false;
