@@ -236,7 +236,8 @@ Nearby look_nearby(uint2 pix, float4 screenParams, float3 pos, float3 N, float l
         float near = (1.15f - r) * nd * nd;
         o.fresh += near * diffq * exposure;
         o.freshWeight += near;
-        if (!history) continue;
+        // Once something in front moves, the history sums are not used (`still`).
+        if (!history | moves) continue;
         float2 prevq = mad(mvScale, mvq, uvq);
         if (any(prevq <= 0.0f) | any(prevq >= 1.0f)) continue;
         int3 pq = int3(min(int2(prevq * screenParams.xy), last), 0);
