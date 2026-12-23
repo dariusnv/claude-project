@@ -1271,7 +1271,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
-    let reset = read::<u8>(desc, 0x198) != 0 || ctx.restart.load(Relaxed) && ctx.restart.swap(false, Relaxed);
+    let reset = ctx.restart.load(Relaxed) && ctx.restart.swap(false, Relaxed) || read::<u8>(desc, 0x198) != 0;
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     if reset {
         crate::rr::cut(depth as usize, render);
