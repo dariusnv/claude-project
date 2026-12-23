@@ -15637,7 +15637,10 @@ impl<'a> Lower<'a> {
                 // v_mbcnt_lo(-1, 0))` is the lane, below 64.
                 if self.s.m.int_value(a).is_some_and(|k| k as u32 == u32::MAX) {
                     let k32 = k(self, 32);
-                    let lane_max = self.s.m.known_u32_max(lane, 4);
+                    // (Lane pairs: the lane is one of the lower half until `pair_lanes` gives each
+                    // thread `n + 32` as well, so it is bounded as a console lane here. Taken as below
+                    // 32, the upper half's low count was the lane itself and its number 2n + 32.)
+                    let lane_max = if LANE_PAIRS.get() { 63 } else { self.s.m.known_u32_max(lane, 4) };
                     let lane_lt_64 = lane_max < 64 || self.s.wave_size.is_some_and(|w| w <= 64);
                     if name == "v_mbcnt_lo_u32_b32" {
                         let n = if lane_max <= 32 {
