@@ -6,7 +6,7 @@
 - **Rumble** works on XInput pads. larp stops the motors when the game exits, and when you press Ctrl+C in or close the console window.
 - **While no pad is connected**, the game is shown a pad at rest.
 - **At the first start**, the game gets no input until pipeline compilation is done (the count across the top of the picture).
-- **There are no keyboard or mouse controls for the game.** larp maps no keys or mouse buttons to the pad. The keyboard is for the settings menu (below), the performance panel (F9), the profiler's range capture (F8, only while the GPU profiler reads the card's counters), the F1-F5 keys (god mode, ignored, repair, wanted level, teleport) and a mod's own menu key, such as Kerosene's F4. larp reads keys only while its window is in the foreground.
+- **There are no keyboard or mouse controls for the game.** larp maps no keys or mouse buttons to the pad. The keyboard is for the settings menu (below), the performance panel (F9), screenshots (F11), the profiler's range capture (F8, only while the GPU profiler reads the card's counters), the F1-F5 keys (god mode, ignored, repair, wanted level, teleport) and a mod's own menu key, such as Kerosene's F4. larp reads keys only while its window is in the foreground.
 
 ## 2. The settings menu (F10)
 

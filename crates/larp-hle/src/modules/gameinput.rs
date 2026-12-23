@@ -576,6 +576,8 @@ impl Hub {
         crate::cheats::keys(cheat_keys);
         // F8, read only while the profiler's sampler runs.
         larp_gpu::gpuprof::capture_key(|| host::held(0x77));
+        // F11: a screenshot.
+        larp_gpu::shot::key(host::held(0x7A));
         // The title gets pads at rest and no keys while the settings menu
         // or the pipeline progress screen has the input.
         let blocked = menu_input(&pads, f9, key_held) || larp_gpu::pipeline::holding_input();

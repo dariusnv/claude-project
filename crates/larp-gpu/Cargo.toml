@@ -15,6 +15,7 @@ inspect = []
 blake3.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
+zlib-rs.workspace = true
 larp-formats.workspace = true
 larp-pipeline.workspace = true
 larp-shader.workspace = true

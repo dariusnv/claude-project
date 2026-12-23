@@ -9,7 +9,7 @@ This is a cut-down fork of larp, a translation layer that runs the Xbox Series X
 - **Windows 11** (x64) with an **NVIDIA RTX** graphics card.
 - **The game's Xbox Series executable.** At start larp prints `build Xbox Series master (<hash>)`. Any other executable prints `build unknown` and is not supported.
 - **Series X profile.** The game sees an Xbox Series X.
-- **An Xbox controller over XInput**, with rumble, the trigger motors included over USB (over Bluetooth Windows drives only the two grip motors). There are no keyboard or mouse controls for the game. The keyboard is only for the F10 settings menu, the F9 performance panel, the F1-F5 keys and the mod menu key (F4 in Kerosene).
+- **An Xbox controller over XInput**, with rumble, the trigger motors included over USB (over Bluetooth Windows drives only the two grip motors). There are no keyboard or mouse controls for the game. The keyboard is only for the F10 settings menu, the F9 performance panel, F11 for a screenshot, the F1-F5 keys and the mod menu key (F4 in Kerosene).
 - **DLSS** in place of the game's own upscaler. The settings menu offers its modes, and `native` is DLAA. The menu also has NVIDIA Reflex, DLSS frame generation (2x to 4x, off unless asked for), a frame-rate cap (30, 40, 60 or 90) and the output resolution.
 - **A borderless window** that covers the monitor it opens on.
 - **Mods** from `mods\`, such as Kerosene.
@@ -87,6 +87,8 @@ More detail: [setup](setup-and-quickstart.md), [the launchers](launchers/README.
 Press **F10**, or **View + Menu** together on the controller, to open the menu over the game. Up and Down (or the d-pad) move through the options. Left and Right pick a value, Enter (or A) applies everything you picked, and Esc (or B) closes the menu. Values you picked but did not apply are dropped when the menu closes.
 
 The menu lists the options of `settings.ini`. First come those whose effect is known: resolution, frame-rate cap, upscaler, DLSS mode, NVIDIA Reflex, DLSS frame generation, the game's render scale, anti-aliasing, motion blur, the vignette, the depth of field, the aim vignette, the heat haze, the film grain, the lens flare, the weather fix, the rain fix, the intro skip, gamma, sync interval, and crowd and traffic density. After them come about 80 of the game's own graphics settings, marked *untested* because their effect on a PC is not known. `default` keeps the game's own value, or larp's own default for the upscaler (DLSS), DLSS mode (performance), Reflex (off), frame generation (off), motion blur (off), the vignette (off), the depth of field (off), the aim vignette (off), the heat haze (on), the film grain (on), the lens flare (on), the weather fix (on), the rain fix (on), the intro skip (on) and some of the game's graphics settings (the PS5 Pro's shadow, ray tracing and lighting levels among them). The menu says whether each change applied at once or waits for the next start. See [the settings menu](controls-and-input.md#2-the-settings-menu-f10) for the full list.
+
+Press **F11** for a screenshot: a PNG in `screenshots\` beside `bin\`, without the panels, with the HDR picture mapped so it looks right on an ordinary screen.
 
 Press **F9** for the performance panel: frame rate and lows, CPU and GPU time per frame and which one limits the frame rate, render and output size with the DLSS mode, the card's memory, and a graph of the last 120 frames. It takes no input and can be shown with the menu. See [the performance panel](controls-and-input.md#3-the-performance-panel-f9).
 

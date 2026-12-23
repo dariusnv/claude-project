@@ -35,6 +35,30 @@ pub(crate) fn pq_word(rgb: [u8; 3]) -> u32 {
     r | g << 10 | b << 20 | 3 << 30
 }
 
+/// The light of a PQ value, in nits.
+pub(crate) fn pq_nits(value: f32) -> f32 {
+    let p = value.powf(1.0 / 78.84375);
+    10000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.15930176)
+}
+
+/// A BT.2020 colour in nits as an 8-bit display colour (gamma 2.2, BT.709). Up to 0.6 of
+/// [`WHITE`] it is as bright as it was beside the interface's white; from there the brightest
+/// channel bends over to reach full at [`PEAK`], the hue kept.
+pub(crate) fn to_sdr(nits: [f32; 3]) -> [u8; 3] {
+    const KNEE: f32 = 0.6;
+    const TOP: f32 = (PEAK / WHITE - KNEE) / (1.0 - KNEE);
+    let rows = [[1.660491, -0.5876411, -0.0728499], [-0.1245505, 1.1328999, -0.0083494], [-0.0181508, -0.1005789, 1.1187297]];
+    let colour = rows.map(|r: [f32; 3]| ((r[0] * nits[0] + r[1] * nits[1] + r[2] * nits[2]) / WHITE).max(0.0));
+    let most = colour[0].max(colour[1]).max(colour[2]);
+    let scale = if most > KNEE {
+        let over = (most - KNEE) / (1.0 - KNEE);
+        (KNEE + (1.0 - KNEE) * over * (1.0 + over / (TOP * TOP)) / (1.0 + over)) / most
+    } else {
+        1.0
+    };
+    colour.map(|c| ((c * scale).min(1.0).powf(1.0 / 2.2) * 255.0).round() as u8)
+}
+
 /// Eight rows at b13 space50, in RenoDXConfig order (shaders/hdr/join.hlsl).
 pub(crate) fn constants() -> [u32; larp_shader::emit::LAYER_CONSTANTS_BYTES as usize / 4] {
     let mut values = [

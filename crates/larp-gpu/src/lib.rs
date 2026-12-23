@@ -95,6 +95,7 @@ pub mod shader_cache;
 pub mod shader_replace;
 mod memory;
 mod shadow;
+pub mod shot;
 pub mod sharpen;
 mod safecopy;
 mod staging;

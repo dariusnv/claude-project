@@ -11034,6 +11034,7 @@ impl Host {
             // Sent ahead ([`Host::execute_late`]): a list of its own, one whose last
             // flight has finished or a new one.
             let finished = FINISHED.load(Ordering::Acquire);
+            crate::shot::land(finished);
             let slot = p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                 let list = self.new_list().ok()?;
                 list.close();
@@ -11086,6 +11087,13 @@ impl Host {
                     }
                 }
             }
+            // The picture for a file, before the panels are over it (F11).
+            let shot = if slot.is_some() && crate::shot::asked() {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                crate::shot::copy(self, list, &back, format, width, height)
+            } else {
+                None
+            };
             // The performance panel, drawn over the frame (F9).
             if crate::hud::shown() {
                 if state != D3D12_RESOURCE_STATE_RENDER_TARGET {
@@ -11116,6 +11124,9 @@ impl Host {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
                         .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize));
                     p.ahead[i].1 = self.execute_own(copy, textures);
+                    if let Some(shot) = shot {
+                        crate::shot::sent(shot, p.ahead[i].1);
+                    }
                 }
                 None => self.execute(&[copy]),
             }
