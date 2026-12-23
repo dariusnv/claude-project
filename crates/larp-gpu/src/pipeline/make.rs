@@ -974,7 +974,11 @@ fn listed() {
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
-        super::manifest::load();
+        if super::manifest::load() && warm_start() {
+            for i in WORKERS..16 {
+                spawn_worker(i);
+            }
+        }
         let with_variant = super::created::quads();
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
@@ -1439,7 +1443,7 @@ const URGENT_RESERVE: usize = 2;
 
 /// Whether worker `worker` takes only pipelines a draw asked for.
 fn reserved(worker: usize) -> bool {
-    worker >= WORKERS - URGENT_RESERVE && PHASES_DONE.load(Ordering::Relaxed)
+    (WORKERS - URGENT_RESERVE..WORKERS).contains(&worker) && PHASES_DONE.load(Ordering::Relaxed)
 }
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
@@ -1483,11 +1487,17 @@ fn publish_phase_flag<Q>(queue: &Mutex<Q>, available: &Condvar, flag: &AtomicBoo
 }
 
 /// The next pipeline for worker `worker` to make, waited for.
-fn next(worker: usize) -> Arc<Pending> {
+fn next(worker: usize) -> Option<Arc<Pending>> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
+        if worker >= WORKERS && !warm_start() {
+            queue.done(worker);
+            // Pass on the wake if a cold compile made us leave.
+            AVAILABLE.notify_one();
+            return None;
+        }
         if let Some(p) = queue.pop(worker) {
-            return p;
+            return Some(p);
         }
         queue = if reserved(worker) {
             // A wake for a queued pipeline, which it does not take, goes on
@@ -1504,56 +1514,59 @@ fn next(worker: usize) -> Arc<Pending> {
 /// threads.
 const WORKERS: usize = 12;
 
+/// A matching manifest mostly needs blob loads. Leave the last four
+/// logical processors to the title again once the hold ends or more
+/// than eight pipelines had to be compiled without their blobs.
+fn warm_start() -> bool {
+    holding_input() && !PHASES_DONE.load(Ordering::Relaxed) && super::blobs::MADE.load(Ordering::Relaxed) <= 8
+}
+
 /// Starts the workers ([`WORKERS`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
-    *RUNNING.get_or_init(|| {
-        let mut running = false;
-        for i in 0..WORKERS {
-            let builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
-            let spawned = builder.spawn(move || {
-                    register_worker(i);
-                    super::firstbind::own_thread();
-                    // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
-                    // worker past them has its own, which no waiter raises by.
-                    let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
-                    let (lock, mark) = match (PRIORITY_LOCKS.get(i), BOOSTED.get(i)) {
-                        (Some(lock), Some(mark)) => (lock, mark),
-                        _ => (&spare.0, &spare.1),
-                    };
-                    let mut raised: Option<bool> = None;
-                    loop {
-                        let p = next(i);
-                        // title thread may be waiting for it since it was
-                        // queued, and found no maker to raise then
-                        // ([`until_made`] raises at each wake, and the next
-                        // wake may be this pipeline made). Raised from the
-                        // start, and set back after it ([`after_made`]).
-                        boost_on_pop(lock, mark, &p, || set_own_thread_priority(true));
-                        // Below the title's own threads (loading, recording);
-                        // not over a raise a waiter made meanwhile
-                        // ([`set_own_priority`]).
-                        raised = set_own_priority(lock, mark, raised, false, |normal| {
-                            set_own_thread_priority(normal);
-                        });
-                        {
-                            // Cleared however `make` ends: no stale maker
-                            // for a waiter to raise.
-                            let _making = Making::new(&p.maker, worker_id(i));
-                            p.make();
-                        }
-                        // Raised by a waiter: only the worker sets itself
-                        // back, at its next pipeline ([`after_made`]).
-                        raised = after_made(lock, mark, raised);
-                        finished();
-                    }
-                });
-            if spawned.is_ok() {
-                running = true;
+    *RUNNING.get_or_init(|| (0..WORKERS).filter(|&i| spawn_worker(i)).count() != 0)
+}
+
+fn spawn_worker(i: usize) -> bool {
+    std::thread::Builder::new().name(format!("larp-pipelines-{i}")).spawn(move || {
+        register_worker(i);
+        super::firstbind::own_thread();
+        // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
+        // worker past them has its own, which no waiter raises by.
+        let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
+        let (lock, mark) = match (PRIORITY_LOCKS.get(i), BOOSTED.get(i)) {
+            (Some(lock), Some(mark)) => (lock, mark),
+            _ => (&spare.0, &spare.1),
+        };
+        let mut raised = if i >= WORKERS {
+            set_own_thread_priority(false);
+            Some(false)
+        } else { None };
+        while let Some(p) = next(i) {
+            // A title thread may be waiting for it since it was
+            // queued, and found no maker to raise then
+            // ([`until_made`] raises at each wake, and the next
+            // wake may be this pipeline made). Raised from the
+            // start, and set back after it ([`after_made`]).
+            boost_on_pop(lock, mark, &p, || set_own_thread_priority(true));
+            // Below the title's own threads (loading, recording);
+            // not over a raise a waiter made meanwhile
+            // ([`set_own_priority`]).
+            raised = set_own_priority(lock, mark, raised, false, |normal| {
+                set_own_thread_priority(normal);
+            });
+            {
+                // Cleared however `make` ends: no stale maker
+                // for a waiter to raise.
+                let _making = Making::new(&p.maker, worker_id(i));
+                p.make();
             }
+            // Raised by a waiter: only the worker sets itself
+            // back, at its next pipeline ([`after_made`]).
+            raised = after_made(lock, mark, raised);
+            finished();
         }
-        running
-    })
+    }).is_ok()
 }
 
 /// Workers a waiting thread can raise ([`boost_maker`]); any past these

@@ -63,18 +63,15 @@ fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
 
 /// Reads the manifest of this build (`make::listed`, before the listed
 /// pipelines are queued; until then every pipeline is made as without one).
-/// Hashes the executable, on the calling thread.
-pub(crate) fn load() {
-    if MANIFEST.get().is_some() {
-        return;
-    }
-    let Some(dir) = super::blobs::entries_dir() else {
-        return;
-    };
-    let Some(identity) = identity_now(dir) else { return };
+/// Hashes the executable on the calling thread. Returns true when it
+/// installed a nonempty manifest from this build.
+pub(crate) fn load() -> bool {
+    let Some(dir) = super::blobs::entries_dir() else { return false };
+    let Some(identity) = identity_now(dir) else { return false };
     let path = dir.join(FILE);
     let entries = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes, &identity)).unwrap_or_default();
-    let _ = MANIFEST.set(Loaded { path, identity, state: Mutex::new(State { entries, dirty: false }) });
+    let warm = !entries.is_empty();
+    MANIFEST.set(Loaded { path, identity, state: Mutex::new(State { entries, dirty: false }) }).is_ok() && warm
 }
 
 /// The blob's name the manifest has for the title pipeline with `key`.
