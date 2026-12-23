@@ -1100,6 +1100,9 @@ impl Shader {
                 self.lds_dwords = 0;
             }
             // After every pass that would make selects of the branches again.
+            if self.threads.is_some() && self.mesh.is_none() {
+                self.m.guard_joined_work();
+            }
             if self.threads.is_some() && self.mesh.is_none() && super::tmp_off() & 4 == 0 && self.m.guard_select_work() != 0 {
                 self.flags |= flags::WAVE_OPS;
             }

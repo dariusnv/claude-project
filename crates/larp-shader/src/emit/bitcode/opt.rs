@@ -99,6 +99,7 @@ mod bitcode_passes;
 mod bounded_loops;
 mod contract;
 mod guarded;
+mod guarded_joins;
 mod flm_bounds;
 mod flow;
 mod guarded_facts;
