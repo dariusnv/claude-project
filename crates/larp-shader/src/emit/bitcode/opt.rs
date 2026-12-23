@@ -102,6 +102,7 @@ mod guarded;
 mod flm_bounds;
 mod flow;
 mod guarded_facts;
+mod ladder;
 mod lanes;
 mod mesh_counts;
 mod finite;
@@ -696,6 +697,12 @@ impl Module {
             // Compares and clamps the values' ranges decide ([`ranges`]).
             if self.fold_ranges() {
                 self.rounds(passes);
+            }
+            // Ladders of tests that pick a constant ([`ladder`]).
+            self.drop_dead_insts();
+            if self.ladders() {
+                self.rounds(passes);
+                self.drop_dead_insts();
             }
         }
         // Waterfall loops, one pass each ([`waterfall`]); the rounds take what is left of them.
