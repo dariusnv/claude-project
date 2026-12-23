@@ -44,7 +44,7 @@ impl Module {
         let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
         let (at, room) = self.umin_args(*f, args)?;
         // (A constant one, for a shift of a few bytes, is past every host view too.)
-        let far = |v: V| self.int_k(v).is_some_and(|(_, k)| k as u32 >= RAW_MOST - 128);
+        let far = |v: V| self.int_k(v).is_some_and(|(_, k)| k as u32 >= crate::emit::shader::RAW_MOST - 128);
         if !far(room) && !bin(room, Bin::Sub).is_some_and(|(most, less)| less == shift && far(most)) {
             return None;
         }

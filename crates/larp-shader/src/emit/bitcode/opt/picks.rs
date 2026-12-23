@@ -55,7 +55,7 @@ impl Module {
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut again = false;
         for &i in &order {
-            if let Some((c, holds)) = self.told(V::Inst(i), &[]) {
+            if let Some((c, holds)) = self.told_pick(V::Inst(i), &[]) {
                 if holds {
                     repl[i as usize] = Some(c);
                     again = true;
@@ -77,7 +77,7 @@ impl Module {
         let Op::Select(mut c, mut t, mut f) = self.insts[i as usize].op else { return false };
         let mut any = false;
         if !known.is_empty()
-            && let Some((c2, holds)) = self.told(c, known)
+            && let Some((c2, holds)) = self.told_pick(c, known)
         {
             c = c2;
             if !holds {
@@ -102,7 +102,7 @@ impl Module {
 
     /// Where `v` compares a number picked by selects with a constant, and `known` holds: the
     /// condition that decides it, and whether `v` is it (or its opposite).
-    fn told(&self, v: V, known: &[(V, bool)]) -> Option<(V, bool)> {
+    fn told_pick(&self, v: V, known: &[(V, bool)]) -> Option<(V, bool)> {
         let V::Inst(i) = v else { return None };
         let Op::Cmp(p @ (pred::EQ | pred::NE), a, b) = self.insts[i as usize].op else { return None };
         let (mut n, k) = match (self.int_k(a), self.int_k(b)) {
