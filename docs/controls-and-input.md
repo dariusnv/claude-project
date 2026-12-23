@@ -43,11 +43,11 @@ The menu shows the options of `settings.ini` in two groups. The header shows the
 | DLSS frame generation (`frame_generation`) | off, 2x, 3x, 4x; default `off` (frames generated between the game's own; needs DLSS as the upscaler and `nvngx_dlssg.dll` beside `larp.exe` or in the DLSS folder; never more frames than the screen's refresh rate takes, so with a 90 cap 2x needs a 180 Hz screen) | at once |
 | Render scale, the game's own (`scaling_mode`) | 1/1 to 29/30 | at once; not used while DLSS upscales |
 | Temporal anti-aliasing (`taa`) | 0, 1, 2 | at once; leave at `default` with DLSS |
-| Motion blur (`motion_blur`), its limit and scale | off/on; 4 to 32; 0.25 to 2 | at once |
-| Vignette (`vignette`) | off, on; default `on` (the game's darkening toward the screen's edges; off skips it) | next start |
-| Depth of field (`depth_of_field`) | off, on; default `on` (the game's blur of what is out of focus; off keeps everything in focus) | next start |
+| Motion blur (`motion_blur`), its limit and scale | off/on, default `off`; 4 to 32; 0.25 to 2 | at once |
+| Vignette (`vignette`) | off, on; default `off` (the game's darkening toward the screen's edges; off skips it) | next start |
+| Depth of field (`depth_of_field`) | off, on; default `off` (the game's blur of what is out of focus; off keeps everything in focus) | next start |
 | Heat haze (`heat_haze`) | off, on; default `on` (the game's shimmer of hot air; off never renders it) | at once |
-| Aim vignette (`aim_vignette`) | off, on; default `on` (the game's dark vignette when aiming or moving fast; off skips it and the exposure shift that comes with it) | at once |
+| Aim vignette (`aim_vignette`) | off, on; default `off` (the game's dark vignette when aiming or moving fast; off skips it and the exposure shift that comes with it) | at once |
 | Film grain (`film_grain`) | off, on; default `on` (the game's film grain; off sets its strength to 0) | at once |
 | Lens flare (`lens_flare`) | off, on; default `on` (the game's lens flares from the sun and bright lights; off sets their intensity to 0) | at once |
 | Weather fix (`weather_fix`) | off, on; default `on` (the game keeps its season in the first chapter's winter and some weather a script forced; on moves the season on to the story's chapter, only forward, lets go of forced weather left after a save or a whole in-game day, and clears expired holds, so showers and storms come back; a season already moved stays when you turn it off) | at once |
@@ -66,6 +66,19 @@ Crowd density scales the people walking about and at scenario points, traffic de
 
 **Untested** (about 80 options): the game's own graphics settings, such as shadow, reflection, water and texture-distance settings, whose effect on a PC is not known. Change one at a time and set it back to `default` if the picture or the frame rate gets worse.
 
+larp has a default of its own for some of the game's settings; the rest are left to the game, which runs its Series X values. The menu shows a default of larp's as `default (...)` and the game's own as `title (...)`:
+
+| Settings | Default | Why |
+|---|---|---|
+| `directional_shadow_quality`, `local_shadow_quality` | `low` | as on the PS5 Pro, which traces its shadows |
+| `rt_directional_shadows`, `rt_local_shadows`, `global_illumination_quality`, `shadow_alpha_shadow_quality` | `high` | PS5 Pro |
+| `rt_lod_light_shadows` | `on` | PS5 Pro |
+| `bvh_quality` | `ultra` | PS5 Pro |
+| `shadow_long_shadows`, `map_msaa`, `volumetrics_raymarch_resolution_unclamped` | `on` | preference |
+| `fur_display_quality` | `high` | preference |
+| `people_texture_limit`, `people_props_texture_limit` | `ultra` | preference |
+| `motion_blur` | `off` | preference |
+
 ### The settings file
 
 The options live in `settings.ini` in the data folder: `data\<title id>\settings.ini`, next to the saves. larp writes it with every option at `default` when it is missing, with a comment above each option that names its values and when it takes effect. You can edit it by hand while the game is closed:
@@ -76,7 +89,7 @@ upscaler_mode = native
 frame_rate = 60
 ```
 
-`default` (or a missing line) keeps the game's own value, or larp's own default for the upscaler, the DLSS mode, Reflex, frame generation, the vignette, the depth of field, the aim vignette, the heat haze, the film grain, the lens flare, the weather fix, the rain fix and the intro skip. The menu changes only the line of the option it sets, and keeps your comments. Unknown keys and values are reported in the log and ignored.
+`default` (or a missing line) is larp's own default where the option has one (the tables above), and keeps the game's own value where it has none. The menu changes only the line of the option it sets, and keeps your comments. Unknown keys and values are ignored, and the menu keeps their lines.
 
 ## 3. The performance panel (F9)
 
@@ -90,7 +103,7 @@ F9 shows and hides a small panel of numbers over the game, to see what a setting
 - the card's memory in use and the budget Windows gives the game (in GiB), and draws and dispatches per frame;
 - while the crowd or traffic density applied is not 100%, a `density` line with both;
 - a graph of the last 120 frames' times (green up to 16.7 ms, yellow up to 21 ms, orange up to 25 ms, red above; top 33.3 ms), with lines at 16.7 ms (60 fps) and 20.8 ms (48 fps);
-- under `ABOVE SERIES X`, one a line, the settings `settings.ini` sets above the game's own Series X values, the name in grey and the value in green (`DLSS NATIVE`, `REFLECTIONS ULTRA`, ...). `DLSS NATIVE` shows while `upscaler_mode` is `native` and the upscaler is not off: the game's own upscaler renders below the output size. Another option shows when its value is better for the picture than the game's own, the value the menu shows as `title (...)`: a higher quality level, a switch on, a longer distance, a larger size or a higher cap; for decoration texture shift, lens flare resolution shift, small object cull size and variable-rate shading lower is better. Options that are not about picture quality are never listed (upscaler and its mode but for DLAA, Reflex, the game's render scale, TAA, motion blur, gamma, sync interval, desired frame rate, preset, asynchronous compute, transfer queues, damage models, texture upgrades a frame, sharpening, texture level bias, vignette, aim vignette, heat haze). Options at `default` are never listed. An option that takes effect at the next start counts with its value in the file. Until the game's first settings apply, when its values are not known yet, an option shows unless its value is the lowest the menu offers. The list is made again when the settings change, not while the panel draws.
+- under `ABOVE SERIES X`, one a line, the settings that `settings.ini` or larp's own defaults set above the game's own Series X values, the name in grey and the value in green (`DLSS NATIVE`, `REFLECTIONS ULTRA`, ...). `DLSS NATIVE` shows while `upscaler_mode` is `native` and the upscaler is not off: the game's own upscaler renders below the output size. Another option shows when its value is better for the picture than the game's own, the value the menu shows as `title (...)`: a higher quality level, a switch on, a longer distance, a larger size or a higher cap; for decoration texture shift, lens flare resolution shift, small object cull size and variable-rate shading lower is better. Options that are not about picture quality are never listed (upscaler and its mode but for DLAA, Reflex, the game's render scale, TAA, motion blur, gamma, sync interval, desired frame rate, preset, asynchronous compute, transfer queues, damage models, texture upgrades a frame, sharpening, texture level bias, vignette, aim vignette, heat haze). An option at `default` is listed only where larp's own default is above the game's value. An option that takes effect at the next start counts with its value in the file. Until the game's first settings apply, when its values are not known yet, an option shows unless its value is the lowest the menu offers. The list is made again when the settings change, not while the panel draws.
 
 Hidden, the panel costs one flag read per frame and per list larp opens. Shown, the card's timestamps add three commands to each list larp sends.
 

@@ -96,8 +96,8 @@ pub enum Target {
 
 impl Target {
     /// The text of what the layer does with one of its own options left
-    /// at default; `None` for a field of the title's, whose default is the
-    /// title's value.
+    /// at default; `None` for a field of the title's, whose default is
+    /// [`Setting::built_in`]'s value or else the title's own.
     pub const fn layer_default(self) -> Option<&'static str> {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
@@ -107,9 +107,9 @@ impl Target {
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::RayReconstructionPreset => Some("auto"),
             Target::TextureBias => Some("game"),
-            Target::ReactiveMask | Target::RayReconstruction | Target::Vignette | Target::DepthOfField | Target::HeatHaze | Target::AimVignette | Target::FilmGrain
+            Target::ReactiveMask | Target::RayReconstruction | Target::HeatHaze | Target::FilmGrain
             | Target::LensFlare | Target::WeatherFix | Target::RainFix | Target::SkipIntro => Some("on"),
-            Target::GpuProfiler => Some("off"),
+            Target::Vignette | Target::DepthOfField | Target::AimVignette | Target::GpuProfiler => Some("off"),
         }
     }
 
@@ -214,6 +214,33 @@ pub struct Setting {
 }
 
 impl Setting {
+    /// The choice a field of the title's block has while the file does not
+    /// set it: the PS5 Pro's level where that console's settings differ from
+    /// the Series X's, and the player's own picture preferences. `None`
+    /// leaves the field to the title.
+    pub fn built_in(&self) -> Option<usize> {
+        let text = match self.key {
+            // The PS5 Pro's.
+            "directional_shadow_quality" | "local_shadow_quality" => "low",
+            "rt_directional_shadows" | "rt_local_shadows" | "global_illumination_quality" | "shadow_alpha_shadow_quality" => "high",
+            "rt_lod_light_shadows" => "on",
+            "bvh_quality" => "ultra",
+            // The player's.
+            "shadow_long_shadows" | "map_msaa" | "volumetrics_raymarch_resolution_unclamped" => "on",
+            "fur_display_quality" => "high",
+            "people_texture_limit" | "people_props_texture_limit" => "ultra",
+            "motion_blur" => "off",
+            _ => return None,
+        };
+        self.choices.iter().position(|c| c.text == text)
+    }
+
+    /// The text of the value `default` stands for; `None` where that is the
+    /// title's own.
+    pub fn default_text(&self) -> Option<&'static str> {
+        self.target.layer_default().or_else(|| self.built_in().map(|i| self.choices[i].text))
+    }
+
     /// How good a value of the option is for the picture, higher better,
     /// to tell a value above the title's own (the performance panel's list,
     /// `larp_gpu::hud`); `None` for an option that is not about the

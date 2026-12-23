@@ -30,8 +30,8 @@ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, siz
 
 pub use menu::{APPLY, CLOSE, DOWN, LEFT, RIGHT, TOGGLE, UP, input, is_open};
 
-/// An option's value: one of its choices, or `None`, the title's own (the
-/// layer's, for one of the layer's options).
+/// An option's value: one of its choices, or `None`, the default: the
+/// layer's (`Setting::default_text`), or the title's own where it has none.
 type Pick = Option<usize>;
 
 struct Opt {
@@ -53,7 +53,7 @@ struct Opt {
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
-        self.running.map(|i| self.def.choices[i].value)
+        self.running.or(self.def.built_in()).map(|i| self.def.choices[i].value)
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -79,7 +79,7 @@ impl Opt {
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
-            None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
+            None if let Some(ours) = self.def.default_text() => format!("default ({ours})"),
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
@@ -185,13 +185,13 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureBias => larp_gpu::sampler::ask_bias_offset(value.unwrap_or(0.0) as f32),
         Target::CrowdDensity => larp_gpu::density::set(larp_gpu::density::Group::Crowd, value),
         Target::TrafficDensity => larp_gpu::density::set(larp_gpu::density::Group::Traffic, value),
-        Target::Vignette => larp_gpu::set_vignette(value != Some(0.0)),
-        Target::DepthOfField => larp_gpu::set_depth_of_field(value != Some(0.0)),
+        Target::Vignette => larp_gpu::set_vignette(value == Some(1.0)),
+        Target::DepthOfField => larp_gpu::set_depth_of_field(value == Some(1.0)),
         Target::HeatHaze => HEAT_HAZE_OFF.store(value == Some(0.0), Ordering::Relaxed),
         Target::AimVignette => {
-            AIM_VIGNETTE_OFF.store(value == Some(0.0), Ordering::Relaxed);
+            AIM_VIGNETTE_OFF.store(value != Some(1.0), Ordering::Relaxed);
             if let Some(switch) = AIM_VIGNETTE_SWITCH.get() {
-                switch(value != Some(0.0));
+                switch(value == Some(1.0));
             }
         }
         Target::FilmGrain => FILM_GRAIN_OFF.store(value == Some(0.0), Ordering::Relaxed),
@@ -270,8 +270,8 @@ pub fn set_aim_vignette_switch(switch: fn(bool)) {
 }
 
 /// Gives the performance panel (F9, `larp_gpu::hud::above`) the options the
-/// file sets above the title's own values, each by its value in the file
-/// (one that takes effect at the next start too): DLSS at native size, whose
+/// file or the built-in defaults set above the title's own values, each by
+/// that value (one that takes effect at the next start too): DLSS at native size, whose
 /// title renders below the output size, then each option whose value
 /// ranks above the title's (`Setting::rank`); one whose title's value is
 /// not known yet is listed unless it is the lowest offered.
@@ -285,7 +285,7 @@ fn show_above(opts: &[Opt]) {
         list.push(("DLSS".to_owned(), "NATIVE".to_owned()));
     }
     for o in opts {
-        let Some(i) = o.wanted else { continue };
+        let Some(i) = o.wanted.or(o.def.built_in()) else { continue };
         let choice = o.def.choices[i];
         let Some(rank) = o.def.rank(choice.value) else { continue };
         let above = match o.title.and_then(|t| o.def.rank(t)) {
@@ -315,7 +315,7 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 pub fn summary() -> String {
     let guard = state();
     let Some(s) = guard.as_ref() else { return String::new() };
-    let value = |o: &Opt| o.running.map_or("-", |i| o.def.choices[i].text).replace(' ', "_");
+    let value = |o: &Opt| o.running.or(o.def.built_in()).map_or("-", |i| o.def.choices[i].text).replace(' ', "_");
     s.opts.iter().map(|o| format!("{}={}", o.def.key, value(o))).collect::<Vec<_>>().join(" ")
 }
 
@@ -681,7 +681,7 @@ pub unsafe fn asking(manager: usize) {
         };
         o.running = pick;
         if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(v) = o.written().or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };

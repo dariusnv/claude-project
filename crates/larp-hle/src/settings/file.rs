@@ -114,14 +114,18 @@ pub(super) fn values(setting: &Setting) -> String {
         && numbers
             .windows(2)
             .all(|w| w[1].unwrap() == w[0].unwrap() + 1);
+    let default = match setting.default_text() {
+        Some(text) => format!("default ({text})"),
+        None => String::from("default"),
+    };
     if consecutive {
         return format!(
-            "default, {} to {}",
+            "{default}, {} to {}",
             setting.choices[0].text,
             setting.choices[setting.choices.len() - 1].text
         );
     }
-    let mut out = String::from("default");
+    let mut out = default;
     for c in setting.choices {
         out.push_str(", ");
         out.push_str(c.text);
@@ -139,14 +143,14 @@ pub(super) fn when(when: When) -> String {
 }
 
 /// The file as it is written when there is none: every option at its
-/// default, which leaves the title's own values.
+/// default, the layer's or the title's own.
 pub(super) fn default_text() -> String {
     let mut out = String::from(
         "; The compatibility layer's settings for this title: the title's graphics settings, which the
 ; console build has no menu for, and the layer's own options.
 ;
-; `default` leaves the title's own value (the layer's, for one of the layer's options): with every key at
-; default this file changes nothing. The menu over the game (F10) shows the same options and writes
+; `default` is the layer's own default where the option's values name one, as `default (high)`, and
+; leaves the title's own value where they do not. The menu over the game (F10) shows the same options and writes
 ; each change here when Enter applies it, keeping these comments. Unknown keys and values not listed
 ; are ignored.
 ",
