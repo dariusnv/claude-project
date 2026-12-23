@@ -6,8 +6,7 @@
 //! (`CS_TemporalResolve2_Opaque_FrameStatistics`, `71883e40620a567a`) runs, the view 16 dwords
 //! into its second root table is an RGBA16F texture whose reflection region holds the signed
 //! world-space hit distance in red, written by the spatial filter and written over later in the
-//! frame. With the reflections at half resolution (the console's, global illumination quality
-//! high) the region is the top-left quarter; at the screen's resolution (ultra) it is the whole
+//! frame. At half resolution the region is the top-left quarter. At full resolution it is the whole
 //! texture. [`capture`] reads the reflections' size from the resolve's constant buffer, copies
 //! that region into one of a ring of textures of ours and stamps it with the frame; the guides'
 //! pass (`crate::rr`) takes the one of its own frame ([`newest`]) and none else, so a resolve

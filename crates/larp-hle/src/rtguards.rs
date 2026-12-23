@@ -1,6 +1,7 @@
-//! Two guards of the title's ray-traced reflections at a quality the console never runs
-//! (`global_illumination_quality` ultra), for retail build b99f876b.
+//! Ray-traced reflections for retail build b99f876b.
 //!
+//! - High and Ultra trace at the render size. The High row sets all three texture size
+//!   shifts to zero. At each reset the upscaler and ray programs follow the selected row.
 //! - The ultra row of its ray-tracing quality table, and the live copies its reflections'
 //!   reset makes of it, hold roughness and remap ranges `[1, 1, 1, 1]`: a range from 1 to 1,
 //!   whose `1 / (e1 - e0)` is no number. They are given a range of some width that maps the
@@ -12,15 +13,14 @@
 //!   before the destroy runs.
 //!
 //! After GimzzyLarp V5 (`crates/larp-hle/src/rtultra.rs`, its always-on layer; GPL-3.0-or-later).
-//! Not taken: its write of the title's reflection upscale flag by quality (the reflections at
-//! the screen's resolution are put right in their programs here, `larp-shader`'s
-//! `by_hash/code.rs`, which were read with that flag as the title leaves it), and its
-//! experimental quality rows and denoiser presets, which it ships off.
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
+const HIGH: usize = 0x06B4_D960;
+const GI_TIER: usize = 0x06B4_DEF4;
+const SR_UPSCALE: usize = 0x06B4_DF58;
 /// The ultra row of the ray-tracing quality table.
 const ULTRA: usize = 0x06B4_DA60;
 const ROW_ROUGHNESS: [usize; 2] = [ULTRA + 0x60, ULTRA + 0x70];
@@ -69,7 +69,13 @@ unsafe fn widen(base: usize) {
 
 unsafe extern "C" fn on_reset(_regs: *mut larp_loader::callhook::Regs) {
     // SAFETY: set at the install, for the image the hook is in.
-    unsafe { widen(BASE.load(Relaxed)) };
+    let base = BASE.load(Relaxed);
+    unsafe {
+        widen(base);
+        let full = matches!(((base + GI_TIER) as *const i32).read_volatile(), 2 | 3);
+        ((base + SR_UPSCALE) as *mut u8).write_volatile(u8::from(!full));
+        larp_gpu::rr::set_full_res_reflections(full);
+    }
 }
 
 unsafe extern "C" fn on_destroy(_regs: *mut larp_loader::callhook::Regs) {
@@ -99,6 +105,7 @@ pub fn install(blake3_hex: &str, base: usize, size: usize) {
     // first bytes are compared (whole instructions, position independent).
     unsafe {
         widen(base);
+        ((base + HIGH + 0x20) as *mut [i32; 3]).write_volatile([0; 3]);
         for (what, rva, entry, before) in [
             ("reset", RESET, &RESET_ENTRY[..], on_reset as larp_loader::callhook::Before),
             ("destroy", DESTROY, &DESTROY_ENTRY[..], on_destroy as larp_loader::callhook::Before),

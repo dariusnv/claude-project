@@ -94,6 +94,13 @@ pub(crate) fn preset_hints(asked: u32) -> [(&'static std::ffi::CStr, u32); 6] {
     ]
 }
 
+pub(crate) static FULL_RES_REFLECTIONS: AtomicBool = AtomicBool::new(false);
+
+/// The title sets its reflection size at the renderer reset.
+pub fn set_full_res_reflections(full: bool) {
+    FULL_RES_REFLECTIONS.store(full, Relaxed);
+}
+
 static ASKED: AtomicBool = AtomicBool::new(true);
 static OFFERED: AtomicBool = AtomicBool::new(false);
 static ENDED: AtomicBool = AtomicBool::new(false);
