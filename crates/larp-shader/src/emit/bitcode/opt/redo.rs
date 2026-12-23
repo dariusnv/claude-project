@@ -319,7 +319,7 @@ impl Module {
         }
         let size: usize = blocks().map(|b| body(b).len()).sum();
         let cost = found + 8;
-        if saved < cost + least || (saved - cost) * 20 < size * usize::from(least > 0) {
+        if saved < cost + least || (saved - cost) * 33 < size * usize::from(least > 0) {
             return None;
         }
         Some(Plan { region, start, skip, guards, tests, reached, together })
