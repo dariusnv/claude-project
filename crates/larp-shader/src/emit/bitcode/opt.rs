@@ -108,6 +108,7 @@ mod mesh_counts;
 mod finite;
 mod once;
 mod proven_guards;
+mod quads;
 mod ranges;
 mod redo;
 mod retype;
@@ -746,6 +747,7 @@ impl Module {
             }
             if passes & FOLD != 0 && !self.whole_quad.is_empty() {
                 self.fold_quad_derivatives();
+                self.read_lanes_late();
             }
             self.dedup_discards();
             self.drop_dead();
@@ -2630,6 +2632,8 @@ impl Module {
                 }
                 _ => None,
             },
+            // Another lane's constant is this lane's.
+            ("dx.op.quadOp.i32" | "dx.op.quadReadLaneAt.i32", &[_, x, _]) => k(x),
             _ => None,
         };
         r.map(|r| self.k(ty, 32, u64::from(r)))
