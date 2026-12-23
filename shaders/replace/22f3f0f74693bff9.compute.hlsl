@@ -114,7 +114,7 @@ static uint rt_primitive;
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 ByteAddressBuffer heap_ByteAddressBuffer(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
-RWBuffer<float4> heap_RWBuffer_float4(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
+RWBuffer<uint> heap_RWBuffer_uint(uint i) { RWBuffer<uint> r = ResourceDescriptorHeap[i]; return r; }
 RWTexture2D<float4> heap_RWTexture2D_float4(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_Texture2D_float4(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 
@@ -815,7 +815,7 @@ void comp_main()
         uint _209 = asuint(asfloat(view_shifts.Load<uint>((min((min(_198, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint _211 = (asuint(asfloat(heap_ByteAddressBuffer(_165).Load<uint>((min((_160 ? (_158 << 4u) : 0u), 2147483584u) >> 2u) * 4 + 0))) & 31u) << 3u;
         uint _212 = _211 + _209;
-        uint _227 = WaveReadLaneFirst(asuint(heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_140 + 1920u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[min((asuint(asfloat(heap_ByteAddressBuffer(_199).Load<uint>((min(((_212 < _209) ? _211 : _212), 2147483584u) >> 2u) * 4 + 0))) + (_94 >> 1u)), 134217727u)].xxxx.x));
+        uint _227 = WaveReadLaneFirst(heap_RWBuffer_uint(min(asuint(asfloat(table_lists.Load<uint>((min((((_140 + 1920u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[min((asuint(asfloat(heap_ByteAddressBuffer(_199).Load<uint>((min(((_212 < _209) ? _211 : _212), 2147483584u) >> 2u) * 4 + 0))) + (_94 >> 1u)), 134217727u)]);
         _238 = (_227 >> 16u) & 65535u;
         _239 = (_227 & 255u) << 4u;
         _240 = ((_227 >> 8u) & 255u) << 4u;

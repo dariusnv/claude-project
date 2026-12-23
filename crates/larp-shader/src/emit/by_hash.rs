@@ -561,6 +561,8 @@ pub(super) struct Lowering {
     pub cube_array_sample: Option<usize>,
 }
 
+const SHADOW_TILE_LIST: &[u64] = include!("by_hash/shadow_tile_list.rs");
+
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
     lowering_of(hash(c))
@@ -578,9 +580,7 @@ fn lowering_of(h: u64) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         local_wave_body: LOCAL_WAVE_BODY.iter().find(|e| e.0 == h).map(|e| (e.1, e.2)),
-        // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
-            .then_some((4, 480)),
+        uint_buffer: SHADOW_TILE_LIST.contains(&h).then_some((4, 480)),
         fire_list: FIRE_LISTS.contains(&h),
         folded_limits: FOLDED_LIMITS.contains(&h),
         cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h).map(|e| e.1),
