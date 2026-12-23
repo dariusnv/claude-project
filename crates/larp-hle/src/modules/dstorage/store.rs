@@ -1,4 +1,4 @@
-//! The decoded-result store: the bytes a BCPack or zlib request with a file
+//! The decoded-result store: the bytes a BCPack request with a file
 //! source decoded to, kept across runs so that the same request again is a
 //! read of the store and a copy, with no inflate and no BCPack decode.
 //!
@@ -354,9 +354,12 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
                 continue;
             }
             let key = Key(record[..KEY].try_into().unwrap_or([0; KEY]));
-            // A later record of a key (one stored again after a bad read) wins.
-            map.insert(key, loc);
+            // Old plain zlib records still occupy their bytes in the file.
             data_end = data_end.max(loc.offset + loc.record_len());
+            if u64::from(word(KEY - 4)) & BCPACK != 0 {
+                // A later record of a key (one stored again after a bad read) wins.
+                map.insert(key, loc);
+            }
         }
         remaining -= take;
         at += bytes as u64;
@@ -562,31 +565,21 @@ impl Key {
     }
 }
 
-/// Whether a request of `options` decodes (zlib, BCPack or both), and so
-/// is one the store serves and keeps; a plain copy is not.
-fn decodes(options: u64) -> bool {
-    options & (BCPACK | ZLIB) != 0
-}
-
 /// A request the store could serve or keep.
 pub(crate) struct Wanted<'a> {
     key: Key,
     file: &'a FileId,
 }
 
-/// The store's interest in a request: a BCPack or zlib request (or both)
-/// from a file the store can tell apart, while the store is open. zlib alone
-/// is stored too: on a 6-core laptop the title asked for ~74,000 zlib
-/// requests a minute, most of them again, and their inflate took a core of
-/// its own beside a CPU the title's recording already filled; a hit reads
-/// more bytes than the source, from the same NVMe drive.
+/// Only file-backed BCPack results go to disk, including those with a
+/// zlib first stage. Plain zlib inflates straight into its destination.
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
     wanted_in(STATE.load(Acquire), request, file)
 }
 
 /// [`wanted`] with the store in `state`.
 fn wanted_in<'a>(state: u8, request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if !decodes(request.options) {
+    if request.options & BCPACK == 0 {
         return None;
     }
     match state {
