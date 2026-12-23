@@ -37,6 +37,7 @@
 //! the layouts the list has the targets in), its view of a guide over the
 //! picture, and its report for a menu.
 
+mod layers;
 pub(crate) mod raw;
 
 use std::ffi::c_void;
@@ -265,6 +266,7 @@ pub(crate) fn forget() {
     }
     *held(&LAST_MATRICES) = None;
     raw::forget();
+    layers::forget();
     crate::rrhit::forget();
 }
 
@@ -346,11 +348,12 @@ pub(crate) fn misses_line() -> String {
     line
 }
 
+const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+
 /// The G-buffer for dispatch `d`, noted as read by `list`, and the barriers that take a target
 /// the title's barriers left in a layout shaders do not read (a target, say) to one they do for
 /// the guides' pass and back after it. A target the title left UNDEFINED holds nothing to read.
 fn sources(list: &HostList, d: &Dispatch) -> Result<Sources, Miss> {
-    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     let seen = held(&SEEN);
     let candidates: Vec<Candidate> = seen.iter().map(|s| s.candidate).collect();
     let picked = pick(&candidates, d.depth as usize, d.render, crate::frame::current(), EPOCH.load(Relaxed));
@@ -435,7 +438,8 @@ impl<const N: usize> Moves<N> {
 /// What [`sources`] found.
 struct Sources {
     copies: [Arc<HostTexture>; 3],
-    moves: Moves<3>,
+    /// Room for the water's and the glass's textures too.
+    moves: Moves<10>,
 }
 
 // ---------------------------------------------------------------------------
@@ -683,8 +687,9 @@ static FOLLOW: Mutex<Follow> = Mutex::new(Follow { missing: 0, until: 0, hand_ov
 const SOURCE: &str = include_str!("rr/guides.hlsl");
 const CONSTANT_WORDS: u32 = 40;
 /// Views a pass: the three targets, the hit distance's capture, the depth, the motion vectors and
-/// the colour before and after the transparents read, the six guides written.
-const READS: u32 = 8;
+/// the colour before and after the transparents, the water's surface, depth, rays' distances and
+/// words and the glass's layer, rays' distances and words read, the six guides written.
+const READS: u32 = 15;
 const GUIDES_MADE: usize = 6;
 const VIEWS: u32 = READS + GUIDES_MADE as u32;
 const RING: u32 = 64;
@@ -718,6 +723,11 @@ const DEPTH_BOUND: u32 = 64;
 const SPEC_MOTION: u32 = 128;
 /// The colour before the transparents is bound and the responsivity mask written.
 const TRANSPARENCY: u32 = 256;
+/// The capture of the hit distance holds the mirror images' depth instead.
+const HIT_MIRROR: u32 = 512;
+/// The water's four textures are bound; the glass's three.
+const WATER: u32 = 1024;
+const GLASS: u32 = 2048;
 
 struct Pass {
     views: ID3D12DescriptorHeap,
@@ -899,10 +909,11 @@ fn guide_barrier(texture: &ID3D12Resource, to_write: bool) -> crate::barriers::T
 /// matrices made with that camera (`m`'s else). The list's heaps, compute root
 /// signature and pipeline are the pass's after it. The responsivity mask is
 /// written where this frame has a copy of `d`'s colour before the transparents
-/// ([`transparency_snapshot`]): then that copy.
+/// ([`transparency_snapshot`]): then that copy. Where water or glass stands in
+/// front of the G-buffer's surface, the guides describe it instead ([`layers`]).
 fn record(
     list: &HostList,
-    found: &Sources,
+    found: Sources,
     d: &Dispatch,
     m: &Matrices,
 ) -> Result<([ID3D12Resource; GUIDES_MADE], Matrices, bool, Option<ID3D12Resource>), String> {
@@ -921,8 +932,8 @@ fn record(
         reads[i] = plain(DXGI_FORMAT(view));
     }
     let hit = crate::rrhit::newest(list);
-    let hit_size = hit.as_ref().map_or([0, 0], |h| h.1);
-    let traced = hit.as_ref().and_then(|h| h.2).and_then(|c| m.traced(&c).map(|m| (m, c.previous)));
+    let hit_size = hit.as_ref().map_or([0, 0], |h| h.size);
+    let traced = hit.as_ref().and_then(|h| h.camera).and_then(|c| m.traced(&c).map(|m| (m, c.previous)));
     let m = traced.as_ref().map_or(m, |t| &t.0);
     let motion = crate::resource::host_resource(d.vectors).and_then(|texture| {
         // SAFETY: a live texture's description.
@@ -950,6 +961,21 @@ fn record(
     let after = before.as_ref().and_then(|_| crate::resource::host_resource(d.color));
     let mv_scale = d.motion_scale.unwrap_or([1.0; 2]);
     let previous = traced.map_or([[0.0; 4]; 4], |t| t.1);
+    // The jitter in that matrix: its x and y columns' share of its w column, the camera's forward
+    // axis, which the axes themselves have none of.
+    let along = |column: usize| (0..3).map(|row| previous[row][column] * previous[row][3]).sum::<f32>();
+    let jitter = if along(3) > 0.0 { [along(0) / along(3), along(1) / along(3)] } else { [0.0; 2] };
+    let mut moves = found.moves;
+    let mut readable = |inputs: &[&raw::Input]| {
+        inputs.iter().all(|i| {
+            list.uses(i.title as This, &i.copy, NON_PIXEL_SHADER_RESOURCE);
+            list.keep(&i.copy.texture);
+            moves.add(list, &i.copy, ACCESS_SHADER_RESOURCE).is_some()
+        })
+    };
+    let (water, glass) = if depth.is_some() { layers::newest(render) } else { (None, None) };
+    let water = water.filter(|(w, rays)| readable(&[&w.surface, &w.depth, &w.distance, rays]));
+    let glass = glass.filter(|g| readable(&[&g.layer, &g.distance, &g.rays]));
     let (near, far) = (d.planes[0].min(d.planes[1]), d.planes[0].max(d.planes[1]));
     let write = |i: usize| D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: guide_format(i),
@@ -966,8 +992,11 @@ fn record(
             | u32::from(d.depth_inverted) * DEPTH_INVERTED
             | u32::from(depth.is_some()) * DEPTH_BOUND
             | u32::from(spec_motion) * SPEC_MOTION
-            | u32::from(after.is_some()) * TRANSPARENCY,
-        0,
+            | u32::from(after.is_some()) * TRANSPARENCY
+            | u32::from(hit.as_ref().is_some_and(|h| h.mirror)) * HIT_MIRROR
+            | u32::from(water.is_some()) * WATER
+            | u32::from(glass.is_some()) * GLASS,
+        f(water.as_ref().map_or(0.0, |(w, _)| w.bias)),
         f(m.right[0]),
         f(m.right[1]),
         f(m.right[2]),
@@ -986,8 +1015,8 @@ fn record(
         f(far),
         f(mv_scale[0]),
         f(mv_scale[1]),
-        0,
-        0,
+        f(jitter[0]),
+        f(jitter[1]),
         f(previous[0][0]),
         f(previous[0][1]),
         f(previous[0][2]),
@@ -1017,7 +1046,7 @@ fn record(
             host.device.CreateShaderResourceView(&source.texture, Some(read), cpu(i as u32));
         }
         // (A view of nothing where there is none: its loads read zero, and its flag says not to.)
-        host.device.CreateShaderResourceView(hit.as_ref().map(|h| &h.0), Some(&plain(GUIDE_FORMAT)), cpu(3));
+        host.device.CreateShaderResourceView(hit.as_ref().map(|h| &h.texture), Some(&plain(GUIDE_FORMAT)), cpu(3));
         host.device.CreateShaderResourceView(
             depth.map(|(texture, _)| texture),
             Some(&plain(depth.map_or(DXGI_FORMAT_R32_FLOAT, |(_, format)| format))),
@@ -1031,10 +1060,24 @@ fn record(
         let transparency = before.as_ref().zip(after);
         host.device.CreateShaderResourceView(transparency.map(|t| t.0), Some(&plain(GUIDE_FORMAT)), cpu(6));
         host.device.CreateShaderResourceView(transparency.map(|t| t.1), Some(&plain(GUIDE_FORMAT)), cpu(7));
+        let (water, glass) = (water.as_ref(), glass.as_ref());
+        let layers = [
+            (water.map(|(w, _)| &w.surface), DXGI_FORMAT_R8G8B8A8_UNORM),
+            (water.map(|(w, _)| &w.depth), DXGI_FORMAT_R32_FLOAT),
+            (water.map(|(w, _)| &w.distance), DXGI_FORMAT_R16G16_FLOAT),
+            (water.map(|(_, rays)| rays), DXGI_FORMAT_R32_UINT),
+            (glass.map(|g| &g.layer), DXGI_FORMAT_R32G32_UINT),
+            (glass.map(|g| &g.distance), DXGI_FORMAT_R16G16_FLOAT),
+            (glass.map(|g| &g.rays), DXGI_FORMAT_R32_UINT),
+        ];
+        for (i, (input, format)) in layers.into_iter().enumerate() {
+            let view = input.map_or(plain(format), |i| i.srv);
+            host.device.CreateShaderResourceView(input.map(|i| &i.copy.texture), Some(&view), cpu(8 + i as u32));
+        }
         for (i, guide) in guides.iter().enumerate() {
             host.device.CreateUnorderedAccessView(guide, None::<&ID3D12Resource>, Some(&write(i)), cpu(READS + i as u32));
         }
-        found.moves.enter(l);
+        moves.enter(l);
         crate::barriers::record_textures(l, &guides.each_ref().map(|g| guide_barrier(g, true)));
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
@@ -1043,7 +1086,7 @@ fn record(
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         l.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
         crate::barriers::record_textures(l, &guides.each_ref().map(|g| guide_barrier(g, false)));
-        found.moves.leave(l);
+        moves.leave(l);
     }
     for g in &guides {
         list.keep(g);
@@ -1122,7 +1165,7 @@ pub(crate) fn ready(list: &HostList, d: &Dispatch) -> Option<Ready> {
         HANDED_OVER.fetch_add(u64::from(step == Step::HandOver), Relaxed);
     }
     let (guides, matrices, spec_motion, before) = match (step, found.ok()) {
-        (Step::Fresh, Some((matrices, sources))) => match record(list, &sources, d, &matrices) {
+        (Step::Fresh, Some((matrices, sources))) => match record(list, sources, d, &matrices) {
             Ok((guides, matrices, spec_motion, before)) => {
                 *held(&LAST_MATRICES) = Some(matrices);
                 (guides, matrices, spec_motion, before)

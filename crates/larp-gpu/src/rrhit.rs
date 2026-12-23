@@ -12,6 +12,13 @@
 //! pass (`crate::rr`) takes the one of its own frame ([`newest`]) and none else, so a resolve
 //! that did not run or a capture that failed leaves no stale guide.
 //!
+//! Where the reflections are traced at the render size, `CS_TemporalResolveOpaque_FrameStatistics`
+//! (`4031c6c05fa7ec48`) runs in that program's place. It has no hit distance bound but, 40 dwords
+//! into its second root table, the depth along the view of each reflection's mirror image (it takes
+//! the pixel's ray times that to the previous frame), below 0 where the pixel has a ray of this
+//! frame and 0 where it has no reflection. That is captured the same way ([`Capture::mirror`]), and
+//! the guides' pass takes the surface's depth off it. After larp-nerr (`rrhit.rs`, GPL-3.0).
+//!
 //! After GimzzyLarp V5 (`crates/larp-gpu/src/rrhit.rs`), which has it from rickestrickster/larp
 //! v1.3.0-rr-release (GPL-3.0-or-later, `crates/larp-gpu/src/dlssrr.rs` `snapshot_hit_distance`).
 //! Not taken: its leases of a ring's textures by the lists that use them (the lists of a frame
@@ -40,6 +47,8 @@ use crate::resource::HostTexture;
 pub(crate) const RESOLVE: &str = "71883e40620a567a";
 /// Its hit-distance texture's view: the second root table, 16 dwords (64 bytes) in.
 pub(crate) const VIEW: (usize, u64) = (1, 16);
+/// The mirror images' depth, of the program that resolves reflections at the render size.
+pub(crate) const MIRROR_VIEW: (usize, u64) = (1, 40);
 /// Its constant buffer with the reflections' size: the first root table, 1032 dwords (4128
 /// bytes) in. Its first eight bytes are the width and the height, two `f32`.
 pub(crate) const SIZE_CONSTANTS: (usize, u64) = (0, 1032);
@@ -51,6 +60,8 @@ pub(crate) const RAY_BASIS: (usize, u64) = (1, 8);
 /// bytes 416 to 480 hold the row-major matrix from a point relative to this frame's camera to the
 /// previous frame's clip space (row vectors, the fourth row the translation).
 pub(crate) const PREVIOUS_CONSTANTS: (usize, u64) = (1, 152);
+/// The same constant buffer, of the program that resolves reflections at the render size.
+pub(crate) const MIRROR_PREVIOUS_CONSTANTS: (usize, u64) = (1, 144);
 const PREVIOUS_AT: u64 = 416;
 /// Captures in turn.
 pub(crate) const RING: usize = 4;
@@ -59,8 +70,18 @@ struct Ring {
     size: [u32; 2],
     textures: [ID3D12Resource; RING],
     next: usize,
-    /// The last one written, the frame it was written in and the camera of its dispatch.
-    newest: Option<(usize, u64, Option<Camera>)>,
+    /// The last one written, the frame it was written in, the camera of its dispatch and
+    /// [`Capture::mirror`].
+    newest: Option<(usize, u64, Option<Camera>, bool)>,
+}
+
+/// The capture of a frame.
+pub(crate) struct Capture {
+    pub(crate) texture: ID3D12Resource,
+    pub(crate) size: [u32; 2],
+    pub(crate) camera: Option<Camera>,
+    /// It holds the depth of the reflections' mirror images, not their hit distance.
+    pub(crate) mirror: bool,
 }
 
 /// The camera the reflections were traced with, from the resolve's bindings.
@@ -106,7 +127,7 @@ pub(crate) fn size_constants(address: u64, len: u32) -> Option<[f32; 2]> {
     })
 }
 
-fn read_bytes<const N: usize>(address: u64, len: u64) -> Option<[u8; N]> {
+pub(crate) fn read_bytes<const N: usize>(address: u64, len: u64) -> Option<[u8; N]> {
     // (A buffer the card owns holds its bytes there, not at the title's address.)
     if address == 0 || len < N as u64 || crate::regions::touches_taken(address as usize, N) {
         return None;
@@ -216,9 +237,9 @@ pub(crate) fn textures(size: [u32; 2], format: DXGI_FORMAT) -> Option<[ID3D12Res
 }
 
 /// At the resolve's dispatch on `list`: copies the reflections' region of its hit-distance
-/// texture `source` (the title's; `said` its constant buffer's size) into the ring's next
-/// texture, for `render`, the size the title renders at.
-pub(crate) fn capture(list: &HostList, source: This, said: Option<[f32; 2]>, camera: Option<Camera>, render: [u32; 2]) {
+/// texture `source` (the title's; `said` its constant buffer's size; `mirror`:
+/// [`Capture::mirror`]) into the ring's next texture, for `render`, the size the title renders at.
+pub(crate) fn capture(list: &HostList, source: This, said: Option<[f32; 2]>, camera: Option<Camera>, render: [u32; 2], mirror: bool) {
     let Some(copy) = crate::resource::host_copy(source) else { return };
     // (A texture of the layer's own is none of the title's reflections.)
     if copy.rest().is_some() {
@@ -254,7 +275,7 @@ pub(crate) fn capture(list: &HostList, source: This, said: Option<[f32; 2]>, cam
     };
     copy_into(list, copy, layout, &to, size);
     if let Some(r) = ring().as_mut().filter(|r| r.size == size) {
-        r.newest = Some((at, frame, camera));
+        r.newest = Some((at, frame, camera, mirror));
         EVER.store(true, Relaxed);
     }
 }
@@ -293,16 +314,16 @@ pub(crate) fn copy_into(list: &HostList, copy: Arc<HostTexture>, layout: u32, to
     list.keep(&copy.texture);
 }
 
-/// The capture of this frame, its size and its dispatch's camera, kept by `list`.
-pub(crate) fn newest(list: &HostList) -> Option<(ID3D12Resource, [u32; 2], Option<Camera>)> {
+/// The capture of this frame, kept by `list`.
+pub(crate) fn newest(list: &HostList) -> Option<Capture> {
     let ring = ring();
     let r = ring.as_ref()?;
-    let (at, frame, camera) = r.newest?;
+    let (at, frame, camera, mirror) = r.newest?;
     if frame != crate::frame::current() {
         return None;
     }
     list.keep(&r.textures[at]);
-    Some((r.textures[at].clone(), r.size, camera))
+    Some(Capture { texture: r.textures[at].clone(), size: r.size, camera, mirror })
 }
 
 /// The title's frame reset: its targets are made again.

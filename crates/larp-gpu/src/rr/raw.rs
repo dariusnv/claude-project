@@ -73,22 +73,25 @@ pub(crate) fn forget() {
 use crate::barriers;
 use crate::descriptor::View;
 
-type Lookup<'a> = &'a dyn Fn((usize, u64)) -> Option<View>;
+pub(super) type Lookup<'a> = &'a dyn Fn((usize, u64)) -> Option<View>;
 /// The opaque rays' words and the frame their pre-pass was recorded in. The
 /// resolve takes them, so each pre-pass serves one resolve.
 static RAYS: Mutex<Option<(u64, Input)>> = Mutex::new(None);
 
-/// Only the ray pre-pass and the three direct resolves need their tables again.
+/// Only the ray pre-passes and the three direct resolves need their tables again.
 impl Program {
     pub(crate) fn follows(self) -> bool {
-        matches!(self, Self::OpaqueRays | Self::Opaque | Self::Water | Self::Glass)
-            && active() && FULL_RES_REFLECTIONS.load(Relaxed)
+        matches!(self, Self::OpaqueRays | Self::WaterRays | Self::Opaque | Self::Water | Self::Glass)
+            && FULL_RES_REFLECTIONS.load(Relaxed) && answered_lately()
     }
 
-    /// The title has already written its result. Only replace pixels for which
-    /// the pass can read a new ray. Return whether the list changed pipelines.
+    /// The title has already written its result. Note the water's and the glass's
+    /// views for the guides. Only replace pixels for which the pass can read a new
+    /// ray. Return whether the list changed pipelines.
     pub(crate) fn resolved(self, list: &HostList, view: Lookup<'_>) -> Option<()> {
         let size = answering()?;
+        layers::note(self, view, size);
+        if !active() { return None; }
         let frame = crate::frame::current();
         match self {
             Self::OpaqueRays => {
@@ -134,9 +137,19 @@ impl Program {
     }
 }
 
-struct Input {
-    copy: Arc<HostTexture>,
-    srv: D3D12_SHADER_RESOURCE_VIEW_DESC,
+#[derive(Clone)]
+pub(super) struct Input {
+    /// The title's texture.
+    pub(super) title: usize,
+    pub(super) copy: Arc<HostTexture>,
+    pub(super) srv: D3D12_SHADER_RESOURCE_VIEW_DESC,
+}
+
+impl Input {
+    pub(super) fn fits(&self, size: [u32; 2]) -> bool {
+        // SAFETY: a live texture held here.
+        fits(&unsafe { self.copy.texture.GetDesc() }, size)
+    }
 }
 
 fn fits(d: &D3D12_RESOURCE_DESC, size: [u32; 2]) -> bool {
@@ -144,7 +157,7 @@ fn fits(d: &D3D12_RESOURCE_DESC, size: [u32; 2]) -> bool {
         && d.SampleDesc.Count == 1 && d.Width >= u64::from(size[0]) && d.Height >= size[1]
 }
 
-fn input(view: View, size: [u32; 2], format: Option<DXGI_FORMAT>) -> Option<Input> {
+pub(super) fn input(view: View, size: [u32; 2], format: Option<DXGI_FORMAT>) -> Option<Input> {
     let (title, words) = match view {
         View::Shader(r, words) => (r as This, words),
         View::Unordered(r, 0, words) if format.is_some() => {
@@ -184,7 +197,7 @@ fn input(view: View, size: [u32; 2], format: Option<DXGI_FORMAT>) -> Option<Inpu
     if read != host && !copy.casts().contains(&read) && !(typeless && crate::resource::family(read) == host) {
         return None;
     }
-    Some(Input { copy, srv })
+    Some(Input { title: producer as usize, copy, srv })
 }
 
 fn output(view: View, size: [u32; 2]) -> Option<Arc<HostTexture>> {

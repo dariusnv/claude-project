@@ -24,6 +24,17 @@
 // distance around them (hit_in, signed metres in red, at the reflections' size), neighbours at another
 // depth left out, faded in from 0.48 to 0.36.
 //
+// Where the reflections are traced at the render size, the capture holds the depth along the view of
+// their mirror images instead (hit_in, HIT_MIRROR): the distance is what is left of it past the
+// surface, along the pixel's ray.
+//
+// Water and glass (after larp-nerr's rrdecode.rs, GPL-3.0, from beer 0.13.0): the title draws both
+// after the G-buffer, which there holds the bed or the room behind. Where one stands in front of the
+// G-buffer's surface, the pixel's normal, roughness, reflectance (F0 0.02 for water, 0.04 for glass),
+// depth and reflection distance are its own, and behind glass the diffuse albedo is darkened by how
+// much the pane reflects, so Ray Reconstruction rebuilds less of the room over the reflection
+// (DLSS-RR Integration Guide 3.4). A pane's specular motion starts from the pane's own.
+//
 // The normals and roughness are steadied over each pixel's 3x3 (after VODKA PRO, GCSC666/VODKA-PRO@0ea416a
 // dlssrr.rs UNPACK_HLSL, GPL-3.0): the neighbours on the pixel's own plane (their distance from it
 // along its normal under 1.5 % of its depth) and facing near its way are averaged with it, and the
@@ -55,7 +66,8 @@ cbuffer Constants : register(b0)
     uint2 size;
     // Bit 0: target 0's view decodes sRGB itself. Bit 1: the normals are in view space.
     uint flags;
-    uint unused;
+    // Added to the water's roughness.
+    float water_bias;
     // The camera's right axis times the half width of the view at distance 1, and 2 / width.
     float4 right_w;
     // The camera's up axis times the half height of the view at distance 1, and 2 / height.
@@ -68,7 +80,8 @@ cbuffer Constants : register(b0)
     float far_plane;
     // What turns a motion vector into pixels (the upscaler's scale).
     float2 mv_scale;
-    float2 unused2;
+    // The jitter in the matrix below, in normalised device coordinates.
+    float2 prev_jitter;
     // The rows of the matrix from a point relative to the camera to the previous frame's clip space.
     float4 prev_m0;
     float4 prev_m1;
@@ -88,11 +101,15 @@ static const uint DEPTH_BOUND = 64u;
 static const uint SPEC_MOTION = 128u;
 // Bit 8: before_in and after_in are bound and the responsivity mask is written.
 static const uint TRANSPARENCY = 256u;
+// Bit 9: hit_in holds the mirror images' depth. Bit 10: the water's textures are bound. Bit 11: the
+// glass's.
+static const uint HIT_MIRROR = 512u;
+static const uint WATER = 1024u;
+static const uint GLASS = 2048u;
 static const float SKIN_F0 = 0.028;
 static const float HIT_FAR = 64.0;
 // A reflection's hit of this distance and over is of the sky.
 static const float HIT_SKY = 9000.0;
-
 
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normal_in : register(t1);
@@ -102,6 +119,16 @@ Texture2D<float> depth_in : register(t4);
 Texture2D<float2> motion_in : register(t5);
 Texture2D<float4> before_in : register(t6);
 Texture2D<float4> after_in : register(t7);
+// The water: its surface (an octahedral normal, the roughness in alpha's low six bits), its depth,
+// its rays' distances in x and their words.
+Texture2D<float4> water_in : register(t8);
+Texture2D<float> water_depth_in : register(t9);
+Texture2D<float2> water_hit_in : register(t10);
+Texture2D<uint> water_rays_in : register(t11);
+// The glass: its layer (normal and roughness, depth), its rays' distances in x and their words.
+Texture2D<uint2> glass_in : register(t12);
+Texture2D<float2> glass_hit_in : register(t13);
+Texture2D<uint> glass_rays_in : register(t14);
 RWTexture2D<float4> diffuse_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
@@ -128,13 +155,24 @@ float3 octahedral(float x, float y)
     return normalize(float3(x, y, z));
 }
 
+// The normal in the low 24 bits of word.
+float3 normal_of(uint word)
+{
+    return octahedral(float(word & 0xfffu) * (2.0 / 4095.0) - 1.0, float((word >> 12) & 0xfffu) * (2.0 / 4095.0) - 1.0);
+}
+
+// The 24 bits of three bytes read as fractions, the first the low one.
+uint word_of(float3 fractions)
+{
+    uint3 bytes = uint3(fractions * 255.0 + 0.5);
+    return bytes.x | (bytes.y << 8) | (bytes.z << 16);
+}
+
 // The world normal and the roughness the G-buffer holds at pixel q.
 void surface_at(int2 q, out float3 n, out float roughness)
 {
     float4 g = normal_in.Load(int3(q, 0));
-    uint3 bytes = uint3(g.gba * 255.0 + 0.5);
-    uint word = bytes.x | (bytes.y << 8) | (bytes.z << 16);
-    n = octahedral(float(word & 0xfffu) * (2.0 / 4095.0) - 1.0, float((word >> 12) & 0xfffu) * (2.0 / 4095.0) - 1.0);
+    n = normal_of(word_of(g.gba));
     roughness = saturate(1.0 - g.r);
 }
 
@@ -179,11 +217,17 @@ float2 hit_distance(uint2 pixel, float roughness, float zc, float3 center, float
             if (!isfinite(raw) || d <= 0.001)
                 continue;
             float w = (dx == 0 && dy == 0) ? 3.0 : 1.0 / (1.0 + 0.5 * float(dx * dx + dy * dy));
+            // The pixel at the middle of texel q.
+            int2 dq = clamp(int2(((2u * uint2(q) + 1u) * size - 1u) / (2u * hit_size)), int2(0, 0), full_max);
+            float zq = linear_depth(depth_in.Load(int3(dq, 0)));
+            if ((flags & HIT_MIRROR) != 0u)
+            {
+                d = zq > 0.0 ? (d - zq) * length(position_at(dq, 1.0)) : 0.0;
+                if (d <= 0.001)
+                    continue;
+            }
             if (zc > 0.0 && (dx != 0 || dy != 0))
             {
-                // The pixel at the middle of texel q.
-                int2 dq = clamp(int2(((2u * uint2(q) + 1u) * size - 1u) / (2u * hit_size)), int2(0, 0), full_max);
-                float zq = linear_depth(depth_in.Load(int3(dq, 0)));
                 if (zq <= 0.0 || plane_distance(dq, zq, center, n) > eps)
                     continue;
                 float3 nq;
@@ -204,23 +248,144 @@ float2 hit_distance(uint2 pixel, float roughness, float zc, float3 center, float
     return float2(guide, motion && w_sum > 0.0 ? virtual_sum / w_sum : -1.0);
 }
 
+// Water or glass in front of the G-buffer's surface.
+struct Layer
+{
+    bool on;
+    bool glass;
+    // Its linear depth.
+    float z;
+    float3 normal;
+    float roughness;
+    float f0;
+};
+
+// The layer at pixel p in front of the G-buffer's surface at linear depth z (0 for the sky), the
+// nearer of the two.
+Layer layer_at(int2 p, float z)
+{
+    Layer l;
+    l.on = false;
+    l.glass = false;
+    l.z = z > 0.0 ? z * 1.001 : 3.4e38;
+    l.normal = float3(0.0, 0.0, 1.0);
+    l.roughness = 1.0;
+    l.f0 = 0.0;
+    [branch] if ((flags & WATER) != 0u)
+    {
+        float4 w = water_in.Load(int3(p, 0));
+        uint rough = uint(w.a * 255.0 + 0.5) & 63u;
+        float zw = linear_depth(water_depth_in.Load(int3(p, 0)));
+        if (any(w.rgb) && rough != 0u && zw > 0.0 && zw <= l.z)
+        {
+            l.on = true;
+            l.z = zw;
+            l.normal = normal_of(word_of(w.rgb));
+            l.roughness = saturate(float(rough) / 63.0 + water_bias);
+            l.f0 = 0.02;
+        }
+    }
+    [branch] if ((flags & GLASS) != 0u)
+    {
+        uint2 g = glass_in.Load(int3(p, 0));
+        float zg = linear_depth(asfloat(g.y));
+        if ((g.x & 0xffffffu) != 0u && zg > 0.0 && zg <= l.z)
+        {
+            l.on = true;
+            l.glass = true;
+            l.z = zg;
+            l.normal = normal_of(g.x);
+            l.roughness = float((g.x >> 24) & 31u) / 31.0;
+            l.f0 = 0.04;
+        }
+    }
+    return l;
+}
+
+// The distance of the layer's ray at pixel p; 0 where none was traced this frame.
+float layer_ray(int2 p, bool glass)
+{
+    uint word;
+    float d;
+    [branch] if (glass)
+    {
+        word = glass_rays_in.Load(int3(p, 0));
+        d = (word & 0x80000000u) != 0u ? glass_hit_in.Load(int3(p, 0)).x : 0.0;
+    }
+    else
+    {
+        word = water_rays_in.Load(int3(p, 0));
+        d = word != 0xffffffffu ? water_hit_in.Load(int3(p, 0)).x : 0.0;
+    }
+    return (word & 0x20000000u) == 0u && isfinite(d) ? d : 0.0;
+}
+
+// The 24 pixels around one, nearest first.
+static const int2 AROUND[24] = {
+    int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+    int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1),
+    int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2),
+    int2(-2, -1), int2(-2, 1), int2(2, -1), int2(2, 1),
+    int2(-1, -2), int2(1, -2), int2(-1, 2), int2(1, 2),
+    int2(-2, -2), int2(2, -2), int2(-2, 2), int2(2, 2)
+};
+
+// The distance of the reflection of layer l at pixel p: its own ray's, else the nearest one's of the
+// 24 around it that is on the layer (on glass, facing its way); below 0 for a ray that left the
+// scene, 0 for none.
+float layer_distance(int2 p, Layer l)
+{
+    float d = layer_ray(p, l.glass);
+    [loop] for (uint i = 0u; i < 24u && d == 0.0; ++i)
+    {
+        int2 q = p + AROUND[i];
+        if (any(q < 0) || any(q >= int2(size)))
+            continue;
+        bool same;
+        [branch] if (l.glass)
+        {
+            uint word = glass_in.Load(int3(q, 0)).x & 0xffffffu;
+            same = word != 0u && dot(l.normal, normal_of(word)) > 0.95;
+        }
+        else
+        {
+            float4 w = water_in.Load(int3(q, 0));
+            same = any(w.rgb) && (uint(w.a * 255.0 + 0.5) & 63u) != 0u;
+        }
+        if (same)
+            d = layer_ray(q, l.glass);
+    }
+    return d;
+}
+
 // The specular motion vector of pixel, at linear depth z (0 for none), whose view ray is ray (of
 // length 1 along the camera's forward axis), of roughness roughness and inverse distance of the
-// reflection's virtual point inv_virtual (hit_distance's y); flat_weight scales the reflection's share.
-float2 specular_motion(uint2 pixel, float z, float3 ray, float roughness, float inv_virtual, float flat_weight)
+// reflection's virtual point inv_virtual (hit_distance's y); flat_weight scales the reflection's
+// share. For a pane of glass the motion vector there is that of the room behind it: the pane's own is
+// taken for the surface's, that of a point that stays where it is.
+float2 specular_motion(uint2 pixel, float z, float3 ray, float roughness, float inv_virtual, float flat_weight, bool pane)
 {
     float2 surface = motion_in.Load(int3(pixel, 0));
     if (!all(isfinite(surface)))
         surface = float2(0.0, 0.0);
-    if (z <= 0.0 || inv_virtual < 0.0 || roughness >= 0.55)
-        return surface;
     float3 rel = z * ray;
     float4 prev_surface = rel.x * prev_m0 + rel.y * prev_m1 + rel.z * prev_m2 + prev_m3;
+    if (z <= 0.0 || prev_surface.w <= 1e-4)
+        return surface;
+    if (pane)
+    {
+        float2 was = ((prev_surface.xy / prev_surface.w - prev_jitter) * float2(0.5, -0.5) + 0.5) * float2(size);
+        float2 moved = (was - (float2(pixel) + 0.5)) / mv_scale;
+        if (all(isfinite(moved)))
+            surface = moved;
+    }
+    if (inv_virtual < 0.0 || roughness >= 0.55)
+        return surface;
     float3 dir = normalize(ray);
     // The virtual point over its distance: the sky's is a direction, which the camera's move does not
     // shift.
     float4 prev_virtual = dir.x * prev_m0 + dir.y * prev_m1 + dir.z * prev_m2 + inv_virtual * prev_m3;
-    if (prev_surface.w <= 1e-4 || prev_virtual.w <= 1e-4)
+    if (prev_virtual.w <= 1e-4)
         return surface;
     float2 delta = (prev_virtual.xy / prev_virtual.w - prev_surface.xy / prev_surface.w) * float2(0.5, -0.5) * float2(size);
     float limit = float(size.x) * 0.35;
@@ -294,18 +459,21 @@ void main(uint3 id : SV_DispatchThreadID)
     surface_at(at.xy, n, roughness);
 
     float3 s = specular_in.Load(at).rgb;
+    float z = (flags & DEPTH_BOUND) != 0u ? linear_depth(depth_in.Load(at)) : 0.0;
+    Layer layer = layer_at(at.xy, z);
+    bool unwritten = !any(a.rgb) && !any(g) && !any(s);
     // No geometry wrote this pixel (the sky, the far background): no surface to describe. A mid grey
     // albedo, no specular reflectance, a zero normal and roughness and the largest hit distance a
     // half float holds, not what decoding zeros gives: NVIDIA's defaults for sky pixels (DLSS-RR
     // Integration Guide, August 2026, 3.4.1 to 3.4.4 and 3.4.9).
-    if ((flags & UNWRITTEN_NEUTRAL) != 0u && !any(a.rgb) && !any(g) && !any(s))
+    if ((flags & UNWRITTEN_NEUTRAL) != 0u && unwritten && !layer.on)
     {
         diffuse_out[id.xy] = float4(0.5, 0.5, 0.5, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
         hit_out[id.xy] = 65504.0;
         if ((flags & SPEC_MOTION) != 0u)
-            spec_motion_out[id.xy] = specular_motion(id.xy, 0.0, float3(0.0, 0.0, 0.0), 1.0, -1.0, 0.0);
+            spec_motion_out[id.xy] = specular_motion(id.xy, 0.0, float3(0.0, 0.0, 0.0), 1.0, -1.0, 0.0, false);
         return;
     }
     float3 kept = 1.0 - s * s;
@@ -319,7 +487,27 @@ void main(uint3 id : SV_DispatchThreadID)
         ray = normalize(float3(ndc.x * length(right_w.xyz), ndc.y * length(up_h.xyz), -1.0));
     else
         ray = normalize(world_ray);
-    float z = (flags & DEPTH_BOUND) != 0u ? linear_depth(depth_in.Load(at)) : 0.0;
+    if (layer.on)
+    {
+        // (The sky behind it: the albedo of a sky pixel.)
+        if (unwritten)
+            diffuse = float3(0.5, 0.5, 0.5);
+        float3 specular = env_brdf_approx2(layer.f0.xxx, layer.roughness * layer.roughness, dot(layer.normal, -ray));
+        if (layer.glass)
+            diffuse *= saturate(1.0 - saturate(specular.r * 2.5 + 0.35 * (1.0 - layer.roughness)));
+        float d = layer_distance(at.xy, layer);
+        diffuse_out[id.xy] = float4(diffuse, 1.0);
+        specular_out[id.xy] = float4(specular, 1.0);
+        normals_out[id.xy] = float4(layer.normal, layer.roughness);
+        hit_out[id.xy] = d < 0.0 ? 65504.0 : d;
+        if ((flags & SPEC_MOTION) != 0u)
+        {
+            float inv_virtual = d < 0.0 || d >= HIT_SKY ? 0.0 : 1.0 / (layer.z * length(world_ray) + max(d, 0.12));
+            spec_motion_out[id.xy] = specular_motion(
+                id.xy, layer.z, world_ray, layer.roughness, d == 0.0 ? -1.0 : inv_virtual, 1.0, layer.glass);
+        }
+        return;
+    }
     float3 center = z * world_ray;
 
     // The 3x3 on this pixel's plane, the pixel itself weighed 2.
@@ -379,5 +567,5 @@ void main(uint3 id : SV_DispatchThreadID)
     normals_out[id.xy] = float4(n_out, r_out);
     hit_out[id.xy] = hits.x;
     if ((flags & SPEC_MOTION) != 0u)
-        spec_motion_out[id.xy] = specular_motion(id.xy, z, world_ray, r_out, hits.y, flat_weight);
+        spec_motion_out[id.xy] = specular_motion(id.xy, z, world_ray, r_out, hits.y, flat_weight, false);
 }

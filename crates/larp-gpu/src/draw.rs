@@ -6490,19 +6490,37 @@ impl State {
 
     /// The title's resolve precedes any replacement on the same list.
     fn reflection_result(&mut self, list: &HostList, program: crate::rr::raw::Program) {
+        if program == crate::rr::raw::Program::Opaque {
+            self.capture_hit_distance(list, true);
+        }
+        let recorded = self.compute_views().and_then(|view| program.resolved(list, &view)).is_some();
+        if recorded {
+            self.after_foreign(list);
+        }
+    }
+
+    /// The views in the compute root's tables, by root parameter and dwords into the table.
+    fn compute_views(&self) -> Option<impl Fn((usize, u64)) -> Option<crate::descriptor::View> + '_> {
         let heap = match self.heaps[0] {
-            0 => return,
+            0 => return None,
             h => crate::descriptor::heap(h as This),
         };
-        let view = |(slot, dwords): (usize, u64)| {
+        Some(move |(slot, dwords): (usize, u64)| {
             let Root::Table(base) = self.roots_ref(true).get(slot)? else { return None };
             let handle = base.checked_add(dwords * 4)?;
             heap.index(*base)?;
             heap.index(handle)?;
             crate::descriptor::view(handle)
-        };
-        if program.resolved(list, &view).is_some() {
-            self.after_foreign(list);
+        })
+    }
+
+    /// Captures what the reflections' resolve has of their hit distance (`crate::rrhit`), while
+    /// Ray Reconstruction answers; `mirror`: the program that resolves them at the render size.
+    fn capture_hit_distance(&self, list: &HostList, mirror: bool) {
+        if let Some(render) = crate::rr::answering()
+            && let Some((source, said, camera)) = self.resolve_hit_distance(mirror)
+        {
+            crate::rrhit::capture(list, source, said, camera, render, mirror);
         }
     }
 
@@ -6510,25 +6528,17 @@ impl State {
     /// and the reflections' size in its constant buffer where that is read: from the compute
     /// root's tables, each view in the bound view heap; and the camera its reflections were
     /// traced with, where its buffers are read.
-    fn resolve_hit_distance(&self) -> Option<(This, Option<[f32; 2]>, Option<crate::rrhit::Camera>)> {
-        let heap = match self.heaps[0] {
-            0 => return None,
-            h => crate::descriptor::heap(h as This),
-        };
-        let view = |(slot, dwords): (usize, u64)| {
-            let Root::Table(base) = self.roots_ref(true).get(slot)? else { return None };
-            let handle = base.checked_add(dwords * 4)?;
-            heap.index(*base)?;
-            heap.index(handle)?;
-            crate::descriptor::view(handle)
-        };
-        let crate::descriptor::View::Shader(source, _) = view(crate::rrhit::VIEW)? else { return None };
+    fn resolve_hit_distance(&self, mirror: bool) -> Option<(This, Option<[f32; 2]>, Option<crate::rrhit::Camera>)> {
+        use crate::rrhit::{MIRROR_PREVIOUS_CONSTANTS, MIRROR_VIEW, PREVIOUS_CONSTANTS, VIEW};
+        let view = self.compute_views()?;
+        let (hits, previous) = if mirror { (MIRROR_VIEW, MIRROR_PREVIOUS_CONSTANTS) } else { (VIEW, PREVIOUS_CONSTANTS) };
+        let crate::descriptor::View::Shader(source, _) = view(hits)? else { return None };
         let said = match view(crate::rrhit::SIZE_CONSTANTS) {
             Some(crate::descriptor::View::Constant(address, len)) => crate::rrhit::size_constants(address, len),
             _ => None,
         };
         let ray = view(crate::rrhit::RAY_BASIS).and_then(|v| crate::descriptor::host::buffer_range(&v));
-        let previous = match view(crate::rrhit::PREVIOUS_CONSTANTS) {
+        let previous = match view(previous) {
             Some(crate::descriptor::View::Constant(address, len)) => Some((address, u64::from(len))),
             _ => None,
         };
@@ -6735,10 +6745,8 @@ impl State {
         // is captured here, where the title still has it (`crate::rrhit`).
         if kind == DISPATCH
             && matches!(p.reflection, Some(crate::rr::raw::Program::Distance))
-            && let Some(render) = crate::rr::answering()
-            && let Some((source, said, camera)) = self.resolve_hit_distance()
         {
-            crate::rrhit::capture(list, source, said, camera, render);
+            self.capture_hit_distance(list, false);
         }
         // (An open list with everything set; the scratch buffer and host
         // copies are kept alive by the list, and the signature is cached.)
