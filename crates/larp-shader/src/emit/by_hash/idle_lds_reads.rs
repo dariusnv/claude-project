@@ -72,4 +72,9 @@
     0xbad01f53f53248e5, // plane-shot
     0x34992f2b65a789a5, // TemporalResolve1_Alpha
     0x67353810417f6c19, // CS_CalcRTClassificationListCounts
+    // The other temporal resolves of the reflections: the same reads under EXEC as
+    // 71883e40620a567a's and 34992f2b65a789a5's.
+    0x0ffd3b911e35e7d0, // CS_TemporalResolve1_Opaque_FrameStatistics
+    0x6547aeeef562cc81, // CS_TemporalResolve1_Opaque
+    0xcdaa46da629ca631, // CS_TemporalResolve1_Water
 ]
