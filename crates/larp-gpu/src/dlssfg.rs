@@ -78,7 +78,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::Win32::System::Threading::{
@@ -1274,7 +1274,9 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_f32(c"DLSSG.CameraFar", view.far);
     map.set_f32(c"DLSSG.CameraFOV", view.fov);
     map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
-    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
+    let format = DXGI_FORMAT(e.pictures.made_for.2);
+    let hdr = format == DXGI_FORMAT_R16G16B16A16_FLOAT || (format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::active());
+    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(hdr));
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     // (The feature takes a reset at a frame's first evaluation only.)
