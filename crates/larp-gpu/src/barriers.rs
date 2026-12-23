@@ -662,8 +662,8 @@ const FLAG_DISCARD: u32 = 1;
 /// console's discard leaves a texture that reads as zeros (larpcity/larp #6271); the host's
 /// leaves what the texture last held, here its own texels of an earlier frame. Of the kinds
 /// of texture the title discards, one is read where nothing has written it since: the
-/// reflection radiance at half the render size (R11G11B10_FLOAT, one mip, one slice, each
-/// side half the render size rounded either way), the only kind of PengVIn's table of them
+/// reflection radiance (R11G11B10_FLOAT, one mip, one slice) at the render size, as GI High
+/// and Ultra trace it, or at half of it (each side rounded either way), the only kind of PengVIn's table of them
 /// (`discard_classes.txt`) whose discards show in the picture. No render size given yet (the
 /// title's upscaler is not answered by ours): none.
 fn zeroed_on_discard(texture: &crate::resource::HostTexture) -> bool {
@@ -680,8 +680,8 @@ fn zeroed_on_discard(texture: &crate::resource::HostTexture) -> bool {
     let half = |side: u64, of: u32| side == u64::from(of / 2) || side == u64::from(of.div_ceil(2));
     desc.Format == DXGI_FORMAT_R11G11B10_FLOAT
         && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && half(desc.Width, width)
-        && half(u64::from(desc.Height), height)
+        && ((desc.Width == u64::from(width) && desc.Height == height)
+            || (half(desc.Width, width) && half(u64::from(desc.Height), height)))
 }
 
 /// The groups of a title call `(count, groups)`, read into `read` (emptied
