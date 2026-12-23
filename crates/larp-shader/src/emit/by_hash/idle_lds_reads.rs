@@ -45,6 +45,7 @@
     // replacement shader: the same holds for each (every `ds_read` behind a branch left out is
     // reached by the lanes the console kept from it), the places not listed one by one.
     0x03e3e26783a5799b, // CS_RayBudgeting_Cull_RayBinning
+    0x06cf47dbd76827cd, // CS_Emit_Static_Sphere
     0x119ee96f602f1668, // CS_MergeQuads
     0x55679a0547649d0b, // CS_Tree_BatchCull
     0x647443e8b7b68415, // CS_GeneratePowerOfTwoMips
