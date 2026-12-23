@@ -96,11 +96,15 @@ use std::hash::{Hash, Hasher};
 
 mod bitcode_passes;
 mod bounded_loops;
+mod flm_bounds;
 mod flow;
 mod guarded_facts;
 mod lanes;
+mod proven_guards;
 mod ranges;
 mod table;
+#[cfg(test)]
+mod tests;
 mod udiv;
 mod waterfall;
 
@@ -694,6 +698,10 @@ impl Module {
         // then made again of the one kept, which the merge takes.
         if passes & REUSE != 0 && self.dedup_lane_reads() {
             self.merge(passes);
+        }
+        // Zero guards of legacy multiplies the values prove needless ([`proven_guards`]).
+        if passes & FOLD != 0 && !self.blocks.is_empty() && self.drop_proven_guards() {
+            self.rounds(passes);
         }
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 && passes & FOLD != 0 {
             self.add_zero_to_legacy_muls();
