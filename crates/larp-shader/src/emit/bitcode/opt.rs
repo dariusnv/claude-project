@@ -112,6 +112,7 @@ mod ranges;
 mod redo;
 mod retype;
 mod table;
+mod truths;
 #[cfg(test)]
 mod tests;
 mod udiv;
@@ -725,6 +726,10 @@ impl Module {
         }
         // Zero guards of legacy multiplies the values prove needless ([`proven_guards`]).
         if passes & FOLD != 0 && !self.blocks.is_empty() && self.drop_proven_guards() {
+            self.rounds(passes);
+        }
+        // Truth kept in numbers ([`truths`]), once the products' guards are told by their shape.
+        if passes & (FOLD | DEAD) == (FOLD | DEAD) && self.fold_truths() {
             self.rounds(passes);
         }
         // The other guards leave the program's first run ([`redo`]). After the last round: the
