@@ -1,0 +1,2 @@
+RenoDX shader library (clshortfuse/renodx, MIT; LICENSE beside this file), src/shaders at bfdb52d.
+Used by the HDR tone mapping (../join.hlsl). Unchanged.

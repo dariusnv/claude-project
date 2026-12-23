@@ -16,6 +16,23 @@ use windows::core::Interface;
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 const PEAK: f32 = 450.0;
+const WHITE: f32 = 200.0;
+
+/// Eight rows at b13 space50, in RenoDXConfig order (shaders/hdr/join.hlsl).
+pub(crate) fn constants() -> [u32; larp_shader::emit::LAYER_CONSTANTS_BYTES as usize / 4] {
+    let mut values = [
+        6.0, PEAK, WHITE, 0.0, // PsychoV-22, peak, game white, heap slot
+        1.0, 1.0, 1.0, 1.0,   // exposure, highlights, shadows, contrast
+        1.0, 1.0, 0.0, 0.0,   // saturation, highlight saturation, blowout, flare
+        1.0, 1.0, 1.0, 1.0,   // hue, grade, vignette (handled by the program), enabled
+        100.0, 0.0, 0.0, 0.0, // white clip, gamma, hue processor, per-channel
+        0.0, 1.0, 0.0, 1.0,   // neutral grade corrections, RenoDX upgrade
+        1.0, 0.0, 0.0, 0.0,   // PQ dither
+        0.0, 0.0, 0.0, 0.0,
+    ].map(f32::to_bits);
+    values[3] = larp_shader::emit::heap_view_slot();
+    values
+}
 
 /// Windows HDR at launch determines the display mode for this run.
 pub fn display_info() -> Option<[f32; 3]> {

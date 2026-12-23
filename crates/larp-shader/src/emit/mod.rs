@@ -103,6 +103,8 @@ pub use by_hash::{depth_of_field, rules_for, set_depth_of_field, set_vignette, v
 pub mod sites;
 mod container;
 mod counted;
+pub mod hdr_join;
+mod join;
 mod lower;
 mod made;
 mod out_rows;
@@ -121,6 +123,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use rect::rect_list_gs;
 pub use shader::{
+    LAYER_CONSTANTS_REGISTER, LAYER_CONSTANTS_SPACE, LAYER_CONSTANTS_BYTES,
     BYTES_IN_HEAP, BYTES_PLACE, CONSTANT_WINDOW, CONSTANT_WINDOWS, CONSTANTS_IN_HEAP, CONSTANTS_REACH, SINGLE_SLOTS, constant_window_slot, null_constants_slot, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_HEAP_LIMIT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_TITLE_LIMIT, heap_view_slot,

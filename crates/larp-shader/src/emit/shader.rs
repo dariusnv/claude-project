@@ -13,6 +13,10 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 
+pub const LAYER_CONSTANTS_REGISTER: u32 = 13;
+pub const LAYER_CONSTANTS_SPACE: u32 = 50;
+pub const LAYER_CONSTANTS_BYTES: u32 = 128;
+
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
@@ -408,6 +412,7 @@ pub(crate) struct Shader {
     /// Root CBVs read, by root parameter index, with their handles.
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
+    layer_cbv: Option<V>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
     pub flags: u64,
@@ -506,6 +511,7 @@ impl Shader {
             cmp_samplers: 0,
             sampler_handles: Vec::new(),
             root_srvs: Vec::new(),
+            layer_cbv: None,
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
@@ -651,6 +657,24 @@ impl Shader {
         // The size is known in `finish`, which fixes this placeholder.
         self.user_data_annotated = true;
         self.annotate(block, h, 13, u32::MAX)
+    }
+
+    /// The handle of the layer's constants, `b13 space50` (the HDR tone mapping's settings,
+    /// larp-gpu `hdr`: a root CBV the host adds to the pipelines
+    /// of a program translated with [`super::hdr_join`]), made in the entry block.
+    pub fn layer_constants_handle(&mut self) -> V {
+        if let Some(h) = self.layer_cbv {
+            return h;
+        }
+        let r = self.m.i32(LAYER_CONSTANTS_REGISTER);
+        let bind = [r, r, self.m.i32(LAYER_CONSTANTS_SPACE), self.m.i8(2)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        let h = self.annotate(block, h, 13, LAYER_CONSTANTS_BYTES);
+        self.layer_cbv = Some(h);
+        h
     }
 
     /// The handle of the root SRV (a raw buffer) of root parameter `slot`.
@@ -946,6 +970,7 @@ impl Shader {
         };
         if self.user_data > 0
             || self.samplers > 0
+            || self.layer_cbv.is_some()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
         {
@@ -980,6 +1005,29 @@ impl Shader {
             let ty = self.m.named_struct("RootCbv", vec![blob]);
             let p = self.m.ptr(ty);
             self.m.undef(p);
+            if self.layer_cbv.is_some() {
+                let blob = self.m.array(LAYER_CONSTANTS_BYTES / 4, self.t.i32);
+                let ty = self.m.named_struct("LayerConstants", vec![blob]);
+                let p = self.m.ptr(ty);
+                let u = self.m.undef(p);
+                let ops = vec![
+                    Some(i32c(&mut self, cbv_list.len() as u32)),
+                    Some(self.m.md_value(u)),
+                    Some(empty),
+                    Some(i32c(&mut self, LAYER_CONSTANTS_SPACE)),
+                    Some(i32c(&mut self, LAYER_CONSTANTS_REGISTER)),
+                    Some(i32c(&mut self, 1)),
+                    Some(i32c(&mut self, LAYER_CONSTANTS_BYTES)),
+                    None,
+                ];
+                cbv_list.push(Some(self.m.md_node(ops)));
+                bindings.push(Binding {
+                    kind: 2,
+                    space: LAYER_CONSTANTS_SPACE,
+                    register: LAYER_CONSTANTS_REGISTER,
+                    dxil_kind: 13,
+                });
+            }
             if !cbv_list.is_empty() {
                 cbvs = Some(self.m.md_node(cbv_list));
             }

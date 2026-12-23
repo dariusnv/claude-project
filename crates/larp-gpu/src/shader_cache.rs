@@ -32,6 +32,9 @@ static PACK: OnceLock<std::sync::Arc<crate::pipeline::blobs::Pack>> = OnceLock::
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    if crate::hdr::display_info().is_some() {
+        larp_shader::emit::hdr_join::enable();
+    }
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = PACK.set(crate::pipeline::blobs::Pack::open(&cache.root().join("pack")));

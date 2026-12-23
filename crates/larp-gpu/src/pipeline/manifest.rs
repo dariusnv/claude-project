@@ -272,7 +272,8 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// sources (`larp_shader::sources`), its own source, the package version,
 /// the loop limit (`larp_shader::emit::loop_limit`) and the clean-up passes
 /// (`shader_opt`). This
-/// hashes the same settings, by the same accessors; the sources, that
+/// hashes the same settings and whether the HDR tone mapping is joined into
+/// its programs (their own rules in the shader cache), by the same accessors; the sources, that
 /// file and the package version are in the executable's hash
 /// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
 /// An input added to `build` is to be added here.
@@ -280,6 +281,7 @@ fn translation_settings() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+    hash.update(&[u8::from(crate::hdr::display_info().is_some())]);
     *hash.finalize().as_bytes()
 }
 

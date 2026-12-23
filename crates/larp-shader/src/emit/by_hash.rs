@@ -293,6 +293,10 @@ pub(super) fn enter_hash(hash: u64) -> EnteredHash {
     EnteredHash(HASH.replace(hash))
 }
 
+pub(super) fn current_hash() -> u64 {
+    HASH.get()
+}
+
 /// Programs whose regions behind an `s_cbranch_execz` run their scalar part for the wave
 /// (`crate::wave_skip`): the scalar loads of such a region are made where any lane of the
 /// host wave goes into it, not behind each lane's own test.
@@ -849,6 +853,10 @@ pub fn rules_for(container: &[u8], h: u64, programs: &[NativeProgram]) -> [u8; 3
     }
     if exact_first_lane_of(h) {
         f.u64(17);
+    }
+    if super::hdr_join::joined(h) {
+        f.u64(41);
+        f.0.update(blake3::hash(super::join::HDR.as_bytes()).as_bytes());
     }
     f.u64(100);
     f.u64(101);

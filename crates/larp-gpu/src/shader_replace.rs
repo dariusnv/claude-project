@@ -224,6 +224,12 @@ struct Interface {
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
+    // A replacement would discard the joined grade or restore the skipped vignette.
+    if stage == "pixel" && (larp_shader::emit::hdr_join::joined(hash.0)
+        || hash.0 == 0x7c64_9c42_2f62_08e4 && !larp_shader::emit::vignette())
+    {
+        return None;
+    }
     files().get(&(hash, stage))
 }
 
@@ -688,13 +694,8 @@ pub(crate) const USER_SUN_SEED: u32 = 0x111;
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 ///
-/// None for PS_Composite while the vignette is off (`larp_shader::emit::vignette`): its
-/// replacement is the translation with the title's vignette in it, and the translation of the
-/// program with its vignette guard skipped is used instead.
+/// The translated HDR programs and vignette skips take precedence (see [`entry`]).
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    if stage == "pixel" && hash == "7c649c422f6208e4" && !larp_shader::emit::vignette() {
-        return None;
-    }
     let base = entry(hash, stage)?;
     let file = base;
     let with = match with_views(host, &file.views) {

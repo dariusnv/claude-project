@@ -4196,6 +4196,16 @@ impl State {
                 unsafe { self.sent.constants(list, compute, param, values_buf.as_slice()) };
                 values_buf.put_back(&mut self.scratch.values);
             }
+            if let Some(param) = stage.layer_constants {
+                let values = crate::hdr::constants();
+                let bytes = std::mem::size_of_val(&values);
+                let Some((gpu, mapped)) = list.scratch(bytes as u64) else { return false };
+                // SAFETY: the list holds this 256-byte aligned allocation until completion.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), mapped, bytes);
+                    self.sent.set(list, compute, param, Arg::Cbv, gpu);
+                }
+            }
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {

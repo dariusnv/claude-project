@@ -431,6 +431,8 @@ pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
+    /// The joined pixel shader's root CBV at b13, space50.
+    pub(crate) layer_constants: Option<u32>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
@@ -838,6 +840,7 @@ impl HostPipeline {
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
+                layer_constants: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
@@ -855,6 +858,22 @@ impl HostPipeline {
                             ShaderRegister: 0,
                             RegisterSpace: USER_DATA_SPACE,
                             Num32BitValues: dwords,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
+            if shader.stage == "pixel"
+                && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::hdr_join::joined)
+            {
+                stage.layer_constants = Some(params.len() as u32);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: larp_shader::emit::LAYER_CONSTANTS_REGISTER,
+                            RegisterSpace: larp_shader::emit::LAYER_CONSTANTS_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
                         },
                     },
                     ShaderVisibility: visibility,
