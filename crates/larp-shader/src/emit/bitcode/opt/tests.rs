@@ -781,11 +781,13 @@ fn a_read_leaves_a_loop_only_where_nothing_in_it_can_change_the_buffer() {
 
 /// Statements over a few float registers, legacy multiplies most of all, with branches, a loop
 /// a compare of floats leaves, and stores between them.
-fn legacy_program(seed: u64) -> Module {
+/// With `cuts`, atomics of a value and barriers stand anywhere in it.
+fn legacy_program(seed: u64, cuts: bool) -> Module {
     struct Prog {
         s: Floats,
         rng: u64,
         regs: Vec<V>,
+        cuts: bool,
     }
     impl Prog {
         fn next(&mut self, n: u64) -> u64 {
@@ -800,6 +802,14 @@ fn legacy_program(seed: u64) -> Module {
         }
         fn block(&mut self, len: u64) {
             for _ in 0..len {
+                if self.cuts && self.next(9) == 0 {
+                    let (i32t, f32t, void) = (self.s.m.int(32), self.s.m.float(), self.s.m.void());
+                    let ty = self.s.m.func_ty(void, vec![i32t, i32t, f32t]);
+                    self.s.m.ptr(ty);
+                    let f = self.s.m.function("dx.op.atomicBinOp.f32", ty, Some(Attr::NoUnwind), false);
+                    let args = vec![self.s.m.i32(78), self.s.m.i32(0), self.reg()];
+                    self.s.m.call(self.s.b, f, args);
+                }
                 let (x, y) = (self.reg(), self.reg());
                 let to = self.next(self.regs.len() as u64) as usize;
                 let b = self.s.b;
@@ -832,7 +842,7 @@ fn legacy_program(seed: u64) -> Module {
     }
     let mut s = Floats::new();
     let regs = (0..5).map(|k| s.input(k)).collect();
-    let mut p = Prog { s, rng: seed * 0x9E37_79B9_7F4A_7C15 | 1, regs };
+    let mut p = Prog { s, rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, regs, cuts };
     p.block(4);
     for part in 0..3 {
         let (x, y) = (p.reg(), p.reg());
@@ -898,24 +908,28 @@ fn legacy_program(seed: u64) -> Module {
 #[test]
 fn a_program_run_again_on_a_nan_stores_what_the_guarded_one_does() {
     const AWKWARD: [f32; 10] = [0.0, -0.0, 1.0, -5.0, 0.1, 1e30, -3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
-    // The last store of each output; one NaN is as good as another.
+    // Every atomic in order, and the last store of each output before it; one NaN is as good as
+    // another.
     let stored = |m: &Module, inputs: &[u32]| {
-        let mut last = std::collections::BTreeMap::new();
+        let (mut all, mut last) = (Vec::new(), std::collections::BTreeMap::new());
+        let number = |x: u64| if f32::from_bits(x as u32).is_nan() { 0x7FC0_0000 } else { x };
         for (name, a) in run(m, inputs) {
             assert_ne!(name, "still running");
-            if a.len() == 5 {
-                last.insert(a[1], if f32::from_bits(a[4] as u32).is_nan() { 0x7FC0_0000 } else { a[4] });
+            match a.as_slice() {
+                [_, id, _, _, v] => _ = last.insert(*id, number(*v)),
+                [_, _, v] => all.push((std::mem::take(&mut last), number(*v))),
+                _ => {}
             }
         }
-        last
+        (all, last)
     };
     let (mut changed, mut again) = (0, 0);
-    for seed in 1..=600u64 {
-        let plain = legacy_program(seed);
-        let mut m = legacy_program(seed);
+    for seed in 1..=1200u64 {
+        let plain = legacy_program(seed, seed > 600);
+        let mut m = legacy_program(seed, seed > 600);
         m.redo_on_nan(0);
         m.drop_dead();
-        changed += u32::from(m.blocks.len() > plain.blocks.len());
+        changed += u32::from(m.blocks.len() > plain.blocks.len() + 1);
         for k in 0..40u64 {
             let inputs: Vec<u32> = (0..5u64)
                 .map(|n| AWKWARD[((seed * 7 + k * 31 + n * (k + 3)) * 0x9E37 >> 5) as usize % 10].to_bits())
@@ -926,6 +940,6 @@ fn a_program_run_again_on_a_nan_stores_what_the_guarded_one_does() {
         }
         m.write();
     }
-    println!("{changed} programs changed, {again} of {} runs ran again", 600 * 40);
+    println!("{changed} programs changed, {again} of {} runs ran again", 1200 * 40);
     assert!(changed > 300 && again > 1000);
 }
