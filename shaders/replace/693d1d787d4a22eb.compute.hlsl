@@ -9301,7 +9301,7 @@ void comp_main()
                                     uint _102922;
                                     if (countbits(WaveActiveBallot(_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : _31947)))).x) != 0u)
                                     {
-                                        _102922 = 0u; // a block of leaves keeps its ray rate
+                                        _102922 = (_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (((countbits(WaveActiveBallot(_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (_27665 ? false : _31947))))).x) != 0u) ? 0u : 1u) != 0u))))) ? 16u : 0u;
                                     }
                                     else
                                     {
@@ -16260,7 +16260,7 @@ void comp_main()
                                     uint _101591;
                                     if (countbits(WaveActiveBallot(_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : _63134)))).x) != 0u)
                                     {
-                                        _101591 = 0u; // a block of leaves keeps its ray rate
+                                        _101591 = (_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (((countbits(WaveActiveBallot(_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (_58872 ? false : _63134))))).x) != 0u) ? 0u : 1u) != 0u))))) ? 16u : 0u;
                                     }
                                     else
                                     {
@@ -22980,7 +22980,7 @@ void comp_main()
                                 uint _100344;
                                 if (countbits(WaveActiveBallot(_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : _94129)))).x) != 0u)
                                 {
-                                    _100344 = 0u; // a block of leaves keeps its ray rate
+                                    _100344 = (_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (((countbits(WaveActiveBallot(_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (_89891 ? false : _94129))))).x) != 0u) ? 0u : 1u) != 0u))))) ? 16u : 0u;
                                 }
                                 else
                                 {

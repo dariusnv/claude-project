@@ -677,19 +677,6 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
-// The full-rate RTShadowTrace32 replacements and the two tiled half-rate ones that run their
-// code (sun_rr.hlsli). They read the title's tables at user-data dwords 4 and 5; their first
-// cbuffer row is free. The lower rates keep the console's mean and blur: most of their pixels
-// hold history, which is no sample of this frame.
-const SUN_SHADOWS: &[u64] = &[
-    0x1250dc0656b3c091, 0x43ce3255529b200a, 0x534b3645dd344ab2, 0x813783478ebb80e6,
-    0x881646f629ed5b13, 0xa41f0b553a07e79d, 0xb1e1f8b58b12a8bb, 0xe9c39e7efe3c508d,
-    0xfb515ca95d694c18, 0xffd9788ba9fec033,
-];
-
-pub(crate) const USER_SUN_RR: u32 = 0x110;
-pub(crate) const USER_SUN_SEED: u32 = 0x111;
-
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -726,12 +713,6 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         return None;
     }
     *host = with;
-    if stage == "compute" && ReplacementHash::parse(hash).is_some_and(|h| SUN_SHADOWS.contains(&h.0)) {
-        for (index, kind) in [(0, USER_SUN_RR), (1, USER_SUN_SEED)] {
-            host.user_data.push(UserData { index, slot: 0, root: RootType::Other(kind), dword: 0 });
-        }
-        host.user_data.sort_by_key(|u| u.index);
-    }
     host.dxil = file.bytes.clone();
     // The replacement's own code says how it reads its views: no place is
     // shown an unsigned twin for it (`crate::halves`).

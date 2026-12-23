@@ -1200,22 +1200,6 @@ pub(crate) fn ready(list: &HostList, d: &Dispatch) -> Option<Ready> {
     })
 }
 
-// Shadows precede upscaling. Only the frame of a successful RR evaluation
-// and the one after it can use raw sun visibility (sun_rr.hlsli).
-static RAW_SUN_UNTIL: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn upscaled(by_rr: bool) {
-    RAW_SUN_UNTIL.store(if by_rr { crate::frame::current() + 2 } else { 0 }, Relaxed);
-}
-
-pub(crate) fn sun_word() -> u32 {
-    if WATCH.load(Relaxed) && crate::frame::current() < RAW_SUN_UNTIL.load(Relaxed) {
-        0x5252_3173
-    } else {
-        0
-    }
-}
-
 /// The frame of the last dispatch the guides were given to.
 static LAST_READY: AtomicU64 = AtomicU64::new(0);
 

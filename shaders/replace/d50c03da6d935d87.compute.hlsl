@@ -7316,7 +7316,7 @@ void comp_main()
                         uint _48290;
                         if (countbits(WaveActiveBallot(_23077).x) != 0u)
                         {
-                            _48290 = 0u; // a block of leaves keeps its ray rate
+                            _48290 = (((countbits(WaveActiveBallot(_15321 ? false : _23077).x) != 0u) ? 0u : 1u) != 0u) ? 16u : 0u;
                         }
                         else
                         {
@@ -13710,7 +13710,7 @@ void comp_main()
                         uint _47719;
                         if (countbits(WaveActiveBallot(_45521).x) != 0u)
                         {
-                            _47719 = 0u; // a block of leaves keeps its ray rate
+                            _47719 = (((countbits(WaveActiveBallot(_37794 ? false : _45521).x) != 0u) ? 0u : 1u) != 0u) ? 16u : 0u;
                         }
                         else
                         {
