@@ -7,6 +7,12 @@
 //! exponential that overflows. Bounded there ([`BOUND`]), `0 * x` is zero by itself, and the
 //! guards behind them go.
 //!
+//! Only what a guard needs is bounded. [`Module::specials`] says which of an infinity of either sign
+//! and a NaN each value can be; from the factors whose other factor may be zero, `Module::needs` goes
+//! back to which of them a value must not be. A quotient takes an infinite denominator (it is zero),
+//! an exponential an argument of minus infinity, a maximum, a minimum or a saturate what the other
+//! side hides: there the console's own value goes on, unbounded.
+//!
 //! What the bound changes: a product of an infinity and a number is a very large number instead,
 //! which compares, clamps and saturates the same way. Compares and tests of the value itself read
 //! it as it was. What a program loads is taken as finite. The sign of a zero stays the console's
@@ -17,19 +23,30 @@ use super::*;
 /// `2^60`: its square is still finite.
 const BOUND: f32 = 1_152_921_504_606_846_976.0;
 
-/// How a value that may be infinite or a NaN is bounded.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Clamp {
-    /// Above and below.
-    Both,
-    /// Above: it is never negative, nor a NaN.
-    Above,
-    /// Below: a logarithm.
-    Below,
-    /// A NaN is zero: a root.
-    Zero,
-    /// A NaN is zero, and above.
-    ZeroAbove,
+/// Plus infinity, minus infinity and a NaN, as bits of a set.
+const POS: u8 = 1;
+const NEG: u8 = 2;
+const NAN: u8 = 4;
+const INF: u8 = POS | NEG;
+const ALL: u8 = INF | NAN;
+
+/// The set for the value with its sign changed.
+fn flipped(s: u8) -> u8 {
+    s & NAN | (s & POS) << 1 | (s & NEG) >> 1
+}
+
+/// `s`, or `ALL` of it if it has any.
+fn any(s: u8) -> u8 {
+    if s != 0 { ALL } else { 0 }
+}
+
+/// The set for a sum's: opposite infinities make a NaN.
+fn summed(a: u8, b: u8) -> u8 {
+    a | b | if clash(a, b) { NAN } else { 0 }
+}
+
+fn clash(a: u8, b: u8) -> bool {
+    a & flipped(b) & INF != 0
 }
 
 impl Module {
@@ -63,29 +80,250 @@ impl Module {
         }
     }
 
-    /// Whether `i` makes infinities or NaNs of finite operands in ordinary use, and its bound.
-    fn makes_infinite(&self, i: u32, bounds: &[Option<flm_bounds::ExpBound>]) -> Option<Clamp> {
-        if self.bounded_finite(V::Inst(i), bounds) {
-            return None;
-        }
-        let inst = &self.insts[i as usize];
-        if let Op::Bin(Bin::SDiv, _, d) = inst.op {
-            let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
-            let clamp = if self.float_nonneg_info(d, 8).nonneg_zero { Clamp::Above } else { Clamp::Both };
-            return (float && self.float_k(d).is_none() && !self.off_zero(d, 6)).then_some(clamp);
-        }
-        let (code, x) = self.unary_code(&inst.op)?;
-        let nonneg = self.float_nonneg_info(x, 8).nonneg_zero;
-        match code {
-            21 => {
-                let fits = matches!(x, V::Inst(j) if bounds[j as usize].is_some_and(|b| b.finite_exp()));
-                (!fits).then_some(Clamp::Above)
-            }
-            23 | 25 if self.off_zero(x, 6) => None,
-            23 => Some(Clamp::Below),
-            24 => (!nonneg).then_some(Clamp::Zero),
-            25 => Some(if nonneg { Clamp::Above } else { Clamp::ZeroAbove }),
+    fn never_zero(&self, v: V) -> bool {
+        self.float_k(v).is_some_and(f32::is_normal) || self.off_zero(v, 6)
+    }
+
+    fn nonneg(&self, v: V) -> bool {
+        self.float_nonneg_info(v, 8).nonneg_zero
+    }
+
+    /// A change of sign (`-x`), or of the sign bit alone: the value, and what it does to a set.
+    fn sign_change(&self, op: &Op) -> Option<(V, fn(u8) -> u8)> {
+        let (a, b) = match op {
+            Op::Bin(Bin::Sub, z, x) if self.float_k(*z) == Some(0.0) => return Some((*x, flipped)),
+            Op::Bin(Bin::And | Bin::Or | Bin::Xor, a, b) => (*a, *b),
+            _ => return None,
+        };
+        let bit = |v: V| match self.int_k(v) {
+            Some((32, k)) => Some(k as u32),
             _ => None,
+        };
+        let (x, k) = match (bit(a), bit(b)) {
+            (_, Some(k)) => (a, k),
+            (Some(k), _) => (b, k),
+            _ => return None,
+        };
+        match (op, k) {
+            (Op::Bin(Bin::Xor, ..), 0x8000_0000) => Some((x, flipped)),
+            (Op::Bin(Bin::And, ..), 0x7fff_ffff) => Some((x, |s| s & NAN | if s & INF != 0 { POS } else { 0 })),
+            (Op::Bin(Bin::Or, ..), 0x8000_0000) => Some((x, |s| s & NAN | if s & INF != 0 { NEG } else { 0 })),
+            _ => None,
+        }
+    }
+
+    /// What the product of `a` and `b` can be.
+    fn product_specials(&self, a: V, b: V, of: &dyn Fn(V) -> u8) -> u8 {
+        let (sa, sb) = (of(a), of(b));
+        let mut s = (sa | sb) & NAN;
+        if (sa | sb) & INF != 0 {
+            s |= if a == b || self.nonneg(a) && self.nonneg(b) { POS } else { INF };
+            if a != b && (sa & INF != 0 && !self.never_zero(b) || sb & INF != 0 && !self.never_zero(a)) {
+                s |= NAN;
+            }
+        }
+        s
+    }
+
+    /// Which infinities and NaNs `op` can give in ordinary use, of operands that can be `of`.
+    fn specials_of(&self, i: u32, bounds: &[Option<flm_bounds::ExpBound>], of: &dyn Fn(V) -> u8) -> u8 {
+        if self.bounded_finite(V::Inst(i), bounds) {
+            return 0;
+        }
+        let op = &self.insts[i as usize].op;
+        if let Some((x, change)) = self.sign_change(op) {
+            return change(of(x));
+        }
+        let float = matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float);
+        match op {
+            Op::Bin(Bin::Add, a, b) if float => return summed(of(*a), of(*b)),
+            Op::Bin(Bin::Sub, a, b) if float => return summed(of(*a), flipped(of(*b))),
+            Op::Bin(Bin::Mul, a, b) if float => return self.product_specials(*a, *b, of),
+            Op::Bin(Bin::SDiv, n, d) if float => {
+                let mut s = any(of(*n)) | of(*d) & NAN;
+                if self.float_k(*d).is_none() && !self.off_zero(*d, 6) {
+                    s |= if self.nonneg(*n) && self.nonneg(*d) { POS } else { INF };
+                    s |= if self.never_zero(*n) { 0 } else { NAN };
+                }
+                return s;
+            }
+            Op::Phi(_) | Op::Select(..) | Op::Cast(..) => {
+                let mut s = 0;
+                self.hands_on(op, |v| s |= of(v));
+                return s;
+            }
+            _ => {}
+        }
+        let Op::Call(f, args) = op else { return 0 };
+        let code = self.int_k(args[0]).map_or(u64::MAX, |(_, k)| k as u64);
+        match (self.funcs[*f as usize].name.as_str(), code) {
+            ("dx.op.unary.f32", code) => {
+                let (x, s) = (args[1], of(args[1]));
+                match code {
+                    6 => s & NAN | if s & INF != 0 { POS } else { 0 },
+                    7 => 0,
+                    21 => {
+                        let fits = matches!(x, V::Inst(j) if bounds[j as usize].is_some_and(|b| b.finite_exp()));
+                        s & NAN | if fits { 0 } else { POS }
+                    }
+                    23 | 25 if self.off_zero(x, 6) => s & if code == 23 { ALL } else { NAN },
+                    23 => s & (POS | NAN) | NEG | if self.nonneg(x) { 0 } else { NAN },
+                    24 => s & (POS | NAN) | if self.nonneg(x) { 0 } else { NAN },
+                    25 => s & NAN | POS | if self.nonneg(x) { 0 } else { NEG | NAN },
+                    26..=29 => s,
+                    _ => any(s),
+                }
+            }
+            ("dx.op.binary.f32", 35 | 36) => {
+                let (mut a, mut b) = (of(args[1]), of(args[2]));
+                if code == 36 {
+                    (a, b) = (flipped(a), flipped(b));
+                }
+                // The maximum: a NaN gives the other side.
+                let low = a & (NEG | NAN) != 0 && b & (NEG | NAN) != 0 && (a | b) & NEG != 0;
+                let s = (a | b) & POS | a & b & NAN | if low { NEG } else { 0 };
+                if code == 36 { flipped(s) } else { s }
+            }
+            ("dx.op.tertiary.f32", 46) => summed(self.product_specials(args[1], args[2], of), of(args[3])),
+            (_, 117 | 118 | 122 | 123) => of(args[1]),
+            _ => {
+                let mut s = 0;
+                self.hands_on(op, |v| s |= any(of(v)));
+                s
+            }
+        }
+    }
+
+    /// [`Self::specials_of`] of every instruction.
+    fn specials(&self, bounds: &[Option<flm_bounds::ExpBound>], readers: &[Vec<u32>]) -> Vec<u8> {
+        let mut set = vec![0u8; self.insts.len()];
+        let mut work: Vec<u32> = self.blocks.iter().rev().flat_map(|b| b.phis.iter().chain(&b.body).rev().copied()).collect();
+        while let Some(i) = work.pop() {
+            let new = set[i as usize] | self.specials_of(i, bounds, &|v| self.special_operand(v, &set));
+            if new != set[i as usize] {
+                set[i as usize] = new;
+                work.extend(&readers[i as usize]);
+            }
+        }
+        set
+    }
+
+    fn special_operand(&self, v: V, set: &[u8]) -> u8 {
+        match v {
+            V::Inst(i) => set[i as usize],
+            _ => match self.float_k(v) {
+                Some(k) if k == f32::INFINITY => POS,
+                Some(k) if k == f32::NEG_INFINITY => NEG,
+                _ => 0,
+            },
+        }
+    }
+
+    /// What the factors `a` and `b` must not be for their product not to be any of `need`.
+    fn product_needs(&self, a: V, b: V, need: u8, of: &dyn Fn(V) -> u8, f: &mut dyn FnMut(V, u8)) {
+        for (x, y) in [(a, b), (b, a)] {
+            let mut n = need & NAN;
+            if need & INF != 0 && !(a == b && need & POS == 0) {
+                n |= if a != b && self.nonneg(y) { need & INF } else { INF };
+            }
+            if a != b && need & NAN != 0 && !self.never_zero(y) {
+                n |= INF;
+            }
+            f(x, n & of(x));
+        }
+    }
+
+    /// What the terms `a` and `b` must not be for their sum not to be any of `need`.
+    fn sum_needs(a: u8, b: u8, need: u8) -> (u8, u8) {
+        let need = need | if need & NAN != 0 && clash(a, b) { INF } else { 0 };
+        (need & a, need & b)
+    }
+
+    /// What the operands of `i` must not be for it not to be any of `need`, once `i` itself is
+    /// bounded ([`Self::limits_of`]).
+    fn operand_needs(&self, i: u32, need: u8, of: &dyn Fn(V) -> u8, f: &mut dyn FnMut(V, u8)) {
+        let op = &self.insts[i as usize].op;
+        if let Some((x, change)) = self.sign_change(op) {
+            let n = [POS, NEG, NAN].into_iter().filter(|&s| change(s) & need != 0).fold(0, |n, s| n | s);
+            return f(x, n & of(x));
+        }
+        let float = matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float);
+        match op {
+            Op::Bin(Bin::Add, a, b) if float => {
+                let (na, nb) = Self::sum_needs(of(*a), of(*b), need);
+                f(*a, na);
+                return f(*b, nb);
+            }
+            Op::Bin(Bin::Sub, a, b) if float => {
+                let (na, nb) = Self::sum_needs(of(*a), flipped(of(*b)), need);
+                f(*a, na);
+                return f(*b, flipped(nb));
+            }
+            Op::Bin(Bin::Mul, a, b) if float => return self.product_needs(*a, *b, need, of, f),
+            Op::Bin(Bin::SDiv, n, d) if float => {
+                f(*n, of(*n));
+                return f(*d, need & NAN & of(*d));
+            }
+            Op::Phi(_) | Op::Select(..) | Op::Cast(..) => return self.hands_on(op, |v| f(v, need & of(v))),
+            _ => {}
+        }
+        let Op::Call(g, args) = op else { return };
+        let code = self.int_k(args[0]).map_or(u64::MAX, |(_, k)| k as u64);
+        match (self.funcs[*g as usize].name.as_str(), code) {
+            ("dx.op.unary.f32", code) => {
+                let n = match code {
+                    6 => need & NAN | if need & POS != 0 { INF } else { 0 },
+                    7 => 0,
+                    21 | 25 => need & NAN,
+                    23 | 24 => need & (POS | NAN),
+                    26..=29 => need,
+                    _ => ALL,
+                };
+                f(args[1], n & of(args[1]));
+            }
+            ("dx.op.binary.f32", 35 | 36) => {
+                let turn = |s: u8| if code == 36 { flipped(s) } else { s };
+                let (a, b, need) = (turn(of(args[1])), turn(of(args[2])), turn(need));
+                let mut n = need & POS;
+                if need & NEG != 0 && a & (NEG | NAN) != 0 && b & (NEG | NAN) != 0 {
+                    n |= NEG;
+                }
+                if need & NAN != 0 && a & b & NAN != 0 {
+                    n |= NAN;
+                }
+                f(args[1], turn(n & a));
+                f(args[2], turn(n & b));
+            }
+            ("dx.op.tertiary.f32", 46) => {
+                let (np, nc) = Self::sum_needs(self.product_specials(args[1], args[2], of), of(args[3]), need);
+                f(args[3], nc);
+                self.product_needs(args[1], args[2], np, of, f);
+            }
+            (_, 117 | 118 | 122 | 123) => f(args[1], need & of(args[1])),
+            _ => self.hands_on(op, |v| f(v, of(v))),
+        }
+    }
+
+    /// The limits below and above that keep `i` from being any of `need` of ordinary operands.
+    fn limits_of(&self, i: u32, need: u8) -> (Option<f32>, bool) {
+        let op = &self.insts[i as usize].op;
+        if let Op::Bin(Bin::SDiv, n, d) = op {
+            let makes = matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float)
+                && self.float_k(*d).is_none()
+                && !self.off_zero(*d, 6);
+            let low = need & NEG != 0 && !(self.nonneg(*n) && self.nonneg(*d));
+            let nan = need & NAN != 0 && !self.never_zero(*n);
+            return ((makes && low).then_some(-BOUND), makes && (need & POS != 0 || nan && !low));
+        }
+        let Some((code, x)) = self.unary_code(op) else { return (None, false) };
+        let nan = need & NAN != 0 && !self.nonneg(x);
+        match code {
+            21 => (None, need & POS != 0),
+            23 | 25 if self.off_zero(x, 6) => (None, false),
+            23 => ((need & NEG != 0 || nan).then_some(-BOUND), false),
+            24 => (nan.then_some(0.0), false),
+            25 => ((nan || need & NEG != 0).then_some(0.0), need & POS != 0),
+            _ => (None, false),
         }
     }
 
@@ -182,19 +420,28 @@ impl Module {
             return false;
         }
 
-        // What their factors are made of, back to what makes infinities.
-        let mut met = vec![false; n];
-        let mut clamps: FxHashMap<u32, Clamp> = FxHashMap::default();
-        let mut stack: Vec<V> = guards.iter().flat_map(|g| [g.2, g.3]).collect();
-        while let Some(v) = stack.pop() {
-            let V::Inst(i) = v else { continue };
-            if std::mem::replace(&mut met[i as usize], true) {
-                continue;
+        // What their factors must not be, and back from there to what makes it.
+        let set = self.specials(&bounds, &readers);
+        let of = |v: V| self.special_operand(v, &set);
+        let mut needs = vec![0u8; n];
+        let mut work = Vec::new();
+        let need = |v: V, s: u8, needs: &mut Vec<u8>, work: &mut Vec<u32>| {
+            if let V::Inst(i) = v
+                && s & !needs[i as usize] != 0
+            {
+                needs[i as usize] |= s;
+                work.push(i);
             }
-            if let Some(clamp) = self.makes_infinite(i, &bounds) {
-                clamps.insert(i, clamp);
+        };
+        for &(_, _, x, y) in guards.iter().filter(|g| g.2 != g.3) {
+            for (x, y) in [(x, y), (y, x)] {
+                if !self.never_zero(y) {
+                    need(x, of(x), &mut needs, &mut work);
+                }
             }
-            self.hands_on(&self.insts[i as usize].op, |v| stack.push(v));
+        }
+        while let Some(i) = work.pop() {
+            self.operand_needs(i, needs[i as usize], &of, &mut |v, s| need(v, s, &mut needs, &mut work));
         }
 
         let f32t = self.float();
@@ -202,15 +449,14 @@ impl Module {
         for b in 0..self.blocks.len() {
             for i in std::mem::take(&mut self.blocks[b].body) {
                 self.blocks[b].body.push(i);
-                let Some(&clamp) = clamps.get(&i) else { continue };
-                let mut v = V::Inst(i);
-                let (low, high) = match clamp {
-                    Clamp::Both => (Some(-BOUND), true),
-                    Clamp::Above => (None, true),
-                    Clamp::Below => (Some(-BOUND), false),
-                    Clamp::Zero => (Some(0.0), false),
-                    Clamp::ZeroAbove => (Some(0.0), true),
+                let (low, high) = match needs[i as usize] {
+                    0 => (None, false),
+                    need => self.limits_of(i, need),
                 };
+                if low.is_none() && !high {
+                    continue;
+                }
+                let mut v = V::Inst(i);
                 let mut limit = |m: &mut Self, code: u32, k: f32| {
                     let i32t = m.int(32);
                     let ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
