@@ -739,10 +739,6 @@ impl Module {
             if crate::emit::tmp_off() & 8 == 0 {
                 self.contract_products();
             }
-            // The products now part of a sum leave their guards' readers fewer.
-            while self.simplify_guarded_uses() && self.prune() {
-                self.drop_dead_insts();
-            }
         }
         if passes & DEAD != 0 {
             if passes & (HEAP_SIGN | TABLE_BASE) != 0 {
@@ -762,6 +758,11 @@ impl Module {
             }
             self.merge_joins();
             self.retype_words();
+            // Products now part of a sum, and values that lost their casts, have fewer readers.
+            while self.simplify_guarded_uses() && self.prune() {
+                self.drop_dead_insts();
+            }
+            self.drop_dead_insts();
         }
         if passes & LOADS != 0 {
             self.sink();
