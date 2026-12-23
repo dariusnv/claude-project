@@ -66,7 +66,7 @@
 //! Settles and the title's other fence waits order the queues on the CPU:
 //! what they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -74,14 +74,20 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// The type of host queue [`COMPUTE`]. NVIDIA's cards run two direct
+/// queues in turns; only a compute queue's work runs beside the graphics
+/// queue's. The host lists of the title's compute queues, their preludes,
+/// the lists behind them and the compare of card copies are made of this
+/// type ([`compute_list`]), and their barriers name no stage, access or
+/// layout of the graphics pipeline (`crate::barriers`, `list_states` in
+/// `crate::host`).
+pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+
+/// Whether a title list of `kind` (`D3D12_COMMAND_LIST_TYPE`) has host
+/// lists of the compute type: those submitted to [`COMPUTE`] ([`for_kind`]).
+pub(crate) fn compute_list(kind: u32) -> bool {
+    for_kind(kind) == COMPUTE
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.

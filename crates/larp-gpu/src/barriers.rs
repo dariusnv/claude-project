@@ -1037,18 +1037,6 @@ pub(crate) fn wait_buffers(
         return;
     }
     let g = wait.global();
-    #[repr(C)]
-    struct BufferBarrier {
-        sync: [u32; 2],
-        access: [u32; 2],
-        resource: *mut std::ffi::c_void,
-        offset: u64,
-        size: u64,
-    }
-    const _: () = assert!(
-        std::mem::size_of::<BufferBarrier>()
-            == std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_BARRIER>()
-    );
     let mut entries = [const {
         BufferBarrier {
             sync: [0; 2],
@@ -1075,20 +1063,7 @@ pub(crate) fn wait_buffers(
             count += 1;
         }
     }
-    if count == 0 {
-        return;
-    }
-    let group = D3D12_BARRIER_GROUP {
-        Type: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_TYPE_BUFFER,
-        NumBarriers: count as u32,
-        Anonymous: D3D12_BARRIER_GROUP_0 {
-            pBufferBarriers: entries.as_ptr().cast(),
-        },
-    };
-    list.noted_barrier();
-    // SAFETY: an open list; `BufferBarrier` matches `D3D12_BUFFER_BARRIER`
-    // layout (checked at compile time) and `buffers` outlive the call.
-    unsafe { list.list7().Barrier(&[group]) };
+    buffer_barriers(list, &entries[..count]);
 }
 
 /// What can write a title buffer's host copy inside a submission: shaders
@@ -1105,7 +1080,7 @@ const COPY_WRITERS_ACCESS: u32 = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
 /// What reads a list's constants on the card: its draws' and dispatches'
 /// root constant buffers (`DATA_STATIC_WHILE_SET_AT_EXECUTE`, which takes
 /// `SYNC_DRAW` besides the shader stages) and raw views. Every host list is
-/// a direct list (`crate::queues::COMPUTE_TYPE`).
+/// a direct list or has its barriers narrowed ([`on_compute`]).
 const CARD_CONSTANTS_SYNC: u32 = SYNC_DRAW | SYNC_ALL_SHADING;
 const CARD_CONSTANTS_ACCESS: u32 = ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE;
 
@@ -1125,15 +1100,106 @@ const _: () = assert!(
 
 /// One group of whole-buffer barriers into `list`.
 fn buffer_barriers(list: &HostList, barriers: &[BufferBarrier]) {
+    list.noted_barrier();
+    record_buffers(&list.list7(), barriers);
+}
+
+/// One `Barrier` call of the buffer barriers `barriers` into `list7`.
+fn record_buffers(list7: &ID3D12GraphicsCommandList7, barriers: &[BufferBarrier]) {
+    let narrowed: Vec<BufferBarrier>;
+    let barriers = if on_compute(list7) {
+        narrowed = barriers
+            .iter()
+            .filter_map(|b| compute_pairs(b.sync, b.access).map(|(sync, access)| BufferBarrier { sync, access, ..*b }))
+            .collect();
+        &narrowed[..]
+    } else {
+        barriers
+    };
+    if barriers.is_empty() {
+        return;
+    }
     let group = D3D12_BARRIER_GROUP {
         Type: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
         Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: barriers.as_ptr().cast() },
     };
-    list.noted_barrier();
     // SAFETY: an open list; `BufferBarrier` matches `D3D12_BUFFER_BARRIER`
     // (checked at compile time) and the buffers outlive the call.
-    unsafe { list.list7().Barrier(&[group]) };
+    unsafe { list7.Barrier(&[group]) };
+}
+
+/// Whether `list7` is of the compute type (`crate::queues::COMPUTE_TYPE`).
+/// A barrier in one may name only the stages, accesses and layouts such a
+/// list has: any other makes its `Close` fail, and with it everything it
+/// recorded. What the others stand for neither ran in the list nor can
+/// follow in it, so leaving them out leaves nothing unordered.
+fn on_compute(list7: &ID3D12GraphicsCommandList7) -> bool {
+    // SAFETY: a plain query on a live list.
+    unsafe { list7.GetType() == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE }
+}
+
+/// The syncs a compute list takes: ALL, COMPUTE_SHADING, RAYTRACING, COPY,
+/// EXECUTE_INDIRECT, CLEAR_UNORDERED_ACCESS_VIEW and the ray tracing
+/// structures' three.
+const COMPUTE_SYNC: u32 =
+    SYNC_ALL | SYNC_COMPUTE_SHADING | 0x100 | SYNC_COPY | SYNC_EXECUTE_INDIRECT | SYNC_CLEAR_UNORDERED_ACCESS_VIEW | 0x40_0000 | 0x80_0000 | 0x100_0000;
+/// The accesses it takes; the last two are the ray tracing structures'.
+const COMPUTE_ACCESS: u32 = ACCESS_CONSTANT_BUFFER
+    | ACCESS_UNORDERED_ACCESS
+    | ACCESS_SHADER_RESOURCE
+    | ACCESS_INDIRECT_ARGUMENT
+    | ACCESS_COPY_DEST
+    | ACCESS_COPY_SOURCE
+    | 0x4000
+    | 0x8000;
+
+/// `sync` in a compute list: graphics stages and sets of shading stages
+/// become compute shading.
+const fn compute_sync(sync: u32) -> u32 {
+    if sync & SYNC_ALL != 0 {
+        return SYNC_ALL;
+    }
+    let kept = sync & COMPUTE_SYNC;
+    if sync & !COMPUTE_SYNC != 0 { kept | SYNC_COMPUTE_SHADING } else { kept }
+}
+
+/// A global or buffer barrier's syncs and accesses in a compute list; none
+/// where a side is of the graphics pipeline alone: it orders nothing there.
+fn compute_pairs(sync: [u32; 2], access: [u32; 2]) -> Option<([u32; 2], [u32; 2])> {
+    let kept = access.map(|a| if a == ACCESS_COMMON { a } else { a & COMPUTE_ACCESS });
+    let nothing = (0..2).any(|i| kept[i] == 0 && access[i] != ACCESS_COMMON);
+    (!nothing).then(|| (sync.map(compute_sync), kept))
+}
+
+/// One side of a texture barrier in a compute list: the direct queue's own
+/// layouts (18 to 23) become the compute queue's (24 to 29), a layout of
+/// the graphics pipeline the common one.
+fn compute_side(sync: u32, access: u32, layout: u32) -> (u32, u32, u32) {
+    let layout = match layout {
+        LAYOUT_UNDEFINED
+        | LAYOUT_COMMON
+        | LAYOUT_GENERIC_READ
+        | LAYOUT_UNORDERED_ACCESS
+        | LAYOUT_SHADER_RESOURCE
+        | LAYOUT_COPY_SOURCE
+        | LAYOUT_COPY_DEST
+        | 24..=29 => layout,
+        18..=23 => layout + 6,
+        _ => LAYOUT_COMMON,
+    };
+    if access == ACCESS_COMMON || access == ACCESS_NO_ACCESS {
+        return (compute_sync(sync), access, layout);
+    }
+    match access & COMPUTE_ACCESS {
+        0 => (SYNC_NONE, ACCESS_NO_ACCESS, layout),
+        kept => (compute_sync(sync), kept, layout),
+    }
+}
+
+fn compute_texture(t: &Texture) -> Texture {
+    let [(s0, a0, l0), (s1, a1, l1)] = [0, 1].map(|i| compute_side(t.sync[i], t.access[i], t.layout[i]));
+    Texture { sync: [s0, s1], access: [a0, a1], layout: [l0, l1], ..*t }
 }
 
 /// The barriers before a copy from the title buffer's host copy `src` into
@@ -1203,17 +1269,9 @@ pub(crate) fn copy_reads<'a>(list: &ID3D12GraphicsCommandList, sources: impl Int
             size: u64::MAX,
         });
     }
-    if barriers.is_empty() {
-        return;
+    if !barriers.is_empty() {
+        record_buffers(&list7(list), &barriers);
     }
-    let group = D3D12_BARRIER_GROUP {
-        Type: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_TYPE_BUFFER,
-        NumBarriers: barriers.len() as u32,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: barriers.as_ptr().cast() },
-    };
-    // SAFETY: an open list; `BufferBarrier` matches `D3D12_BUFFER_BARRIER`
-    // (checked at compile time) and the buffers outlive the call.
-    unsafe { list7(list).Barrier(&[group]) };
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -1226,6 +1284,21 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 pub(crate) fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    if on_compute(list7) {
+        let globals: Vec<Global> = globals
+            .iter()
+            .filter_map(|g| compute_pairs(g.sync, g.access).map(|(sync, access)| Global { sync, access }))
+            .collect();
+        let textures: Vec<Texture> = textures.iter().map(compute_texture).collect();
+        if !(globals.is_empty() && textures.is_empty()) {
+            emit(list7, &globals, &textures);
+        }
+        return;
+    }
+    emit(list7, globals, textures);
+}
+
+fn emit(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {

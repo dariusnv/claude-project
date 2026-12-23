@@ -285,12 +285,13 @@ unsafe impl Send for Idle {}
 /// command allocators and two lists, and for four in ten a budget and an
 /// argument buffer (milliseconds a frame of making, and the graphics
 /// kernel's time to free them).
-static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+/// Direct ones and those of the compute type (`HostList::compute`) apart.
+static IDLE: [std::sync::Mutex<(Vec<Idle>, u64)>; 2] = [const { std::sync::Mutex::new((Vec::new(), 0)) }; 2];
 
 /// How many lists [`IDLE`] holds: stored under its lock wherever it gains
 /// or loses one. For [`recycle`], which asks how full the pool is before
 /// it has anything to put in, and took the lock for that alone.
-static IDLE_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static IDLE_LEN: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
 
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
@@ -377,24 +378,24 @@ fn keep_spare_states(states: impl IntoIterator<Item = Box<crate::draw::State>>) 
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list() -> Option<crate::host::HostList> {
-    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+fn idle_list(compute: bool) -> Option<crate::host::HostList> {
+    let mut idle = IDLE[usize::from(compute)].lock().unwrap_or_else(|e| e.into_inner());
     let Idle(list, bytes) = idle.0.pop()?;
     idle.1 -= bytes;
-    IDLE_LEN.store(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
+    IDLE_LEN[usize::from(compute)].store(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
     Some(list)
 }
 
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<crate::host::HostList> {
-    match idle_list() {
+fn fresh_list(compute: bool) -> Option<crate::host::HostList> {
+    match idle_list(compute) {
         Some(list) => {
             list.open();
             Some(list)
         }
         None => crate::host::host().and_then(|h| {
-            let mut list = h.new_list().ok()?;
+            let mut list = h.new_list_for(compute).ok()?;
             list.mark_title();
             Some(list)
         }),
@@ -403,28 +404,28 @@ fn fresh_list() -> Option<crate::host::HostList> {
 
 /// Up to `n` host lists that have run ([`IDLE`]) in one hold, the next to
 /// hand out last; [`keep_idle`] takes back the ones not used.
-fn idle_lists(n: usize) -> Vec<Idle> {
+fn idle_lists(n: usize, compute: bool) -> Vec<Idle> {
     if n == 0 {
         return Vec::new();
     }
-    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut idle = IDLE[usize::from(compute)].lock().unwrap_or_else(|e| e.into_inner());
     let at = idle.0.len().saturating_sub(n);
     let taken: Vec<Idle> = idle.0.drain(at..).collect();
     idle.1 -= taken.iter().map(|Idle(_, bytes)| bytes).sum::<u64>();
-    IDLE_LEN.store(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
+    IDLE_LEN[usize::from(compute)].store(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
     taken
 }
 
 /// Gives back the host lists of [`idle_lists`] a submission did not use,
 /// as many as [`IDLE_MOST`] allows (others may have given lists back
 /// meanwhile); the rest are dropped after the lock is let go.
-fn keep_idle(lists: Vec<Idle>) {
+fn keep_idle(lists: Vec<Idle>, compute: bool) {
     if lists.is_empty() {
         return;
     }
     let mut over = Vec::new();
     {
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = IDLE[usize::from(compute)].lock().unwrap_or_else(|e| e.into_inner());
         for Idle(list, bytes) in lists {
             if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
                 idle.0.push(Idle(list, bytes));
@@ -433,7 +434,7 @@ fn keep_idle(lists: Vec<Idle>) {
                 over.push(list);
             }
         }
-        IDLE_LEN.store(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
+        IDLE_LEN[usize::from(compute)].store(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
     }
     drop(over);
 }
@@ -442,10 +443,10 @@ fn keep_idle(lists: Vec<Idle>) {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run (from
 /// `idle`, [`idle_lists`]), or a new one.
-fn spare_list(idle: &mut Vec<Idle>) -> Option<crate::host::HostList> {
+fn spare_list(idle: &mut Vec<Idle>, compute: bool) -> Option<crate::host::HostList> {
     idle.pop().map(|Idle(list, _)| list).or_else(|| {
         crate::host::host().and_then(|h| {
-            let mut list = h.new_closed_list().ok()?;
+            let mut list = h.new_closed_list(compute).ok()?;
             list.mark_title();
             Some(list)
         })
@@ -460,7 +461,9 @@ fn spare_list(idle: &mut Vec<Idle>) -> Option<crate::host::HostList> {
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     let mut states = Vec::with_capacity(lists.len());
     let mut to_idle = Vec::with_capacity(lists.len());
-    let mut projected = IDLE_LEN.load(std::sync::atomic::Ordering::Relaxed);
+    // (One submission's lists are of one type.)
+    let compute = lists.first().is_some_and(|l| l.host.compute);
+    let mut projected = IDLE_LEN[usize::from(compute)].load(std::sync::atomic::Ordering::Relaxed);
     // Which of `lists` ran: a bit each for up to 64 of them, a list of
     // flags for more.
     let few = lists.len() <= 64;
@@ -500,14 +503,14 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         keep_spare_states(states);
     }
     if !to_idle.is_empty() {
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = IDLE[usize::from(compute)].lock().unwrap_or_else(|e| e.into_inner());
         for (host, bytes) in to_idle {
             if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
                 idle.0.push(Idle(host, bytes));
                 idle.1 += bytes;
             }
         }
-        IDLE_LEN.store(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
+        IDLE_LEN[usize::from(compute)].store(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -548,7 +551,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(current.compute) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -650,7 +653,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     defer_write_on(current, address, what, bytes);
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(current.compute) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -697,6 +700,11 @@ pub(crate) fn cut_list(this: This) -> bool {
 /// the order those run in.
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
+/// Whether the title's `lists`, one submission's, are a compute queue's.
+fn submitted_compute(lists: &[This]) -> bool {
+    lists.iter().find(|this| !this.is_null()).is_some_and(|&this| crate::queues::compute_list(kind(this)))
+}
+
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
 /// and leaves each list a closed host list for its next reset, as
 /// [`detach`] does. What comes back is in the order the queue runs it: a
@@ -714,7 +722,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     // for a list with a wait.
     let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::with_capacity(lists.len());
     let named = lists.iter().filter(|this| !this.is_null()).count();
-    let mut idle = idle_lists(named);
+    let compute = submitted_compute(lists);
+    let mut idle = idle_lists(named, compute);
     let mut states = spare_states(named);
     for &this in lists {
         if this.is_null() {
@@ -735,7 +744,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list(&mut idle) else {
+        let Some(fresh) = spare_list(&mut idle, compute) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -784,7 +793,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         }
         seen.push((this, single.then(|| (parts.len() - 1, places))));
     }
-    keep_idle(idle);
+    keep_idle(idle, compute);
     keep_spare_states(states.into_iter().map(|(state, _)| state));
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
@@ -824,7 +833,8 @@ pub(crate) fn detach(lists: &[This], distinct: bool) -> (Vec<Detached>, Vec<usiz
     let mut seen: Vec<(This, Vec<usize>)> = Vec::with_capacity(if distinct { 0 } else { lists.len() });
     let mut order = Vec::with_capacity(lists.len());
     let named = lists.iter().filter(|this| !this.is_null()).count();
-    let mut idle = idle_lists(named);
+    let compute = submitted_compute(lists);
+    let mut idle = idle_lists(named, compute);
     let mut states = spare_states(named);
     for &this in lists {
         if this.is_null() {
@@ -834,7 +844,7 @@ pub(crate) fn detach(lists: &[This], distinct: bool) -> (Vec<Detached>, Vec<usiz
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list(&mut idle) else {
+        let Some(fresh) = spare_list(&mut idle, compute) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -866,7 +876,7 @@ pub(crate) fn detach(lists: &[This], distinct: bool) -> (Vec<Detached>, Vec<usiz
             seen.push((this, (first..taken.len()).collect()));
         }
     }
-    keep_idle(idle);
+    keep_idle(idle, compute);
     keep_spare_states(states.into_iter().map(|(state, _)| state));
     (taken, order)
 }
@@ -944,7 +954,7 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: crate::host::host().and_then(|h| match h.new_list() {
+        host: crate::host::host().and_then(|h| match h.new_list_for(crate::queues::compute_list(kind)) {
             Ok(mut list) => {
                 list.mark_title();
                 Some(list)

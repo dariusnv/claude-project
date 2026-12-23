@@ -3783,6 +3783,11 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         self.host_input.clear();
+        if list.compute {
+            // What follows is the graphics pipeline's: a compute list that
+            // recorded any of it would not close.
+            return;
+        }
         if self.targets_set {
             self.targets_viewed(list);
         } else {

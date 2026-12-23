@@ -35,11 +35,18 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// The kinds of allocator: for direct lists (both host queues run them,
-/// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
+/// The kinds of allocator: for the graphics queue's lists, the copy
+/// queue's and the compute queue's.
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+pub(crate) const COMPUTE: usize = 2;
+const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] =
+    [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_COMPUTE];
+
+/// The kind for the lists of one of the two host queues (`crate::queues`).
+pub(crate) const fn kind(compute: bool) -> usize {
+    if compute { COMPUTE } else { DIRECT }
+}
 
 /// One allocator and what it is used for.
 struct Pooled {
@@ -75,7 +82,7 @@ struct State {
 /// before, back from their resets.
 #[derive(Default)]
 struct Home {
-    stock: Mutex<[Vec<Arc<Pooled>>; 2]>,
+    stock: Mutex<[Vec<Arc<Pooled>>; KINDS.len()]>,
 }
 
 /// The most reset allocators of a kind a thread's stock keeps; more go to
@@ -143,13 +150,13 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Maximum reset command allocators kept warm per kind (`DIRECT` / `COPY`)
+/// Maximum reset command allocators kept warm per kind
 /// so bursts do not retain hundreds of heavyweight native command heaps in RAM
 /// for the rest of the session.
 const MAX_FREE_ALLOCATORS: usize = 32;
 
 /// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+static FREE: Mutex<[Vec<Arc<Pooled>>; KINDS.len()]> = Mutex::new([const { Vec::new() }; KINDS.len()]);
 
 /// Keeps `pool` bounded to `max` entries, draining older excess entries into
 /// the returned vector so D3D12 COM drops happen outside the [`FREE`] mutex.
@@ -194,11 +201,11 @@ const DUE_MOST: usize = 128;
 /// Allocators that wait for their reset, by kind, oldest first, and
 /// whether the retire thread was woken for them.
 struct Due {
-    by_kind: [VecDeque<Arc<Pooled>>; 2],
+    by_kind: [VecDeque<Arc<Pooled>>; KINDS.len()],
     woken: bool,
 }
 
-static DUE: Mutex<Due> = Mutex::new(Due { by_kind: [VecDeque::new(), VecDeque::new()], woken: false });
+static DUE: Mutex<Due> = Mutex::new(Due { by_kind: [const { VecDeque::new() }; KINDS.len()], woken: false });
 static DUE_READY: Condvar = Condvar::new();
 
 thread_local! {
@@ -267,8 +274,7 @@ fn retire() {
         let next = {
             let mut due = due();
             loop {
-                let [direct, copy] = &mut due.by_kind;
-                if let Some(next) = direct.pop_front().or_else(|| copy.pop_front()) {
+                if let Some(next) = due.by_kind.iter_mut().find_map(VecDeque::pop_front) {
                     break next;
                 }
                 due.woken = false;
@@ -317,7 +323,7 @@ fn park(pooled: Arc<Pooled>) {
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; 2],
+    by_kind: [Vec<Arc<Pooled>>; KINDS.len()],
     /// The thread's stock of reset allocators, from its first take.
     home: Option<Arc<Home>>,
 }
@@ -352,7 +358,7 @@ impl Drop for Taken {
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()], home: None }) };
+    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [const { Vec::new() }; KINDS.len()], home: None }) };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
