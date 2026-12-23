@@ -111,6 +111,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/lower/perm.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
+        include_str!("emit/needless_votes.rs"),
         include_str!("emit/out_rows.rs"),
         include_str!("emit/own_bits.rs"),
         include_str!("emit/rect.rs"),

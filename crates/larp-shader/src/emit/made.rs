@@ -312,8 +312,12 @@ fn implied(
 }
 
 /// The values made of scalars and the first-lane reads they serve. `all`: per block, whether
-/// every lane runs it (`lower::all_lane_blocks`).
-pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
+/// every lane runs it (`lower::all_lane_blocks`). `wave`: what the console wave's lanes hold
+/// alike, where that is known ([`super::alike`]): a read is then served only if every scalar it
+/// is made of is one of those, so that both host waves make the same number of it. Without it
+/// the caller has to refuse a program whose scalars differ between lanes
+/// (`lower::scalar_escapes`).
+pub(super) fn find(p: &Program, st: &Structured, all: &[bool], wave: Option<&super::alike::Alike>) -> Made {
     let order = crate::ir::reverse_postorder(&p.blocks);
     let mut index = vec![usize::MAX; p.blocks.len()];
     for (n, &b) in order.iter().enumerate() {
@@ -527,6 +531,21 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
             // holds it holds the same: see [`alike`].
             match alike(p, &def, &regions, w, b) {
                 Ok((needed, compares)) => {
+                    let shared = |b: usize, i: usize| {
+                        let inst = &p.blocks[b].insts[i];
+                        let mask = select_mask(inst);
+                        operands(p, inst).into_iter().all(|reg| match reg {
+                            Reg::S(c) if c == EXEC || c == EXEC + 1 => true,
+                            Reg::S(c) if mask.is_some_and(|m| c == m || c == m + 1) => true,
+                            Reg::V(_) => true,
+                            _ => inst.read(reg).is_none_or(|x| wave.is_none_or(|a| a.holds(x, b))),
+                        })
+                    };
+                    if !needed.iter().filter_map(|v| def.get(v)).all(|&(b, i)| i.is_none_or(|i| shared(b, i)))
+                        || !compares.iter().all(|&(b, i)| shared(b, i))
+                    {
+                        continue;
+                    }
                     made.reads.insert((b, i));
                     made.needed.extend(needed);
                     made.compares.extend(compares);

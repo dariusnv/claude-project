@@ -87,8 +87,11 @@ struct Ctx<'a> {
     users: HashMap<Value, Vec<User>>,
     /// The instruction writing each value.
     def: HashMap<Value, (usize, usize)>,
-    /// Values an instruction reads, directly or through joins.
+    /// Values an instruction may read, directly, through joins, or through guarded writes that
+    /// keep them in the lanes left out ([`kept_in`]), where a lane left out may be the reader.
     live: HashSet<Value>,
+    /// Those of them that a lane outside the guard of their write may read.
+    outside: HashSet<Value>,
     idom: Vec<usize>,
     sections: Vec<HashMap<usize, wave::Section>>,
 }
@@ -98,7 +101,7 @@ struct Ctx<'a> {
 /// lanes outside a guard keep.
 fn used(p: &Program, st: &Structured, b: usize, i: usize) -> Vec<Value> {
     let inst = &p.blocks[b].insts[i];
-    let ops = crate::ir::operand_reads(p, inst);
+    let ops = super::made::operands(p, inst);
     let guarded = st.guards[b][i].is_some();
     inst.reads
         .iter()
@@ -109,6 +112,61 @@ fn used(p: &Program, st: &Structured, b: usize, i: usize) -> Vec<Value> {
         })
         .map(|r| r.1)
         .collect()
+}
+
+/// The VGPR value instruction `i` of block `b` writes, where all it does with `v` is to keep it
+/// in the lanes its guard leaves out: the old value of the dword it writes, and no operand.
+fn kept_in(p: &Program, st: &Structured, b: usize, i: usize, v: Value) -> Option<Value> {
+    let inst = &p.blocks[b].insts[i];
+    let name = inst.name();
+    let whole = match &inst.fields {
+        Fields::Valu(f) => f.sdwa.is_none() && !super::made::partial(name),
+        Fields::Buffer { tfe, .. } | Fields::Image { tfe, .. } => {
+            !tfe && !name.contains("d16") && (name.contains("_load") || name.contains("_sample") || name.contains("_gather"))
+        }
+        _ => false,
+    };
+    if !whole || st.guards[b][i].is_none() {
+        return None;
+    }
+    let ops = super::made::operands(p, inst);
+    let mut regs = inst.reads.iter().filter(|r| r.1 == v).map(|r| r.0);
+    let (Some(reg @ Reg::V(_)), None) = (regs.next(), regs.next()) else { return None };
+    (!ops.contains(&reg)).then(|| inst.write(reg)).flatten()
+}
+
+/// Whether every lane in which the instruction at `at` reads `v` was inside the guard `v` was
+/// written under (it reads what was written, not what the write kept). The write's block
+/// dominates the reader's, and the writers of the lane bits its guard is made of dominate the
+/// write's: a lane that came from the write to the reader passed none of them again, so the
+/// guard still names the lanes it named.
+fn read_inside(
+    st: &Structured,
+    idom: &[usize],
+    written: &HashMap<Value, (usize, Option<usize>)>,
+    v: Value,
+    at: (usize, usize),
+) -> bool {
+    let dominates = |a: usize, mut b: usize| loop {
+        if a == b {
+            return true;
+        }
+        let d = idom.get(b).copied().unwrap_or(usize::MAX);
+        if d == b || d == usize::MAX {
+            return false;
+        }
+        b = d;
+    };
+    let Some(&(b, Some(i))) = written.get(&v) else { return false };
+    let Some(g) = st.guards[b][i] else { return false };
+    if !dominates(b, at.0)
+        || !st.bools.support(g).iter().all(|a| a.values().all(|x| written.get(&x).is_none_or(|&(d, _)| dominates(d, b))))
+    {
+        return false;
+    }
+    let mut facts = vec![(st.reach[at.0], true), (g, false)];
+    facts.extend(st.guards[at.0][at.1].map(|h| (h, true)));
+    !st.bools.meet(&facts)
 }
 
 fn value(inst: &Inst, op: &Operand) -> Option<Value> {
@@ -180,7 +238,22 @@ impl Ctx<'_> {
     fn new<'a>(p: &'a Program, st: &'a Structured) -> Ctx<'a> {
         let mut users: HashMap<Value, Vec<User>> = HashMap::new();
         let mut def = HashMap::new();
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        let mut index = vec![usize::MAX; p.blocks.len()];
+        for (n, &b) in order.iter().enumerate() {
+            index[b] = n;
+        }
+        let idom = crate::ir::idoms(&p.blocks, &order, &index);
+        let mut written: HashMap<Value, (usize, Option<usize>)> = HashMap::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            written.extend(block.phis.iter().map(|phi| (phi.value, (b, None))));
+            written.extend(block.insts.iter().enumerate().flat_map(|(i, inst)| inst.writes.iter().map(move |w| (w.1, (b, Some(i))))));
+        }
+        // Values some instruction reads as an operand, and those of them that a lane outside the
+        // guard of their write may be the reader of: it reads the old value the write kept there.
         let mut live: HashSet<Value> = HashSet::new();
+        let mut outside: HashSet<Value> = HashSet::new();
+        let mut kept: Vec<(Value, Value)> = Vec::new();
         for (b, block) in p.blocks.iter().enumerate() {
             for (k, phi) in block.phis.iter().enumerate() {
                 for &a in &phi.args {
@@ -190,33 +263,40 @@ impl Ctx<'_> {
             for (i, inst) in block.insts.iter().enumerate() {
                 for v in used(p, st, b, i) {
                     users.entry(v).or_default().push(User::Inst(b, i));
-                    live.insert(v);
+                    match kept_in(p, st, b, i, v) {
+                        Some(w) => kept.push((v, w)),
+                        None => {
+                            live.insert(v);
+                            if !outside.contains(&v) && !read_inside(st, &idom, &written, v, (b, i)) {
+                                outside.insert(v);
+                            }
+                        }
+                    }
                 }
                 for &(_, w) in &inst.writes {
                     def.insert(w, (b, i));
                 }
             }
         }
-        // through joins
+        // through joins and guarded writes
         let mut changed = true;
         while changed {
             changed = false;
+            for &(v, w) in &kept {
+                if outside.contains(&w) {
+                    changed |= live.insert(v) | outside.insert(v);
+                }
+            }
             for block in &p.blocks {
                 for phi in &block.phis {
                     if live.contains(&phi.value) {
                         for &a in &phi.args {
-                            changed |= live.insert(a);
+                            changed |= live.insert(a) | outside.insert(a);
                         }
                     }
                 }
             }
         }
-        let order = crate::ir::reverse_postorder(&p.blocks);
-        let mut index = vec![usize::MAX; p.blocks.len()];
-        for (n, &b) in order.iter().enumerate() {
-            index[b] = n;
-        }
-        let idom = crate::ir::idoms(&p.blocks, &order, &index);
         let sections = (0..p.blocks.len()).map(|b| wave::sections(p, b)).collect();
         Ctx {
             p,
@@ -224,6 +304,7 @@ impl Ctx<'_> {
             users,
             def,
             live,
+            outside,
             idom,
             sections,
         }
@@ -650,7 +731,9 @@ impl Ctx<'_> {
                     }
                     for user in self.users.get(&w).into_iter().flatten() {
                         let stays = match *user {
-                            User::Inst(b2, _) => lp[b2] || pre[b2],
+                            User::Inst(b2, i2) => {
+                                lp[b2] || pre[b2] || kept_in(p, st, b2, i2, w).is_some_and(|x| !self.outside.contains(&x))
+                            }
                             User::Phi(b2, k2) => {
                                 body_block[b2] || !self.live.contains(&p.blocks[b2].phis[k2].value)
                             }
