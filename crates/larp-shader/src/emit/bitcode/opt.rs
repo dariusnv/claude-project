@@ -100,6 +100,7 @@ mod bounded_loops;
 mod clamped_loads;
 mod contract;
 mod cube;
+mod counters;
 mod guarded;
 mod flm_bounds;
 mod flow;
@@ -112,6 +113,7 @@ mod low_bits;
 mod mesh_counts;
 mod finite;
 mod once;
+mod picks;
 mod proven_guards;
 mod quads;
 mod ranges;
@@ -712,6 +714,17 @@ impl Module {
             }
             // Compares and clamps the values' ranges decide ([`ranges`]).
             if self.fold_ranges() {
+                self.rounds(passes);
+            }
+            // The limit's counter is the loop's own where it has one ([`counters`]).
+            if self.join_twin_counters() {
+                self.rounds(passes);
+            }
+            if self.join_limits() {
+                self.rounds(passes);
+            }
+            // Compares of a number that selects picked ([`picks`]).
+            if self.read_picks() {
                 self.rounds(passes);
             }
             // Ladders of tests that pick a constant ([`ladder`]), and branches a branch before them
