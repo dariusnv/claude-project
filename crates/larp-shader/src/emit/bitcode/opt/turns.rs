@@ -10,7 +10,7 @@
 use super::*;
 
 impl Module {
-    fn a_number(&self, v: V, bounds: &[Option<flm_bounds::ExpBound>], depth: u32) -> bool {
+    pub(super) fn a_number(&self, v: V, bounds: &[Option<flm_bounds::ExpBound>], depth: u32) -> bool {
         if self.bounded_finite(v, bounds) {
             return true;
         }
@@ -18,6 +18,10 @@ impl Module {
         let of = |v: V| self.a_number(v, bounds, depth);
         match &self.insts[i as usize].op {
             Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => of(*a) && of(*b),
+            // (a loaded float, read as a word)
+            Op::Cast(Cast::Bitcast, V::Inst(x)) => {
+                matches!(self.insts[*x as usize].op, Op::Extract(..)) && of(V::Inst(*x))
+            }
             Op::Extract(V::Inst(load), _) => match &self.insts[*load as usize].op {
                 Op::Call(f, _) => {
                     let name = self.funcs[*f as usize].name.as_str();

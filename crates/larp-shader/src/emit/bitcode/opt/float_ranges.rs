@@ -7,8 +7,9 @@
 //!   of an `x` never above zero, the length of a normal unpacked from bytes (`n * 2 / 255 - 1` is
 //!   zero for no whole `n`), a root of `max(0, x)`;
 //! - a median of three (`min(min(max(x, l), max(x, h)), max(l, h))`) whose limits are in order for
-//!   every value they can take is `min(max(x, l), h)`, and a mask of bits a number made of a float
-//!   cannot have goes.
+//!   every value they can take is `min(max(x, l), h)`, with any others the maximum of two is one of
+//!   their minimum (which the colours of one clamp then share), and a mask of bits a number made of
+//!   a float cannot have goes.
 //!
 //! The ends are rounded as the card rounds: float sums and products keep the order of their
 //! operands, so the ends of the result are the results of the ends, for a fused `a * b + c` and for
@@ -415,9 +416,14 @@ impl Module {
                 && self.bounded_finite(h, &bounds)
                 && self.range_at(l, &st).hi <= self.range_at(h, &st).lo
         };
+        let uses = self.use_counts();
+        let once = |v: V| matches!(v, V::Inst(i) if uses[i as usize] == 1);
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
-        for b in &self.blocks {
-            for &i in &b.body {
+        // `min(max(x, l), max(x, h))` as `max(x, min(l, h))`, of a NaN `x` too: the block, the
+        // place in it, and `x`, `l`, `h`.
+        let mut medians: Vec<(usize, usize, [V; 3])> = Vec::new();
+        for (home, b) in self.blocks.iter().enumerate() {
+            for (at, &i) in b.body.iter().enumerate() {
                 let v = V::Inst(i);
                 let r = &mut repl[i as usize];
                 if let Some((l, h)) = pair(v, 35) {
@@ -427,13 +433,19 @@ impl Module {
                 {
                     // `min(max(x, l), max(x, h))` is `max(x, l)`, of a NaN too.
                     let ends = [(a, b, c, d), (b, a, c, d), (a, b, d, c), (b, a, d, c)];
-                    *r = ends.into_iter().filter(|e| e.0 == e.2).find_map(|(_, l, _, h)| {
+                    let ends = ends.into_iter().filter(|e| e.0 == e.2);
+                    *r = ends.clone().find_map(|(_, l, _, h)| {
                         if ordered(l, h) {
                             Some(p)
                         } else {
                             ordered(h, l).then_some(q)
                         }
                     });
+                    if r.is_none() && once(p) && once(q) {
+                        let number = |v: V| self.a_number(v, &bounds, 8);
+                        let end = ends.clone().find(|e| number(e.1) && number(e.3));
+                        medians.extend(end.map(|(x, l, _, h)| (home, at, [x, l, h])));
+                    }
                 } else if let Op::Bin(Bin::And, a, b) = self.insts[i as usize].op
                     && self.int_bits(self.insts[i as usize].ty) == Some(32)
                 {
@@ -445,8 +457,20 @@ impl Module {
                 }
             }
         }
-        if repl.iter().all(Option::is_none) {
+        if medians.is_empty() && repl.iter().all(Option::is_none) {
             return false;
+        }
+        for (b, at, [x, l, h]) in medians.into_iter().rev() {
+            let i = self.blocks[b].body[at] as usize;
+            let Op::Call(f, args) = &self.insts[i].op else { unreachable!() };
+            let (f, min, V::Inst(p)) = (*f, args[0], args[1]) else { unreachable!() };
+            let Op::Call(_, args) = &self.insts[p as usize].op else { unreachable!() };
+            let max = args[0];
+            let limit = self.insts.len() as u32;
+            self.insts.push(Inst { ty: self.insts[i].ty, op: Op::Call(f, vec![min, l, h]) });
+            self.insts[i].op = Op::Call(f, vec![max, x, V::Inst(limit)]);
+            self.blocks[b].body.insert(at, limit);
+            repl.push(None);
         }
         for b in &mut self.blocks {
             b.body.retain(|&i| repl[i as usize].is_none());
