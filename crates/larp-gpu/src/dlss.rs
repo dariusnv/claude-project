@@ -798,9 +798,10 @@ struct Run {
 const RUN_WARMUP: u64 = 3;
 
 /// The jitter phases for a render and output width: 8 times the ratio of
-/// pixel areas, rounded up, as NVIDIA's DLSS guide asks.
+/// pixel areas, rounded up, as NVIDIA's DLSS guide asks, and 32 at the least,
+/// as its Ray Reconstruction guide does (3.6: "at least 32").
 fn phase_count(render: u32, upscale: u32) -> i32 {
-    (8.0f32 * (upscale as f32 / render as f32).powf(2.0)).ceil() as i32
+    ((8.0f32 * (upscale as f32 / render as f32).powf(2.0)).ceil() as i32).max(32)
 }
 
 /// Which of the jitter offsets the title is answered with ([`query`]) `jitter` is, for a
