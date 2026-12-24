@@ -9,6 +9,8 @@
 //   (GatherAlphaVBuffer) counts them: never with record bit 9, and a back-face
 //   hit only where the material is two-sided (bit 8). A one-sided road decal,
 //   whose back the sun's ray from the road meets, casts no shadow.
+//   Class 1 stays rejected, as on the console: a character's cut-out clothes drew
+//   a hard dark band on the skin under them.
 // A record with no cutoff in (0, 1], other material flags (0x3c000) or a slot
 // outside the title's range keeps the console's decision. The UV is wrapped
 // into 0..1 as the local lights' repeating sampler would; the body's sampler
@@ -57,6 +59,8 @@ bool leafCommits(bool whole, uint records, uint addr, uint prim, float2 bary, Sa
     if ((flags & 0x3c000u) != 0u)
         return whole;
     if (!whole && ((flags & 0x200u) != 0u || (!leafFrontFace && (flags & 0x100u) == 0u)))
+        return false;
+    if (!whole && (flags & 7u) == 1u)
         return false;
     uint indices = rec.Load<uint>(addr + 12u) & 0x07ffffffu;
     uint vertices = rec.Load<uint>(addr + 16u) & 0x07ffffffu;
