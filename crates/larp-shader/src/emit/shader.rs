@@ -1114,7 +1114,7 @@ impl Shader {
             if self.threads.is_some() && self.mesh.is_none() {
                 self.m.guard_joined_work();
             }
-            if self.threads.is_some() && self.mesh.is_none() && super::tmp_off() & 4 == 0 && self.m.guard_select_work() != 0 {
+            if self.threads.is_some() && self.mesh.is_none() && self.m.guard_select_work() != 0 {
                 self.flags |= flags::WAVE_OPS;
             }
             let used = self.m.usage();
@@ -1143,6 +1143,8 @@ impl Shader {
                 p.max_bytes = p.max_bytes.min(end);
             }
         }
+        // The last passes can leave a declaration without its last call.
+        self.m.drop_unused_functions();
         self.m.native_low_precision = self.flags & flags::NATIVE_LOW_PRECISION != 0;
         let mut resources = None;
         let mut bindings = Vec::new();
