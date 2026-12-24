@@ -6000,8 +6000,13 @@ impl Host {
         }
         if !drained.uploads.is_empty() {
             // (Its textures are the title's streamed ones, named by views
-            // in heaps: not tracked per flight.)
-            self.graphics_send();
+            // in heaps: not tracked per flight.) One with no drain yet is
+            // read by no list sent so far (`crate::texevents::hold`).
+            if drained.uploads.iter().any(|u| u.hosted.ready()) {
+                self.graphics_send();
+            } else {
+                self.sends_made.store(true, Ordering::Relaxed);
+            }
             let read = crate::texevents::shader_read();
             let Some((lease, list)) = self.small_list() else {
                 fail(format_args!("no host list for the texture events' uploads"));
@@ -6138,12 +6143,21 @@ impl Host {
             Some(i)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
-            if seen[i].state != state {
+            // (A resting state that holds the copy's read needs no move.)
+            if !seen[i].state.contains(state) {
                 barriers.push(transition(&seen[i].texture, seen[i].state, state));
                 seen[i].state = state;
             }
         }
-        self.graphics_send();
+        // A flight in the air reads neither a texture with no drain yet
+        // (`crate::texevents::handle_shows`) nor one being moved: a card
+        // copy reads its source in its resting state, as the flight's
+        // shaders do. Only a texture filled again goes behind the flights.
+        if ops.iter().any(|op| matches!(op, Op::Upload { into, .. } | Op::Copy { into, .. } if into.ready())) {
+            self.graphics_send();
+        } else {
+            self.sends_made.store(true, Ordering::Relaxed);
+        }
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
@@ -6293,6 +6307,31 @@ impl Host {
         (closed, handles)
     }
 
+    /// Before the uploads of [`Host::object_send`] go to the graphics
+    /// queue: behind the newest compute flight in the air that names one of
+    /// their textures (or whose touch is not known). A flight that reads one
+    /// through a view picked from a heap is not asked about: the title
+    /// writes the memory with its CPU, which on the console no work in the
+    /// air is ordered against but by the title's own waits, and those have
+    /// been met here too. A texture the card writes (its layout may hold
+    /// more than its bytes) goes behind every flight, as other sends do.
+    fn object_uploads_order(&self, uploads: &[crate::texevents::ObjectUpload]) {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        // Render target, depth, unordered access.
+        const CARD_WRITES: u32 = 0x1 | 0x2 | 0x4;
+        if uploads.iter().any(|u| u.host.flags() & CARD_WRITES != 0) {
+            return self.graphics_send();
+        }
+        self.sends_made.store(true, Ordering::Relaxed);
+        let named = self.flights(COMPUTE, 0, |flights, _| {
+            let names = |t: &Touch| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize)));
+            flights.iter().rev().find(|(_, touch)| touch.is_none_or(names)).map_or(0, |f| f.0)
+        });
+        if let Some(fence) = named {
+            self.order(GRAPHICS, fence);
+        }
+    }
+
     /// Ahead of submission `number`'s lists: the uploads of
     /// `crate::texevents` into title texture objects' host copies (the
     /// video planes). One list takes each texture from the layouts the
@@ -6304,7 +6343,7 @@ impl Host {
         if uploads.is_empty() {
             return;
         }
-        self.graphics_send();
+        self.object_uploads_order(&uploads);
         // Each texture is taken once to the copy layout and once out of it.
         let mut seen = std::collections::BTreeSet::new();
         let mut to_copy = Vec::new();
@@ -7604,10 +7643,12 @@ impl Host {
     }
 
     /// Before a send of the layer's to the graphics queue (title bytes,
-    /// textures, tile mappings, copies on the card): behind every compute
-    /// flight in the air, as what the title's shaders read through views
-    /// picked from a heap is not tracked. The send is marked for the
-    /// compute queue's lists ([`Host::sends_signal`]).
+    /// textures filled again, tile mappings, copies on the card): behind
+    /// every compute flight in the air, as what the title's shaders read
+    /// through views picked from a heap is not tracked. (Textures filled for
+    /// the first time and the title's texture objects need less:
+    /// [`Host::mips_send`], [`Host::object_uploads_order`].) The send is
+    /// marked for the compute queue's lists ([`Host::sends_signal`]).
     fn graphics_send(&self) {
         self.sends_made.store(true, Ordering::Relaxed);
         if let Some(latest) = self.newest_flight(crate::queues::COMPUTE, 0) {

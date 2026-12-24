@@ -53,7 +53,10 @@
 //!   title orders them by its fences;
 //! - the layer's sends to the graphics queue: one goes behind every
 //!   compute flight the card may still run (what their shaders read
-//!   through views picked from a heap is not tracked); compute lists go
+//!   through views picked from a heap is not tracked), but for uploads
+//!   and copies into a texture nothing has shown yet, which no flight
+//!   reads, and those into a title texture object only the CPU fills,
+//!   which go behind the flights that name it; compute lists go
 //!   behind every send before them (the graphics queue's fence is
 //!   signalled behind a submission's sends), so a compute submission with
 //!   sends of its own goes behind everything sent to the graphics queue

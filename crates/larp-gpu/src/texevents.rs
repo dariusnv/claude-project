@@ -83,7 +83,7 @@
 //!
 //! The registry's host textures are made in the copy state and leave each
 //! drain in their resting state ([`Hosted::rest`]: shader read; for a
-//! loaded handle's, shader read and copy source). No barrier of the title's
+//! handle's, shader read and copy source). No barrier of the title's
 //! is passed to them and no list moves them, but for a loaded handle's
 //! texture under a resource object of the title's (`crate::resource`
 //! `at_handle`): a list moves that one for a use its resting state does
@@ -389,7 +389,7 @@ pub(crate) struct Hosted {
     early_state: EarlyTrack,
     /// The state each drain leaves it in, where every slot showing it reads
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
-    /// for a loaded handle's texture ([`Hosted::for_loaded`]).
+    /// for a handle's texture ([`Hosted::for_handle`]).
     rest: D3D12_RESOURCE_STATES,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -639,16 +639,11 @@ impl Hosted {
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
-    /// not made yet. `None`: the description is no texture's.
+    /// not made yet, resting in the shader-read and copy-source states
+    /// together, which a view and a copy out of it (into the texture of
+    /// other levels, `crate::mips::level_image`) both read with no move.
+    /// `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        Hosted::make(shape).map(Arc::new)
-    }
-
-    /// For a loaded handle's texture of `shape` (`crate::mips`): as
-    /// [`Hosted::for_handle`], resting in the shader-read and copy-source
-    /// states together, which a view and a copy out of it both read with
-    /// no move (`crate::mips::level_image`).
-    pub(crate) fn for_loaded(shape: &Shape) -> Option<Arc<Hosted>> {
         let mut hosted = Hosted::make(shape)?;
         hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
         Some(Arc::new(hosted))

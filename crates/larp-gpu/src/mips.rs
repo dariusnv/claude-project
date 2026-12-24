@@ -191,7 +191,7 @@
 //! is complete at once and never changes its level set (the mip handles'
 //! calls refuse it). Its views are the handle's as for the other
 //! kinds. Its texture rests in the shader-read and copy-source states
-//! (`crate::texevents::Hosted::for_loaded`): a view and a copy out of it
+//! (`crate::texevents::Hosted::for_handle`): a view and a copy out of it
 //! both read it there with no move.
 //!
 //! The handle lives while the texture's memory field or a resource object
@@ -1988,7 +1988,7 @@ unsafe impl Send for Unsent {}
 /// memory, whose upload is queued for a submission's drain; the handle
 /// shows that texture from now on, and its level set never changes. The
 /// texture rests in the shader-read and copy-source states
-/// (`crate::texevents::Hosted::for_loaded`). Never 0.
+/// (`crate::texevents::Hosted::for_handle`). Never 0.
 ///
 /// The detile runs off this thread where it can: the placing thread takes
 /// a snapshot of the bytes (so later chunk release or reuse cannot race
@@ -2002,7 +2002,7 @@ unsafe impl Send for Unsent {}
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
-    let hosted = shape.as_deref().and_then(Hosted::for_loaded);
+    let hosted = shape.as_deref().and_then(Hosted::for_handle);
     let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
         &[]
     } else {
