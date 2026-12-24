@@ -797,7 +797,7 @@ impl Module {
             self.rounds(passes);
         }
         // Infinities bounded where they are made, and the zero guards that leaves needless ([`finite`]).
-        if passes & FOLD != 0 && !self.blocks.is_empty() && crate::emit::tmp_off() & 1 == 0 && self.finite_sources() {
+        if passes & FOLD != 0 && !self.blocks.is_empty() && self.finite_sources() {
             self.rounds(passes);
         }
         // Bare clamps written as the maximum of a value with itself ([`float_folds`]).
@@ -822,9 +822,7 @@ impl Module {
         }
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 && passes & FOLD != 0 {
             self.add_zero_to_legacy_muls();
-            if crate::emit::tmp_off() & 8 == 0 {
-                self.contract_products();
-            }
+            self.contract_products();
         }
         if passes & DEAD != 0 {
             if passes & (HEAP_SIGN | TABLE_BASE) != 0 {
@@ -844,9 +842,7 @@ impl Module {
         }
         // One type for each join and constant read, and joins of joins made one ([`retype`]).
         if passes & (FOLD | DEAD) == (FOLD | DEAD) && !self.blocks.is_empty() {
-            if crate::emit::tmp_off() & 64 == 0 {
-                self.share_work();
-            }
+            self.share_work();
             self.merge_joins();
             // Two regions that do the same work on different ways made one ([`twins`]).
             if self.join_twins() {
@@ -6401,10 +6397,28 @@ impl Module {
         }
     }
 
+    /// How many operands and branches read each value.
+    fn use_counts(&self) -> Vec<u32> {
+        let mut uses = vec![0u32; self.insts.len()];
+        for b in &self.blocks {
+            for &i in b.phis.iter().chain(&b.body) {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        uses[u as usize] += 1;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(u), ..)) = b.term {
+                uses[u as usize] += 1;
+            }
+        }
+        uses
+    }
+
     /// Declarations no remaining call names leave the module (the validator
     /// refuses an external function nothing uses); the others keep their
     /// order, so `main` stays function 0.
-    pub(super) fn drop_unused_functions(&mut self) {
+    pub(in crate::emit) fn drop_unused_functions(&mut self) {
         let mut used: Vec<bool> = self.funcs.iter().map(|f| f.body).collect();
         for blk in &self.blocks {
             for &i in blk.phis.iter().chain(&blk.body) {

@@ -9,8 +9,14 @@
 //! after another, or every way on from that block comes to one. Sides of a branch that exclude
 //! each other keep their own, or a lane would do the work of a side it does not take. Nothing
 //! moves into a loop its copies are not in, and only what has no effect and reads no memory.
+//!
+//! And only what saves enough: a value that moves holds a register for longer.
 
 use super::*;
+
+/// The fewest operations a value that moves spares each copy. Sharing everything took 8,000
+/// instructions off the 14 heaviest programs and cost 0.55 ms a frame over sharing nothing.
+const WORTH: u32 = 3;
 
 impl Module {
     pub(super) fn share_work(&mut self) -> bool {
@@ -91,10 +97,9 @@ impl Module {
         }
 
         let mut worth: FxHashMap<(usize, Vec<usize>), bool> = FxHashMap::default();
-        let mut moved: Vec<Vec<u32>> = vec![Vec::new(); n];
+        // The values that can move: the first copy, where to, and what it is made of there.
+        let mut found: Vec<(u32, usize, Op)> = Vec::new();
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
-        let mut gone = vec![false; self.insts.len()];
-        let mut changed = false;
         for first in classes {
             let all = &copies[&first];
             if all.len() < 2 {
@@ -177,19 +182,28 @@ impl Module {
             if !fits {
                 continue;
             }
-            for &i in all {
+            for &i in all.iter().filter(|&&i| i != first) {
+                repl[i as usize] = Some(V::Inst(first));
+            }
+            home[first as usize] = to;
+            found.push((first, to, op));
+        }
+        self.worth_holding(&mut found, &copies);
+        if found.is_empty() {
+            return false;
+        }
+        let mut moved: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut gone = vec![false; self.insts.len()];
+        repl.fill(None);
+        for (first, to, op) in found {
+            for &i in &copies[&first] {
                 gone[i as usize] = true;
                 if i != first {
                     repl[i as usize] = Some(V::Inst(first));
                 }
             }
             self.insts[first as usize].op = op;
-            home[first as usize] = to;
             moved[to].push(first);
-            changed = true;
-        }
-        if !changed {
-            return false;
         }
         for b in 0..n {
             self.blocks[b].body.retain(|&i| !gone[i as usize]);
@@ -197,5 +211,64 @@ impl Module {
         }
         self.substitute(&repl);
         true
+    }
+
+    /// Leaves in `found` the values that save enough. One that moves is held in a register from
+    /// there to its last reader, which costs the card more than a sum or two worked out again: a
+    /// value no other of `found` is made of stays with its copies unless it, with what is only
+    /// there for it, is [`WORTH`] operations.
+    fn worth_holding(&self, found: &mut Vec<(u32, usize, Op)>, copies: &FxHashMap<u32, Vec<u32>>) {
+        let mut place: FxHashMap<u32, usize> = FxHashMap::default();
+        for (k, (first, ..)) in found.iter().enumerate() {
+            place.extend(copies[first].iter().map(|&i| (i, k)));
+        }
+        let parts = |op: &Op| {
+            let mut parts = Vec::new();
+            for_each_operand(op, |v| {
+                if let V::Inst(i) = v
+                    && let Some(&k) = place.get(&i)
+                {
+                    parts.push(k);
+                }
+            });
+            parts.sort_unstable();
+            parts.dedup();
+            parts
+        };
+        // Whether something that stays reads the value, and how many that move do.
+        let mut read = vec![false; found.len()];
+        let mut readers = vec![0u32; found.len()];
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body).filter(|&i| !place.contains_key(i)) {
+                parts(&self.insts[i as usize].op).into_iter().for_each(|k| read[k] = true);
+            }
+            if let Some(Term::CondBr(V::Inst(i), ..)) = &blk.term
+                && let Some(&k) = place.get(i)
+            {
+                read[k] = true;
+            }
+        }
+        let made: Vec<Vec<usize>> = found.iter().map(|f| parts(&f.2)).collect();
+        made.iter().flatten().for_each(|&k| readers[k] += 1);
+        let mut kept = vec![true; found.len()];
+        for k in (0..found.len()).rev() {
+            if readers[k] != 0 {
+                continue;
+            }
+            let (mut saved, mut stack) = (0, vec![k]);
+            while let Some(k) = stack.pop() {
+                saved += u32::from(!matches!(found[k].2, Op::Cast(Cast::Bitcast, _)));
+                stack.extend(made[k].iter().copied().filter(|&p| !read[p] && readers[p] == 1));
+            }
+            if saved < WORTH {
+                kept[k] = false;
+                for &p in &made[k] {
+                    readers[p] -= 1;
+                    read[p] = true;
+                }
+            }
+        }
+        let mut kept = kept.into_iter();
+        found.retain(|_| kept.next().unwrap());
     }
 }

@@ -152,16 +152,7 @@ impl Module {
         let strict = self.strict_floats();
         let seen = self.zero_signs_seen();
         let reached = self.reached();
-        let mut uses = vec![0u32; self.insts.len()];
-        for b in &self.blocks {
-            for &i in b.phis.iter().chain(&b.body) {
-                for_each_operand(&self.insts[i as usize].op, |v| {
-                    if let V::Inst(u) = v {
-                        uses[u as usize] += 1;
-                    }
-                });
-            }
-        }
+        let uses = self.use_counts();
         let mut home = vec![usize::MAX; self.insts.len()];
         let mut fmad = None;
         for b in (0..self.blocks.len()).filter(|&b| reached[b]) {

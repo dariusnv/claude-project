@@ -19,16 +19,7 @@ impl Module {
     pub(super) fn read_lanes_late(&mut self) {
         let Some(read) = self.funcs.iter().position(|f| f.name == "dx.op.quadReadLaneAt.f32") else { return };
         let float = self.float();
-        let mut uses = vec![0u32; self.insts.len()];
-        for b in &self.blocks {
-            for &i in b.phis.iter().chain(&b.body) {
-                for_each_operand(&self.insts[i as usize].op, |v| {
-                    if let V::Inst(j) = v {
-                        uses[j as usize] += 1;
-                    }
-                });
-            }
-        }
+        let uses = self.use_counts();
         for block in (0..self.blocks.len()).filter(|b| self.whole_quad.contains(b)).collect::<Vec<_>>() {
             let mut here = std::collections::HashSet::new();
             for i in std::mem::take(&mut self.blocks[block].body) {
