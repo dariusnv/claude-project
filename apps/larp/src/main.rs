@@ -21,6 +21,7 @@ mod record_pools;
 mod run;
 mod subrender;
 mod title_patches;
+mod view_corners;
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::path::PathBuf;
