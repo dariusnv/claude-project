@@ -14,9 +14,10 @@
 
 use super::*;
 
-/// The fewest operations a value that moves spares each copy. Sharing everything took 8,000
-/// instructions off the 14 heaviest programs and cost 0.55 ms a frame over sharing nothing.
-const WORTH: u32 = 3;
+/// The fewest operations a value that moves spares, over all its copies but one. Sharing
+/// everything took 8,000 instructions off the 14 heaviest programs and cost 0.55 ms a frame over
+/// sharing nothing.
+const WORTH: u32 = 9;
 
 impl Module {
     pub(super) fn share_work(&mut self) -> bool {
@@ -216,7 +217,7 @@ impl Module {
     /// Leaves in `found` the values that save enough. One that moves is held in a register from
     /// there to its last reader, which costs the card more than a sum or two worked out again: a
     /// value no other of `found` is made of stays with its copies unless it, with what is only
-    /// there for it, is [`WORTH`] operations.
+    /// there for it, spares [`WORTH`] operations.
     fn worth_holding(&self, found: &mut Vec<(u32, usize, Op)>, copies: &FxHashMap<u32, Vec<u32>>) {
         let mut place: FxHashMap<u32, usize> = FxHashMap::default();
         for (k, (first, ..)) in found.iter().enumerate() {
@@ -257,7 +258,8 @@ impl Module {
             }
             let (mut saved, mut stack) = (0, vec![k]);
             while let Some(k) = stack.pop() {
-                saved += u32::from(!matches!(found[k].2, Op::Cast(Cast::Bitcast, _)));
+                let spared = copies[&found[k].0].len() as u32 - 1;
+                saved += spared * u32::from(!matches!(found[k].2, Op::Cast(Cast::Bitcast, _)));
                 stack.extend(made[k].iter().copied().filter(|&p| !read[p] && readers[p] == 1));
             }
             if saved < WORTH {
