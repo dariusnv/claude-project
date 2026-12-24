@@ -4555,6 +4555,9 @@ const MEETING_MODE: u32 = 1 | 8;
 /// all-lane block's branch skips to the block the region ends in (`if (lane < 16) { ... }`):
 /// the lanes in it run the same instructions in the same order, and the other half goes
 /// straight from the meeting before the region to the meeting after it.
+///
+/// A region may also read and write where the reads cannot see the writes
+/// ([`reads_below_atomics`]).
 fn lds_meetings(
     p: &crate::ir::Program,
     st: &Structured,
@@ -4589,7 +4592,7 @@ fn lds_meetings(
             }
             _ => false,
         };
-        if !one_half {
+        if !one_half && !reads_below_atomics(p, st, &blocks) {
             return None;
         }
     }
@@ -4607,6 +4610,45 @@ fn lds_meetings(
         }
     }
     Some(meet)
+}
+
+/// Whether every LDS read in `blocks` is of dwords at constant addresses and every write an atomic
+/// add at a register plus an offset past the last of them: no read there sees a write there, so
+/// their order does not matter. (The register is an index into the array at that offset, taken not
+/// to be so negative that the sum falls among the dwords read.) The particle emitters of explosions
+/// (`CS_Emit_Dynamic_Model`, 5e3dd99e0f067aee and five more) take work from each other in a loop
+/// each lane leaves on its own, which reads a count at byte 20 and adds at 1692 and up: with
+/// barriers in it the two host waves fell out of step, and the loop around it ran to its limit.
+/// After ButterCream's `disjoint_read_atomic_region` (edwearteach247/ButterCream ef8c00b6,
+/// GPL-3.0).
+fn reads_below_atomics(p: &Program, st: &Structured, blocks: &[usize]) -> bool {
+    let consts = constant_word_values(p, st);
+    let (mut read_end, mut lowest_add) = (0, u32::MAX);
+    for &b in blocks {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            let name = inst.name();
+            let Fields::Ds { addr, offset0, offset1, gds, .. } = &inst.fields else { continue };
+            if name.starts_with("ds_swizzle") || name.contains("permute") {
+                continue;
+            }
+            let offset = u32::from(*offset0) | u32::from(*offset1) << 8;
+            match name {
+                _ if *gds => return false,
+                "ds_read_b32" => {
+                    let Some(&Operand::Vector { reg, .. }) = addr.as_ref() else { return false };
+                    let Some(&(at, held)) = inst.read(Reg::V(reg)).and_then(|v| consts.get(&v)) else { return false };
+                    if held.is_some() && held != st.guards[b][i].map(|g| (b, g)) {
+                        return false;
+                    }
+                    let Some(end) = at.checked_add(offset + 4) else { return false };
+                    read_end = read_end.max(end);
+                }
+                "ds_add_u32" | "ds_add_rtn_u32" => lowest_add = lowest_add.min(offset),
+                _ => return false,
+            }
+        }
+    }
+    read_end <= lowest_add
 }
 
 /// The regions of [`lds_meetings`] and [`one_wave_lds_meetings`]: the blocks not in `all`,
