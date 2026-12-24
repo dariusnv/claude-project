@@ -119,6 +119,7 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     crate::title_patches::add_loops(&hash, image.base());
     crate::title_patches::slot_sweep(&hash, image.base());
     crate::title_patches::view_div4(&hash, image.base());
+    crate::title_patches::glass_behind_water(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());

@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// The build these are for (1.0.2.1).
-const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub(crate) const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// Rewrites the title's compare-and-swap loops that add a constant to a
 /// word as one locked add (`larp_loader::add_loops`): a plain one where what
@@ -439,4 +439,27 @@ pub fn view_div4(blake3_hex: &str, base: usize) {
         // title code runs yet.
         let _ = unsafe { larp_loader::patch(base + rva, old, new) };
     }
+}
+
+/// Glass drawn again after the water, seen from under it: the title takes a
+/// copy of the scene behind it, then binds its black picture over that copy
+/// for the pass kinds 0x0B and 0x2B (`mov eax, esi; or eax, 20h; cmp eax,
+/// 2Bh`: equal takes the black one). Here the test is also false when the
+/// draw is the one after the water (the function's fourth argument, a byte
+/// kept in `dil`): `lea eax, [rsi-0Bh]; and al, 0DFh; or al, dil`. The
+/// branch on the flags after it stays. Both are Coroq's (`hooks/water_glass.rs`,
+/// 761f18cf). Call before the title runs.
+pub fn glass_behind_water(blake3_hex: &str, base: usize) {
+    if !blake3_hex.eq_ignore_ascii_case(BUILD) {
+        return;
+    }
+    // SAFETY: whole instructions of the build's code, and no title code runs
+    // yet.
+    let _ = unsafe {
+        larp_loader::patch(
+            base + 0x20_5046,
+            &[0x89, 0xF0, 0x83, 0xC8, 0x20, 0x83, 0xF8, 0x2B],
+            &[0x8D, 0x46, 0xF5, 0x24, 0xDF, 0x40, 0x08, 0xF8],
+        )
+    };
 }
