@@ -14332,6 +14332,14 @@ impl<'a> Lower<'a> {
                     } else {
                         whole
                     };
+                } else if name == "v_cvt_u32_f32" && self.converts_unorm16(inst) {
+                    // The console reads such a step from a 16-bit depth plane, exactly; the host's
+                    // plane has 24 bits, whose nearest value lies a hair below the step for 5,589
+                    // of the 65,536, and the conversion would take the step before (a material's
+                    // number: far windows and lamps lit by the wrong material). (After Coroq
+                    // ae2a4ffa, github.com/EternalEXE/coroq, GPL-3.0.)
+                    let margin = self.s.m.f32((1.0f32 / 64.0).to_bits());
+                    a = self.s.m.bin(c, Bin::Add, a, margin);
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
                 // hardware does (checked on the RX 6700 XT and WARP).
@@ -17476,6 +17484,23 @@ impl<'a> Lower<'a> {
         let sum = self.s.op(c, "unary.f32", Attr::ReadNone, self.s.t.f32, 7, &[sum]);
         let out = self.s.m.select(c, enabled, sum, value);
         self.as_int(out)
+    }
+
+    /// Whether the float `inst` converts is an image's texel times 65535: a 16-bit step.
+    fn converts_unorm16(&self, inst: &Inst) -> bool {
+        let made = |by: &Inst, operand: &Operand| {
+            let &Operand::Vector { reg, .. } = operand else { return None };
+            let value = by.read(Reg::V(reg))?;
+            let &block = self.def_block.get(&value)?;
+            self.x.p.blocks[block].insts.iter().find(|i| i.writes.iter().any(|w| w.1 == value))
+        };
+        let Fields::Valu(convert) = &inst.fields else { return false };
+        let Some(product) = convert.src.first().and_then(|x| made(inst, x)) else { return false };
+        let Fields::Valu(factors) = &product.fields else { return false };
+        let factors = || factors.src.iter().take(2);
+        matches!(product.name(), "v_mul_f32" | "v_mul_legacy_f32")
+            && factors().any(|f| *f == Operand::Literal(65535f32.to_bits()))
+            && factors().any(|f| made(product, f).is_some_and(|i| i.name().starts_with("image_load")))
     }
 
     /// Whether `inst` is an `image_load`/`image_load_mip` (non-d16) whose
