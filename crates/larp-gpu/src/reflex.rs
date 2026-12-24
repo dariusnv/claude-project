@@ -51,8 +51,8 @@
 //! settings, at the start and from its menu while the title runs. What is
 //! asked for is given to the driver by the title's thread that next comes
 //! to a tick, an origin event or a present, so NVAPI is first called where
-//! the host device is sure to be there, and is not loaded at all while the
-//! mode stays off.
+//! the host device is sure to be there, and is not loaded while the
+//! mode stays off, but for the menus' clocks ([`frame_drawn`]).
 //!
 //! Off is what the settings ask for unless told otherwise: while the card
 //! is the limit, the driver's sleep cost 3 to 6 fps in the downtown
@@ -63,6 +63,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 use windows::core::Interface;
 
 /// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
@@ -187,20 +188,7 @@ fn give(wanted: u8) {
     let active = match api {
         None => false,
         Some(api) => {
-            let boost = wanted == Mode::Boost as u8;
-            let mut mode = SleepMode {
-                version: version::<SleepMode>(),
-                low_latency: u8::from(on),
-                boost: u8::from(boost),
-                minimum_interval_us: 0,
-                use_markers: 1,
-                use_min_queue_time: 0,
-                reserved: [0; 30],
-            };
-            // SAFETY: the host device and a structure of the version it
-            // names. The mode is the device's: a swap chain made later
-            // takes it.
-            let status = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
+            let status = api.give(on, wanted == Mode::Boost as u8);
             if status != 0 {
                 tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
                 false
@@ -214,6 +202,79 @@ fn give(wanted: u8) {
     STALE.store(LAST.load(Relaxed), Relaxed);
     ACTIVE.store(active, Relaxed);
     GIVEN.store(wanted, Relaxed);
+}
+
+/// Frames of fewer draws are a menu's or a black screen's (3 to 80 draws; the world has thousands).
+const LIGHT: u64 = 500;
+/// So many of them in a row are a menu; one alone is the cut between two shots of a cutscene.
+const BEGINS: u32 = 4;
+/// The world has to be drawn for this long before the card's clocks are its own again.
+const ENDS: Duration = Duration::from_millis(1500);
+/// How long one menu keeps the clocks up at most.
+const MOST: Duration = Duration::from_secs(180);
+
+/// Whether a menu keeps the card's clocks up ([`frame_drawn`]).
+struct Clocks {
+    light: u32,
+    /// When the menu began, and the world after it.
+    since: Option<Instant>,
+    heavy: Option<Instant>,
+    up: bool,
+}
+
+/// A frame of `draws` draws was presented. In a menu the driver takes the card's clocks down within
+/// half a second and needs 200 to 300 ms of the world's load to bring them back, in which each frame
+/// takes about twice its time. So the mode's boost, which holds them up whatever the load and
+/// does not need the mode itself, is on from a menu's fourth frame until the world has been drawn
+/// for [`ENDS`]. After recompdev/tequila (`cardawake.rs`, GPL-3.0).
+pub(crate) fn frame_drawn(draws: u64) {
+    static CLOCKS: Mutex<Clocks> = Mutex::new(Clocks { light: 0, since: None, heavy: None, up: false });
+    let mut c = CLOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    // (The world as it goes on: nothing to do, and no clock read.)
+    if draws >= LIGHT && c.since.is_none() {
+        c.light = 0;
+        return;
+    }
+    let now = Instant::now();
+    let up = if draws < LIGHT {
+        c.heavy = None;
+        c.light = c.light.saturating_add(1);
+        let since = *c.since.get_or_insert(now);
+        (c.up || c.light >= BEGINS) && now - since < MOST
+    } else {
+        c.light = 0;
+        let over = now - *c.heavy.get_or_insert(now) >= ENDS;
+        if over {
+            c.since = None;
+        }
+        c.up && !over
+    };
+    if up != c.up {
+        c.up = up;
+        if let Some(api) = API.get_or_init(load) {
+            let mode = GIVEN.load(Relaxed);
+            api.give(ACTIVE.load(Relaxed), up || mode == Mode::Boost as u8);
+        }
+    }
+}
+
+impl Api {
+    /// Gives the driver the low latency mode and the boost; its status.
+    fn give(&self, low_latency: bool, boost: bool) -> i32 {
+        let mut mode = SleepMode {
+            version: version::<SleepMode>(),
+            low_latency: u8::from(low_latency),
+            boost: u8::from(boost),
+            minimum_interval_us: 0,
+            use_markers: 1,
+            use_min_queue_time: 0,
+            reserved: [0; 30],
+        };
+        // SAFETY: the host device and a structure of the version it
+        // names. The mode is the device's: a swap chain made later
+        // takes it.
+        unsafe { (self.set_sleep_mode)(self.device as *mut c_void, &mut mode) }
+    }
 }
 
 fn load() -> Option<Api> {

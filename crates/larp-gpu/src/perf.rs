@@ -257,6 +257,7 @@ pub(crate) fn frame() {
     crate::nvperf::ranges::frame();
     let spent = TICKS.each_ref().map(|n| n.swap(0, Relaxed));
     let counts = COUNTED.each_ref().map(|n| n.swap(0, Relaxed));
+    crate::reflex::frame_drawn(counts[Count::Draws as usize]);
     let cycles = process_cycles();
     let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((now, cycles, tsc));
     if let Some((then, cycles_then, tsc_then)) = last {
