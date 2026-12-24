@@ -1,11 +1,17 @@
 //! Provably bounded single-latch natural loop guard elimination, from GimzzyLarp v5
 //! (`emit/bitcode/opt/bounded_loops.rs`, GPL-3.0-or-later; there "ported from
 //! Native-Runtime-AMD"): a loop whose own exit provably comes before the iteration limit
-//! (`lower::LOOP_LIMIT`) loses the limit's counter and compare.
+//! (`lower::LOOP_LIMIT`) loses the limit's counter and compare. So does one that runs longer by
+//! constants of its own code alone (start, step and end), up to [`FIXED_TURNS`]: the limit is
+//! there against counts read from data that is not there yet, and cut such a loop short.
+//! (The idea is Vilocity's, `emit/trips.rs` f496bb62; the way it is done is our own.)
 
 use std::collections::HashMap;
 
 use super::*;
+
+/// The most turns a loop may run by constants of its code.
+const FIXED_TURNS: u32 = 1 << 16;
 
 struct BoundedLoop {
     header: usize,
@@ -711,7 +717,7 @@ impl Module {
             // Subcase 1A: Constant initial values + constant bound -> exact 32-bit simulation.
             if let (Some(inits), Some((32, rhs_k))) = (&const_inits, self.int_k(rhs)) {
                 let bound = rhs_k as u32;
-                let cap = limit_cap.min(4096);
+                let cap = FIXED_TURNS;
                 let step_u = step as u32;
                 if under_wave_any {
                     // Under `waveAnyTrue`, all lanes step together until there is a step `k`
@@ -723,11 +729,7 @@ impl Module {
                             .iter()
                             .all(|&init| !eval_i32_cmp(pred_cur, init.wrapping_add(delta), bound))
                         {
-                            let max_be = k - 1;
-                            if max_be < limit_cap {
-                                return Some(max_be);
-                            }
-                            break;
+                            return Some(k - 1);
                         }
                     }
                 } else {
@@ -750,7 +752,7 @@ impl Module {
                             break;
                         }
                     }
-                    if all_ok && max_be < limit_cap {
+                    if all_ok {
                         return Some(max_be);
                     }
                 }
@@ -1084,14 +1086,13 @@ impl Module {
                     *lhs,
                     *rhs,
                     stay_on_true,
-                    limit_cap,
                     under_wave_any,
                 ),
             _ => None,
         }
     }
 
-    /// Family 3: Proves an exact upper bound `< limit_cap` for constant-init, constant-step `f32`
+    /// Family 3: Proves an exact upper bound (at most [`FIXED_TURNS`]) for constant-init, constant-step `f32`
     /// loop counters (`phi float` or `phi i32` bitcast to `float`, updated by `fadd`/`fsub` with a
     /// finite constant step and tested by `fcmp` against a finite constant bound). Requires every
     /// simulated value to be normal/zero and exact in `f32` (`f64::from(next) == exact64`) so
@@ -1105,7 +1106,6 @@ impl Module {
         raw_lhs: V,
         raw_rhs: V,
         stay_on_true: bool,
-        limit_cap: u32,
         under_wave_any: bool,
     ) -> Option<u32> {
         let p = if stay_on_true {
@@ -1226,7 +1226,7 @@ impl Module {
                 if !is_normal_or_zero_f32(step) || step == 0.0 {
                     continue;
                 }
-                let cap = limit_cap.min(4096);
+                let cap = FIXED_TURNS;
                 if under_wave_any {
                     let mut curs = init_f32s.clone();
                     for k in 1..=cap {
@@ -1256,11 +1256,7 @@ impl Module {
                             break;
                         }
                         if all_false {
-                            let max_be = k - 1;
-                            if max_be < limit_cap {
-                                return Some(max_be);
-                            }
-                            break;
+                            return Some(k - 1);
                         }
                     }
                 } else {
@@ -1296,7 +1292,7 @@ impl Module {
                             break;
                         }
                     }
-                    if all_ok && max_be < limit_cap {
+                    if all_ok {
                         return Some(max_be);
                     }
                 }
@@ -1427,7 +1423,7 @@ impl Module {
                 latch_cond,
                 false,
                 limit,
-            ) && max_be < limit
+            ) && max_be < limit.max(FIXED_TURNS)
             {
                 match guard {
                     VerifiedLatchGuard::Masked { latch, real_cond, stay_true, exit, .. } => {
