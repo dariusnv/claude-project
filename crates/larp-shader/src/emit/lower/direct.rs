@@ -146,10 +146,6 @@ pub(super) fn select_promo_cbvs(
     static_views: bool,
 ) -> BTreeMap<Place, PromoCbv> {
     let most = MOST_OF.get();
-    let narrow = super::super::tmp_off() & 2 != 0;
-    if narrow && !matches!(x.native.stage, HwStage::Cs | HwStage::Ps) {
-        return BTreeMap::new();
-    }
     if DIRECT.get() != Direct::All {
         return BTreeMap::new();
     }
@@ -165,9 +161,7 @@ pub(super) fn select_promo_cbvs(
         };
         let writes = || inst.name().contains("store") || inst.name().contains("atomic");
         match &inst.fields {
-            _ if !matches!(kind_of(x, place), Some(ResourceType::Cbv | ResourceType::Srv))
-                || narrow && kind_of(x, place) != Some(ResourceType::Cbv) =>
-            {
+            _ if !matches!(kind_of(x, place), Some(ResourceType::Cbv | ResourceType::Srv)) => {
                 refused.insert(place);
             }
             Fields::Buffer { .. } if writes() => {

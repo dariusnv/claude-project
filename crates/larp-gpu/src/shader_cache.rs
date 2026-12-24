@@ -67,7 +67,7 @@ fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
         let limit = larp_shader::emit::loop_limit();
-        build_hash_with(limit, larp_shader::emit::shader_opt() ^ larp_shader::emit::tmp_off().wrapping_mul(0x9e37_79b1))
+        build_hash_with(limit, larp_shader::emit::shader_opt())
     })
 }
 

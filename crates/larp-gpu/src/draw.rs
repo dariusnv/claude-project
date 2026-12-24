@@ -484,32 +484,6 @@ struct DirectArgs {
     shifts: [u32; 3],
 }
 
-// TEMP
-fn promo_note(kind: usize, at: u64) {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static N: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
-    N[kind * 4 + if at % 256 == 0 { 0 } else if at % 16 == 0 { 1 } else { 2 }].fetch_add(1, Relaxed);
-    static T: AtomicU64 = AtomicU64::new(0);
-    if T.fetch_add(1, Relaxed) % 4_000_000 == 0 {
-        tracing::warn!("promo places [heap 256,16,4 | copy 256,16,4 | short 256,16,4] {:?}", N.each_ref().map(|n| n.load(Relaxed)));
-    }
-}
-
-// TEMP
-fn copy_note(hash: &dyn std::fmt::Debug, site: u32, max: u32, len: u64, at: u64) {
-    use std::collections::HashMap;
-    static M: std::sync::Mutex<Option<(u64, HashMap<(String, u32, u32, u64, u64), u64>)>> = std::sync::Mutex::new(None);
-    let mut m = M.lock().unwrap();
-    let (n, map) = m.get_or_insert_with(Default::default);
-    *map.entry((format!("{hash:?}"), site, max, len, at % 16)).or_default() += 1;
-    *n += 1;
-    if *n % 20_000 == 0 {
-        let mut v: Vec<_> = map.iter().collect();
-        v.sort_by_key(|x| std::cmp::Reverse(*x.1));
-        tracing::warn!("copy places {n} {:?}", &v[..v.len().min(40)]);
-    }
-}
-
 /// The most a root constant buffer view shows.
 const CONSTANTS_WINDOW: u64 = 64 << 10;
 
@@ -4339,7 +4313,6 @@ impl State {
                 let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
                     return false;
                 };
-                promo_note(2, gpu);
                 root_deltas[usize::from(cbv.reg / 2)] |= ((gpu & 255) as u32 / 16) << (12 * u32::from(cbv.reg % 2));
                 // SAFETY: an open list; the copy is held as a root view's is.
                 unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu & !255) };
@@ -5637,14 +5610,12 @@ impl State {
                 let place = if cbv.raw { word & BYTES_PLACE } else { 0 };
                 let offset = u64::from(word & !CONSTANTS_IN_HEAP & !place) * 16
                     + 4 * u64::from(place >> BYTES_PLACE.trailing_zeros());
-                promo_note(0, offset);
                 if offset.is_multiple_of(16) && offset + reach <= width {
                     constants_window(base, offset, reach, width, self.sent.constants_at(compute, param))
                 } else {
                     let (buffer, ..) = crate::heapfeed::card_buffer()?;
                     lasts = false;
                     let have = width.saturating_sub(offset).min(reach);
-                    copy_note(&stage.shader.hash, 0, cbv.max_bytes, have, offset);
                     (list.zero_tailed(&buffer, offset, have, reach, true)?, 0)
                 }
             } else if let Some(view) = Some(cbv.raw)
@@ -5655,14 +5626,12 @@ impl State {
                 match crate::descriptor::host::buffer_copy(&view) {
                     Some((shadow, address, len)) => {
                         let gpu = shadow.gpu(address);
-                        promo_note(1, gpu);
                         // (`reach` is in whole rows; the shader reads only `max_bytes` of them.)
                         if gpu.is_multiple_of(16) && u64::from(cbv.max_bytes) <= len {
                             (gpu & !255, ((gpu & 255) / 16) as u32)
                         } else {
                             lasts = false;
                             let offset = shadow.offset_in(address)?;
-                            copy_note(&stage.shader.hash, 1, cbv.max_bytes, len, gpu);
                             (list.zero_tailed(&shadow.buffer, offset, len.min(reach), reach, true)?, 0)
                         }
                     }
@@ -5674,7 +5643,6 @@ impl State {
                     // The view ends before what the program may read, as zeros past it.
                     Some(at) => {
                         lasts &= !at.lasting;
-                        copy_note(&stage.shader.hash, 2, cbv.max_bytes, at.room, at.gpu);
                         (list.zero_tailed(&at.buffer(), at.offset, at.room, reach, at.lasting)?, 0)
                     }
                     // No constants there: zeros.
