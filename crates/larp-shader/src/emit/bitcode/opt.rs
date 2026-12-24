@@ -126,6 +126,7 @@ mod ranges;
 mod rejoin;
 mod reciprocal;
 mod retype;
+mod road;
 mod table;
 mod turns;
 mod truths;
@@ -861,6 +862,10 @@ impl Module {
                 self.drop_dead_insts();
             }
             self.merge_joins();
+            self.drop_dead_insts();
+        }
+        // Road normal maps read with gradients from above their branches ([`road`]).
+        if passes & (FOLD | DEAD) == (FOLD | DEAD) && !self.blocks.is_empty() && self.road_normal_gradients() {
             self.drop_dead_insts();
         }
         if passes & LOADS != 0 {
