@@ -1321,9 +1321,6 @@ pub struct Hooks {
     pub cheats: Option<Cheats>,
     /// The title's job graph join and worker pools (`apps/larp` `join_wake.rs`).
     pub task_graph: Option<TaskGraph>,
-    /// The ray-traced reflections' grid and its resolve (`apps/larp` `hooks.rs`
-    /// `reflections`).
-    pub reflections: Option<Reflections>,
     /// The phone's exposure step (`apps/larp` `phone_exposure.rs`).
     pub phone_exposure: Option<PhoneExposure>,
 }
@@ -1345,28 +1342,6 @@ pub struct PhoneExposure {
     /// The frames the set and the clear request, and the phone's modifier hash.
     pub frames: u32,
     pub phone: u32,
-}
-
-/// From fablinoo/kelvaroq@0.3.1-test.46 (`crates/kelvaroq-game/src/hooks/reflections.rs`;
-/// GPL-3.0-or-later, the Kelvaroq contributors): where the title keeps the grid its
-/// ray-traced reflections are traced on and how it brings the result to the screen.
-#[derive(Debug, Clone, Copy)]
-pub struct Reflections {
-    /// Per level of `global_illumination_quality` (low to ultra), three u32: the shift from
-    /// the screen's size to the reflections'. The build has 1 for the first three levels and
-    /// 0 for ultra.
-    pub shifts: [usize; 4],
-    /// A byte: 1 while the reflections' result is upscaled to the screen from its grid, 0
-    /// while it is resolved directly. The build has 1.
-    pub upscale: usize,
-    /// The title's own store of that byte, `seta byte [rip + disp]`, in its settings update.
-    pub update: (usize, [u8; 7]),
-    /// The teardown of the reflections' tile lists, `() -> usize`.
-    pub teardown: Function,
-    /// Two pairs of arrays of three list pointers, a layer each: where the second pair's
-    /// lists are also the first's (borrowed, with the direct resolve), the teardown must not
-    /// free them twice.
-    pub lists: [[usize; 2]; 2],
 }
 
 /// The F1-F5 keys' way into the title's scripts (`larp_hle::cheats`).
@@ -2286,13 +2261,6 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x5ACC_207E_0494_5AEF, 0x3C0_A900, 0x54), // GET_ENTITY_SPEED
             (0xA89B_909E_4BE8_9767, 0x3E8_5E00, 0x4A), // GET_INTERIOR_FROM_ENTITY
         ],
-    }),    reflections: Some(Reflections {
-        shifts: [0x6B4_D780, 0x6B4_D880, 0x6B4_D980, 0x6B4_DA80],
-        upscale: 0x6B4_DF58,
-        update: (0x15E_B674, [0x0F, 0x97, 0x05, 0xDD, 0x28, 0x56, 0x05]),
-        // Three pushes.
-        teardown: Function { rva: 0x358_D170, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
-        lists: [[0x876_E640, 0x876_E660], [0x876_E680, 0x876_E6A0]],
     }),
     phone_exposure: Some(PhoneExposure {
         // `sub rsp, 28h`, `mov edx, ecx`.

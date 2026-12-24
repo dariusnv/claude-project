@@ -154,7 +154,6 @@ pub fn run(exe: &Path, execute: bool, title_args: &[String]) -> Result<()> {
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::hair_box(&hash, image.base());
     crate::hooks::heat_haze(&hash, image.base());
-    crate::hooks::reflections(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::screen_fx(&hash, image.base());
     crate::phone_exposure::install(&hash, image.base());
