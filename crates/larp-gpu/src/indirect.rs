@@ -199,9 +199,12 @@ const OVER: &[(&str, Over)] = &[
     ("2dc364df5d3278b8", Over::Gather),  // FinalGather_0_1_1_0: 115,200 at 1440p
     ("306e8053bb5c7b83", Over::Content), // ScreenProbes_TraceRays_RayBinning, as 08e50a381bf0a55d
     ("34992f2b65a789a5", Over::Tiles),   // TemporalResolve1_Alpha: 129,600 at 2160p
+    ("3592426e3e9142d8", Over::Gather),  // Primary_GatherVBuffer_WithFar, a group for 32 rays: 115,200 at 1440p where a ray leaves every pixel
+    ("36f04a4ed0ad1d9b", Over::Gather),  // GatherAlphaVBuffer_WithFar, as 3592426e3e9142d8
     ("381ef16494cc782d", Over::Gather),  // RaytraceVBuffer_ShaderBinning_WithFar, as 0fa0a1fcb90a8d21
     ("3adb6fc86da11a5b", Over::Content), // ScreenProbes_TraceRays_RayBinning, as 08e50a381bf0a55d
     ("3b91b8b7fbd36f87", Over::Gather),  // ResolveGBuffer_Water at full resolution: 115,200 at 1440p
+    ("3d121c93c7f9a057", Over::Gather),  // GatherAlphaVBuffer, as 3592426e3e9142d8
     ("41d9434155880e8a", Over::Content), // RaytraceVBuffer_RayBinning, as 08e50a381bf0a55d
     ("4be59685cba35bdf", Over::Gather),  // ResolveScreenSpace_GBufferSSR, as 06bb6e728c7c99bf
     ("526c84818961beb6", Over::Gather),  // RaytraceVBuffer_Voxels, as 0fa0a1fcb90a8d21
@@ -215,6 +218,7 @@ const OVER: &[(&str, Over)] = &[
     ("96ccb14ef981fd85", Over::Content), // as 002e93a6cc2aa355
     ("9ac4b1d124bf5473", Over::Content), // ScreenProbes_TraceRays_RayBinning, as 08e50a381bf0a55d
     ("a6478bc7f3711c07", Over::Gather),  // ResolveGBuffer_Opaque, as 3b91b8b7fbd36f87
+    ("aeb93e0888250bd3", Over::Gather),  // Primary_GatherVBuffer, as 3592426e3e9142d8
     ("b1eb5db361c10621", Over::Content), // lamp shadow filter (Ultra), a group a record: 130,859 seen (Nerr)
     ("b96880482a17f632", Over::Tiles),   // ProjDecalReduceClassification_Vectorized: a group a listed tile
     ("bb85ae39b74872a7", Over::Gather),  // ResolveGBuffer_Alpha, as 3b91b8b7fbd36f87
