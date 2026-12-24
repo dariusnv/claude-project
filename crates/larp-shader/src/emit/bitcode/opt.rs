@@ -2335,6 +2335,13 @@ impl Module {
                 if t == f {
                     return Some(t);
                 }
+                // The side that is no value is never the one that is read, and validation refuses it.
+                if self.is_undef(t) {
+                    return Some(f);
+                }
+                if self.is_undef(f) {
+                    return Some(t);
+                }
                 if self.int_bits(ty) == Some(1) {
                     if !self.is_undef(c) {
                         // Under `c == true`: `and(c, x) == x` and `or(!c, x) == x`.
