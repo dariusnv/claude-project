@@ -1,8 +1,8 @@
 //! Ray-traced reflections for retail build b99f876b.
 //!
-//! - High and Ultra trace at the render size. The High row sets all three texture size
-//!   shifts to zero. At each reset the upscaler and ray programs follow the row it selects, and
-//!   the title's own store of the upscaler's flag is taken out.
+//! - Ultra traces at the render size, every tier below at half of it, as on the console. At
+//!   each reset the upscaler and ray programs follow the row it selects, and the title's own
+//!   store of the upscaler's flag is taken out.
 //! - The ultra row of its ray-tracing quality table, and the live copies its reflections'
 //!   reset makes of it, hold roughness and remap ranges `[1, 1, 1, 1]`: a range from 1 to 1,
 //!   whose `1 / (e1 - e0)` is no number. They are given a range of some width that maps the
@@ -24,7 +24,6 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
-const HIGH: usize = 0x06B4_D960;
 /// The tier a reset sets, in the settings that are its argument. The title's own word of it
 /// (`0x6B4DEF4`) holds the tier of the reset before until this one's end.
 const RESET_TIER: usize = 0x58;
@@ -88,7 +87,7 @@ unsafe extern "C" fn on_reset(regs: *mut larp_loader::callhook::Regs) {
     // SAFETY: set at the install, for the image the hook is in.
     unsafe {
         widen(base);
-        let full = matches!((((*regs).rcx as usize + RESET_TIER) as *const i32).read(), 2 | 3);
+        let full = (((*regs).rcx as usize + RESET_TIER) as *const i32).read() == 3;
         ((base + SR_UPSCALE) as *mut u8).write_volatile(u8::from(!full));
         larp_gpu::rr::set_full_res_reflections(full);
     }
@@ -129,7 +128,6 @@ pub fn install(blake3_hex: &str, base: usize, size: usize) {
     // first bytes are compared (whole instructions, position independent).
     unsafe {
         widen(base);
-        ((base + HIGH + 0x20) as *mut [i32; 3]).write_volatile([0; 3]);
         if let Err(why) = larp_loader::patch(base + UPSCALE_STORE.0, &UPSCALE_STORE.1, &[0x0F, 0x1F, 0x80, 0, 0, 0, 0]) {
             tracing::warn!("ray-traced reflections: the title's store of the upscale flag not removed: {why}");
         }
