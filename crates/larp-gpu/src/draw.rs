@@ -6940,30 +6940,25 @@ impl State {
     /// Some where `list` is left with a pipeline of ours ([`Self::after_foreign`]).
     fn capture_hit_distance(&self, list: &HostList, mirror: bool) -> Option<()> {
         let render = crate::rr::answering()?;
-        let (source, said, camera) = self.resolve_hit_distance(mirror)?;
-        crate::rrhit::capture(list, source, said, camera, render, mirror)
+        let (source, camera) = self.resolve_hit_distance(mirror)?;
+        crate::rrhit::capture(list, source, camera, render, mirror)
     }
 
     /// The hit-distance texture the reflections' temporal resolve is bound (`crate::rrhit`),
-    /// and the reflections' size in its constant buffer where that is read: from the compute
-    /// root's tables, each view in the bound view heap; and the camera its reflections were
-    /// traced with, where its buffers are read.
-    fn resolve_hit_distance(&self, mirror: bool) -> Option<(This, Option<[f32; 2]>, Option<crate::rrhit::Camera>)> {
+    /// from the compute root's tables, each view in the bound view heap; and the camera its
+    /// reflections were traced with, where its buffers are read.
+    fn resolve_hit_distance(&self, mirror: bool) -> Option<(This, Option<crate::rrhit::Camera>)> {
         use crate::rrhit::{MIRROR_PREVIOUS_CONSTANTS, MIRROR_VIEW, PREVIOUS_CONSTANTS, VIEW};
         let view = self.compute_views()?;
         let (hits, previous) = if mirror { (MIRROR_VIEW, MIRROR_PREVIOUS_CONSTANTS) } else { (VIEW, PREVIOUS_CONSTANTS) };
         let crate::descriptor::View::Shader(source, _) = view(hits)? else { return None };
-        let said = match view(crate::rrhit::SIZE_CONSTANTS) {
-            Some(crate::descriptor::View::Constant(address, len)) => crate::rrhit::size_constants(address, len),
-            _ => None,
-        };
         let ray = view(crate::rrhit::RAY_BASIS).and_then(|v| crate::descriptor::host::buffer_range(&v));
         let previous = match view(previous) {
             Some(crate::descriptor::View::Constant(address, len)) => Some((address, u64::from(len))),
             _ => None,
         };
         let camera = ray.zip(previous).and_then(|(ray, previous)| crate::rrhit::camera(ray, previous));
-        Some((source as This, said, camera))
+        Some((source as This, camera))
     }
 
     /// For CS_TemporalResolve2_Water (9a33a94e28209a2f) dispatched from one

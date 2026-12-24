@@ -7,9 +7,10 @@
 //! into its second root table is an RGBA16F texture whose reflection region holds the signed
 //! world-space hit distance in red, written by the spatial filter and written over later in the
 //! frame. At half resolution the region is the top-left quarter. At full resolution it is the whole
-//! texture. [`capture`] reads the reflections' size from the resolve's constant buffer, writes
-//! that region's red into one of a ring of R16_FLOAT textures of ours (each value as it is, its
-//! sign with it) and stamps it with the frame; the guides'
+//! texture. Which of the two is the title's GI tier's ([`crate::rr::set_full_res_reflections`]); the
+//! resolve's constant buffer has the size too, but the card owns it and writes it, so the title's
+//! memory does not hold it. [`capture`] writes that region's red into one of a ring of R16_FLOAT
+//! textures of ours (each value as it is, its sign with it) and stamps it with the frame; the guides'
 //! pass (`crate::rr`) takes the one of its own frame ([`newest`]) and none else, so a resolve
 //! that did not run or a capture that failed leaves no stale guide.
 //!
@@ -23,9 +24,7 @@
 //! After GimzzyLarp V5 (`crates/larp-gpu/src/rrhit.rs`), which has it from rickestrickster/larp
 //! v1.3.0-rr-release (GPL-3.0-or-later, `crates/larp-gpu/src/dlssrr.rs` `snapshot_hit_distance`).
 //! Not taken: its leases of a ring's textures by the lists that use them (the lists of a frame
-//! run in the order the title submits them, and a texture is written again four captures later)
-//! and its guess of the region from the quality setting where the constant buffer is not read
-//! (no guide then).
+//! run in the order the title submits them, and a texture is written again four captures later).
 //!
 //! The same dispatch has the camera the reflections were traced with ([`camera`]): its rays' basis
 //! and the matrix from a point relative to this frame's camera to the previous frame's clip space,
@@ -50,9 +49,6 @@ pub(crate) const RESOLVE: &str = "71883e40620a567a";
 pub(crate) const VIEW: (usize, u64) = (1, 16);
 /// The mirror images' depth, of the program that resolves reflections at the render size.
 pub(crate) const MIRROR_VIEW: (usize, u64) = (1, 40);
-/// Its constant buffer with the reflections' size: the first root table, 1032 dwords (4128
-/// bytes) in. Its first eight bytes are the width and the height, two `f32`.
-pub(crate) const SIZE_CONSTANTS: (usize, u64) = (0, 1032);
 /// Its buffer of the rays' basis: the second root table, 8 dwords in. A world ray is
 /// `x * vx + y * vy + vz` at normalised device coordinates x, y; `vx` at bytes 16, 28 and 40, `vy`
 /// at 20, 32 and 44, `vz` at 24, 36 and 48.
@@ -112,20 +108,6 @@ pub(crate) fn ever() -> bool {
 
 fn ring() -> std::sync::MutexGuard<'static, Option<Ring>> {
     RING_NOW.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The width and height in the resolve's constant buffer at title address `address`, `len`
-/// bytes long; none where it is not there to read.
-pub(crate) fn size_constants(address: u64, len: u32) -> Option<[f32; 2]> {
-    // (A buffer the card owns holds its bytes there, not at the title's address.)
-    if address == 0 || len < 8 || crate::regions::touches_taken(address as usize, 8) {
-        return None;
-    }
-    let mut bytes = [0u8; 8];
-    crate::host::read_title(address as *const u8, &mut bytes).then(|| {
-        let word = |at: usize| f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
-        [word(0), word(4)]
-    })
 }
 
 pub(crate) fn read_bytes<const N: usize>(address: u64, len: u64) -> Option<[u8; N]> {
@@ -197,22 +179,6 @@ pub(crate) fn camera(ray: (u64, u64), previous: (u64, u64)) -> Option<Camera> {
     (dot(moved, moved) < 50.0f64.powi(2)).then_some(Camera { right, up, forward, half: [sx, sy], previous: clip })
 }
 
-/// The reflections' region of a texture of `source` pixels: what the constant buffer says
-/// (`said`) if that lies in the texture; without it, the whole of a texture that is no larger
-/// than half the render size each way, and none of a larger one, whose quarter and whole
-/// cannot be told apart.
-fn region(source: [u32; 2], said: Option<[f32; 2]>, render: [u32; 2]) -> Option<[u32; 2]> {
-    if source.contains(&0) {
-        return None;
-    }
-    if let Some([w, h]) = said {
-        let fits = |v: f32, most: u32| v.is_finite() && v >= 1.0 && v <= most as f32 + 0.5;
-        return (fits(w, source[0]) && fits(h, source[1]))
-            .then(|| [(w.round() as u32).clamp(1, source[0]), (h.round() as u32).clamp(1, source[1])]);
-    }
-    (!render.contains(&0) && source[0] <= render[0].div_ceil(2) && source[1] <= render[1].div_ceil(2)).then_some(source)
-}
-
 /// A ring of textures of ours of `size`, `format` and `flags`, resting in the common layout.
 pub(crate) fn textures(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> Option<[ID3D12Resource; RING]> {
     let host = crate::host::host()?;
@@ -239,13 +205,11 @@ pub(crate) fn textures(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURC
 }
 
 /// After the resolve's dispatch on `list`, which only reads it: the red of the reflections'
-/// region of its hit-distance texture `source` (the title's; `said` its constant buffer's size;
-/// `mirror`: [`Capture::mirror`]) goes into the ring's next texture, for `render`, the size the
-/// title renders at. Some where that bound a pipeline of ours on `list`.
+/// region of its hit-distance texture `source` (the title's; `mirror`: [`Capture::mirror`]) goes
+/// into the ring's next texture, for `render`, the size the title renders at. Some where that bound a pipeline of ours on `list`.
 pub(crate) fn capture(
     list: &HostList,
     source: This,
-    said: Option<[f32; 2]>,
     camera: Option<Camera>,
     render: [u32; 2],
     mirror: bool,
@@ -266,7 +230,9 @@ pub(crate) fn capture(
     {
         return None;
     }
-    let size = region([desc.Width as u32, desc.Height], said, render)?;
+    let full = mirror || crate::rr::FULL_RES_REFLECTIONS.load(Relaxed);
+    let region = if full { render } else { render.map(|side| side.div_ceil(2)) };
+    let size = [region[0].min(desc.Width as u32), region[1].min(desc.Height)];
     let frame = crate::frame::current();
     let (to, at) = {
         let mut ring = ring();
